@@ -158,6 +158,30 @@ class ThesisMemoryStore:
             self._conn.commit()
             return int(cur.rowcount)
 
+    def mark_expired_by_symbol(
+        self,
+        symbol: str,
+        *,
+        thesis_id: str | None = None,
+        new_state: str = "EXPIRED",
+    ) -> int:
+        """Mark phantom ACTIVE theses as EXPIRED/CLOSED upon stale-limit cancel or FSM reconciliation."""
+        sym = str(symbol or "").strip().upper()
+        state_norm = str(new_state or "EXPIRED").strip().upper()
+        with self._lock:
+            if thesis_id:
+                cur = self._conn.execute(
+                    "UPDATE theses SET position_state = ? WHERE position_state = 'ACTIVE' AND (thesis_id = ? OR symbol = ?)",
+                    (state_norm, str(thesis_id), sym),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE theses SET position_state = ? WHERE position_state = 'ACTIVE' AND symbol = ?",
+                    (state_norm, sym),
+                )
+            self._conn.commit()
+            return int(cur.rowcount)
+
     def render_append_only_block(self, max_active: int = 4, max_closed: int = 3) -> str:
         """Render deterministic append-only block (new active entries strictly at the tail)."""
         with self._lock:
@@ -359,9 +383,6 @@ class PrefixContextAssembler:
                     parts.append(
                         f"MACRO|{sym}|{tf}|"
                         + self.serializer.encode_structural_profile_wire(prof)
-                    )
-                    parts.append(
-                        self.serializer.encode_ohlcv_delta_bps(sym, tf, bars, tail=30)
                     )
             liq = (ctx.get("microstructure_and_liquidity") or {}).get("liqmap") or {}
             if liq.get("status") == "OK":

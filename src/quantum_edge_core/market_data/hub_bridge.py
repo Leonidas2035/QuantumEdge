@@ -21,6 +21,7 @@ import zmq.asyncio
 
 from quantum_edge_core.execution.bingx_vst_adapter import normalize_compact_symbol
 from quantum_edge_core.execution.storage_policy import RingMarketBuffer
+from quantum_edge_core.execution.venue_profile import VenueProfile
 from quantum_edge_core.market_data.wakeup_gate import decode_zmq_payload
 
 logger = logging.getLogger("quantum_edge_core.market_data.hub_bridge")
@@ -66,16 +67,30 @@ class HubSnapshotBridge:
         endpoint: str = "tcp://127.0.0.1:5555",
         ring_maxlen: int = 128,
         default_max_age_sec: float = 15.0,
+        venue_profile: VenueProfile | None = None,
+        feed_venue_id: str = "BINGX_MAINNET",
     ) -> None:
         self.endpoint = endpoint
         self.ring_maxlen = max(8, int(ring_maxlen))
         self.default_max_age_sec = float(default_max_age_sec)
+        self.venue_profile = venue_profile
+        self.feed_venue_id = str(feed_venue_id or "BINGX_MAINNET").strip().upper()
         self._lock = threading.Lock()
         self._buffers: dict[str, RingMarketBuffer[dict[str, Any]]] = {}
         self._latest: dict[str, dict[str, Any]] = {}
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self.messages_ingested: int = 0
+
+    @property
+    def spread_override_allowed(self) -> bool:
+        """Allow ZMQ spread/book to replace execution book only when venues match."""
+        if self.venue_profile is None:
+            return True
+        exec_venue = str(self.venue_profile.execution_venue).strip().upper()
+        if exec_venue != self.feed_venue_id:
+            return False
+        return bool(self.venue_profile.allow_signal_spread_override)
 
     def _extract_symbol(self, topic: str, payload: Mapping[str, Any]) -> str:
         raw_sym = str(payload.get("symbol") or "").strip()
@@ -198,6 +213,8 @@ class HubSnapshotBridge:
             out["bids"] = [list(x) for x in (snap.get("bids") or [])]
             out["asks"] = [list(x) for x in (snap.get("asks") or [])]
             out["age_sec"] = round(age, 4)
+            out["feed_venue_id"] = self.feed_venue_id
+            out["spread_override_allowed"] = self.spread_override_allowed
             return out
 
     def get_ring_history(self, symbol: str) -> list[dict[str, Any]]:

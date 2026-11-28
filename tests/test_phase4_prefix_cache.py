@@ -296,7 +296,7 @@ def test_gemini4_token_thresholds_on_real_btc_fixture(tmp_path: Path) -> None:
         p2_s2_tok = estimate_gemini_sp_tokens(s2.p2_dynamic)
 
         assert p0_tok >= 4_096
-        assert 4_096 <= p0_p1_tok <= 9_500
+        assert 4_096 <= p0_p1_tok <= 7_500
         assert p2_s2_tok >= 2_050
 
         asm_pb = PrefixContextAssembler(

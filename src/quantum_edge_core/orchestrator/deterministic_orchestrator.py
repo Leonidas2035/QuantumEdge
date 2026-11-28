@@ -951,6 +951,7 @@ class DeterministicTradingOrchestrator:
         assembler: Any | None = None,
         effort_router: EffortRouterProtocol | None = None,
         position_sizer: ConvictionPositionSizer | None = None,
+        order_fsm: Any | None = None,
         model_id: str = "gemini-4-carbon",
         stage1_timeout_sec: float = 90.0,
         stage2_timeout_sec: float = 150.0,
@@ -961,6 +962,7 @@ class DeterministicTradingOrchestrator:
         self.bridge = bridge
         self.effort_router = effort_router
         self.position_sizer = position_sizer
+        self.order_fsm = order_fsm or getattr(getattr(bridge, "executor", None), "order_fsm", None)
         self.model_id = model_id
         self.stage1_timeout_sec = float(stage1_timeout_sec)
         self.stage2_timeout_sec = float(stage2_timeout_sec)
@@ -1027,6 +1029,30 @@ class DeterministicTradingOrchestrator:
             bundle.vst_status, list(bundle.contexts_by_symbol.keys())
         )
         scoped_vst["risk_limits"] = extract_account_risk_limits(bundle, risk_cfg)
+        if not dry_run and self.order_fsm is not None and hasattr(self.order_fsm, "reconcile_with_exchange"):
+            try:
+                rec_events = self.order_fsm.reconcile_with_exchange(
+                    scoped_vst.get("open_positions") or [],
+                    scoped_vst.get("open_orders") or [],
+                    list(bundle.contexts_by_symbol.keys()),
+                )
+                t_store = getattr(self.assembler, "thesis_store", None)
+                if t_store is not None and hasattr(t_store, "mark_expired_by_symbol"):
+                    for ev in rec_events:
+                        if ev.get("expired_thesis"):
+                            t_store.mark_expired_by_symbol(
+                                ev["symbol"],
+                                thesis_id=ev.get("thesis_id"),
+                                new_state="EXPIRED",
+                            )
+                        elif ev.get("closed_position"):
+                            t_store.mark_expired_by_symbol(
+                                ev["symbol"],
+                                thesis_id=ev.get("thesis_id"),
+                                new_state="CLOSED",
+                            )
+            except Exception as exc:
+                logger.warning("Pre-cycle OrderThesisFSMStore reconciliation skipped: %s", exc)
         scoped_bundle = PreFetchedBundle(
             snapshot_id=bundle.snapshot_id,
             vst_status=scoped_vst,

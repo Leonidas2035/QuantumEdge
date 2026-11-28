@@ -56,9 +56,10 @@ from quantum_edge_core.execution.harness_bridge import (
 )
 from quantum_edge_core.execution.lean_executor import LeanExecutor
 from quantum_edge_core.execution.market_context_serializer import MarketContextSerializer
-from quantum_edge_core.execution.order_ledger import OrderLedger
+from quantum_edge_core.execution.order_ledger import OrderLedger, OrderThesisFSMStore
 from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
 from quantum_edge_core.execution.position_sizer import ConvictionPositionSizer
+from quantum_edge_core.execution.venue_profile import build_venue_profile
 from quantum_edge_core.execution.risk_guard import (
     QUANTUMEDGE_DEFAULT_UNIVERSE,
     LeanRiskGuard,
@@ -507,7 +508,20 @@ async def run_persistent_session(
             record_to_ledger=True,
         )
 
-    executor = LeanExecutor(ex_client, order_ledger, risk_guard)
+    limit_ttl_sec = max(0.0, float(getattr(args, "limit_order_ttl_min", 20.0)) * 60.0)
+    hub_ep = getattr(args, "hub_zmq_endpoint", None)
+    venue_profile = build_venue_profile(
+        "BINGX_VST",
+        signal_feed_venue="BINGX_MAINNET" if (hub_ep and not dry_run) else "BINGX_VST",
+    )
+    order_fsm = OrderThesisFSMStore(args.order_ledger_db)
+    executor = LeanExecutor(
+        ex_client,
+        order_ledger,
+        risk_guard,
+        order_fsm=order_fsm,
+        limit_order_ttl_sec=limit_ttl_sec,
+    )
     bridge = HarnessBridge(executor, journal_path=args.journal_path)
     snapshot_store = SnapshotStore()
     serializer = MarketContextSerializer()
@@ -528,6 +542,7 @@ async def run_persistent_session(
         bridge=bridge,
         effort_router=effort_router,
         position_sizer=position_sizer,
+        order_fsm=order_fsm,
         model_id=args.model,
         stage1_timeout_sec=args.stage1_timeout,
         stage2_timeout_sec=args.stage2_timeout,
@@ -538,10 +553,13 @@ async def run_persistent_session(
         allowed_symbols=symbols,
         interval_sec=float(args.protection_interval_sec),
         idle_interval_sec=float(getattr(args, "protection_idle_interval_sec", 25.0)),
-        limit_order_ttl_sec=max(0.0, float(getattr(args, "limit_order_ttl_min", 45.0)) * 60.0),
+        limit_order_ttl_sec=limit_ttl_sec,
         enable_breakeven_sl=bool(getattr(args, "enable_breakeven_sl", True)),
         breakeven_trigger_pct=float(getattr(args, "be_trigger_pct", 0.50)),
         breakeven_offset_pct=float(getattr(args, "be_offset_pct", 0.20)),
+        venue_profile=venue_profile,
+        order_fsm=order_fsm,
+        thesis_store=thesis_store,
         dry_run=dry_run,
     )
     watcher_runs = 0
@@ -552,10 +570,13 @@ async def run_persistent_session(
         BingXRestRateLimiter(stats=session_api_stats) if not dry_run else None
     )
 
-    hub_ep = getattr(args, "hub_zmq_endpoint", None)
     hub_bridge: HubSnapshotBridge | None = None
     if hub_ep:
-        hub_bridge = HubSnapshotBridge(endpoint=str(hub_ep))
+        hub_bridge = HubSnapshotBridge(
+            endpoint=str(hub_ep),
+            venue_profile=venue_profile if not dry_run else None,
+            feed_venue_id="BINGX_MAINNET",
+        )
         hub_bridge.start_background()
 
     replay_arg = getattr(args, "record_replay", None)
@@ -1126,7 +1147,9 @@ async def run_persistent_session(
                     )
                     exit_cleanup["closed_symbols"].append(sym)
             for sym in symbols:
-                c_res = await asyncio.to_thread(cancel_vst_open_orders, ex_client, sym)
+                c_res = await asyncio.to_thread(
+                    cancel_vst_open_orders, ex_client, sym, entry_only=False
+                )
                 exit_cleanup["cancelled_orders"][sym] = c_res.get("cancelled_count", 0)
 
         end_status = await asyncio.to_thread(
@@ -1141,6 +1164,7 @@ async def run_persistent_session(
         end_scoped = scope_vst_status_to_symbols(end_status, symbols)
         usage_summary = usage_ledger.summarize()
         await transport.close()
+        order_fsm.close()
         thesis_store.close()
         usage_ledger.close()
 
@@ -1249,7 +1273,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage2-timeout", type=float, default=150.0)
     parser.add_argument("--be-trigger-pct", type=float, default=0.50, help="Breakeven SL trigger move pct (default: 0.50)")
     parser.add_argument("--be-offset-pct", type=float, default=0.20, help="Breakeven SL lock offset pct (default: 0.20)")
-    parser.add_argument("--limit-order-ttl-min", type=float, default=45.0, help="Cancel unfilled entry LIMIT orders older than N minutes (default: 45.0, 0=disabled)")
+    parser.add_argument("--limit-order-ttl-min", type=float, default=20.0, help="Cancel unfilled entry LIMIT orders older than N minutes (default: 20.0, 0=disabled)")
     parser.add_argument("--no-breakeven-sl", dest="enable_breakeven_sl", action="store_false", default=True, help="Disable deterministic breakeven SL move in watcher")
     parser.add_argument("--no-btc-leader", dest="include_btc_leader", action="store_false", default=True, help="Disable read-only BTC_LEADER pulse in PreFetchCoordinator")
     cg_grp = parser.add_mutually_exclusive_group()

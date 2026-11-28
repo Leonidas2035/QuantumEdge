@@ -7,7 +7,11 @@ from typing import Any
 from quantum_edge_core.contracts.lean import OrderResult, TradeDecision
 from quantum_edge_core.execution.bingx_intent import build_bingx_order_params
 from quantum_edge_core.execution.bingx_vst_adapter import ensure_isolated_margin_and_leverage
-from quantum_edge_core.execution.order_ledger import OrderLedger
+from quantum_edge_core.execution.order_ledger import (
+    OrderLedger,
+    OrderThesisFSMStore,
+    OrderThesisState,
+)
 from quantum_edge_core.execution.risk_guard import LeanRiskGuard
 
 
@@ -35,10 +39,15 @@ class LeanExecutor:
         exchange_client: Any,
         ledger: OrderLedger,
         risk_guard: LeanRiskGuard | None = None,
+        *,
+        order_fsm: OrderThesisFSMStore | None = None,
+        limit_order_ttl_sec: float = 1200.0,
     ) -> None:
         self.exchange_client = exchange_client
         self.ledger = ledger
         self.risk_guard = risk_guard or LeanRiskGuard()
+        self.order_fsm = order_fsm
+        self.limit_order_ttl_sec = float(limit_order_ttl_sec)
 
     def execute(
         self,
@@ -200,6 +209,43 @@ class LeanExecutor:
             status=final_status,
             exchange_order_id=ex_id,
         )
+        if self.order_fsm is not None:
+            try:
+                if decision.action in ("OPEN_LONG", "OPEN_SHORT"):
+                    direction = "LONG" if decision.action == "OPEN_LONG" else "SHORT"
+                    if order_type == "limit" and final_status != "FILLED":
+                        init_st = OrderThesisState.PENDING_LIMIT
+                    elif decision.sl_price is not None and decision.sl_price > 0:
+                        init_st = OrderThesisState.OPEN_PROTECTED
+                    else:
+                        init_st = OrderThesisState.OPEN_UNPROTECTED
+                    self.order_fsm.open_thesis(
+                        symbol=decision.symbol,
+                        thesis_id=decision.decision_id,
+                        direction=direction,
+                        initial_state=init_st,
+                        decision_id=decision.decision_id,
+                        entry_order_id=ex_id,
+                        client_order_id=coid,
+                        ttl_sec=self.limit_order_ttl_sec,
+                        replace_pending_limit=True,
+                    )
+                elif decision.action in ("CLOSE_LONG", "CLOSE_SHORT"):
+                    cur_st = self.order_fsm.get_state(decision.symbol)
+                    if cur_st != OrderThesisState.FLAT:
+                        target_st = (
+                            OrderThesisState.FLAT
+                            if final_status == "FILLED"
+                            else OrderThesisState.CLOSING
+                        )
+                        self.order_fsm.transition(
+                            decision.symbol,
+                            target_st,
+                            reason=f"EXECUTOR_{decision.action}:{final_status}",
+                            entry_order_id=ex_id,
+                        )
+            except Exception:
+                pass
         return OrderResult(
             client_order_id=coid,
             symbol=decision.symbol,

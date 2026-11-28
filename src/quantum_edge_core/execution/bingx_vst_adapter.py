@@ -492,11 +492,39 @@ def ensure_isolated_margin_and_leverage(
     }
 
 
+_PROTECTIVE_ORDER_TYPES: frozenset[str] = frozenset(
+    {"STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT", "TRAILING_STOP_MARKET"}
+)
+
+
+def _is_protective_order(order: Mapping[str, Any]) -> bool:
+    """Identify exchange-side protective orders (reduceOnly or STOP*/TAKE_PROFIT*)."""
+    info = order.get("info") if isinstance(order.get("info"), Mapping) else {}
+    ro_raw = order.get("reduceOnly")
+    if ro_raw is None:
+        ro_raw = info.get("reduceOnly")
+    if isinstance(ro_raw, str):
+        if ro_raw.strip().lower() in {"true", "1", "yes"}:
+            return True
+    elif bool(ro_raw):
+        return True
+    for cand in (order.get("rawType"), info.get("type"), info.get("rawType"), order.get("type")):
+        if cand is not None and str(cand).strip().upper() in _PROTECTIVE_ORDER_TYPES:
+            return True
+    return False
+
+
 def cancel_vst_open_orders(
     client: Any,
     symbol: str | None = None,
+    *,
+    entry_only: bool = True,
 ) -> dict[str, Any]:
-    """Safely cancel open orders on BingX VST sandbox for a symbol (or ALL symbols)."""
+    """Safely cancel open orders on BingX VST sandbox for a symbol (or ALL symbols).
+
+    When ``entry_only=True`` (default), exchange-side protective SL/TP and reduceOnly
+    orders are strictly preserved so open positions are never left naked.
+    """
     if not is_vst_sandbox_client(client):
         raise RuntimeError(
             "Refusing to cancel orders: client is not verified in BingX VST sandbox mode or REAL_TRADING is enabled."
@@ -509,17 +537,25 @@ def cancel_vst_open_orders(
     else:
         status_info = fetch_vst_status(client)
         open_orders = [
-            {"id": o["id"], "symbol": o["ccxt_symbol"] or to_ccxt_swap_symbol(str(o["symbol"]))}
+            {
+                **o,
+                "id": o["id"],
+                "symbol": o.get("ccxt_symbol") or to_ccxt_swap_symbol(str(o["symbol"])),
+            }
             for o in status_info.get("open_orders", [])
             if o.get("id")
         ]
 
     cancelled_ids: list[str] = []
+    skipped_protective_ids: list[str] = []
     errors: list[dict[str, str]] = []
     for o in open_orders:
         oid = str(o.get("id") or "")
         ord_sym = o.get("symbol") or (to_ccxt_swap_symbol(compact_sym) if compact_sym != "ALL" else "")
         if not oid or not ord_sym:
+            continue
+        if entry_only and _is_protective_order(o):
+            skipped_protective_ids.append(oid)
             continue
         try:
             _exec_rest_call(client, client.cancel_order, oid, ord_sym)
@@ -531,7 +567,10 @@ def cancel_vst_open_orders(
     return {
         "sandbox": True,
         "symbol": compact_sym,
+        "entry_only": bool(entry_only),
         "found_open_orders": len(open_orders),
+        "skipped_protective_count": len(skipped_protective_ids),
+        "skipped_protective_order_ids": skipped_protective_ids,
         "cancelled_count": len(cancelled_ids),
         "cancelled_order_ids": cancelled_ids,
         "errors": errors,
@@ -861,8 +900,14 @@ def fetch_full_vst_context(
         if (market_bridge is not None and hasattr(market_bridge, "get_fresh_snapshot"))
         else None
     )
+    ws_spread_override_ok = (
+        bool(ws_snap.get("spread_override_allowed", True))
+        if isinstance(ws_snap, Mapping)
+        else False
+    )
     if (
         isinstance(ws_snap, Mapping)
+        and ws_spread_override_ok
         and ws_snap.get("bids")
         and ws_snap.get("asks")
         and float(ws_snap.get("last_price") or 0.0) > 0

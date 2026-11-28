@@ -4,6 +4,23 @@ from dataclasses import dataclass, field
 import os
 from typing import Dict, List
 
+DEFAULT_QE_HUB_SYMBOLS: tuple[str, ...] = (
+    "BNBUSDT",
+    "LINKUSDT",
+    "SUIUSDT",
+    "BTCUSDT",
+)
+
+
+def _resolve_hub_symbols(primary_env: str, secondary_env: str = "") -> List[str]:
+    raw = os.getenv(primary_env, "").strip()
+    if not raw and secondary_env:
+        raw = os.getenv(secondary_env, "").strip()
+    if not raw:
+        return list(DEFAULT_QE_HUB_SYMBOLS)
+    parsed = [s.strip().upper() for s in raw.split(",") if s.strip()]
+    return parsed or list(DEFAULT_QE_HUB_SYMBOLS)
+
 
 @dataclass
 class ZmqConfig:
@@ -107,9 +124,11 @@ class OrderbookSnapshotConfig:
 @dataclass
 class OrderbookConfig:
     enabled: bool = os.getenv("MARKET_DATA_ORDERBOOK_ENABLED", "1") in {"1", "true", "True"}
-    symbols: List[str] = field(default_factory=lambda: os.getenv(
-        "MARKET_DATA_ORDERBOOK_SYMBOLS", "BTCUSDT,ETHUSDT"
-    ).split(","))
+    symbols: List[str] = field(
+        default_factory=lambda: _resolve_hub_symbols(
+            "QE_HUB_SYMBOLS", "MARKET_DATA_ORDERBOOK_SYMBOLS"
+        )
+    )
     top_n_levels: int = int(os.getenv("MARKET_DATA_ORDERBOOK_TOP_N", "50"))
     publish_interval_ms: int = int(os.getenv("MARKET_DATA_ORDERBOOK_PUBLISH_MS", "100"))
     walls: WallsConfig = field(default_factory=WallsConfig)
@@ -211,7 +230,9 @@ class HubConfig:
         return self.orderbook.top_n_levels
     mode: str = os.getenv("MARKET_DATA_MODE", "live")  # live | mock
     symbols: List[str] = field(
-        default_factory=lambda: os.getenv("MARKET_DATA_SYMBOLS", "BTCUSDT").split(",")
+        default_factory=lambda: _resolve_hub_symbols(
+            "QE_HUB_SYMBOLS", "MARKET_DATA_SYMBOLS"
+        )
     )
     zmq: ZmqConfig = field(default_factory=ZmqConfig)
     snapshot: OrderbookSnapshotConfig = field(default_factory=OrderbookSnapshotConfig)

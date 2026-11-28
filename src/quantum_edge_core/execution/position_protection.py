@@ -27,6 +27,8 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
     to_ccxt_swap_symbol,
 )
 from quantum_edge_core.execution.harness_bridge import HarnessBridge
+from quantum_edge_core.execution.order_ledger import OrderThesisFSMStore, OrderThesisState
+from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
 
 _ORIG_FETCH_VST_STATUS = fetch_vst_status
 
@@ -60,10 +62,13 @@ class PositionProtectionWatcher:
         max_liq_distance_pct: float = 2.0,
         stale_feed_limit_sec: float = 30.0,
         new_position_sl_grace_sec: float = 20.0,
-        limit_order_ttl_sec: float = 2700.0,
+        limit_order_ttl_sec: float = 1200.0,
         enable_breakeven_sl: bool = True,
         breakeven_trigger_pct: float = 0.50,
         breakeven_offset_pct: float = 0.20,
+        venue_profile: VenueProfile | None = None,
+        order_fsm: OrderThesisFSMStore | None = None,
+        thesis_store: Any | None = None,
         dry_run: bool = False,
     ) -> None:
         self.client = exchange_client
@@ -83,6 +88,9 @@ class PositionProtectionWatcher:
         self.enable_breakeven_sl = bool(enable_breakeven_sl)
         self.breakeven_trigger_pct = float(breakeven_trigger_pct)
         self.breakeven_offset_pct = float(breakeven_offset_pct)
+        self.venue_profile = venue_profile or build_venue_profile("BINGX_VST")
+        self.order_fsm = order_fsm
+        self.thesis_store = thesis_store
         self.dry_run = dry_run
         self._last_feed_ts = time.time()
         self._be_moved_positions: dict[tuple[str, str], float] = {}
@@ -220,7 +228,9 @@ class PositionProtectionWatcher:
                                     self.client.cancel_order, str(orphan["id"]), ccxt_sym
                                 )
                     else:
-                        await asyncio.to_thread(cancel_vst_open_orders, self.client, sym)
+                        await asyncio.to_thread(
+                            cancel_vst_open_orders, self.client, sym, entry_only=False
+                        )
             actions_taken.append(f"CANCELLED_ORPHANS:{len(reduce_only_orphans)}")
 
         # 2. Expire stale resting entry LIMIT orders older than limit_order_ttl_sec
@@ -254,6 +264,25 @@ class PositionProtectionWatcher:
                         if res_c.get("cancelled"):
                             expired_limit_ids.add(oid)
                             actions_taken.append(f"EXPIRED_STALE_LIMIT:{sym_o}:{oid}")
+                            if self.order_fsm is not None and sym_o not in active_pos_symbols:
+                                try:
+                                    if self.order_fsm.get_state(sym_o) != OrderThesisState.FLAT:
+                                        self.order_fsm.transition(
+                                            sym_o,
+                                            OrderThesisState.FLAT,
+                                            reason=f"EXPIRED_STALE_LIMIT:{oid}",
+                                        )
+                                except Exception:
+                                    pass
+                            if self.thesis_store is not None and hasattr(
+                                self.thesis_store, "mark_expired_by_symbol"
+                            ):
+                                try:
+                                    self.thesis_store.mark_expired_by_symbol(
+                                        sym_o, new_state="EXPIRED"
+                                    )
+                                except Exception:
+                                    pass
                     else:
                         expired_limit_ids.add(oid)
                         actions_taken.append(f"DRY_WOULD_EXPIRE_LIMIT:{sym_o}:{oid}")
@@ -264,8 +293,11 @@ class PositionProtectionWatcher:
         for pos in positions:
             sym = str(pos.get("symbol") or "").upper()
             side = str(pos.get("positionSide") or pos.get("side") or "").upper()
-            mark = float(pos.get("mark_price") or pos.get("entry_price") or 0.0)
+            entry_px = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
+            mark = float(pos.get("mark_price") or pos.get("markPrice") or entry_px or 0.0)
             liq_p = pos.get("liquidation_price")
+            if liq_p is None:
+                liq_p = pos.get("liquidationPrice")
             qty = float(pos.get("contracts") or 0.0)
             pos_side = "LONG" if "LONG" in side else ("SHORT" if "SHORT" in side else "")
             first_seen_ts = (
@@ -286,11 +318,66 @@ class PositionProtectionWatcher:
                 and "PROFIT" not in str(o.get("rawType") or o.get("type") or "").upper()
                 for o in sym_orders
             )
-            near_liq = (
-                liq_p is not None
-                and float(liq_p) > 0
+
+            lev_raw = pos.get("leverage")
+            lev_val = (
+                float(lev_raw)
+                if (lev_raw is not None and float(lev_raw) > 0)
+                else None
+            )
+            iso_margin_raw = (
+                pos.get("isolated_margin")
+                or pos.get("initialMargin")
+                or pos.get("margin")
+            )
+            iso_margin_val = (
+                float(iso_margin_raw)
+                if (iso_margin_raw is not None and float(iso_margin_raw) > 0)
+                else None
+            )
+
+            est_liq_p: float | None = None
+            adaptive_guard_pct = self.max_liq_distance_pct
+            if (
+                pos_side in ("LONG", "SHORT")
+                and entry_px > 0
+                and lev_val is not None
+                and lev_val > 0
+            ):
+                est_liq_p, _init_dist_pct, adaptive_guard_pct = (
+                    self.venue_profile.calc_isolated_liquidation(
+                        sym,
+                        pos_side,
+                        entry_px,
+                        lev_val,
+                        isolated_margin_vst=iso_margin_val,
+                        qty=qty if qty > 0 else None,
+                    )
+                )
+
+            eff_liq_p = (
+                float(liq_p)
+                if (liq_p is not None and float(liq_p) > 0)
+                else est_liq_p
+            )
+            eff_liq_guard_pct = min(self.max_liq_distance_pct, adaptive_guard_pct)
+            crossed_liq = (
+                eff_liq_p is not None
+                and eff_liq_p > 0
                 and mark > 0
-                and abs(mark - float(liq_p)) / mark * 100.0 <= self.max_liq_distance_pct
+                and (
+                    (pos_side == "LONG" and mark <= eff_liq_p)
+                    or (pos_side == "SHORT" and mark >= eff_liq_p)
+                )
+            )
+            near_liq = bool(
+                crossed_liq
+                or (
+                    eff_liq_p is not None
+                    and eff_liq_p > 0
+                    and mark > 0
+                    and abs(mark - eff_liq_p) / mark * 100.0 <= eff_liq_guard_pct
+                )
             )
 
             if near_liq or (not has_sl and feed_stale and not in_sl_grace):
@@ -440,6 +527,38 @@ class PositionProtectionWatcher:
                 )
                 self._be_moved_positions[pos_key] = rounded_entry
                 actions_taken.append(f"MOVED_BE_SL:{sym}->{target_be_sl}")
+
+        remaining_orders_list = [
+            o
+            for o in managed_orders
+            if o not in reduce_only_orphans and str(o.get("id") or "") not in expired_limit_ids
+        ]
+        if not self.dry_run and self.order_fsm is not None:
+            try:
+                rec_events = self.order_fsm.reconcile_with_exchange(
+                    positions,
+                    remaining_orders_list,
+                    sorted(self.allowed_symbols),
+                )
+                for ev in rec_events:
+                    if ev.get("expired_thesis") and self.thesis_store is not None and hasattr(
+                        self.thesis_store, "mark_expired_by_symbol"
+                    ):
+                        self.thesis_store.mark_expired_by_symbol(
+                            ev["symbol"],
+                            thesis_id=ev.get("thesis_id"),
+                            new_state="EXPIRED",
+                        )
+                    elif ev.get("closed_position") and self.thesis_store is not None and hasattr(
+                        self.thesis_store, "mark_expired_by_symbol"
+                    ):
+                        self.thesis_store.mark_expired_by_symbol(
+                            ev["symbol"],
+                            thesis_id=ev.get("thesis_id"),
+                            new_state="CLOSED",
+                        )
+            except Exception as exc:
+                logger.warning("OrderThesisFSMStore reconciliation skipped: %s", exc)
 
         remaining_managed_orders = max(
             0, len(managed_orders) - len(reduce_only_orphans) - len(expired_limit_ids)

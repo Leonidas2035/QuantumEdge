@@ -144,6 +144,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_JOURNAL_PATH,
         help="Path to JSONL trade decision journal",
     )
+    p_cancel.add_argument(
+        "--include-protective",
+        action="store_true",
+        default=False,
+        help="Also cancel reduceOnly / STOP_MARKET / TAKE_PROFIT_MARKET protective orders (default: entry_only=True)",
+    )
 
     # execute
     p_exec = sub.add_parser(
@@ -498,9 +504,10 @@ def _cmd_context(args: argparse.Namespace) -> int:
 
 def _cmd_cancel_open_orders(args: argparse.Namespace) -> int:
     sym = args.symbol.strip().upper()
+    entry_only = not bool(getattr(args, "include_protective", False))
     if args.live_vst:
         client = create_bingx_vst_client()
-        res = cancel_vst_open_orders(client, symbol=sym)
+        res = cancel_vst_open_orders(client, symbol=sym, entry_only=entry_only)
         payload = {
             "status": "ok" if not res["errors"] else "partial",
             "mode": "live_vst",
@@ -512,7 +519,10 @@ def _cmd_cancel_open_orders(args: argparse.Namespace) -> int:
             "mode": "dry_run",
             "sandbox": True,
             "symbol": sym,
+            "entry_only": entry_only,
             "found_open_orders": 0,
+            "skipped_protective_count": 0,
+            "skipped_protective_order_ids": [],
             "cancelled_count": 0,
             "cancelled_order_ids": [],
             "errors": [],
