@@ -15,11 +15,13 @@ from typing import Any, Callable, Literal, Mapping
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
-from arch import arch_model
-from hmmlearn.hmm import GaussianHMM
-from scipy.special import logsumexp
 
 from quantum_edge_core.contracts.optimization import ForecastBundleV1
+from quantum_edge_ml.forecasting.regime_hmm import CausalRegimeOutput, StickyCausalHMM
+from quantum_edge_ml.forecasting.volatility_gjr import (
+    StabilizedGJRGARCH,
+    VolatilityForecastV1,
+)
 
 
 def purged_walk_forward_splits(
@@ -197,24 +199,30 @@ def compute_calibration_metrics(
 
 
 class CausalHMMFilter:
-    """Strictly causal forward-only HMM filter P(S_t | O_{1:t}) in log-space (zero Baum-Welch smoothing)."""
+    """Strictly causal forward-only HMM filter backed by StickyCausalHMM (zero Baum-Welch smoothing)."""
 
-    def __init__(self, n_states: int = 3, random_state: int = 42) -> None:
+    def __init__(
+        self,
+        n_states: int = 3,
+        random_state: int = 42,
+        *,
+        sticky_kappa: float = 12.0,
+        min_covar: float = 0.05,
+        n_iter: int = 40,
+        mad_clip_k: float = 3.0,
+    ) -> None:
         self.n_states = n_states
-        self.model = GaussianHMM(
-            n_components=n_states,
-            covariance_type="diag",
-            n_iter=100,
+        self.sticky_hmm = StickyCausalHMM(
+            sticky_kappa=sticky_kappa,
+            min_covar=min_covar,
+            n_iter=n_iter,
+            mad_clip_k=mad_clip_k,
             random_state=random_state,
         )
-        self._state_order: list[int] = list(range(n_states))
         self._is_fitted = False
 
     def fit(self, X_train: np.ndarray) -> CausalHMMFilter:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            self.model.fit(np.asarray(X_train, dtype=np.float64))
-        self._state_order = list(np.argsort(self.model.means_[:, 0]))  # DOWN < RANGE < UP
+        self.sticky_hmm.fit_features(np.asarray(X_train, dtype=np.float64))
         self._is_fitted = True
         return self
 
@@ -222,29 +230,26 @@ class CausalHMMFilter:
         """Forward recursion in log-space: step t depends strictly on X[:t+1]."""
         if not self._is_fitted:
             raise RuntimeError("CausalHMMFilter is not fitted.")
-        X_arr = np.asarray(X, dtype=np.float64)
-        log_lik = self.model._compute_log_likelihood(X_arr)
-        log_start = np.log(np.clip(self.model.startprob_, 1e-300, 1.0))
-        log_trans = np.log(np.clip(self.model.transmat_, 1e-300, 1.0))
-        t_len, k_states = log_lik.shape
-        post = np.empty((t_len, k_states), dtype=np.float64)
-
-        log_alpha = log_start + log_lik[0]
-        log_alpha -= logsumexp(log_alpha)
-        post[0] = np.exp(log_alpha)
-        for t in range(1, t_len):
-            log_pred = logsumexp(log_alpha[:, None] + log_trans, axis=0)
-            log_alpha = log_pred + log_lik[t]
-            log_alpha -= logsumexp(log_alpha)
-            post[t] = np.exp(log_alpha)
-        return post[:, self._state_order]
+        return self.sticky_hmm.filter_causal_features(np.asarray(X, dtype=np.float64))
 
 
 class EGARCHVolatilityModel:
-    """EGARCH(1,1,1) conditional volatility model (uses simulation for horizon_steps > 1)."""
+    """Conditional volatility model backed by StabilizedGJRGARCH (analytic multi-step, capped)."""
 
-    def __init__(self, seed: int = 42) -> None:
+    def __init__(
+        self,
+        seed: int = 42,
+        *,
+        mad_clip_k: float = 3.0,
+        max_persistence: float = 0.995,
+        max_vol_mult: float = 3.0,
+    ) -> None:
         self.seed = seed
+        self.gjr = StabilizedGJRGARCH(
+            mad_clip_k=mad_clip_k,
+            max_persistence=max_persistence,
+            max_vol_mult=max_vol_mult,
+        )
 
     def forecast_vol_bps(
         self,
@@ -253,51 +258,9 @@ class EGARCHVolatilityModel:
         horizon_steps: int = 3,
         simulations: int = 500,
     ) -> tuple[float, float]:
-        arr = np.asarray(log_returns, dtype=np.float64)
-        arr = arr[np.isfinite(arr)]
-        if len(arr) < 80 or float(np.std(arr)) < 1e-10:
-            s = (
-                float(np.std(arr[-30:])) * math.sqrt(max(horizon_steps, 1)) * 10_000.0
-                if len(arr) >= 5
-                else 20.0
-            )
-            return round(max(s, 5.0), 2), 0.0
-
-        scaled = arr[-400:] * 100.0
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                am = arch_model(
-                    scaled,
-                    mean="Zero",
-                    vol="EGARCH",
-                    p=1,
-                    o=1,
-                    q=1,
-                    dist="t",
-                    rescale=False,
-                )
-                res = am.fit(disp="off", show_warning=False)
-                method: Literal["analytic", "simulation"] = (
-                    "analytic" if horizon_steps == 1 else "simulation"
-                )
-                rs = np.random.RandomState(self.seed)
-                fc = res.forecast(
-                    horizon=horizon_steps,
-                    method=method,
-                    simulations=simulations,
-                    random_state=rs,
-                )
-            cum_var_pct2 = float(np.sum(fc.variance.iloc[-1].values))
-            if not math.isfinite(cum_var_pct2) or cum_var_pct2 <= 0:
-                raise ValueError("Non-finite EGARCH variance forecast")
-            vol_bps = math.sqrt(max(cum_var_pct2, 1e-8)) * 100.0
-        except Exception:
-            vol_bps = max(float(np.std(scaled[-30:])) * math.sqrt(horizon_steps) * 100.0, 5.0)
-
-        hist_vol = float(np.std(scaled[-96:])) * math.sqrt(horizon_steps) * 100.0
-        vol_z = (vol_bps - hist_vol) / max(0.25 * hist_vol, 1.0)
-        return round(vol_bps, 2), round(vol_z, 3)
+        return self.gjr.forecast_vol_bps(
+            log_returns, horizon_steps=horizon_steps, simulations=simulations
+        )
 
 
 @dataclass(slots=True)
@@ -664,7 +627,8 @@ class ForecastPipeline:
             )
 
         log_ret = np.diff(np.log(np.maximum(ohlcv_df["close"].values.astype(np.float64), 1e-12)))
-        vol_bps, vol_z = self.egarch.forecast_vol_bps(log_ret, horizon_steps=horizon_steps)
+        vol_bps_raw, vol_z = self.egarch.forecast_vol_bps(log_ret, horizon_steps=horizon_steps)
+        vol_bps = round(max(float(vol_bps_raw), 5.0), 1)
         post = self.hmm.filter_causal(hmm_features)
         p_down, p_range, p_up = (
             float(post[-1, 0]),
@@ -698,10 +662,13 @@ class ForecastPipeline:
         q["q10"], q["q90"] = round(q10_adj, 1), round(q90_adj, 1)
         q["q05"] = min(q["q05"], q["q10"])
         q["q95"] = max(q["q95"], q["q90"])
-        # Guarantee strict non-decreasing quantile order across all 7 levels after ACI adjustment
+        # Anti-explosion quantile cap [-4 * sigma_h_bps, +4 * sigma_h_bps] + monotonic sort
+        q_cap = round(4.0 * vol_bps, 1)
         q_keys = ("q05", "q10", "q25", "q50", "q75", "q90", "q95")
-        sorted_vals = np.sort([float(q[k]) for k in q_keys])
-        q = {k: round(float(v), 1) for k, v in zip(q_keys, sorted_vals)}
+        clipped_sorted = np.sort(
+            np.clip([float(q[k]) for k in q_keys], -q_cap, q_cap)
+        )
+        q = {k: round(float(v), 1) for k, v in zip(q_keys, clipped_sorted)}
 
         dis = self.shadow_tsfm.compute_disagreement(
             lgbm_q50_bps=q["q50"],
@@ -737,11 +704,14 @@ class ForecastPipeline:
 __all__ = [
     "AdaptiveConformalCalibrator",
     "CausalHMMFilter",
+    "CausalRegimeOutput",
     "EGARCHVolatilityModel",
     "ForecastBundleV1",
     "ForecastPipeline",
     "MultiHeadLGBMForecaster",
     "ShadowTSFMChallenger",
+    "StabilizedGJRGARCH",
+    "VolatilityForecastV1",
     "compute_calibration_metrics",
     "compute_triple_barrier_labels",
     "purged_walk_forward_splits",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -292,6 +293,125 @@ class OhlcvRamTtlCache:
             sym = normalize_compact_symbol(symbol) or symbol.strip().upper()
             for k in [k for k in self._store if k[0] == sym]:
                 self._store.pop(k, None)
+
+
+class OiRamHistoryBuffer:
+    """Thread-safe RAM-only Open Interest history ring buffer (deque(maxlen=360) per symbol, 0 SSD writes)."""
+
+    def __init__(self, *, maxlen: int = 360, warm_ttl_sec: float = 300.0) -> None:
+        self.maxlen = max(16, int(maxlen))
+        self.warm_ttl_sec = max(0.0, float(warm_ttl_sec))
+        self._buffers: dict[str, deque[tuple[int, float]]] = {}
+        self._warm_ts: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def record(self, symbol: str, ts_ms: int | float, oi_value: float) -> None:
+        sym = normalize_compact_symbol(symbol) or str(symbol).strip().upper()
+        if not sym or oi_value is None or float(oi_value) <= 0:
+            return
+        t_int = int(float(ts_ms))
+        v_flt = float(oi_value)
+        with self._lock:
+            buf = self._buffers.get(sym)
+            if buf is None:
+                buf = deque(maxlen=self.maxlen)
+                self._buffers[sym] = buf
+            if buf and buf[-1][0] == t_int:
+                buf[-1] = (t_int, v_flt)
+            elif not buf or t_int > buf[-1][0]:
+                buf.append((t_int, v_flt))
+            else:
+                merged = {ts: val for ts, val in buf}
+                merged[t_int] = v_flt
+                sorted_items = sorted(merged.items())[-self.maxlen :]
+                buf.clear()
+                buf.extend(sorted_items)
+
+    def record_many(self, symbol: str, points: Sequence[tuple[int | float, float]]) -> None:
+        for ts_ms, oi_val in points:
+            self.record(symbol, ts_ms, oi_val)
+
+    def get_history(self, symbol: str) -> list[tuple[int, float]]:
+        sym = normalize_compact_symbol(symbol) or str(symbol).strip().upper()
+        with self._lock:
+            buf = self._buffers.get(sym)
+            return list(buf) if buf is not None else []
+
+    def maybe_warm_from_client(
+        self,
+        client: Any,
+        symbol: str,
+        *,
+        timeframe: str = "15m",
+        limit: int = 120,
+        rate_limiter: BingXRestRateLimiter | None = None,
+        stats: ApiBudgetStats | None = None,
+        now_mono: float | None = None,
+    ) -> int:
+        """Fail-soft 1-shot warm-start from fetch_open_interest_history when supported."""
+        sym = normalize_compact_symbol(symbol) or str(symbol).strip().upper()
+        fn = getattr(client, "fetch_open_interest_history", None)
+        if not callable(fn):
+            return 0
+        has_map = getattr(client, "has", None)
+        if isinstance(has_map, Mapping) and not has_map.get("fetchOpenInterestHistory", False):
+            return 0
+
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            existing = self._buffers.get(sym)
+            if existing is not None and len(existing) >= 12:
+                return 0
+            last_w = self._warm_ts.get(sym)
+            if last_w is not None and (now - last_w) < self.warm_ttl_sec:
+                return 0
+            self._warm_ts[sym] = now
+
+        ccxt_sym = to_ccxt_swap_symbol(sym)
+        try:
+            raw = _exec_rest_call(
+                client,
+                fn,
+                ccxt_sym,
+                timeframe,
+                None,
+                limit,
+                rate_limiter=rate_limiter,
+                stats=stats,
+            )
+        except Exception:
+            return 0
+        if not isinstance(raw, (list, tuple)):
+            return 0
+        parsed_pts: list[tuple[int, float]] = []
+        for item in raw:
+            if isinstance(item, Mapping):
+                ts_cand = item.get("timestamp") or (item.get("info") or {}).get("timestamp") or (item.get("info") or {}).get("time")
+                oi_cand = (
+                    item.get("openInterestAmount")
+                    if item.get("openInterestAmount") is not None
+                    else (
+                        item.get("openInterestValue")
+                        if item.get("openInterestValue") is not None
+                        else (item.get("info") or {}).get("openInterest")
+                    )
+                )
+                ts_f = _opt_float(ts_cand)
+                oi_f = _opt_float(oi_cand)
+                if ts_f is not None and ts_f > 0 and oi_f is not None and oi_f > 0:
+                    parsed_pts.append((int(ts_f), float(oi_f)))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                ts_f = _opt_float(item[0])
+                oi_f = _opt_float(item[1])
+                if ts_f is not None and ts_f > 0 and oi_f is not None and oi_f > 0:
+                    parsed_pts.append((int(ts_f), float(oi_f)))
+        if parsed_pts:
+            self.record_many(sym, parsed_pts)
+            return 1
+        return 0
+
+
+GLOBAL_OI_RAM_BUFFER = OiRamHistoryBuffer()
 
 
 _VST_POS_ORD_CACHE_LOCK = threading.Lock()
@@ -881,6 +1001,9 @@ def fetch_full_vst_context(
     orderbook_limit: int = 50,
     include_analytics: bool = True,
     *,
+    history_bars_for_ml: int = 300,
+    oi_buffer: OiRamHistoryBuffer | None = None,
+    btc_ohlcv_15m: Sequence[Any] | None = None,
     ohlcv_cache: OhlcvRamTtlCache | None = None,
     market_bridge: Any | None = None,
     shared_vst_status: Mapping[str, Any] | None = None,
@@ -988,8 +1111,13 @@ def fetch_full_vst_context(
     ohlcv_by_tf: dict[str, list[dict[str, Any]]] = {}
     for tf in timeframes:
         tf_str = str(tf)
+        eff_ohlcv_limit = (
+            max(int(ohlcv_limit), int(history_bars_for_ml))
+            if (tf_str in ("15m", "1h") and int(ohlcv_limit) >= 100 and int(history_bars_for_ml) > int(ohlcv_limit))
+            else int(ohlcv_limit)
+        )
         cached_bars = (
-            ohlcv_cache.get(compact_symbol, tf_str, ohlcv_limit)
+            ohlcv_cache.get(compact_symbol, tf_str, eff_ohlcv_limit)
             if ohlcv_cache is not None
             else None
         )
@@ -1003,7 +1131,7 @@ def fetch_full_vst_context(
                 client.fetch_ohlcv,
                 ccxt_symbol,
                 timeframe=tf_str,
-                limit=ohlcv_limit,
+                limit=eff_ohlcv_limit,
                 rate_limiter=rate_limiter,
                 stats=target_stats,
             )
@@ -1023,7 +1151,7 @@ def fetch_full_vst_context(
         ]
         ohlcv_by_tf[tf_str] = parsed_bars
         if ohlcv_cache is not None and parsed_bars:
-            ohlcv_cache.put(compact_symbol, tf_str, ohlcv_limit, parsed_bars)
+            ohlcv_cache.put(compact_symbol, tf_str, eff_ohlcv_limit, parsed_bars)
 
     derivatives: dict[str, Any] = {
         "funding_rate": None,
@@ -1082,8 +1210,27 @@ def fetch_full_vst_context(
                     )
                 )
                 derivatives["open_interest"] = _opt_float(oi_val)
+                oi_ts_raw = oi.get("timestamp") or oi_info.get("time") or oi_info.get("timestamp")
+                oi_ts_ms = int(_opt_float(oi_ts_raw) or (time.time() * 1000.0))
+                if derivatives["open_interest"] is not None and derivatives["open_interest"] > 0:
+                    target_oi_buf = oi_buffer if oi_buffer is not None else GLOBAL_OI_RAM_BUFFER
+                    provider_gets += target_oi_buf.maybe_warm_from_client(
+                        client,
+                        compact_symbol,
+                        timeframe="15m",
+                        limit=120,
+                        rate_limiter=rate_limiter,
+                        stats=target_stats,
+                    )
+                    target_oi_buf.record(compact_symbol, oi_ts_ms, float(derivatives["open_interest"]))
+                    derivatives["oi_history"] = target_oi_buf.get_history(compact_symbol)
         except Exception:
             pass
+
+    if "oi_history" not in derivatives and oi_buffer is not None:
+        hist_existing = oi_buffer.get_history(compact_symbol)
+        if hist_existing:
+            derivatives["oi_history"] = hist_existing
 
     bid_vol_10 = sum(b[1] for b in bids[:10])
     ask_vol_10 = sum(a[1] for a in asks[:10])
@@ -1115,6 +1262,7 @@ def fetch_full_vst_context(
             derivatives=derivatives,
             ticker=ticker if isinstance(ticker, dict) else None,
             client=client,
+            btc_ohlcv_15m=btc_ohlcv_15m,
         )
         provider_gets += int(analytics.pop("_provider_gets", 0))
         microstructure["analytics_enabled"] = True

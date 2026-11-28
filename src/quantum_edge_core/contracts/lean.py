@@ -78,6 +78,7 @@ from quantum_edge_core.contracts.optimization import (  # noqa: E402, F401
     ExternalAdvisoryV1,
     ForecastBundleV1,
     HoldBlockerCode,
+    MarketFeatureSetV1,
     RequestStatus,
     ScreeningDecisionV1,
     ThinkingLevel,

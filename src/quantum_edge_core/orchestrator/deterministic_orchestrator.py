@@ -26,10 +26,12 @@ from quantum_edge_core.contracts.optimization import (
     DecisionAuditV1,
     ExternalAdvisoryV1,
     ForecastBundleV1,
+    MarketFeatureSetV1,
     ScreeningDecisionV1,
     ThinkingLevel,
     TradeDecisionV2,
 )
+from quantum_edge_core.execution.analytics_enricher import compute_btc_beta
 from quantum_edge_core.execution.bingx_vst_adapter import (
     ApiBudgetStats,
     BingXRestRateLimiter,
@@ -51,7 +53,11 @@ from quantum_edge_core.execution.market_context_serializer import (
     resolve_tf_hierarchy,
 )
 from quantum_edge_core.execution.position_sizer import ConvictionPositionSizer
-from quantum_edge_core.execution.risk_guard import RiskConfig
+from quantum_edge_core.execution.risk_guard import (
+    HTFAlignmentVerdict,
+    RiskConfig,
+    evaluate_htf_alignment_gate,
+)
 from quantum_edge_core.orchestrator.prompts import build_p0_static_prefix
 from quantum_edge_ml.model_router.backends.transport import (
     ImageAttachment,
@@ -321,6 +327,20 @@ def format_external_advisory_line(advisory: Any) -> str:
     return ""
 
 
+def format_market_feature_line(feat: MarketFeatureSetV1 | Mapping[str, Any] | None) -> str:
+    """Render compact FEAT_V1 line for Stage-1/Stage-2 P2 when MarketFeatureSetV1 is available."""
+    if feat is None:
+        return ""
+    if isinstance(feat, MarketFeatureSetV1):
+        return feat.to_compact_prompt_line()
+    if isinstance(feat, Mapping) and feat.get("symbol"):
+        try:
+            return MarketFeatureSetV1.model_validate(feat).to_compact_prompt_line()
+        except Exception:
+            return ""
+    return ""
+
+
 def format_btc_leader_line(market_leader: Mapping[str, Any] | None) -> str:
     """Render compact read-only BTC_LEADER macro pulse line for Stage-1/Stage-2 P2."""
     if not isinstance(market_leader, Mapping) or market_leader.get("px") is None:
@@ -343,11 +363,13 @@ def _fetch_btc_leader_pulse(
     rate_limiter: BingXRestRateLimiter | None = None,
     api_stats: ApiBudgetStats | None = None,
 ) -> dict[str, Any] | None:
-    """Lightweight fail-soft read-only BTCUSDT pulse (30x15m + 20x1h bars, RAM-cached)."""
+    """Read-only BTCUSDT macro pulse + 4h StickyCausalHMM regime & 15m closes in RAM."""
     if not hasattr(client, "fetch_ohlcv"):
         return None
     target_stats = api_stats or GLOBAL_API_BUDGET_STATS
     try:
+        from quantum_edge_ml.forecasting.regime_hmm import StickyCausalHMM
+
         ccxt_sym = to_ccxt_swap_symbol("BTCUSDT")
 
         def _get_tf_closes(tf: str, limit: int) -> list[float]:
@@ -383,13 +405,15 @@ def _fetch_btc_leader_pulse(
                 ohlcv_cache.put("BTCUSDT", tf, limit, parsed)
             return [b["close"] for b in parsed]
 
-        closes_15m_list = _get_tf_closes("15m", 30)
+        closes_15m_list = _get_tf_closes("15m", 120)
         if len(closes_15m_list) < 2:
             return None
         try:
-            closes_1h_list = _get_tf_closes("1h", 20)
+            closes_1h_list = _get_tf_closes("1h", 240)
         except Exception:
             closes_1h_list = []
+        # Derive causal 4h closes aligned to the latest 1h bar (zero extra 4h REST call)
+        closes_4h_list = closes_1h_list[-1::-4][::-1] if len(closes_1h_list) >= 8 else []
 
         closes_15m = np.array(closes_15m_list, dtype=np.float64)
         px = float(closes_15m[-1])
@@ -430,6 +454,29 @@ def _fetch_btc_leader_pulse(
         else:
             trend = "RANGE"
 
+        # 4h StickyCausalHMM regime with deterministic fallback on short mock series
+        btc_4h_regime: Literal["UP", "RANGE", "DOWN"] = "RANGE"
+        btc_4h_p_down = 0.25
+        btc_4h_p_up = 0.25
+        hmm_src = (
+            closes_4h_list
+            if len(closes_4h_list) >= 40
+            else (closes_1h_list if len(closes_1h_list) >= 60 else [])
+        )
+        if len(hmm_src) >= 40 and len(set(hmm_src)) >= 5:
+            try:
+                hmm_out = StickyCausalHMM().fit(hmm_src).latest_state(hmm_src)
+                btc_4h_regime = hmm_out.dominant_regime
+                btc_4h_p_down = round(hmm_out.p_down, 3)
+                btc_4h_p_up = round(hmm_out.p_up, 3)
+            except Exception:
+                pass
+        else:
+            if chg_4h_bps <= -80.0:
+                btc_4h_regime, btc_4h_p_down, btc_4h_p_up = "DOWN", 0.72, 0.10
+            elif chg_4h_bps >= 80.0:
+                btc_4h_regime, btc_4h_p_down, btc_4h_p_up = "UP", 0.10, 0.72
+
         return {
             "symbol": "BTCUSDT",
             "px": round(px, 2),
@@ -439,6 +486,10 @@ def _fetch_btc_leader_pulse(
             "rsi14_15m": rsi14_15m,
             "macd_15m": macd_15m,
             "trend": trend,
+            "btc_4h_regime": btc_4h_regime,
+            "btc_4h_p_down": btc_4h_p_down,
+            "btc_4h_p_up": btc_4h_p_up,
+            "_closes_15m": closes_15m_list,
         }
     except Exception:
         return None
@@ -590,6 +641,7 @@ class PreFetchedBundle:
     fetch_ms: float
     market_leader: dict[str, Any] | None = None
     external_advisory: ExternalAdvisoryV1 | None = None
+    features_by_symbol: dict[str, MarketFeatureSetV1] = field(default_factory=dict)
 
 
 class PreFetchCoordinator:
@@ -668,6 +720,62 @@ class PreFetchCoordinator:
         contexts = {
             sym: m.model_dump(mode="json") for sym, m in zip(self.symbols, ctx_models)
         }
+        btc_closes_15m: list[float] = []
+        btc_reg: Literal["UP", "RANGE", "DOWN"] = "RANGE"
+        btc_p_dn = 0.0
+        btc_p_up = 0.0
+        if isinstance(market_leader, dict):
+            btc_closes_15m = list(market_leader.pop("_closes_15m", None) or [])
+            reg_raw = str(market_leader.get("btc_4h_regime") or "RANGE").upper()
+            if reg_raw in ("UP", "RANGE", "DOWN"):
+                btc_reg = reg_raw  # type: ignore[assignment]
+            btc_p_dn = float(market_leader.get("btc_4h_p_down") or 0.0)
+            btc_p_up = float(market_leader.get("btc_4h_p_up") or 0.0)
+        elif "BTCUSDT" in contexts:
+            btc_bars_15m = ((contexts["BTCUSDT"].get("ohlcv_by_tf") or {}).get("15m")) or []
+            btc_closes_15m = [float(b["close"]) for b in btc_bars_15m if isinstance(b, Mapping) and b.get("close")]
+
+        features_by_symbol: dict[str, MarketFeatureSetV1] = {}
+        for sym, ctx in contexts.items():
+            micro = ctx.get("microstructure_and_liquidity") or {}
+            mf_raw = dict(micro.get("market_features") or {})
+            ohlcv_sym = ctx.get("ohlcv_by_tf") or {}
+            sym_bars_15m = ohlcv_sym.get("15m") or ohlcv_sym.get("1h") or []
+            sym_closes = [float(b["close"]) for b in sym_bars_15m if isinstance(b, Mapping) and b.get("close")]
+            if sym == "BTCUSDT":
+                beta_val, corr_val, ra_last, ra_4h = 1.0, 1.0, 0.0, 0.0
+            elif len(sym_closes) >= 10 and len(btc_closes_15m) >= 10:
+                bm = compute_btc_beta(sym_closes, btc_closes_15m)
+                beta_val = bm.beta_to_btc
+                corr_val = bm.corr_to_btc
+                ra_last = bm.resid_alpha_last_bps
+                ra_4h = bm.resid_alpha_4h_bps
+            else:
+                beta_val = float(mf_raw.get("beta_to_btc", 1.0))
+                corr_val = float(mf_raw.get("corr_to_btc", 0.0))
+                ra_last = float(mf_raw.get("resid_alpha_last_bps", 0.0))
+                ra_4h = float(mf_raw.get("resid_alpha_4h_bps", 0.0))
+
+            deriv = ctx.get("derivatives") or {}
+            liq_sec = micro.get("liqmap") or {}
+            feat_obj = MarketFeatureSetV1(
+                symbol=sym,
+                oi_current=mf_raw.get("oi_current", deriv.get("open_interest")),
+                oi_delta_1h_pct=mf_raw.get("oi_delta_1h_pct"),
+                oi_delta_4h_pct=mf_raw.get("oi_delta_4h_pct"),
+                oi_series_points=int(mf_raw.get("oi_series_points") or liq_sec.get("oi_series_points") or 0),
+                liqmap_used_real_oi=bool(mf_raw.get("liqmap_used_real_oi") or liq_sec.get("used_real_oi")),
+                beta_to_btc=beta_val,
+                corr_to_btc=corr_val,
+                resid_alpha_last_bps=ra_last,
+                resid_alpha_4h_bps=ra_4h,
+                btc_4h_regime=btc_reg,
+                btc_4h_p_down=btc_p_dn,
+                btc_4h_p_up=btc_p_up,
+            )
+            features_by_symbol[sym] = feat_obj
+            if isinstance(micro, dict):
+                micro["market_features"] = feat_obj.model_dump(mode="json")
         external_advisory: ExternalAdvisoryV1 | None = None
         if self.external_intel_client is not None:
             bingx_prices = {
@@ -692,6 +800,7 @@ class PreFetchCoordinator:
             fetch_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             market_leader=market_leader,
             external_advisory=external_advisory,
+            features_by_symbol=features_by_symbol,
         )
         if self.replay_recorder is not None and hasattr(self.replay_recorder, "record_bundle"):
             self.replay_recorder.record_bundle(bundle)
@@ -811,6 +920,11 @@ class StatelessStagePromptAssembler:
             )
             if isinstance(fc_fmt, str):
                 p2_parts.append(fc_fmt)
+            feat_line = format_market_feature_line(
+                (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
+            )
+            if feat_line:
+                p2_parts.append(feat_line)
             tac_line = format_tactical_indicators_line(self.serializer, sym, ctx)
             if tac_line:
                 p2_parts.append(tac_line)
@@ -871,6 +985,11 @@ class StatelessStagePromptAssembler:
             p2_parts.append(ext_line)
         if isinstance(fc_fmt, str):
             p2_parts.append(fc_fmt)
+        feat_line = format_market_feature_line(
+            (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
+        )
+        if feat_line:
+            p2_parts.append(feat_line)
         p2_parts.append(cand_text)
         p2_parts.append("OUTPUT_CONTRACT: Return ONLY valid JSON matching STAGE2_SCHEMA.")
         return self._finalize(p1_slow, "\n".join(p2_parts), images)
@@ -1060,6 +1179,7 @@ class DeterministicTradingOrchestrator:
             fetch_ms=bundle.fetch_ms,
             market_leader=bundle.market_leader,
             external_advisory=bundle.external_advisory,
+            features_by_symbol=dict(getattr(bundle, "features_by_symbol", None) or {}),
         )
 
         # === STAGE 1: Cross-Asset Screening (thinking_level=LOW) ===
@@ -1219,6 +1339,69 @@ class DeterministicTradingOrchestrator:
             ref_price = float(
                 (target_ctx.get("market_snapshot") or {}).get("last_price") or 0.0
             )
+            htf_verdict: HTFAlignmentVerdict | None = None
+            if decision_v2.action in ("OPEN_LONG", "OPEN_SHORT"):
+                side_dir = "LONG" if decision_v2.action == "OPEN_LONG" else "SHORT"
+                feat_sym = scoped_bundle.features_by_symbol.get(decision_v2.symbol)
+                ml_hdr = scoped_bundle.market_leader if isinstance(scoped_bundle.market_leader, Mapping) else {}
+                btc_reg_v = (
+                    feat_sym.btc_4h_regime
+                    if feat_sym is not None
+                    else str(ml_hdr.get("btc_4h_regime") or "RANGE")
+                )
+                btc_pdn_v = (
+                    feat_sym.btc_4h_p_down
+                    if feat_sym is not None
+                    else float(ml_hdr.get("btc_4h_p_down") or 0.0)
+                )
+                btc_pup_v = (
+                    feat_sym.btc_4h_p_up
+                    if feat_sym is not None
+                    else float(ml_hdr.get("btc_4h_p_up") or 0.0)
+                )
+                ev_net_bps = 0.0
+                if isinstance(cand_fc_dict, Mapping):
+                    q_map = cand_fc_dict.get("return_quantiles_bps") or {}
+                    q50_val = float(q_map.get("q50", 0.0))
+                    spr_val = float((target_ctx.get("market_snapshot") or {}).get("spread_bps") or 0.0)
+                    dir_q50 = q50_val if side_dir == "LONG" else -q50_val
+                    ev_net_bps = dir_q50 - spr_val - 10.0
+
+                di_1h_aligned = False
+                bars_1h_cand = ((target_ctx.get("ohlcv_by_tf") or {}).get("1h")) or []
+                if len(bars_1h_cand) >= 15:
+                    try:
+                        p_1h = MarketContextSerializer().build_structural_profile("1h", bars_1h_cand)
+                        di_1h = float(p_1h.get("di_diff") or 0.0)
+                        di_1h_aligned = (di_1h > 5.0) if side_dir == "LONG" else (di_1h < -5.0)
+                    except Exception:
+                        di_1h_aligned = False
+
+                htf_verdict = evaluate_htf_alignment_gate(
+                    symbol=decision_v2.symbol,
+                    side=side_dir,
+                    btc_4h_regime=btc_reg_v,
+                    btc_4h_p_down=btc_pdn_v,
+                    btc_4h_p_up=btc_pup_v,
+                    beta_metrics=feat_sym,
+                    ev_net_bps=ev_net_bps,
+                    htf_1h_di_aligned=di_1h_aligned,
+                )
+                decision_payload["htf_alignment"] = {
+                    "status": htf_verdict.status,
+                    "size_multiplier": htf_verdict.size_multiplier,
+                    "max_leverage_cap": htf_verdict.max_leverage_cap,
+                    "require_limit_order": htf_verdict.require_limit_order,
+                    "reason": htf_verdict.reason,
+                }
+                if (
+                    htf_verdict.status == "COUNTER_TREND_SCALED"
+                    and htf_verdict.require_limit_order
+                ):
+                    lean_dict["order_type"] = "LIMIT"
+                    if lean_dict.get("entry_price") is None and ref_price > 0:
+                        lean_dict["entry_price"] = ref_price
+
             if self.position_sizer is not None and decision_v2.action in ("OPEN_LONG", "OPEN_SHORT"):
                 sizing = self.position_sizer.size_order(
                     decision=decision_v2,
@@ -1227,6 +1410,7 @@ class DeterministicTradingOrchestrator:
                     risk_config=risk_cfg,
                     current_price=ref_price,
                     market_leader=scoped_bundle.market_leader,
+                    htf_verdict=htf_verdict,
                 )
                 lean_dict["margin_vst"] = sizing.margin_vst
                 lean_dict["leverage"] = sizing.leverage
@@ -1258,6 +1442,9 @@ class DeterministicTradingOrchestrator:
                                 replaced_entry_ids.append(oid_str)
 
             lean_dec = TradeDecision.model_validate(lean_dict)
+            rg_inst = getattr(getattr(self.bridge, "executor", None), "risk_guard", None)
+            if rg_inst is not None and hasattr(rg_inst, "bind_next_htf_verdict"):
+                rg_inst.bind_next_htf_verdict(lean_dec.decision_id, htf_verdict)
             res = self.bridge.submit_decision(
                 lean_dec,
                 current_price=ref_price,
@@ -1269,7 +1456,7 @@ class DeterministicTradingOrchestrator:
             exec_res = res.model_dump(mode="json")
             if replaced_entry_ids:
                 exec_res["replaced_entry_order_ids"] = replaced_entry_ids
-            if not dry_run:
+            if not dry_run and res.status not in ("REJECTED", "UNKNOWN"):
                 self._notify_thesis_upsert(
                     decision_id=decision_id,
                     decision=decision_v2,
@@ -1352,6 +1539,7 @@ __all__ = [
     "format_btc_leader_line",
     "format_external_advisory_line",
     "format_forecast_for_prompt",
+    "format_market_feature_line",
     "format_tactical_indicators_line",
     "parse_structured_model_json",
     "scope_vst_status_to_symbols",

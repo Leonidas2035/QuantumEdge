@@ -906,6 +906,26 @@ async def run_persistent_session(
                     )
 
                 ml_dict = bundle.market_leader if isinstance(bundle.market_leader, dict) else {}
+                htf_info = dp.get("htf_alignment") if isinstance(dp.get("htf_alignment"), dict) else {}
+                htf_status_str = str(htf_info.get("status") or "-")
+                feats_map = getattr(bundle, "features_by_symbol", None) or {}
+                feat_summary_dict: dict[str, dict[str, Any]] = {}
+                feat_chunks: list[str] = []
+                for sym_f in sorted(feats_map.keys()):
+                    fo = feats_map[sym_f]
+                    fd = fo.model_dump(mode="json") if hasattr(fo, "model_dump") else dict(fo)
+                    feat_summary_dict[sym_f] = fd
+                    roi_ch = "Y" if fd.get("liqmap_used_real_oi") else "N"
+                    feat_chunks.append(
+                        f"{sym_f}:beta={float(fd.get('beta_to_btc', 1.0)):.2f},"
+                        f"ra4h={float(fd.get('resid_alpha_4h_bps', 0.0)):+.1f}bps,real_oi={roi_ch}"
+                    )
+                if feat_chunks or htf_status_str != "-":
+                    print(
+                        f"  FEAT_HTF | htf_status={htf_status_str} | " + " | ".join(feat_chunks),
+                        flush=True,
+                    )
+
                 btc_pulse_str = (
                     f"{ml_dict.get('chg_15m_bps', 0)}/{ml_dict.get('chg_4h_bps', 0)}"
                     if ml_dict
@@ -928,6 +948,8 @@ async def run_persistent_session(
                     "tp_price": dp.get("tp_price"),
                     "confidence": dp.get("confidence"),
                     "hold_blocker_code": dp.get("hold_blocker_code"),
+                    "htf_alignment": htf_info or None,
+                    "market_features": feat_summary_dict,
                     "regime_read": dp.get("regime_read"),
                     "primary_edge": dp.get("primary_edge"),
                     "counter_thesis": dp.get("counter_thesis"),

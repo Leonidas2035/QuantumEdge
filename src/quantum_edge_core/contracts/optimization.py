@@ -410,12 +410,56 @@ class ExternalAdvisoryV1(BaseModel):
         )
 
 
+class MarketFeatureSetV1(BaseModel):
+    """Causal per-pair derivatives & BTC-beta cross-sectional feature packet (QE-06B)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    symbol: str
+    oi_current: float | None = None
+    oi_delta_1h_pct: float | None = None
+    oi_delta_4h_pct: float | None = None
+    oi_series_points: int = 0
+    liqmap_used_real_oi: bool = False
+    beta_to_btc: float = 1.0
+    corr_to_btc: float = 0.0
+    resid_alpha_last_bps: float = 0.0
+    resid_alpha_4h_bps: float = 0.0
+    btc_4h_regime: Literal["UP", "RANGE", "DOWN"] = "RANGE"
+    btc_4h_p_down: float = 0.0
+    btc_4h_p_up: float = 0.0
+
+    def to_compact_prompt_line(self) -> str:
+        """Render compact FEAT_V1 line for Stage-1/Stage-2 P2."""
+        if self.oi_current is None:
+            oi_s = "NA"
+        elif abs(self.oi_current) >= 1e9:
+            oi_s = f"{self.oi_current / 1e9:.2f}B"
+        elif abs(self.oi_current) >= 1e6:
+            oi_s = f"{self.oi_current / 1e6:.1f}M"
+        elif abs(self.oi_current) >= 1e3:
+            oi_s = f"{self.oi_current / 1e3:.1f}K"
+        else:
+            oi_s = f"{self.oi_current:.1f}"
+        d1h_s = f"{self.oi_delta_1h_pct:+.1f}%" if self.oi_delta_1h_pct is not None else "NA"
+        d4h_s = f"{self.oi_delta_4h_pct:+.1f}%" if self.oi_delta_4h_pct is not None else "NA"
+        roi_s = "Y" if self.liqmap_used_real_oi else "N"
+        return (
+            f"FEAT_V1|{self.symbol.upper()}"
+            f"|oi={oi_s}|d1h={d1h_s}|d4h={d4h_s}|real_oi={roi_s}"
+            f"|beta={self.beta_to_btc:.2f}|corr={self.corr_to_btc:.2f}"
+            f"|ra4h={self.resid_alpha_4h_bps:+.0f}bps"
+            f"|btc4h={self.btc_4h_regime}"
+        )
+
+
 __all__ = [
     "DecisionAuditV1",
     "DecisionEventV1",
     "ExternalAdvisoryV1",
     "ForecastBundleV1",
     "HoldBlockerCode",
+    "MarketFeatureSetV1",
     "RequestStatus",
     "ScreeningDecisionV1",
     "ThinkingLevel",

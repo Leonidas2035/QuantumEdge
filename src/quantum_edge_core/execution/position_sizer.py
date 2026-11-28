@@ -235,6 +235,7 @@ class ConvictionPositionSizer:
         risk_config: RiskConfig,
         current_price: float | None = None,
         market_leader: Mapping[str, Any] | None = None,
+        htf_verdict: Any | None = None,
     ) -> SizingResult:
         """Compute risk-scaled ISOLATED margin and leverage guaranteeing SL before liquidation."""
         risk_score, components = self.compute_risk_score(
@@ -277,10 +278,24 @@ class ConvictionPositionSizer:
         conviction = max(0.10, min(0.95, 1.0 - risk_score))
         notional_target = conviction * float(risk_config.max_notional_per_pair_vst)
 
+        eff_max_leverage = int(risk_config.max_leverage)
+        htf_size_mult = 1.0
+        if htf_verdict is not None:
+            v_mult = getattr(htf_verdict, "size_multiplier", None)
+            if v_mult is None and isinstance(htf_verdict, Mapping):
+                v_mult = htf_verdict.get("size_multiplier")
+            if v_mult is not None and float(v_mult) > 0.0:
+                htf_size_mult = min(1.0, float(v_mult))
+            v_lev = getattr(htf_verdict, "max_leverage_cap", None)
+            if v_lev is None and isinstance(htf_verdict, Mapping):
+                v_lev = htf_verdict.get("max_leverage_cap")
+            if v_lev is not None and int(v_lev) > 0:
+                eff_max_leverage = min(eff_max_leverage, int(v_lev))
+
         safe_leverage = max(
             1,
             min(
-                int(risk_config.max_leverage),
+                eff_max_leverage,
                 int(math.floor(self.sl_liq_buffer_factor / max(sl_dist, 1e-4))),
             ),
         )
@@ -288,11 +303,14 @@ class ConvictionPositionSizer:
         max_loss_at_sl_vst = float(risk_config.max_margin_vst) * (0.10 + 0.40 * conviction)
         notional_stop_cap = max_loss_at_sl_vst / max(sl_dist + cost_frac, 1e-4)
 
-        final_notional = min(
-            notional_target,
-            notional_liq_cap,
-            notional_stop_cap,
-            float(risk_config.max_notional_per_pair_vst),
+        final_notional = (
+            min(
+                notional_target,
+                notional_liq_cap,
+                notional_stop_cap,
+                float(risk_config.max_notional_per_pair_vst),
+            )
+            * htf_size_mult
         )
         final_leverage = safe_leverage
         max_margin_by_notional = float(risk_config.max_notional_per_pair_vst) / float(final_leverage)

@@ -102,6 +102,7 @@ def _fetch_recent_audits(ledger_path: Path | None, limit: int) -> list[dict[str,
                 "primary_edge": dp.get("primary_edge"),
                 "counter_thesis": dp.get("counter_thesis"),
                 "sizing": dp.get("sizing"),
+                "htf_alignment": dp.get("htf_alignment"),
                 "execution_status": ex.get("status") if isinstance(ex, dict) else None,
             }
         )
@@ -418,13 +419,22 @@ def render_human_briefing(data: dict[str, Any]) -> str:
             if sz
             else "N/A (HOLD/CLOSE)"
         )
+        htf_obj = d.get("htf_alignment") if isinstance(d.get("htf_alignment"), dict) else None
+        htf_status = htf_obj.get("status") if htf_obj else "N/A"
+        mf_map = d.get("market_features") if isinstance(d.get("market_features"), dict) else {}
+        sym_mf = mf_map.get(str(d.get("symbol") or "")) if isinstance(mf_map, dict) else None
+        feat_str = (
+            f" | beta=`{sym_mf.get('beta_to_btc')}` ra4h=`{sym_mf.get('resid_alpha_4h_bps')}bps` real_oi=`{sym_mf.get('liqmap_used_real_oi')}`"
+            if isinstance(sym_mf, dict)
+            else ""
+        )
         lines.extend(
             [
-                f"### #{idx} `{d.get('decision_id')}` — `{d.get('action')}` `{d.get('symbol')}` (think=`{d.get('thinking_level')}`, exec=`{d.get('execution_status')}`)",
+                f"### #{idx} `{d.get('decision_id')}` — `{d.get('action')}` `{d.get('symbol')}` (think=`{d.get('thinking_level')}`, exec=`{d.get('execution_status')}`, htf_status=`{htf_status}`)",
                 f"- **Режим ринку:** {d.get('regime_read') or 'N/A'}",
                 f"- **Перевага (Edge):** {d.get('primary_edge') or 'N/A'}",
                 f"- **Контр-теза:** {d.get('counter_thesis') or 'N/A'}",
-                f"- **Ордер / Сайзинг:** type=`{d.get('order_type')}` entry=`{d.get('entry_price')}` sl=`{d.get('sl_price')}` tp=`{d.get('tp_price')}` | {sz_str}",
+                f"- **Ордер / Сайзинг:** type=`{d.get('order_type')}` entry=`{d.get('entry_price')}` sl=`{d.get('sl_price')}` tp=`{d.get('tp_price')}` | {sz_str}{feat_str}",
             ]
         )
 
