@@ -5,7 +5,16 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-$(command -v llama-server || echo /usr/local/bin/llama-server)}"
+if [[ -z "${LLAMA_SERVER_BIN:-}" ]]; then
+    if [[ -x "${HOME}/.local/bin/llama-server" ]]; then
+        LLAMA_SERVER_BIN="${HOME}/.local/bin/llama-server"
+    else
+        LLAMA_SERVER_BIN="$(command -v llama-server || echo /usr/local/bin/llama-server)"
+    fi
+fi
+if [[ -d "${HOME}/.local/lib/llama-cpp" ]]; then
+    export LD_LIBRARY_PATH="${HOME}/.local/lib/llama-cpp${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
 QE_LOCAL_GGUF="${QE_LOCAL_GGUF:-${REPO_ROOT}/models/Qwen3.5-4B-Q4_K_M.gguf}"
 QE_LOCAL_HOST="${QE_LOCAL_HOST:-127.0.0.1}"
 QE_LOCAL_PORT="${QE_LOCAL_PORT:-8081}"

@@ -15,13 +15,29 @@ def test_standardized_page_hinkley_monte_carlo_far_and_power():
         assert power >= .95
         assert np.median([s.trade_index + 1 for s in detections if s.triggered]) <= 8
         if threshold == 5:
-            # The exact specified default exceeds the requested family-wise FAR.
+            # The former default exceeds the requested family-wise FAR.
             # Independently verify its measured rate against the reflected path.
             m = np.cumsum(-(null - 10) / 20 - .25, axis=1)
             ph = m - np.minimum.accumulate(np.minimum(m, 0), axis=1)
             assert far == (ph > 5).any(axis=1).mean() == .198
             continue
         assert far <= .07, f"lambda={threshold}, 40-trade FAR={far:.3f}, power={power:.3f}"
+
+
+def test_page_hinkley_default_out_of_sample_seed1337():
+    import numpy as np
+    from quantum_edge_core.evaluation import AlphaAttributionEngine, StandardizedPageHinkley
+
+    assert StandardizedPageHinkley().lambda_z == AlphaAttributionEngine().lambda_z == 7.0
+    rng = np.random.default_rng(1337)
+    def simulate(mu):
+        return [StandardizedPageHinkley().detect(x) for x in rng.normal(mu, 20, (1000, 40))]
+    healthy = simulate(10)
+    shifted = simulate(-14)
+    delays = [s.trade_index + 1 for s in shifted if s.triggered]
+    assert sum(s.triggered for s in healthy) / len(healthy) <= .07
+    assert len(delays) / len(shifted) >= .95
+    assert np.median(delays) <= 8
 
 
 def test_moving_block_bootstrap_noninferiority_pass_and_fail():

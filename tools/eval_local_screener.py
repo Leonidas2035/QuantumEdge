@@ -23,6 +23,7 @@ import asyncio
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -229,14 +230,16 @@ async def run_screener_evaluation(
             noise_hits = 0
             latencies_ms: list[float] = []
 
+            error_counts: dict[str, int] = {}
             for idx, case in enumerate(cases, start=1):
                 exp_act = case["expected_action"]
                 if exp_act == "DRILL_DOWN":
                     cand_total += 1
                 else:
                     noise_total += 1
+                started = time.perf_counter()
                 try:
-                    parsed, resp = await transport.infer_structured(
+                    parsed, _ = await transport.infer_structured(
                         decision_id=f"eval-{idx:02d}",
                         snapshot_id=case["payload"]["snapshot_id"],
                         stage="stage1_screen",
@@ -246,7 +249,6 @@ async def run_screener_evaluation(
                         max_tokens=384,
                     )
                     valid_json_cnt += 1
-                    latencies_ms.append(float(resp.usage.latency_ms))
                     if exp_act == "DRILL_DOWN":
                         if (
                             parsed.action == "DRILL_DOWN"
@@ -256,8 +258,11 @@ async def run_screener_evaluation(
                     else:
                         if parsed.action == "HOLD":
                             noise_hits += 1
-                except Exception:
-                    continue
+                except Exception as exc:
+                    name = type(exc).__name__
+                    error_counts[name] = error_counts.get(name, 0) + 1
+                finally:
+                    latencies_ms.append((time.perf_counter() - started) * 1000)
 
             vram_used_mib, vram_ok = transport.check_vram_headroom_mib()
             summary_ledger = ledger.summarize()
@@ -286,12 +291,14 @@ async def run_screener_evaluation(
                 "mode": "MOCK" if use_mock else "LIVE",
                 "model_name": model_name,
                 "cases_total": total_n,
+                "error_counts": error_counts,
                 "candidates_total": cand_total,
                 "noise_total": noise_total,
                 "json_validity_rate": json_validity_rate,
                 "think_tag_leaks": think_leaks,
                 "candidate_recall": cand_recall,
                 "noise_filter_rate": noise_filter_rate,
+                "latency_p50_ms": round(float(np.median(latencies_ms)), 2) if latencies_ms else None,
                 "latency_p95_ms": lat_p95,
                 "vram_used_mib": vram_used_mib,
                 "local_requests_count": summary_ledger.get("local_requests_count", 0),
@@ -343,6 +350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"| think_tag_leaks={metrics['think_tag_leaks']} "
         f"| candidate_recall={metrics['candidate_recall']:.2f} "
         f"| noise_filter_rate={metrics['noise_filter_rate']:.2f} "
+        f"| latency_p50_ms={metrics['latency_p50_ms']:.2f} "
         f"| latency_p95_ms={metrics['latency_p95_ms']:.2f} "
         f"| vram_used_mib={metrics['vram_used_mib']} "
         f"| cloud_iecu={metrics['cloud_iecu']:.1f} "
