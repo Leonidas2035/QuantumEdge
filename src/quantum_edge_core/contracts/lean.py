@@ -73,6 +73,7 @@ class FullMarketContext(BaseModel):
 
 
 from quantum_edge_core.contracts.optimization import (  # noqa: E402, F401
+    CritiqueVerdictV1,
     DecisionAuditV1,
     DecisionEventV1,
     ExternalAdvisoryV1,

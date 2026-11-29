@@ -50,6 +50,7 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
 )
 from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
 from quantum_edge_core.market_data.replay_store import MarketSnapshotRecorder
+from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
 from quantum_edge_core.execution.harness_bridge import (
     HarnessBridge,
     PaperExchangeClient,
@@ -535,6 +536,18 @@ async def run_persistent_session(
     forecast_provider = LocalForecastProvider(refit_interval_sec=900.0)
     effort_router = ReasoningEffortRouter(model_id=args.model)
     position_sizer = ConvictionPositionSizer()
+    local_llm_url = getattr(args, "local_llm_url", None)
+    local_llm_model = str(getattr(args, "local_llm_model", "qwen3.5-4b-q4_k_m"))
+    enable_local_critic = bool(getattr(args, "enable_local_critic", False))
+    local_transport: LocalLlamaCppTransport | None = (
+        LocalLlamaCppTransport(
+            base_url=str(local_llm_url),
+            model_name=local_llm_model,
+            usage_ledger=usage_ledger,
+        )
+        if local_llm_url
+        else None
+    )
     orchestrator = DeterministicTradingOrchestrator(
         transport=transport,
         ledger=usage_ledger,
@@ -544,6 +557,9 @@ async def run_persistent_session(
         position_sizer=position_sizer,
         order_fsm=order_fsm,
         venue_profile=venue_profile,
+        local_transport=local_transport,
+        enable_local_stage1=bool(local_transport is not None),
+        enable_adversarial_critic=bool(enable_local_critic and local_transport is not None),
         model_id=args.model,
         stage1_timeout_sec=args.stage1_timeout,
         stage2_timeout_sec=args.stage2_timeout,
@@ -890,10 +906,13 @@ async def run_persistent_session(
                     flush=True,
                 )
                 print(
-                    f"  LEDGER   | UsageLedger reqs={usage_snap.get('total_requests', 0)} fail={usage_snap.get('failure_rate', 0.0)} "
+                    f"  LEDGER   | UsageLedger reqs={usage_snap.get('total_requests', 0)} "
+                    f"(local={usage_snap.get('local_requests_count', 0)}/cloud={usage_snap.get('cloud_requests_count', 0)}) "
+                    f"fail={usage_snap.get('failure_rate', 0.0)} "
                     f"| in={usage_snap.get('sum_provider_input_tokens', 0)} cache={usage_snap.get('sum_cache_read_tokens', 0)} "
                     f"out={usage_snap.get('sum_output_tokens', 0)} think={usage_snap.get('sum_thinking_tokens', 0)} "
-                    f"| IECU={usage_snap.get('sum_iecu', 0.0)} p95={usage_snap.get('latency_imputed_p95_ms')}ms",
+                    f"| IECU={usage_snap.get('sum_iecu', 0.0)} cloud_iecu={usage_snap.get('cloud_iecu', usage_snap.get('sum_iecu', 0.0))} "
+                    f"p95={usage_snap.get('latency_imputed_p95_ms')}ms",
                     flush=True,
                 )
                 api_snap = session_api_stats.snapshot()
@@ -1209,6 +1228,9 @@ async def run_persistent_session(
         end_equity_vst = end_eq_bd["total_vst"]
         end_scoped = scope_vst_status_to_symbols(end_status, symbols)
         usage_summary = usage_ledger.summarize()
+        if local_transport is not None:
+            with contextlib.suppress(Exception):
+                await local_transport.close()
         await transport.close()
         order_fsm.close()
         thesis_store.close()
@@ -1307,6 +1329,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
     parser.add_argument("--transport", choices=("agy-direct", "agy-proxy", "mock"), default="agy-direct", help="LLM transport (default: agy-direct)")
     parser.add_argument("--proxy-url", default="http://127.0.0.1:8045/v1", help="Proxy URL if --transport agy-proxy")
+    parser.add_argument("--local-llm-url", default=None, help="Optional local llama-server URL (e.g. http://127.0.0.1:8081/v1) for 0-IECU Stage-1 screening")
+    parser.add_argument("--local-llm-model", default="qwen3.5-4b-q4_k_m", help="Local llama-server model alias (default: qwen3.5-4b-q4_k_m)")
+    parser.add_argument("--enable-local-critic", action="store_true", default=False, help="Enable post-Stage-2 local Adversarial Critic when --local-llm-url is set")
     reuse_grp = parser.add_mutually_exclusive_group()
     reuse_grp.add_argument("--reuse-session", dest="reuse_session", action="store_true", default=False, help="Enable fail-soft --resume chaining in AgyDirectCliTransport (opt-in)")
     reuse_grp.add_argument("--no-reuse-session", dest="reuse_session", action="store_false", help="Disable --resume chaining in AgyDirectCliTransport (stateless default)")

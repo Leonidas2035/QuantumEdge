@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
 
-from quantum_edge_core.contracts.optimization import ThinkingLevel
+from quantum_edge_core.contracts.optimization import ScreeningDecisionV1, ThinkingLevel
 from quantum_edge_ml.model_router.backends.google_gemini import clamp_thinking_level
 
 
@@ -56,7 +56,13 @@ class ReasoningEffortRouter:
         spread_bps = float((ctx.get("market_snapshot") or {}).get("spread_bps") or 0.0)
         liq_risk = min(1.0, max(0.0, spread_bps - 25.0) / 35.0)
 
-        disagreement = float((forecast or {}).get("tsfm_disagreement", 0.0))
+        f_map = forecast or {}
+        disagreement = float(
+            f_map.get(
+                "tsfm_disagreement",
+                f_map.get("forecast_disagreement", f_map.get("disagreement_score", 0.0)),
+            )
+        )
 
         feats = {
             "signal_conflict": signal_conflict,
@@ -132,6 +138,67 @@ class ReasoningEffortRouter:
             return 0.0, ThinkingLevel.LOW
         d_val = self.compute_complexity(ctx=ctx, forecast=forecast, vst_status=vst_status)
         return self.select_level_from_score(symbol, d_val, stage=stage)
+
+    @staticmethod
+    def _extract_max_best_ev_bps(scenarios_by_symbol: Mapping[str, Any] | None) -> float:
+        if not scenarios_by_symbol:
+            return float("-inf")
+        best = float("-inf")
+        for item in scenarios_by_symbol.values():
+            if item is None:
+                continue
+            if hasattr(item, "best_direction"):
+                ev = float(item.best_direction().best_ev_bps)
+            elif hasattr(item, "best_ev_bps"):
+                ev = float(item.best_ev_bps)
+            elif isinstance(item, Mapping):
+                if "best_ev_bps" in item:
+                    ev = float(item["best_ev_bps"])
+                else:
+                    le = item.get("long_eval") or {}
+                    se = item.get("short_eval") or {}
+                    ev = max(
+                        float(le.get("best_ev_bps", float("-inf"))),
+                        float(se.get("best_ev_bps", float("-inf"))),
+                    )
+            else:
+                continue
+            if ev > best:
+                best = ev
+        return best
+
+    def should_escalate_to_cloud(
+        self,
+        *,
+        screen: ScreeningDecisionV1,
+        scenarios_by_symbol: Mapping[str, Any] | None = None,
+        open_positions_count: int = 0,
+        force_macro_sync: bool = False,
+    ) -> tuple[bool, str]:
+        """Deterministically decide whether local Stage-1 escalates to cloud Stage-2."""
+        if force_macro_sync:
+            return True, "SCHEDULED_MACRO_SYNC"
+
+        act = getattr(screen, "stage1_action", screen.action)
+        if act == "DRILL_DOWN":
+            return True, "LOCAL_STAGE1_CANDIDATE"
+
+        t_status = getattr(screen, "thesis_status", "CONFIRMED")
+        if t_status in ("WEAKENED", "INVALIDATED") and int(open_positions_count) > 0:
+            return True, "LOCAL_POSITION_ALERT"
+        if act == "MANAGE_OPEN_POSITION":
+            return (
+                (True, "LOCAL_POSITION_ALERT")
+                if int(open_positions_count) > 0
+                else (True, "LOCAL_STAGE1_CANDIDATE")
+            )
+
+        max_ev = self._extract_max_best_ev_bps(scenarios_by_symbol)
+        conf = float(getattr(screen, "confidence", 0.80))
+        if act == "HOLD" and conf < 0.70 and max_ev >= 8.0:
+            return True, "LOW_CONF_HIGH_EV_ESCALATION"
+
+        return False, "LOCAL_STAGE1_SUFFICIENT_HOLD"
 
 
 __all__ = ["ReasoningEffortRouter"]

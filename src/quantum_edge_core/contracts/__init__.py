@@ -1,6 +1,7 @@
 """Lean trading contracts for QuantumEdge."""
 
 from quantum_edge_core.contracts.lean import (
+    CritiqueVerdictV1,
     DecisionAuditV1,
     DecisionEventV1,
     ExternalAdvisoryV1,
@@ -22,6 +23,7 @@ from quantum_edge_core.contracts.lean import (
 )
 
 __all__ = [
+    "CritiqueVerdictV1",
     "DecisionAuditV1",
     "DecisionEventV1",
     "ExternalAdvisoryV1",

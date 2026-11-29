@@ -23,6 +23,7 @@ from pydantic import BaseModel
 
 from quantum_edge_core.contracts.lean import TradeDecision
 from quantum_edge_core.contracts.optimization import (
+    CritiqueVerdictV1,
     DecisionAuditV1,
     ExternalAdvisoryV1,
     ForecastBundleV1,
@@ -65,11 +66,13 @@ from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_
 from quantum_edge_core.orchestrator.prompts import build_p0_static_prefix
 from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
 from quantum_edge_ml.forecasting.tsfm_shadow import TSFMShadowManager
+from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
 from quantum_edge_ml.model_router.backends.transport import (
     ImageAttachment,
     LLMRequest,
     LLMTransport,
 )
+from quantum_edge_ml.model_router.reasoning_router import ReasoningEffortRouter
 from quantum_edge_ml.model_router.usage_ledger import UsageLedger
 
 logger = logging.getLogger("quantum_edge_core.orchestrator.deterministic_orchestrator")
@@ -1106,6 +1109,9 @@ class DeterministicTradingOrchestrator:
         scenario_engine: ScenarioEngine | None = None,
         shadow_manager: TSFMShadowManager | None = None,
         enable_scenario_ev_pre_filter: bool = True,
+        local_transport: LocalLlamaCppTransport | LLMTransport | None = None,
+        enable_local_stage1: bool = True,
+        enable_adversarial_critic: bool = False,
         model_id: str = "gemini-4-carbon",
         stage1_timeout_sec: float = 90.0,
         stage2_timeout_sec: float = 150.0,
@@ -1121,6 +1127,9 @@ class DeterministicTradingOrchestrator:
         self.scenario_engine = scenario_engine or ScenarioEngine(self.venue_profile)
         self.shadow_manager = shadow_manager
         self.enable_scenario_ev_pre_filter = bool(enable_scenario_ev_pre_filter)
+        self.local_transport = local_transport
+        self.enable_local_stage1 = bool(enable_local_stage1)
+        self.enable_adversarial_critic = bool(enable_adversarial_critic)
         self.model_id = model_id
         self.stage1_timeout_sec = float(stage1_timeout_sec)
         self.stage2_timeout_sec = float(stage2_timeout_sec)
@@ -1177,6 +1186,7 @@ class DeterministicTradingOrchestrator:
         dry_run: bool = False,
         current_seq: int = 0,
         regime_signature: str = "DEFAULT",
+        force_macro_sync: bool = False,
     ) -> DecisionAuditV1:
         decision_id = f"qe-{int(time.time())}-{uuid.uuid4().hex[:8]}"
         usage_ids: list[str] = []
@@ -1251,7 +1261,7 @@ class DeterministicTradingOrchestrator:
             scenarios_by_symbol=scenarios_map,
         )
 
-        # === STAGE 1: Cross-Asset Screening (thinking_level=LOW) ===
+        # === STAGE 1: Cross-Asset Screening (Local-First with fail-soft Cloud fallback) ===
         s1_prompt = self.assembler.assemble_stage1(
             bundle=scoped_bundle,
             trigger_summary=trigger_summary,
@@ -1259,28 +1269,110 @@ class DeterministicTradingOrchestrator:
             current_seq=current_seq,
             regime_signature=regime_signature,
         )
-        s1_resp = await self.transport.generate(
-            LLMRequest(
-                decision_id=decision_id,
-                stage="stage1_screen",
-                model=self.model_id,
-                system_instruction=s1_prompt.p0_static,
-                p1_slow_prefix=s1_prompt.p1_slow,
-                p2_dynamic_tail=s1_prompt.p2_dynamic,
-                images=s1_prompt.images,
-                thinking_level=ThinkingLevel.LOW,
-                max_output_tokens=8_192,
-                response_schema=ScreeningDecisionV1.model_json_schema(),
-                timeout_sec=self.stage1_timeout_sec,
-                prefix_hash=s1_prompt.prefix_hash,
-                context_hash=s1_prompt.context_hash,
-                snapshot_id=scoped_bundle.snapshot_id,
-            )
+        s1_req = LLMRequest(
+            decision_id=decision_id,
+            stage="stage1_screen",
+            model=self.model_id,
+            system_instruction=s1_prompt.p0_static,
+            p1_slow_prefix=s1_prompt.p1_slow,
+            p2_dynamic_tail=s1_prompt.p2_dynamic,
+            images=s1_prompt.images,
+            thinking_level=ThinkingLevel.LOW,
+            max_output_tokens=8_192,
+            response_schema=ScreeningDecisionV1.model_json_schema(),
+            timeout_sec=self.stage1_timeout_sec,
+            prefix_hash=s1_prompt.prefix_hash,
+            context_hash=s1_prompt.context_hash,
+            snapshot_id=scoped_bundle.snapshot_id,
         )
-        usage_ids.append(s1_resp.usage.record_id)
-        screen = parse_structured_model_json(s1_resp.text, ScreeningDecisionV1)
+        stage1_backend = "cloud"
+        local_stage1_used = False
+        screen: ScreeningDecisionV1 | None = None
+        if self.local_transport is not None and self.enable_local_stage1:
+            try:
+                s1_local_resp = await self.local_transport.generate(s1_req)
+                usage_ids.append(s1_local_resp.usage.record_id)
+                screen = parse_structured_model_json(s1_local_resp.text, ScreeningDecisionV1)
+                stage1_backend = "local_llamacpp"
+                local_stage1_used = True
+            except Exception as local_exc:
+                logger.warning(
+                    "Local Stage-1 failed (%s); falling back fail-soft to cloud transport.",
+                    local_exc,
+                )
+                stage1_backend = "cloud_fallback"
+                screen = None
 
-        if screen.action == "HOLD":
+        if screen is None:
+            s1_resp = await self.transport.generate(s1_req)
+            usage_ids.append(s1_resp.usage.record_id)
+            screen = parse_structured_model_json(s1_resp.text, ScreeningDecisionV1)
+
+        escalation_reason: str | None = None
+        if local_stage1_used:
+            esc_router = (
+                self.effort_router
+                if (
+                    self.effort_router is not None
+                    and hasattr(self.effort_router, "should_escalate_to_cloud")
+                )
+                else ReasoningEffortRouter(model_id=self.model_id)
+            )
+            open_pos_cnt = int(scoped_bundle.vst_status.get("open_positions_count") or 0)
+            should_escalate, escalation_reason = esc_router.should_escalate_to_cloud(  # type: ignore[attr-defined]
+                screen=screen,
+                scenarios_by_symbol=scoped_bundle.scenarios_by_symbol,
+                open_positions_count=open_pos_cnt,
+                force_macro_sync=force_macro_sync,
+            )
+            if not should_escalate:
+                fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
+                primary_sym = screen.candidate_symbol or fallback_sym
+                reg_str = (
+                    screen.market_regime_summary
+                    if len(screen.market_regime_summary) >= 8
+                    else f"Stage1: {screen.market_regime_summary}"
+                )
+                edge_str = (
+                    screen.candidate_rationale
+                    if len(screen.candidate_rationale) >= 8
+                    else f"Stage1: {screen.candidate_rationale}"
+                )
+                hold_blocker = (
+                    screen.hold_blocker_code
+                    if screen.hold_blocker_code != HoldBlockerCode.NONE
+                    else HoldBlockerCode.NO_LIQ_ASYMMETRY
+                )
+                hold_decision = TradeDecisionV2(
+                    regime_read=reg_str,
+                    primary_edge=edge_str,
+                    counter_thesis="Local Stage-1 screen sufficient; zero cloud escalation.",
+                    action="HOLD",
+                    symbol=primary_sym,
+                    hold_blocker_code=hold_blocker,
+                    thesis_status=screen.thesis_status,
+                    confidence=screen.confidence,
+                )
+                hold_payload = hold_decision.model_dump(mode="json")
+                hold_payload["stage1_backend"] = stage1_backend
+                hold_payload["escalation_reason"] = escalation_reason
+                local_model_id = getattr(self.local_transport, "model_name", self.model_id)
+                audit = DecisionAuditV1(
+                    decision_id=decision_id,
+                    snapshot_id=scoped_bundle.snapshot_id,
+                    context_hash=s1_prompt.context_hash,
+                    prefix_hash=s1_prompt.prefix_hash,
+                    model_provider_id=str(local_model_id),
+                    thinking_level=ThinkingLevel.LOW,
+                    usage_record_ids=usage_ids,
+                    decision_payload=hold_payload,
+                    validator_passed=True,
+                    validator_reason="LOCAL_STAGE1_FAST_HOLD",
+                    execution_result={"status": "SKIPPED_HOLD"},
+                )
+                self.ledger.record_decision_audit(audit)
+                return audit
+        elif screen.action == "HOLD":
             fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
             primary_sym = screen.candidate_symbol or fallback_sym
             reg_str = (
@@ -1303,6 +1395,9 @@ class DeterministicTradingOrchestrator:
                 thesis_status="CONFIRMED",
                 confidence=0.80,
             )
+            hold_payload = hold_decision.model_dump(mode="json")
+            if self.local_transport is not None:
+                hold_payload["stage1_backend"] = stage1_backend
             audit = DecisionAuditV1(
                 decision_id=decision_id,
                 snapshot_id=scoped_bundle.snapshot_id,
@@ -1311,7 +1406,7 @@ class DeterministicTradingOrchestrator:
                 model_provider_id=self.model_id,
                 thinking_level=ThinkingLevel.LOW,
                 usage_record_ids=usage_ids,
-                decision_payload=hold_decision.model_dump(mode="json"),
+                decision_payload=hold_payload,
                 validator_passed=True,
                 validator_reason="STAGE1_FAST_HOLD",
                 execution_result={"status": "SKIPPED_HOLD"},
@@ -1321,6 +1416,23 @@ class DeterministicTradingOrchestrator:
 
         # === STAGE 2: Candidate Deep Drill-Down ===
         cand_sym = str(screen.candidate_symbol or "").strip().upper()
+        if not cand_sym and local_stage1_used:
+            # Resolve target symbol when a local HOLD was escalated (e.g. LOW_CONF_HIGH_EV_ESCALATION)
+            for pos_obj in scoped_bundle.vst_status.get("open_positions") or []:
+                ps = str(pos_obj.get("symbol") or "").strip().upper()
+                if ps in scoped_bundle.contexts_by_symbol:
+                    cand_sym = ps
+                    break
+            if not cand_sym and scoped_bundle.scenarios_by_symbol:
+                best_sym_ev = float("-inf")
+                for s_k, s_v in scoped_bundle.scenarios_by_symbol.items():
+                    if s_k in scoped_bundle.contexts_by_symbol:
+                        ev_k = float(s_v.best_direction().best_ev_bps)
+                        if ev_k > best_sym_ev:
+                            best_sym_ev = ev_k
+                            cand_sym = s_k
+            if not cand_sym:
+                cand_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
         if cand_sym not in scoped_bundle.contexts_by_symbol:
             oos_reason = f"SYMBOL_OUT_OF_SCOPE:{cand_sym}"
             audit = DecisionAuditV1(
@@ -1457,6 +1569,10 @@ class DeterministicTradingOrchestrator:
             ok_val, val_reason = self._post_validate_trade(decision_v2, target_ctx)
         exec_res: dict[str, Any] | None = None
         decision_payload = decision_v2.model_dump(mode="json")
+        if self.local_transport is not None:
+            decision_payload["stage1_backend"] = stage1_backend
+        if escalation_reason is not None:
+            decision_payload["escalation_reason"] = escalation_reason
 
         if ok_val and decision_v2.action != "HOLD":
             target_ctx = scoped_bundle.contexts_by_symbol[decision_v2.symbol]
@@ -1470,6 +1586,7 @@ class DeterministicTradingOrchestrator:
                 (target_ctx.get("market_snapshot") or {}).get("last_price") or 0.0
             )
             htf_verdict: HTFAlignmentVerdict | None = None
+            feat_sym: MarketFeatureSetV1 | None = None
             if decision_v2.action in ("OPEN_LONG", "OPEN_SHORT"):
                 side_dir = "LONG" if decision_v2.action == "OPEN_LONG" else "SHORT"
                 feat_sym = scoped_bundle.features_by_symbol.get(decision_v2.symbol)
@@ -1555,52 +1672,161 @@ class DeterministicTradingOrchestrator:
                 lean_dict["leverage"] = sizing.leverage
                 decision_payload["sizing"] = sizing.to_audit_dict()
 
-            replaced_entry_ids: list[str] = []
+            # === STAGE 3: Post-Stage-2 Local Adversarial Critic (QE-09) ===
             if (
-                not dry_run
+                self.enable_adversarial_critic
+                and self.local_transport is not None
                 and decision_v2.action in ("OPEN_LONG", "OPEN_SHORT")
-                and decision_v2.order_type == "LIMIT"
             ):
-                ex_client = getattr(
-                    getattr(self.bridge, "executor", None), "exchange_client", None
+                critic_sys = (
+                    "You are the Adversarial Risk Critic for QuantumEdge 50x Isolated Perpetuals. "
+                    "Audit the proposed trade against spread, net EV, HTF alignment, OI/beta features, "
+                    "and macro regime. Return ONLY JSON matching CritiqueVerdictV1: "
+                    "severity='PASS' if consistent, 'WARN' (with suggested_size_mult in 0.25..1.0) if "
+                    "moderate counter-risk exists, or 'VETO_DATA_CONFLICT' (approved=false) if severe "
+                    "contradiction or negative edge/data conflict is present."
                 )
-                if ex_client is not None and is_vst_sandbox_client(ex_client):
-                    for ord_obj in scoped_bundle.vst_status.get("open_orders") or []:
-                        if (
-                            str(ord_obj.get("symbol") or "").upper() == decision_v2.symbol.upper()
-                            and ord_obj.get("reduceOnly") is not True
-                            and str(ord_obj.get("rawType") or ord_obj.get("type") or "").upper()
-                            == "LIMIT"
-                            and ord_obj.get("id")
-                        ):
-                            oid_str = str(ord_obj["id"])
-                            c_res = cancel_vst_order_by_id(
-                                ex_client, decision_v2.symbol, oid_str
-                            )
-                            if c_res.get("cancelled"):
-                                replaced_entry_ids.append(oid_str)
+                critic_payload = {
+                    "decision": {
+                        "symbol": decision_v2.symbol,
+                        "action": decision_v2.action,
+                        "order_type": lean_dict.get("order_type", decision_v2.order_type),
+                        "entry_price": lean_dict.get("entry_price", decision_v2.entry_price),
+                        "sl_price": decision_v2.sl_price,
+                        "tp_price": decision_v2.tp_price,
+                        "margin_vst": lean_dict.get("margin_vst"),
+                        "leverage": lean_dict.get("leverage"),
+                        "confidence": decision_v2.confidence,
+                        "regime_read": decision_v2.regime_read,
+                        "primary_edge": decision_v2.primary_edge,
+                        "counter_thesis": decision_v2.counter_thesis,
+                    },
+                    "market_snapshot": target_ctx.get("market_snapshot") or {},
+                    "scenario_eval": decision_payload.get("scenario_eval"),
+                    "market_features": (
+                        feat_sym.model_dump(mode="json") if feat_sym is not None else None
+                    ),
+                    "external_advisory": (
+                        scoped_bundle.external_advisory.model_dump(mode="json")
+                        if hasattr(scoped_bundle.external_advisory, "model_dump")
+                        else scoped_bundle.external_advisory
+                    ),
+                    "htf_alignment": decision_payload.get("htf_alignment"),
+                }
+                try:
+                    if hasattr(self.local_transport, "infer_structured"):
+                        verdict, critic_resp = await self.local_transport.infer_structured(  # type: ignore[attr-defined]
+                            decision_id=decision_id,
+                            snapshot_id=scoped_bundle.snapshot_id,
+                            stage="adversarial_critic",
+                            system_prompt=critic_sys,
+                            user_payload=critic_payload,
+                            response_model=CritiqueVerdictV1,
+                            max_tokens=384,
+                        )
+                    else:
+                        critic_req = LLMRequest(
+                            decision_id=decision_id,
+                            stage="adversarial_critic",
+                            model=getattr(self.local_transport, "model_name", self.model_id),
+                            system_instruction=critic_sys,
+                            p2_dynamic_tail=json.dumps(
+                                critic_payload, separators=(",", ":"), sort_keys=True
+                            ),
+                            thinking_level=ThinkingLevel.LOW,
+                            max_output_tokens=384,
+                            response_schema=CritiqueVerdictV1.model_json_schema(),
+                            snapshot_id=scoped_bundle.snapshot_id,
+                        )
+                        critic_resp = await self.local_transport.generate(critic_req)
+                        verdict = parse_structured_model_json(critic_resp.text, CritiqueVerdictV1)
+                    usage_ids.append(critic_resp.usage.record_id)
+                    decision_payload["critic_verdict"] = verdict.model_dump(mode="json")
 
-            lean_dec = TradeDecision.model_validate(lean_dict)
-            rg_inst = getattr(getattr(self.bridge, "executor", None), "risk_guard", None)
-            if rg_inst is not None and hasattr(rg_inst, "bind_next_htf_verdict"):
-                rg_inst.bind_next_htf_verdict(lean_dec.decision_id, htf_verdict)
-            res = self.bridge.submit_decision(
-                lean_dec,
-                current_price=ref_price,
-                open_positions_count=int(
-                    scoped_bundle.vst_status.get("open_positions_count") or 0
-                ),
-                position_qty=pos_qty,
-            )
-            exec_res = res.model_dump(mode="json")
-            if replaced_entry_ids:
-                exec_res["replaced_entry_order_ids"] = replaced_entry_ids
-            if not dry_run and res.status not in ("REJECTED", "UNKNOWN"):
-                self._notify_thesis_upsert(
-                    decision_id=decision_id,
-                    decision=decision_v2,
-                    snapshot_id=scoped_bundle.snapshot_id,
+                    if verdict.severity == "VETO_DATA_CONFLICT" or not verdict.approved:
+                        ok_val = False
+                        val_reason = "LOCAL_CRITIC_VETO_DATA_CONFLICT"
+                        exec_res = {
+                            "status": "REJECTED",
+                            "reason": "LOCAL_CRITIC_VETO_DATA_CONFLICT",
+                        }
+                    elif verdict.severity == "WARN":
+                        mult = float(verdict.suggested_size_mult)
+                        lean_dict["margin_vst"] = round(
+                            float(lean_dict.get("margin_vst") or 0.0) * mult, 4
+                        )
+                        decision_payload["margin_vst"] = lean_dict["margin_vst"]
+                        if lean_dict.get("qty") is not None:
+                            lean_dict["qty"] = round(float(lean_dict["qty"]) * mult, 6)
+                            decision_payload["qty"] = lean_dict["qty"]
+                        if isinstance(decision_payload.get("sizing"), dict):
+                            sz_d = decision_payload["sizing"]
+                            if sz_d.get("margin_vst") is not None:
+                                sz_d["margin_vst"] = round(float(sz_d["margin_vst"]) * mult, 2)
+                            if sz_d.get("notional_vst") is not None:
+                                sz_d["notional_vst"] = round(float(sz_d["notional_vst"]) * mult, 2)
+                            if sz_d.get("est_loss_at_sl_vst") is not None:
+                                sz_d["est_loss_at_sl_vst"] = round(
+                                    float(sz_d["est_loss_at_sl_vst"]) * mult, 2
+                                )
+                            sz_d["critic_size_mult"] = mult
+                except Exception as critic_exc:
+                    logger.warning(
+                        "Local Adversarial Critic unavailable (%s); continuing fail-soft to LeanRiskGuard.",
+                        critic_exc,
+                    )
+                    decision_payload["critic_verdict"] = {
+                        "status": "UNAVAILABLE",
+                        "error": str(critic_exc)[:160],
+                    }
+
+            if ok_val:
+                replaced_entry_ids: list[str] = []
+                if (
+                    not dry_run
+                    and decision_v2.action in ("OPEN_LONG", "OPEN_SHORT")
+                    and decision_v2.order_type == "LIMIT"
+                ):
+                    ex_client = getattr(
+                        getattr(self.bridge, "executor", None), "exchange_client", None
+                    )
+                    if ex_client is not None and is_vst_sandbox_client(ex_client):
+                        for ord_obj in scoped_bundle.vst_status.get("open_orders") or []:
+                            if (
+                                str(ord_obj.get("symbol") or "").upper() == decision_v2.symbol.upper()
+                                and ord_obj.get("reduceOnly") is not True
+                                and str(ord_obj.get("rawType") or ord_obj.get("type") or "").upper()
+                                == "LIMIT"
+                                and ord_obj.get("id")
+                            ):
+                                oid_str = str(ord_obj["id"])
+                                c_res = cancel_vst_order_by_id(
+                                    ex_client, decision_v2.symbol, oid_str
+                                )
+                                if c_res.get("cancelled"):
+                                    replaced_entry_ids.append(oid_str)
+
+                lean_dec = TradeDecision.model_validate(lean_dict)
+                rg_inst = getattr(getattr(self.bridge, "executor", None), "risk_guard", None)
+                if rg_inst is not None and hasattr(rg_inst, "bind_next_htf_verdict"):
+                    rg_inst.bind_next_htf_verdict(lean_dec.decision_id, htf_verdict)
+                res = self.bridge.submit_decision(
+                    lean_dec,
+                    current_price=ref_price,
+                    open_positions_count=int(
+                        scoped_bundle.vst_status.get("open_positions_count") or 0
+                    ),
+                    position_qty=pos_qty,
                 )
+                exec_res = res.model_dump(mode="json")
+                if replaced_entry_ids:
+                    exec_res["replaced_entry_order_ids"] = replaced_entry_ids
+                if not dry_run and res.status not in ("REJECTED", "UNKNOWN"):
+                    self._notify_thesis_upsert(
+                        decision_id=decision_id,
+                        decision=decision_v2,
+                        snapshot_id=scoped_bundle.snapshot_id,
+                    )
         elif decision_v2.action == "HOLD":
             exec_res = {"status": "SKIPPED_HOLD"}
 

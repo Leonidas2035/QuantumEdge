@@ -452,9 +452,9 @@ def render_human_briefing(data: dict[str, Any]) -> str:
         [
             "",
             "## 3. Токен-економіка (UsageLedger) та Навантаження BingX API",
-            f"- **Запити LLM:** `{u.get('total_requests', 0)}` (fail_rate=`{u.get('failure_rate', 0.0)}`, p95=`{u.get('latency_imputed_p95_ms')}` ms)",
-            f"- **Токени:** in=`{u.get('sum_provider_input_tokens', 0)}` | cache=`{u.get('sum_cache_read_tokens', 0)}` | visible_out=`{u.get('sum_output_tokens', 0)}` | think=`{u.get('sum_thinking_tokens', 0)}`",
-            f"- **Сумарний IECU:** `{u.get('sum_iecu', 0.0)}` | **Прогноз 1 год:** `~{proj.get('iecu_1h_proj', 0.0)}` IECU (`~{proj.get('input_tokens_1h_proj', 0)}` in tok) | **Прогноз 5 год:** `~{proj.get('iecu_5h_proj', 0.0)}` IECU",
+            f"- **Запити LLM:** `{u.get('total_requests', 0)}` (local_reqs=`{u.get('local_requests_count', 0)}` / cloud_reqs=`{u.get('cloud_requests_count', u.get('total_requests', 0))}`, fail_rate=`{u.get('failure_rate', 0.0)}`, p95=`{u.get('latency_imputed_p95_ms')}` ms)",
+            f"- **Токени:** in=`{u.get('sum_provider_input_tokens', 0)}` | cache=`{u.get('sum_cache_read_tokens', 0)}` (local_cache=`{u.get('local_cache_read_tokens', 0)}`) | visible_out=`{u.get('sum_output_tokens', 0)}` | think=`{u.get('sum_thinking_tokens', 0)}`",
+            f"- **Сумарний IECU:** `{u.get('sum_iecu', 0.0)}` (`cloud_iecu={u.get('cloud_iecu', u.get('sum_iecu', 0.0))}`) | **Прогноз 1 год:** `~{proj.get('iecu_1h_proj', 0.0)}` IECU (`~{proj.get('input_tokens_1h_proj', 0)}` in tok) | **Прогноз 5 год:** `~{proj.get('iecu_5h_proj', 0.0)}` IECU",
             f"- **BingX API Телеметрія:** REST calls=`{api.get('rest_calls_total', 0)}` | RAM cache hits=`{api.get('rest_cache_hits', 0)}` | WS updates=`{api.get('ws_updates_applied', 0)}` | Rate-limit retries=`{api.get('rate_limit_retries', 0)}` | Watcher=`{api.get('watcher_mode')}` (runs=`{api.get('watcher_runs', 0)}`)",
         ]
     )

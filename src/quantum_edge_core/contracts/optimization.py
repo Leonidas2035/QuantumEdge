@@ -26,6 +26,7 @@ class TransportChannel(str, Enum):
     GEMINI_INTERACTIONS = "gemini_interactions"
     GEMINI_OPENAI_COMPAT = "gemini_openai_compat"
     AGY_CLI_PROXY = "agy_cli_proxy"
+    LOCAL_LLAMACPP = "local_llamacpp"
 
 
 class RequestStatus(str, Enum):
@@ -59,7 +60,14 @@ class UsageRecordV1(BaseModel):
     record_id: str
     ts_utc: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     decision_id: str
-    stage: Literal["stage1_screen", "stage2_drill", "single_shot", "shadow_ab", "proxy_legacy"]
+    stage: Literal[
+        "stage1_screen",
+        "stage2_drill",
+        "adversarial_critic",
+        "single_shot",
+        "shadow_ab",
+        "proxy_legacy",
+    ]
     transport: TransportChannel
     model_provider_id: str
     agy_alias: str | None = None
@@ -100,7 +108,9 @@ class UsageRecordV1(BaseModel):
 
     @property
     def iecu(self) -> float | None:
-        """Input-Equivalent Compute Units: fresh + 0.05*cached + 5.0*(output+thinking)."""
+        """Input-Equivalent Compute Units: 0.0 for local_llamacpp; fresh + 0.05*cached + 5.0*(output+thinking) for cloud."""
+        if self.transport == TransportChannel.LOCAL_LLAMACPP:
+            return 0.0
         fresh = self.fresh_input_tokens
         if fresh is None or self.output_tokens is None or self.thinking_tokens is None:
             return None
@@ -161,6 +171,21 @@ class ScreeningDecisionV1(BaseModel):
     hold_blocker_code: HoldBlockerCode = HoldBlockerCode.NONE
     candidate_rationale: str = Field(..., max_length=400)
     estimated_edge_bps: float = Field(0.0, ge=-500.0, le=2000.0)
+    thesis_status: Literal["NEW", "CONFIRMED", "WEAKENED", "INVALIDATED"] = "CONFIRMED"
+    confidence: float = Field(default=0.80, ge=0.0, le=1.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_stage1_action_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "action" not in data and "stage1_action" in data:
+            copied = dict(data)
+            copied["action"] = copied["stage1_action"]
+            return copied
+        return data
+
+    @property
+    def stage1_action(self) -> Literal["HOLD", "DRILL_DOWN", "MANAGE_OPEN_POSITION"]:
+        return self.action
 
     @field_validator("market_regime_summary", "candidate_rationale", mode="before")
     @classmethod
@@ -512,7 +537,26 @@ class SymbolScenariosV1(BaseModel):
         )
 
 
+class CritiqueVerdictV1(BaseModel):
+    """Post-Stage-2 local Adversarial Critic structured verdict (QE-09)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    approved: bool
+    severity: Literal["PASS", "WARN", "VETO_DATA_CONFLICT"]
+    counter_thesis_risk: str = Field(default="", max_length=400)
+    suggested_size_mult: float = Field(default=1.0, ge=0.25, le=1.0)
+
+    @field_validator("counter_thesis_risk", mode="before")
+    @classmethod
+    def _truncate_counter_thesis_risk(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        return _truncate_str_400(value)
+
+
 __all__ = [
+    "CritiqueVerdictV1",
     "DecisionAuditV1",
     "DecisionEventV1",
     "ExternalAdvisoryV1",

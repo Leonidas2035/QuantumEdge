@@ -13,6 +13,7 @@ import numpy as np
 from quantum_edge_core.contracts.optimization import (
     DecisionAuditV1,
     RequestStatus,
+    TransportChannel,
     UsageRecordV1,
 )
 from quantum_edge_core.execution.storage_policy import (
@@ -234,17 +235,31 @@ class UsageLedger:
         )
         total_reqs = len(rows)
         if total_reqs == 0:
-            return {"total_requests": 0}
+            return {
+                "total_requests": 0,
+                "local_requests_count": 0,
+                "cloud_requests_count": 0,
+                "local_cache_read_tokens": 0,
+                "cloud_iecu": 0.0,
+            }
+
+        local_tag = TransportChannel.LOCAL_LLAMACPP.value
+        local_rows = [r for r in rows if r["transport"] == local_tag]
+        cloud_rows = [r for r in rows if r["transport"] != local_tag]
 
         ok_rows = [r for r in rows if r["request_status"] == RequestStatus.OK.value]
         err_rows = [r for r in rows if r["request_status"] != RequestStatus.OK.value]
         unknown_usage_rows = [r for r in rows if r["total_tokens"] is None]
         native_ok = [r for r in ok_rows if r["provider_input_tokens"] is not None]
+        local_native_ok = [r for r in native_ok if r["transport"] == local_tag]
+        cloud_native_ok = [r for r in native_ok if r["transport"] != local_tag]
 
         sum_in = sum(int(r["provider_input_tokens"]) for r in native_ok)
         sum_cache = sum(int(r["cache_read_tokens"] or 0) for r in native_ok)
+        local_cache_read = sum(int(r["cache_read_tokens"] or 0) for r in local_native_ok)
         sum_out = sum(int(r["output_tokens"] or 0) for r in native_ok)
         sum_think = sum(int(r["thinking_tokens"] or 0) for r in native_ok)
+        cloud_iecu = sum(float(r["iecu"]) for r in cloud_native_ok if r["iecu"] is not None)
         sum_iecu = sum(float(r["iecu"]) for r in native_ok if r["iecu"] is not None)
 
         cache_hits = sum(1 for r in native_ok if int(r["cache_read_tokens"] or 0) > 0)
@@ -267,6 +282,8 @@ class UsageLedger:
 
         return {
             "total_requests": total_reqs,
+            "local_requests_count": len(local_rows),
+            "cloud_requests_count": len(cloud_rows),
             "ok_requests": len(ok_rows),
             "failed_requests": len(err_rows),
             "failure_rate": round(len(err_rows) / total_reqs, 4),
@@ -274,10 +291,12 @@ class UsageLedger:
             "unknown_usage_records": len(unknown_usage_rows),
             "sum_provider_input_tokens": sum_in,
             "sum_cache_read_tokens": sum_cache,
+            "local_cache_read_tokens": local_cache_read,
             "sum_fresh_input_tokens": max(0, sum_in - sum_cache),
             "sum_output_tokens": sum_out,
             "sum_thinking_tokens": sum_think,
             "sum_iecu": round(sum_iecu, 2),
+            "cloud_iecu": round(cloud_iecu, 2),
             "cache_token_fraction": round(cache_token_fraction, 4),
             "cache_request_hit_rate": round(cache_req_hit_rate, 4),
             "retry_amplification": round(retry_amp, 4),

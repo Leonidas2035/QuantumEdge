@@ -1,0 +1,417 @@
+"""Local llama-server OpenAI-compatible GBNF transport for RTX 4060 8 GB (QE-09).
+
+Provides zero-cloud-quota (``iecu = 0.0``) local inference for Stage-1 cross-asset
+screening and post-Stage-2 Adversarial Critic validation with:
+  - Strict GBNF ``response_format={"type": "json_schema", ...}`` enforcement
+  - ``chat_template_kwargs={"enable_thinking": False}`` to prevent Qwen3.5 ``<think>`` leaks
+  - ``cache_prompt=True`` + ``timings.cache_n`` KV-cache telemetry into ``UsageLedger``
+  - Pre-flight RTX 4060 8 GB VRAM headroom guard (``<= 7,372 MiB``)
+  - First-class ``httpx.AsyncBaseTransport`` injection for 100% offline testing
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import time
+import uuid
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, TypeVar
+
+import httpx
+from pydantic import BaseModel
+
+import quantum_edge_core.execution.storage_policy as _storage_policy  # noqa: F401
+from quantum_edge_core.contracts.optimization import (
+    RequestStatus,
+    ThinkingLevel,
+    TransportChannel,
+    UsageRecordV1,
+)
+from quantum_edge_ml.model_router.backends.transport import (
+    ImageAttachment,
+    LLMRequest,
+    LLMResponse,
+    LLMTransport,
+)
+
+if TYPE_CHECKING:
+    from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+class LocalLlamaCppTransport(LLMTransport):
+    """Canonical ``LLMTransport`` adapter over local ``llama-server`` (``127.0.0.1:8081``)."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8081/v1",
+        model_name: str = "qwen3.5-4b-q4_k_m",
+        usage_ledger: UsageLedger | None = None,
+        timeout_sec: float = 12.0,
+        max_vram_mib: int = 7372,
+        enable_thinking: bool = False,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        ledger: UsageLedger | None = None,
+        vram_reader: Callable[[], int] | None = None,
+    ) -> None:
+        # Support positional ledger call style if first arg is a UsageLedger instance
+        if hasattr(base_url, "record_usage") and usage_ledger is None and ledger is None:
+            eff_ledger: Any = base_url
+            eff_base_url = "http://127.0.0.1:8081/v1"
+        else:
+            eff_ledger = usage_ledger if usage_ledger is not None else ledger
+            eff_base_url = str(base_url)
+
+        super().__init__(eff_ledger)  # type: ignore[arg-type]
+        self.base_url = eff_base_url.rstrip("/")
+        self.model_name = str(model_name)
+        self.timeout_sec = float(timeout_sec)
+        self.max_vram_mib = int(max_vram_mib)
+        self.enable_thinking = bool(enable_thinking)
+        self._vram_reader = vram_reader
+        self._http = httpx.AsyncClient(
+            transport=http_transport,
+            timeout=httpx.Timeout(self.timeout_sec, connect=min(2.0, self.timeout_sec)),
+        )
+        self.last_had_think_tags: bool = False
+        self.think_tag_leaks_count: int = 0
+
+    @property
+    def _root_url(self) -> str:
+        if self.base_url.endswith("/v1"):
+            return self.base_url[:-3]
+        return self.base_url
+
+    @property
+    def _chat_completions_url(self) -> str:
+        if self.base_url.endswith("/v1"):
+            return f"{self.base_url}/chat/completions"
+        return f"{self.base_url}/v1/chat/completions"
+
+    def check_vram_headroom_mib(self) -> tuple[int, bool]:
+        """Query GPU memory used in MiB via ``nvidia-smi``; fail-soft ``(-1, True)`` without GPU."""
+        if self._vram_reader is not None:
+            try:
+                used = int(self._vram_reader())
+                return used, (used <= self.max_vram_mib if used >= 0 else True)
+            except Exception:
+                return -1, True
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=memory.used",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return -1, True
+            first_line = proc.stdout.strip().splitlines()[0].strip()
+            used_mib = int(float(first_line))
+            return used_mib, (used_mib <= self.max_vram_mib)
+        except Exception:
+            return -1, True
+
+    async def health_check(self, timeout_sec: float = 1.5) -> bool:
+        """Probe ``llama-server`` ``/health`` endpoint without raising exceptions."""
+        for url in (f"{self._root_url}/health", f"{self.base_url}/health"):
+            try:
+                resp = await self._http.get(url, timeout=timeout_sec)
+                if resp.status_code == 200:
+                    try:
+                        body = resp.json()
+                        st = str(body.get("status", "ok")).lower()
+                        return st in ("ok", "healthy")
+                    except Exception:
+                        return True
+                if resp.status_code != 404:
+                    return False
+            except Exception:
+                return False
+        return False
+
+    def _record_usage_safe(self, rec: UsageRecordV1) -> None:
+        if self.ledger is not None:
+            self.ledger.record_usage(rec)
+
+    @staticmethod
+    def _strip_and_inspect_think_tags(raw_text: str) -> tuple[str, bool]:
+        had_think = ("<think>" in raw_text.lower()) or ("</think>" in raw_text.lower())
+        if not had_think:
+            return raw_text, False
+        cleaned = _THINK_BLOCK_RE.sub("", raw_text)
+        idx_open = cleaned.lower().find("<think>")
+        if idx_open != -1:
+            cleaned = cleaned[:idx_open]
+        return cleaned.strip(), True
+
+    async def generate(self, req: LLMRequest) -> LLMResponse:
+        rec_id = f"lcpp-{uuid.uuid4().hex[:16]}"
+        effective_model = self.model_name or req.model
+        effective_timeout = (
+            float(req.timeout_sec)
+            if req.timeout_sec and req.timeout_sec != 90.0
+            else self.timeout_sec
+        )
+        t0 = time.perf_counter()
+        user_text = req.combined_user_text
+        input_chars = len(req.system_instruction) + len(user_text)
+
+        used_vram, vram_ok = self.check_vram_headroom_mib()
+        if not vram_ok:
+            err_code = f"VRAM_GUARD_EXCEEDED:{used_vram}>{self.max_vram_mib}"
+            self._record_usage_safe(
+                UsageRecordV1(
+                    record_id=rec_id,
+                    decision_id=req.decision_id,
+                    stage=req.stage,
+                    transport=TransportChannel.LOCAL_LLAMACPP,
+                    model_provider_id=effective_model,
+                    thinking_level=ThinkingLevel.LOW,
+                    request_status=RequestStatus.ERROR,
+                    error_code=err_code,
+                    retry_of=req.retry_of,
+                    input_chars=input_chars,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    timeout_ms=effective_timeout * 1000.0,
+                    is_censored=False,
+                    prefix_hash=req.prefix_hash,
+                    context_hash=req.context_hash,
+                    snapshot_id=req.snapshot_id,
+                )
+            )
+            raise RuntimeError(err_code)
+
+        max_tok = min(max(64, int(req.max_output_tokens or 512)), 2048)
+        payload: dict[str, Any] = {
+            "model": effective_model,
+            "messages": [
+                {"role": "system", "content": req.system_instruction},
+                {"role": "user", "content": user_text},
+            ],
+            "temperature": 0.1,
+            "top_p": 0.9,
+            "max_tokens": max_tok,
+            "stream": False,
+            "cache_prompt": True,
+            "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
+        }
+        if req.response_schema is not None:
+            raw_title = str(req.response_schema.get("title") or f"{req.stage}_schema")
+            safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", raw_title)[:64] or "structured_output"
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": safe_name,
+                    "strict": True,
+                    "schema": req.response_schema,
+                },
+            }
+
+        try:
+            resp = await self._http.post(
+                self._chat_completions_url,
+                json=payload,
+                timeout=effective_timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            raw_text = str(data["choices"][0]["message"].get("content") or "")
+
+            if not self.enable_thinking:
+                cleaned_text, had_think = self._strip_and_inspect_think_tags(raw_text)
+                self.last_had_think_tags = had_think
+                if had_think:
+                    self.think_tag_leaks_count += 1
+            else:
+                cleaned_text = raw_text
+                self.last_had_think_tags = "<think>" in raw_text.lower()
+
+            if req.response_schema is not None:
+                try:
+                    json.loads(cleaned_text)
+                except Exception as json_exc:
+                    raise ValueError(
+                        f"INVALID_LOCAL_JSON_OUTPUT(had_think={self.last_had_think_tags}): {json_exc}"
+                    ) from json_exc
+
+            u = data.get("usage") or {}
+            timings = data.get("timings") or {}
+            p_det = u.get("prompt_tokens_details") or {}
+            c_det = u.get("completion_tokens_details") or {}
+
+            cache_raw = (
+                timings.get("cache_n")
+                if timings.get("cache_n") is not None
+                else p_det.get("cached_tokens")
+            )
+            cache_tok = int(cache_raw) if cache_raw is not None else None
+
+            prompt_raw = u.get("prompt_tokens")
+            if prompt_raw is None and timings.get("prompt_n") is not None:
+                prompt_raw = int(timings["prompt_n"]) + int(cache_tok or 0)
+            prompt_tok = int(prompt_raw) if prompt_raw is not None else None
+            if prompt_tok is not None and cache_tok is not None and prompt_tok < cache_tok:
+                prompt_tok = prompt_tok + cache_tok
+
+            comp_raw = (
+                u.get("completion_tokens")
+                if u.get("completion_tokens") is not None
+                else timings.get("predicted_n")
+            )
+            comp_tok = int(comp_raw) if comp_raw is not None else None
+            think_raw = c_det.get("reasoning_tokens")
+            think_tok = (
+                int(think_raw)
+                if think_raw is not None
+                else (0 if comp_tok is not None else None)
+            )
+            tot_raw = u.get("total_tokens")
+            if tot_raw is None and prompt_tok is not None and comp_tok is not None:
+                tot_tok: int | None = prompt_tok + comp_tok
+            elif tot_raw is not None:
+                tot_tok = int(tot_raw)
+            else:
+                tot_tok = None
+
+            usage = UsageRecordV1(
+                record_id=rec_id,
+                decision_id=req.decision_id,
+                stage=req.stage,
+                transport=TransportChannel.LOCAL_LLAMACPP,
+                model_provider_id=effective_model,
+                thinking_level=ThinkingLevel.LOW,
+                request_status=RequestStatus.OK,
+                retry_of=req.retry_of,
+                provider_input_tokens=prompt_tok,
+                cache_read_tokens=cache_tok if prompt_tok is not None else None,
+                output_tokens=comp_tok,
+                thinking_tokens=think_tok,
+                total_tokens=tot_tok,
+                input_chars=input_chars,
+                output_chars=len(cleaned_text),
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timeout_ms=effective_timeout * 1000.0,
+                is_censored=False,
+                prefix_hash=req.prefix_hash,
+                context_hash=req.context_hash,
+                snapshot_id=req.snapshot_id,
+            )
+            self._record_usage_safe(usage)
+            return LLMResponse(text=cleaned_text, usage=usage)
+        except httpx.TimeoutException as exc:
+            self._record_usage_safe(
+                UsageRecordV1(
+                    record_id=rec_id,
+                    decision_id=req.decision_id,
+                    stage=req.stage,
+                    transport=TransportChannel.LOCAL_LLAMACPP,
+                    model_provider_id=effective_model,
+                    thinking_level=ThinkingLevel.LOW,
+                    request_status=RequestStatus.TIMEOUT,
+                    error_code=type(exc).__name__,
+                    retry_of=req.retry_of,
+                    input_chars=input_chars,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    timeout_ms=effective_timeout * 1000.0,
+                    is_censored=True,
+                    prefix_hash=req.prefix_hash,
+                    context_hash=req.context_hash,
+                    snapshot_id=req.snapshot_id,
+                )
+            )
+            raise
+        except Exception as exc:
+            self._record_usage_safe(
+                UsageRecordV1(
+                    record_id=rec_id,
+                    decision_id=req.decision_id,
+                    stage=req.stage,
+                    transport=TransportChannel.LOCAL_LLAMACPP,
+                    model_provider_id=effective_model,
+                    thinking_level=ThinkingLevel.LOW,
+                    request_status=RequestStatus.ERROR,
+                    error_code=str(exc)[:180],
+                    retry_of=req.retry_of,
+                    input_chars=input_chars,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    timeout_ms=effective_timeout * 1000.0,
+                    is_censored=False,
+                    prefix_hash=req.prefix_hash,
+                    context_hash=req.context_hash,
+                    snapshot_id=req.snapshot_id,
+                )
+            )
+            raise
+
+    async def infer_structured(
+        self,
+        *,
+        decision_id: str,
+        snapshot_id: str | None,
+        stage: Literal[
+            "stage1_screen",
+            "stage2_drill",
+            "adversarial_critic",
+            "single_shot",
+            "shadow_ab",
+            "proxy_legacy",
+        ],
+        system_prompt: str,
+        user_payload: str | Mapping[str, Any] | BaseModel,
+        response_model: type[TModel],
+        max_tokens: int = 512,
+    ) -> tuple[TModel, LLMResponse]:
+        """Typed structured inference helper using GBNF ``json_schema`` decoding."""
+        if isinstance(user_payload, BaseModel):
+            user_str = user_payload.model_dump_json()
+        elif isinstance(user_payload, Mapping):
+            user_str = json.dumps(dict(user_payload), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        else:
+            user_str = str(user_payload)
+
+        req = LLMRequest(
+            decision_id=decision_id,
+            stage=stage,
+            model=self.model_name,
+            system_instruction=system_prompt,
+            p2_dynamic_tail=user_str,
+            thinking_level=ThinkingLevel.LOW,
+            max_output_tokens=max_tokens,
+            response_schema=response_model.model_json_schema(),
+            timeout_sec=self.timeout_sec,
+            snapshot_id=snapshot_id,
+        )
+        resp = await self.generate(req)
+        parsed = response_model.model_validate_json(resp.text)
+        return parsed, resp
+
+    async def count_tokens(
+        self,
+        model: str,
+        text_parts: list[str],
+        images: list[ImageAttachment] | None = None,
+    ) -> dict[str, int]:
+        _ = (model, images)
+        total_chars = sum(len(p) for p in text_parts)
+        est_text = max(1, total_chars // 4) if total_chars > 0 else 0
+        return {
+            "text_tokens": est_text,
+            "image_tokens_media_res": 0,
+            "total_tokens": est_text,
+        }
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+
+__all__ = ["LocalLlamaCppTransport"]
