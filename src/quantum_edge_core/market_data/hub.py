@@ -30,6 +30,9 @@ from quantum_edge_core.market_data.account.account_state import (
     FINAL_ORDER_STATUSES,
 )
 from quantum_edge_core.market_data.account.publisher import AccountPublisher
+from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
+from quantum_edge_core.market_data.wakeup_gate import HawkesTracker
+from quantum_edge_core.market_data.shm_store import ShmSnapshotStore
 from quantum_edge_core.market_data.bus.event_bus import EventBus
 from quantum_edge_core.market_data.config import HubConfig
 from quantum_edge_core.market_data.feeds.mock_feed import MockLiveFeed
@@ -118,9 +121,16 @@ def cleanup_old_logs(days: int = 14):
 class MarketDataHubService(BaseService):
     """Service orchestrating the data-plane components."""
 
-    def __init__(self, config: HubConfig | None = None) -> None:
+    def __init__(self, config: HubConfig | None = None, *,
+                 shm_store: ShmSnapshotStore | None = None, shm_publish_interval_sec: float = 0.25) -> None:
         super().__init__("MarketDataHub")
         self.config = config or HubConfig.load()
+        self.shm_store = shm_store
+        self._shm_interval = max(0.25, shm_publish_interval_sec)
+        self._shm_last: dict[str, float] = {}
+        self._shm_bridge = HubSnapshotBridge(ring_maxlen=8)
+        self._shm_flow: dict[str, dict[str, float]] = {}
+        self._shm_hawkes: dict[str, HawkesTracker] = {}
         self.bus = EventBus(l0_hwm=self.config.l0_hwm, l1_hwm=self.config.l1_hwm)
         # Use new ZmqPublisher (port 5555 default, or config if we had it)
         self.publisher = ZmqPublisher(port=5555)
@@ -229,6 +239,8 @@ class MarketDataHubService(BaseService):
         )
         self.logger = logging.getLogger("quantum_edge_core.market_data.hub")
         self.logger.info("Initializing MarketDataHub")
+        if self.shm_store is None:
+            self.shm_store = ShmSnapshotStore()
         cleanup_old_logs()
         if self.writer:
             await self.writer.connect()
@@ -283,6 +295,43 @@ class MarketDataHubService(BaseService):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+
+    def _publish_shm(self, topic: str, event: Any) -> None:
+        if not isinstance(event, (MarketTrade, TradeEvent, OrderBookUpdate, KlineEvent)):
+            return
+        now = time.monotonic()
+        if now - self._shm_last.get("hub_health", -float("inf")) >= self._shm_interval:
+            ts_ns = getattr(event, "ts_ns", None)
+            if ts_ns is None and isinstance(event, (MarketTrade, OrderBookUpdate)):
+                ts_ns = int(event.timestamp * 1e9)
+            self.shm_store.write_atomic("hub_health", {
+                "status": "receiving", "last_topic": topic,
+                "ws_lag_ms": max(0, (time.time_ns() - ts_ns) / 1e6) if ts_ns else None,
+            })
+            self._shm_last["hub_health"] = now
+        fields = ("symbol", "price", "mid_price", "close", "bids", "asks", "timestamp")
+        payload = {name: getattr(event, name) for name in fields if hasattr(event, name)}
+        snap = self._shm_bridge.ingest_message(topic, payload)
+        if snap is None:
+            return
+        sym = snap["symbol"]
+        # Count every arrival before throttling the published aggregate.
+        if sym not in self._shm_hawkes:
+            self._shm_hawkes[sym] = HawkesTracker()
+        tracker = self._shm_hawkes[sym]
+        if isinstance(event, (TradeEvent, MarketTrade)):
+            tracker.on_trade(now)
+        flow = self._shm_flow.setdefault(sym, {})
+        for name in ("imbalance_top10", "cvd_10s", "ofi_1s"):
+            if hasattr(event, name):
+                flow[name] = getattr(event, name)
+        if now - self._shm_last.get(sym, -float("inf")) >= self._shm_interval:
+            snap["feed_venue_id"] = "MOCK" if self.config.mode == "mock" else "BINGX_MAINNET"
+            snap["price"] = snap["last_price"]
+            snap["is_trade"] = isinstance(event, (TradeEvent, MarketTrade))
+            snap.update(flow, hawkes_ratio=tracker.current_ratio(now))
+            self.shm_store.write_market_snapshot(sym, snap)
+            self._shm_last[sym] = now
 
     async def _dispatcher_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -366,6 +415,11 @@ class MarketDataHubService(BaseService):
                         self.logger.error("Malformed OrderBookUpdate tick handled: %s", e)
 
                 await self.publisher.publish(topic, event)
+                if self.shm_store is not None:
+                    try:
+                        self._publish_shm(topic, event)
+                    except (ValueError, TypeError, OSError) as exc:
+                        self.logger.warning("SHM snapshot unavailable: %s", exc)
                 self.logger.debug("Hub broadcasted tick to ZMQ", topic=topic)
                 if self.lockbot_engine and isinstance(event, TradeEvent):
                     ts_event_ms = int(event.ts_ns / 1_000_000)

@@ -73,14 +73,14 @@ class HawkesTracker:
             )
 
     def on_trade(self, ts_sec: float) -> float:
-        if self.last_ts > 0.0 and ts_sec > self.last_ts:
+        if self.r_state and ts_sec > self.last_ts:
             self.r_state *= math.exp(-self.beta * (ts_sec - self.last_ts))
         self.r_state += 1.0
         self.last_ts = max(self.last_ts, ts_sec)
         return (self.mu + self.alpha * self.r_state) / self.mu
 
     def current_ratio(self, now_sec: float) -> float:
-        if self.last_ts <= 0.0:
+        if not self.r_state:
             return 1.0
         dt = max(0.0, now_sec - self.last_ts)
         return (self.mu + self.alpha * self.r_state * math.exp(-self.beta * dt)) / self.mu
@@ -90,8 +90,8 @@ class HawkesTracker:
 class SymmetricCusumFilter:
     """Symmetric CUSUM filter of log-price innovations with adaptive EWMA volatility threshold."""
 
-    k_mult: float = 3.0
-    ewma_lambda: float = 0.94
+    k_mult: float = 2.5
+    ewma_lambda: float = 0.95
     k_drift: float = 0.05
     min_sigma: float = 0.0005  # 5 bps floor against micro-noise
     last_price: float = 0.0
@@ -125,12 +125,20 @@ class SymmetricCusumFilter:
         return None
 
 
+def _trigger_name(reason: str) -> str:
+    aliases = {"CVD_Z": "CVD_ANOMALY", "OB_IMB": "CVD_ANOMALY",
+               "HMM_SHIFT": "HMM_REGIME_SHIFT", "POS_R_CHECK": "POSITION_R_CHECKPOINT"}
+    prefix, sep, value = reason.rpartition(":")
+    name, args, detail = value.partition("(")
+    return f"{prefix}{sep}{aliases.get(name, name)}{args}{detail}"
+
+
 class ShadowWakeupLogger:
     """RAM-buffered shadow wakeup logger backed by storage_policy.BufferedJsonlArchiver."""
 
     def __init__(
         self,
-        path: Path | str = Path("runtime/wakeup_shadow_log.jsonl"),
+        path: Path | str = Path("/dev/shm/quantum_edge/wakeup_shadow_log.jsonl"),
         *,
         flush_max_items: int = 100,
         flush_interval_sec: float = 30.0,
@@ -156,7 +164,11 @@ class ShadowWakeupLogger:
         metrics: dict[str, Any],
         ts_utc: str | None = None,
     ) -> bool:
+        timestamp = datetime.fromisoformat(ts_utc) if ts_utc else datetime.now(timezone.utc)
         row = {
+            "ts_epoch": timestamp.timestamp(),
+            "reason": ",".join(reasons),
+            "triggers": [_trigger_name(r) for r in reasons],
             "ts_utc": ts_utc or datetime.now(timezone.utc).isoformat(),
             "event_should_wake": should_wake,
             "event_did_wake": did_wake,
@@ -173,15 +185,28 @@ class ShadowWakeupLogger:
         return self._archiver.close()
 
 
+@dataclass(slots=True)
+class CoalescedWakeEvent:
+    ts_epoch: float
+    symbols: list[str]
+    triggers: list[str]
+    urgent_bypass: bool
+
+    @classmethod
+    def from_decision(cls, event: DecisionEventV1) -> CoalescedWakeEvent:
+        return cls(event.ts_utc.timestamp(), event.symbols, [_trigger_name(r) for r in event.reasons], event.priority == "CRITICAL")
+
+
 class EventDrivenWakeupGate:
     """Unified Event Gate over MarketDataHub ZMQ PUB (5 triggers, 90s cooldown, 700ms coalescing)."""
 
     def __init__(
         self,
-        on_decision_event: Callable[[DecisionEventV1], Awaitable[None]],
+        on_decision_event: Callable[[DecisionEventV1], Awaitable[None]] | None = None,
         *,
         shadow_mode: bool = False,
         coalesce_ms: int = 700,
+        coalesce_window_sec: float | None = None,
         per_symbol_cooldown_sec: float = 90.0,
         hawkes_threshold: float = 3.0,
         cvd_z_threshold: float = 2.5,
@@ -196,7 +221,7 @@ class EventDrivenWakeupGate:
         self.on_decision_event = on_decision_event
         self.on_shadow_event = on_shadow_event
         self.shadow_mode = shadow_mode
-        self.coalesce_sec = coalesce_ms / 1000.0
+        self.coalesce_sec = coalesce_ms / 1000.0 if coalesce_window_sec is None else coalesce_window_sec
         self.cooldown_sec = per_symbol_cooldown_sec
         self.hawkes_threshold = hawkes_threshold
         self.cvd_z_threshold = cvd_z_threshold
@@ -234,8 +259,9 @@ class EventDrivenWakeupGate:
         spread_bps: float,
         atr_15m_bps: float,
         cluster_usd: float,
+        intensity: float = 0.0,
     ) -> bool:
-        if cluster_usd < 500_000.0:
+        if cluster_usd < 500_000.0 and intensity < 0.7:
             return False
         if not (dist_bps <= 35.0 or dist_bps <= 1.2 * atr_15m_bps):
             return False
@@ -250,22 +276,26 @@ class EventDrivenWakeupGate:
         price: float,
         ts_sec: float,
         is_trade: bool = False,
+        hawkes_ratio: float | None = None,
         spread_bps: float = 0.0,
         atr_15m_bps: float = 40.0,
         nearest_liq_dist_bps: float | None = None,
         nearest_liq_usd: float = 0.0,
+        intensity: float = 0.0,
         cvd_zscore_5m: float = 0.0,
         imbalance_top10: float = 0.0,
         hmm_regime_delta: float = 0.0,
         thesis_invalidated: bool = False,
         position_r_multiple: float | None = None,
+        _polling: bool = False,
     ) -> DecisionEventV1 | None:
         sym = symbol.upper()
 
         # Flush any virtual-clock coalescing window whose 700ms deadline has elapsed
         emitted_before: DecisionEventV1 | None = None
         if (
-            self.virtual_clock
+            (self.virtual_clock or _polling)
+            and not thesis_invalidated and not (position_r_multiple is not None and position_r_multiple <= -0.5)
             and self._pending_opened_ts is not None
             and (ts_sec - self._pending_opened_ts) >= self.coalesce_sec
         ):
@@ -293,12 +323,14 @@ class EventDrivenWakeupGate:
 
         # 1. CUSUM innovation filter (floor scaled above 1.6x execution spread)
         spread_h_floor = 1.6 * (spread_bps / 10_000.0)
-        c_sig = cusum.update(price, min_h=spread_h_floor)
+        c_sig = cusum.update(price, min_h=max(0.002, spread_h_floor))
         if c_sig:
             fired.append(f"{sym}:{c_sig}")
 
         # 2. Hawkes / Orderflow triggers with hysteresis reset band
         h_ratio = hawkes.on_trade(ts_sec) if is_trade else hawkes.current_ratio(ts_sec)
+        if hawkes_ratio is not None:
+            h_ratio = hawkes_ratio
         if h_ratio >= self.hawkes_threshold:
             if "HAWKES" not in latched:
                 fired.append(f"{sym}:HAWKES_BURST({h_ratio:.2f}x)")
@@ -312,6 +344,7 @@ class EventDrivenWakeupGate:
             spread_bps=spread_bps,
             atr_15m_bps=atr_15m_bps,
             cluster_usd=nearest_liq_usd,
+            intensity=intensity,
         ):
             if "LIQ" not in latched:
                 fired.append(f"{sym}:LIQ_MAGNET({nearest_liq_dist_bps:.1f}bps)")
@@ -350,9 +383,12 @@ class EventDrivenWakeupGate:
 
         # 5. Macro 1-hour Heartbeat
         hour_bucket = int(ts_sec // 3600)
-        if hour_bucket != self._last_heartbeat_hour and (ts_sec % 3600) < 10.0:
+        if hour_bucket != self._last_heartbeat_hour and (self._last_heartbeat_hour >= 0 or ts_sec % 3600 < 10.0):
             self._last_heartbeat_hour = hour_bucket
             fired.append("GLOBAL:HEARTBEAT_1H")
+
+        if self._last_heartbeat_hour < 0:
+            self._last_heartbeat_hour = hour_bucket
 
         if not fired:
             return emitted_before
@@ -374,7 +410,6 @@ class EventDrivenWakeupGate:
             )
             return emitted_before
 
-        self._last_wake_by_sym[sym] = ts_sec
         self._pending_symbols.add(sym)
         self._pending_reasons.extend(fired)
         if priority == "CRITICAL":
@@ -390,10 +425,35 @@ class EventDrivenWakeupGate:
             "imb10": round(imbalance_top10, 3),
         }
 
-        if not self.virtual_clock:
+        if priority == "CRITICAL":
+            if self._flush_task is not None:
+                self._flush_task.cancel()
+                self._flush_task = None
+            return await self._emit_pending(ts_sec=ts_sec)
+
+        if not self.virtual_clock and not _polling:
             if self._flush_task is None or self._flush_task.done():
                 self._flush_task = asyncio.create_task(self._coalesce_and_flush())
         return emitted_before
+
+    async def evaluate_tick(self, *, symbol: str, price: float, ts_sec: float, **metrics: Any) -> CoalescedWakeEvent | None:
+        """Poll-driven gate. Deadlines use the same clock as the supplied ticks."""
+        for alias, key in (("z_cvd_5m", "cvd_zscore_5m"), ("hmm_delta_p", "hmm_regime_delta"),
+                           ("r", "position_r_multiple")):
+            if alias in metrics:
+                metrics[key] = metrics.pop(alias)
+        event = await self.ingest_tick(symbol=symbol, price=price, ts_sec=ts_sec, _polling=True, **metrics)
+        return CoalescedWakeEvent.from_decision(event) if event else None
+
+    @property
+    def pending_deadline(self) -> float | None:
+        return None if self._pending_opened_ts is None else self._pending_opened_ts + self.coalesce_sec
+
+    async def poll_deadline(self, now: float) -> CoalescedWakeEvent | None:
+        if self._pending_opened_ts is None or now < self._pending_opened_ts + self.coalesce_sec:
+            return None
+        event = await self._emit_pending(ts_sec=self._pending_opened_ts + self.coalesce_sec)
+        return CoalescedWakeEvent.from_decision(event)
 
     async def flush_pending(self) -> DecisionEventV1 | None:
         """Immediately emit any pending coalesced event (used on shutdown or virtual replay end)."""
@@ -419,6 +479,8 @@ class EventDrivenWakeupGate:
             priority=self._pending_priority,
             metrics_snapshot=dict(self._pending_metrics),
         )
+        for symbol in ev.symbols:
+            self._last_wake_by_sym[symbol] = ev.ts_utc.timestamp()
         self._pending_symbols.clear()
         self._pending_reasons.clear()
         self._pending_priority = "NORMAL"
@@ -434,9 +496,9 @@ class EventDrivenWakeupGate:
             metrics=ev.metrics_snapshot,
             ts_utc=ev.ts_utc.isoformat(),
         )
-        if did_wake:
+        if did_wake and self.on_decision_event is not None:
             await self.on_decision_event(ev)
-        elif self.on_shadow_event is not None:
+        elif not did_wake and self.on_shadow_event is not None:
             await self.on_shadow_event(ev)
         return ev
 
@@ -521,6 +583,7 @@ class EventDrivenWakeupGate:
 
 
 __all__ = [
+    "CoalescedWakeEvent",
     "DecisionEventV1",
     "EventDrivenWakeupGate",
     "HawkesTracker",

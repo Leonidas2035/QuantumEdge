@@ -49,6 +49,8 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
     fetch_vst_status,
 )
 from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
+from quantum_edge_core.market_data.shm_store import DEFAULT_SHM_DIR, ShmSnapshotStore
+from quantum_edge_core.orchestrator.event_loop import EventDrivenTradingLoop
 from quantum_edge_core.market_data.replay_store import MarketSnapshotRecorder
 from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
 from quantum_edge_core.execution.harness_bridge import (
@@ -447,6 +449,8 @@ async def run_persistent_session(
         faulthandler.enable()
     started_utc = datetime.now(timezone.utc).isoformat()
     symbols = tuple(s.strip().upper() for s in str(args.symbols).split(",") if s.strip())
+    runner_mode = getattr(args, "mode", "polling")
+    shm = ShmSnapshotStore(getattr(args, "shm_dir", DEFAULT_SHM_DIR))
     dry_run = not bool(args.live_vst)
     reuse_session = bool(getattr(args, "reuse_session", False) or getattr(args, "reuse_agy_session", False))
     event_log_arg = getattr(args, "event_log_path", None)
@@ -513,7 +517,7 @@ async def run_persistent_session(
     hub_ep = getattr(args, "hub_zmq_endpoint", None)
     venue_profile = build_venue_profile(
         "BINGX_VST",
-        signal_feed_venue="BINGX_MAINNET" if (hub_ep and not dry_run) else "BINGX_VST",
+        signal_feed_venue="BINGX_MAINNET" if (runner_mode == "event-driven" or (hub_ep and not dry_run)) else "BINGX_VST",
     )
     order_fsm = OrderThesisFSMStore(args.order_ledger_db)
     executor = LeanExecutor(
@@ -588,13 +592,15 @@ async def run_persistent_session(
     )
 
     hub_bridge: HubSnapshotBridge | None = None
-    if hub_ep:
+    if hub_ep or runner_mode == "event-driven":
         hub_bridge = HubSnapshotBridge(
-            endpoint=str(hub_ep),
-            venue_profile=venue_profile if not dry_run else None,
+            endpoint=str(hub_ep or "tcp://127.0.0.1:5555"),
+            shm_store=shm,
+            venue_profile=venue_profile,
             feed_venue_id="BINGX_MAINNET",
         )
-        hub_bridge.start_background()
+        if hub_ep:
+            hub_bridge.start_background()
 
     replay_arg = getattr(args, "record_replay", None)
     replay_recorder: MarketSnapshotRecorder | None = None
@@ -657,6 +663,16 @@ async def run_persistent_session(
                 watcher.touch_feed_heartbeat()
                 watcher_runs += 1
                 new_acts = res.get("actions") or []
+                with contextlib.suppress(OSError, ValueError, TypeError):
+                    invalidated = {
+                        action.split(":")[1] for action in new_acts
+                        if action.startswith(("EMERGENCY_CLOSE_LONG:", "EMERGENCY_CLOSE_SHORT:"))
+                    }
+                    shm.write_atomic("positions_guard", {
+                        **res, "updated_at": time.time(), "invalidated_symbols": sorted(invalidated),
+                        "order_states": {sym: order_fsm.get_state(sym).value for sym in symbols},
+                        "recent_actions": (watcher_actions + new_acts)[-20:],
+                    })
                 if new_acts:
                     watcher_actions.extend(new_acts)
                     _append_durable_event(
@@ -703,6 +719,16 @@ async def run_persistent_session(
         api_stats=session_api_stats,
         external_intel_client=ext_intel_client,
     )
+    dispatcher = None
+    pairs = {}
+    market_leader = {}
+    if runner_mode == "event-driven":
+        dispatcher = EventDrivenTradingLoop(
+            orchestrator=orchestrator, prefetch=prefetch, shm_store=shm, hub_bridge=hub_bridge,
+            symbols=symbols, poll_tick_sec=getattr(args, "wakeup_tick_sec", 2.0),
+            shadow_mode=getattr(args, "wakeup_shadow_mode", False),
+            fallback_poll_interval_sec=float(args.cycle_interval_sec), dry_run=dry_run,
+        )
     seq = 0
     cycle_errors_count = 0
     quota_stopped = False
@@ -725,10 +751,31 @@ async def run_persistent_session(
         api_snap: dict[str, int],
         finished: str | None = None,
     ) -> dict[str, Any]:
+        protected_positions = []
+        for position in open_pos:
+            pos = dict(position)
+            side = str(pos.get("positionSide") or pos.get("side") or "").upper()
+            entry = float(pos.get("entry_price") or pos.get("entryPrice") or 0)
+            leverage = float(pos.get("leverage") or 0)
+            pos["p_liq"] = pos.get("liquidation_price") or pos.get("liquidationPrice")
+            pos["d_guard"] = watcher.max_liq_distance_pct
+            if side in ("LONG", "SHORT") and entry > 0 and leverage > 0:
+                synthetic, _, guard = venue_profile.calc_isolated_liquidation(
+                    str(pos.get("symbol")), side, entry, leverage,
+                    isolated_margin_vst=pos.get("isolated_margin") or pos.get("initialMargin") or pos.get("margin"),
+                    qty=float(pos.get("contracts") or 0) or None,
+                )
+                pos["p_liq"] = pos["p_liq"] or synthetic
+                pos["d_guard"] = min(watcher.max_liq_distance_pct, guard)
+            protected_positions.append(pos)
         ph_list = [c["prefix_hash"] for c in cycles if c.get("prefix_hash")]
         return {
             "status": sess_status,
             "session_status": sess_status,
+            "runner_mode": runner_mode,
+            "venue_id": "BINGX_VST",
+            "pairs": pairs,
+            "market_leader": market_leader,
             "started_utc": started_utc,
             "updated_utc": datetime.now(timezone.utc).isoformat(),
             "finished_utc": finished,
@@ -743,7 +790,7 @@ async def run_persistent_session(
             "current_equity_vst": cur_eq,
             "end_equity_vst": cur_eq,
             "unrealized_pnl_vst": upnl_val,
-            "open_positions": open_pos,
+            "open_positions": protected_positions,
             "open_orders": open_ord,
             "cycles_count": len(cycles),
             "cycle_errors_count": cycle_errors_count,
@@ -772,6 +819,9 @@ async def run_persistent_session(
             ram_snap["cycles"] = (snap_payload.get("cycles") or [])[-10:]
             ram_snap["watcher_actions"] = (snap_payload.get("watcher_actions") or [])[-20:]
             _atomic_write_ram_json(latest_session_path, ram_snap)
+            shm.write_atomic("session_live", ram_snap)
+            if dispatcher is None:
+                shm.write_atomic("wakeup_state", {"runner_mode": "polling", "last_triggers": {}})
         if report_out_path is not None:
             _atomic_write_text(report_out_path, _render_session_report(snap_payload))
             if sync_gdrive_now and getattr(args, "sync_gdrive", False):
@@ -786,6 +836,17 @@ async def run_persistent_session(
 
     try:
         while not stop_requested.is_set():
+            trigger = None
+            if dispatcher is not None:
+                if time.monotonic() >= deadline:
+                    break
+                trigger = await dispatcher.poll_trigger()
+                if trigger is None:
+                    try:
+                        await asyncio.wait_for(stop_requested.wait(), min(dispatcher.next_delay(), max(0, deadline - time.monotonic())))
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
             seq += 1
             cycle_action_cursor = len(watcher_actions)
             try:
@@ -816,7 +877,7 @@ async def run_persistent_session(
                 )
                 audit = await orchestrator.run_decision_cycle(
                     bundle,
-                    trigger_summary=f"SESSION_CYCLE_{seq}",
+                    trigger_summary=trigger or f"SESSION_CYCLE_{seq}",
                     forecasts_by_symbol=forecasts or None,
                     dry_run=dry_run,
                     current_seq=seq,
@@ -842,6 +903,7 @@ async def run_persistent_session(
                     f"| resync={resync_mode_val} | prefix_hash={audit.prefix_hash}",
                     flush=True,
                 )
+                market_leader = bundle.market_leader or {}
                 ml = bundle.market_leader
                 if isinstance(ml, dict) and ml.get("px") is not None:
                     print(
@@ -856,6 +918,16 @@ async def run_persistent_session(
                     s_1d = _format_tf_indicator_snippet(serializer, ctx, "1d")
                     s_4h = _format_tf_indicator_snippet(serializer, ctx, "4h")
                     fc = forecasts.get(sym)
+                    feature = bundle.features_by_symbol.get(sym)
+                    scenario = bundle.scenarios_by_symbol.get(sym)
+                    pairs[sym] = {
+                        "price": snap.get("last_price"), "spread_bps": snap.get("spread_bps"),
+                        "trend_1d": s_1d, "trend_4h": s_4h, "hmm": fc.regime_probs if fc else None,
+                        "vol_zscore": fc.vol_zscore if fc else None,
+                        "beta_to_btc": getattr(feature, "beta_to_btc", None),
+                        "ev_net_long": scenario.long_eval.best_ev_bps if scenario else None,
+                        "ev_net_short": scenario.short_eval.best_ev_bps if scenario else None,
+                    }
                     fc_txt = (
                         f"U={fc.regime_probs.get('UP', 0):.2f}/R={fc.regime_probs.get('RANGE', 0):.2f}/D={fc.regime_probs.get('DOWN', 0):.2f}"
                         if fc is not None
@@ -1124,6 +1196,8 @@ async def run_persistent_session(
             remaining = deadline - time.monotonic()
             if remaining <= 0.0 or stop_requested.is_set():
                 break
+            if dispatcher is not None:
+                continue
             sleep_for = min(float(args.cycle_interval_sec), remaining)
             if sleep_for <= 0.0:
                 break
@@ -1153,6 +1227,8 @@ async def run_persistent_session(
             with contextlib.suppress(Exception):
                 signal.signal(sig, prev)
 
+        if dispatcher is not None:
+            dispatcher.gate.shadow_logger.close()
         watcher.stop()
         try:
             await asyncio.wait_for(watcher_task, timeout=2.0)
@@ -1308,6 +1384,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="run_vst_session",
         description="Persistent RAM-First single-process BingX VST Session Runner",
     )
+    parser.add_argument("--mode", choices=("polling", "event-driven"), default="polling")
+    parser.add_argument("--wakeup-shadow-mode", action="store_true")
+    parser.add_argument("--wakeup-tick-sec", type=float, default=2.0)
+    parser.add_argument("--shm-dir", type=Path, default=DEFAULT_SHM_DIR)
     mode_grp = parser.add_mutually_exclusive_group()
     mode_grp.add_argument(
         "--dry-run",

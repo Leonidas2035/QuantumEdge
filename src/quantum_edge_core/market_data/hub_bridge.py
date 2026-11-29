@@ -22,6 +22,7 @@ import zmq.asyncio
 from quantum_edge_core.execution.bingx_vst_adapter import normalize_compact_symbol
 from quantum_edge_core.execution.storage_policy import RingMarketBuffer
 from quantum_edge_core.execution.venue_profile import VenueProfile
+from quantum_edge_core.market_data.shm_store import ShmSnapshotStore
 from quantum_edge_core.market_data.wakeup_gate import decode_zmq_payload
 
 logger = logging.getLogger("quantum_edge_core.market_data.hub_bridge")
@@ -64,12 +65,14 @@ class HubSnapshotBridge:
     def __init__(
         self,
         *,
+        shm_store: ShmSnapshotStore | None = None,
         endpoint: str = "tcp://127.0.0.1:5555",
         ring_maxlen: int = 128,
         default_max_age_sec: float = 15.0,
         venue_profile: VenueProfile | None = None,
         feed_venue_id: str = "BINGX_MAINNET",
     ) -> None:
+        self.shm_store = shm_store
         self.endpoint = endpoint
         self.ring_maxlen = max(8, int(ring_maxlen))
         self.default_max_age_sec = float(default_max_age_sec)
@@ -204,18 +207,22 @@ class HubSnapshotBridge:
         ref_now = time.time() if now_ts is None else float(now_ts)
         with self._lock:
             snap = self._latest.get(sym)
-            if snap is None:
+        age = max(0.0, ref_now - snap["updated_at"]) if snap else float("inf")
+        from_shm = snap is None or age > limit_age
+        if from_shm:
+            if self.shm_store is None:
                 return None
-            age = max(0.0, ref_now - float(snap.get("updated_at") or 0.0))
-            if age > limit_age:
+            snap, stale, age = self.shm_store.read_latest(f"market_{sym}", max_age_sec=limit_age)
+            if not snap or stale:
                 return None
-            out = dict(snap)
-            out["bids"] = [list(x) for x in (snap.get("bids") or [])]
-            out["asks"] = [list(x) for x in (snap.get("asks") or [])]
-            out["age_sec"] = round(age, 4)
-            out["feed_venue_id"] = self.feed_venue_id
-            out["spread_override_allowed"] = self.spread_override_allowed
-            return out
+        out = dict(snap)
+        for field in ("bids", "asks"):
+            out[field] = [list(level) for level in snap.get(field, [])]
+        out["age_sec"] = round(age, 4)
+        venue = str(snap.get("feed_venue_id") or ("UNKNOWN" if from_shm else self.feed_venue_id)).upper()
+        out["feed_venue_id"] = venue
+        out["spread_override_allowed"] = self.spread_override_allowed and venue == self.feed_venue_id
+        return out
 
     def get_ring_history(self, symbol: str) -> list[dict[str, Any]]:
         sym = normalize_compact_symbol(symbol) or str(symbol).strip().upper()
