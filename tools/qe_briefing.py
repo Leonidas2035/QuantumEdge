@@ -103,6 +103,7 @@ def _fetch_recent_audits(ledger_path: Path | None, limit: int) -> list[dict[str,
                 "counter_thesis": dp.get("counter_thesis"),
                 "sizing": dp.get("sizing"),
                 "htf_alignment": dp.get("htf_alignment"),
+                "scenario_eval": dp.get("scenario_eval"),
                 "execution_status": ex.get("status") if isinstance(ex, dict) else None,
             }
         )
@@ -421,6 +422,15 @@ def render_human_briefing(data: dict[str, Any]) -> str:
         )
         htf_obj = d.get("htf_alignment") if isinstance(d.get("htf_alignment"), dict) else None
         htf_status = htf_obj.get("status") if htf_obj else "N/A"
+        sc_obj = d.get("scenario_eval") if isinstance(d.get("scenario_eval"), dict) else None
+        ev_str = ""
+        if sc_obj:
+            if "best_ev_bps" in sc_obj:
+                ev_str = f", EV={sc_obj.get('best_ev_bps')}bps"
+            elif isinstance(sc_obj.get("long_eval"), dict) and isinstance(sc_obj.get("short_eval"), dict):
+                ev_str = (
+                    f", EV(L/S)={sc_obj['long_eval'].get('best_ev_bps')}/{sc_obj['short_eval'].get('best_ev_bps')}bps"
+                )
         mf_map = d.get("market_features") if isinstance(d.get("market_features"), dict) else {}
         sym_mf = mf_map.get(str(d.get("symbol") or "")) if isinstance(mf_map, dict) else None
         feat_str = (
@@ -430,7 +440,7 @@ def render_human_briefing(data: dict[str, Any]) -> str:
         )
         lines.extend(
             [
-                f"### #{idx} `{d.get('decision_id')}` — `{d.get('action')}` `{d.get('symbol')}` (think=`{d.get('thinking_level')}`, exec=`{d.get('execution_status')}`, htf_status=`{htf_status}`)",
+                f"### #{idx} `{d.get('decision_id')}` — `{d.get('action')}` `{d.get('symbol')}` (think=`{d.get('thinking_level')}`, exec=`{d.get('execution_status')}`, htf_status=`{htf_status}`{ev_str})",
                 f"- **Режим ринку:** {d.get('regime_read') or 'N/A'}",
                 f"- **Перевага (Edge):** {d.get('primary_edge') or 'N/A'}",
                 f"- **Контр-теза:** {d.get('counter_thesis') or 'N/A'}",

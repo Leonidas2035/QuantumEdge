@@ -26,8 +26,11 @@ from quantum_edge_core.contracts.optimization import (
     DecisionAuditV1,
     ExternalAdvisoryV1,
     ForecastBundleV1,
+    HoldBlockerCode,
     MarketFeatureSetV1,
+    ScenarioEvalV1,
     ScreeningDecisionV1,
+    SymbolScenariosV1,
     ThinkingLevel,
     TradeDecisionV2,
 )
@@ -58,7 +61,10 @@ from quantum_edge_core.execution.risk_guard import (
     RiskConfig,
     evaluate_htf_alignment_gate,
 )
+from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
 from quantum_edge_core.orchestrator.prompts import build_p0_static_prefix
+from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
+from quantum_edge_ml.forecasting.tsfm_shadow import TSFMShadowManager
 from quantum_edge_ml.model_router.backends.transport import (
     ImageAttachment,
     LLMRequest,
@@ -336,6 +342,20 @@ def format_market_feature_line(feat: MarketFeatureSetV1 | Mapping[str, Any] | No
     if isinstance(feat, Mapping) and feat.get("symbol"):
         try:
             return MarketFeatureSetV1.model_validate(feat).to_compact_prompt_line()
+        except Exception:
+            return ""
+    return ""
+
+
+def format_scenario_line(scen: SymbolScenariosV1 | Mapping[str, Any] | None) -> str:
+    """Render compact SCEN_V1 line for Stage-1/Stage-2 P2 when ScenarioEngine eval is present."""
+    if scen is None:
+        return ""
+    if isinstance(scen, SymbolScenariosV1):
+        return scen.to_compact_prompt_line()
+    if isinstance(scen, Mapping) and scen.get("symbol") and "long_eval" in scen and "short_eval" in scen:
+        try:
+            return SymbolScenariosV1.model_validate(scen).to_compact_prompt_line()
         except Exception:
             return ""
     return ""
@@ -642,6 +662,7 @@ class PreFetchedBundle:
     market_leader: dict[str, Any] | None = None
     external_advisory: ExternalAdvisoryV1 | None = None
     features_by_symbol: dict[str, MarketFeatureSetV1] = field(default_factory=dict)
+    scenarios_by_symbol: dict[str, SymbolScenariosV1] = field(default_factory=dict)
 
 
 class PreFetchCoordinator:
@@ -925,6 +946,11 @@ class StatelessStagePromptAssembler:
             )
             if feat_line:
                 p2_parts.append(feat_line)
+            scen_line = format_scenario_line(
+                (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)
+            )
+            if scen_line:
+                p2_parts.append(scen_line)
             tac_line = format_tactical_indicators_line(self.serializer, sym, ctx)
             if tac_line:
                 p2_parts.append(tac_line)
@@ -990,6 +1016,11 @@ class StatelessStagePromptAssembler:
         )
         if feat_line:
             p2_parts.append(feat_line)
+        scen_line = format_scenario_line(
+            (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)
+        )
+        if scen_line:
+            p2_parts.append(scen_line)
         p2_parts.append(cand_text)
         p2_parts.append("OUTPUT_CONTRACT: Return ONLY valid JSON matching STAGE2_SCHEMA.")
         return self._finalize(p1_slow, "\n".join(p2_parts), images)
@@ -1071,6 +1102,10 @@ class DeterministicTradingOrchestrator:
         effort_router: EffortRouterProtocol | None = None,
         position_sizer: ConvictionPositionSizer | None = None,
         order_fsm: Any | None = None,
+        venue_profile: VenueProfile | None = None,
+        scenario_engine: ScenarioEngine | None = None,
+        shadow_manager: TSFMShadowManager | None = None,
+        enable_scenario_ev_pre_filter: bool = True,
         model_id: str = "gemini-4-carbon",
         stage1_timeout_sec: float = 90.0,
         stage2_timeout_sec: float = 150.0,
@@ -1082,6 +1117,10 @@ class DeterministicTradingOrchestrator:
         self.effort_router = effort_router
         self.position_sizer = position_sizer
         self.order_fsm = order_fsm or getattr(getattr(bridge, "executor", None), "order_fsm", None)
+        self.venue_profile = venue_profile or build_venue_profile("BINGX_VST")
+        self.scenario_engine = scenario_engine or ScenarioEngine(self.venue_profile)
+        self.shadow_manager = shadow_manager
+        self.enable_scenario_ev_pre_filter = bool(enable_scenario_ev_pre_filter)
         self.model_id = model_id
         self.stage1_timeout_sec = float(stage1_timeout_sec)
         self.stage2_timeout_sec = float(stage2_timeout_sec)
@@ -1172,6 +1211,35 @@ class DeterministicTradingOrchestrator:
                             )
             except Exception as exc:
                 logger.warning("Pre-cycle OrderThesisFSMStore reconciliation skipped: %s", exc)
+        scenarios_map: dict[str, SymbolScenariosV1] = dict(
+            getattr(bundle, "scenarios_by_symbol", None) or {}
+        )
+        if forecasts_by_symbol:
+            for s_sym, s_fc in forecasts_by_symbol.items():
+                if s_sym in scenarios_map or s_sym not in bundle.contexts_by_symbol:
+                    continue
+                try:
+                    c_ctx = bundle.contexts_by_symbol[s_sym]
+                    c_snap = c_ctx.get("market_snapshot") or {}
+                    c_spr = float(
+                        c_snap.get("spread_bps")
+                        or self.venue_profile.get_spec(s_sym).typical_spread_bps
+                    )
+                    c_fund = float((c_ctx.get("derivatives") or {}).get("funding_rate") or 0.0001) * 10_000.0
+                    c_comp = ((c_ctx.get("microstructure_and_liquidity") or {}).get("composite_signal") or {}).get("components") or {}
+                    c_px = float(c_snap.get("last_price") or 0.0)
+                    c_atr = float(c_comp.get("atr") or 0.0)
+                    c_atr_bps = (c_atr / c_px * 10_000.0) if (c_px > 0 and c_atr > 0) else 40.0
+                    scenarios_map[s_sym] = self.scenario_engine.evaluate_from_bundle(
+                        symbol=s_sym,
+                        forecast=s_fc,
+                        live_spread_bps=c_spr,
+                        funding_8h_bps=abs(c_fund),
+                        atr_15m_bps=max(10.0, c_atr_bps),
+                    )
+                except Exception:
+                    continue
+
         scoped_bundle = PreFetchedBundle(
             snapshot_id=bundle.snapshot_id,
             vst_status=scoped_vst,
@@ -1180,6 +1248,7 @@ class DeterministicTradingOrchestrator:
             market_leader=bundle.market_leader,
             external_advisory=bundle.external_advisory,
             features_by_symbol=dict(getattr(bundle, "features_by_symbol", None) or {}),
+            scenarios_by_symbol=scenarios_map,
         )
 
         # === STAGE 1: Cross-Asset Screening (thinking_level=LOW) ===
@@ -1275,8 +1344,69 @@ class DeterministicTradingOrchestrator:
         cand_fc_dict = (
             cand_fc.model_dump()
             if isinstance(cand_fc, ForecastBundleV1)
-            else cand_fc
+            else (dict(cand_fc) if isinstance(cand_fc, Mapping) else None)
         )
+        cand_scen = scoped_bundle.scenarios_by_symbol.get(cand_sym)
+
+        # Pre-Stage-2 EV Filter: skip expensive Stage-2 call ONLY when both LONG & SHORT are strictly negative EV on a FLAT symbol
+        active_cand_pos, _ = self._find_open_position(scoped_bundle.vst_status, cand_sym)
+        if (
+            self.enable_scenario_ev_pre_filter
+            and active_cand_pos is None
+            and cand_scen is not None
+            and cand_scen.long_eval.best_ev_bps < 0.0
+            and cand_scen.short_eval.best_ev_bps < 0.0
+        ):
+            neg_dec = TradeDecisionV2(
+                regime_read=screen.market_regime_summary
+                if len(screen.market_regime_summary) >= 8
+                else f"Scenario pre-filter on {cand_sym}",
+                primary_edge=(
+                    f"Blocked Stage-2 drill-down: EV_net(L={cand_scen.long_eval.best_ev_bps:+.1f}bps, "
+                    f"S={cand_scen.short_eval.best_ev_bps:+.1f}bps) strictly negative."
+                ),
+                counter_thesis="Favorable spread compression or stronger barrier odds could flip EV positive.",
+                action="HOLD",
+                symbol=cand_sym,
+                hold_blocker_code=HoldBlockerCode.NEGATIVE_EV_NET,
+                thesis_status="CONFIRMED",
+                confidence=0.80,
+            )
+            neg_payload = neg_dec.model_dump(mode="json")
+            neg_payload["scenario_eval"] = cand_scen.model_dump(mode="json")
+            audit = DecisionAuditV1(
+                decision_id=decision_id,
+                snapshot_id=scoped_bundle.snapshot_id,
+                context_hash=s1_prompt.context_hash,
+                prefix_hash=s1_prompt.prefix_hash,
+                model_provider_id=self.model_id,
+                thinking_level=ThinkingLevel.LOW,
+                usage_record_ids=usage_ids,
+                decision_payload=neg_payload,
+                validator_passed=True,
+                validator_reason="SCENARIO_EV_PREFILTER_HOLD",
+                execution_result={"status": "SKIPPED_HOLD"},
+            )
+            self.ledger.record_decision_audit(audit)
+            return audit
+
+        if self.shadow_manager is not None and cand_fc_dict is not None:
+            try:
+                bars_15m = (cand_ctx.get("ohlcv_by_tf") or {}).get("15m") or []
+                if len(bars_15m) >= 16:
+                    sh_df = LocalForecastProvider._bars_to_ohlcv_df(bars_15m)
+                    q_m = cand_fc_dict.get("return_quantiles_bps") or {}
+                    lgbm_q50 = float(q_m.get("q50", 0.0))
+                    lgbm_iqr = float(q_m.get("q75", 15.0)) - float(q_m.get("q25", -15.0))
+                    sh_eval = self.shadow_manager.evaluate_symbol(
+                        sh_df,
+                        lgbm_q50_bps=lgbm_q50,
+                        lgbm_iqr_bps=lgbm_iqr,
+                    )
+                    if float(sh_eval.get("disagreement_score") or 0.0) > 0.0:
+                        cand_fc_dict["tsfm_disagreement"] = float(sh_eval["disagreement_score"])
+            except Exception:
+                pass
 
         if self.effort_router is not None:
             complexity_score, s2_level = self.effort_router.select_level(
@@ -1360,7 +1490,16 @@ class DeterministicTradingOrchestrator:
                     else float(ml_hdr.get("btc_4h_p_up") or 0.0)
                 )
                 ev_net_bps = 0.0
-                if isinstance(cand_fc_dict, Mapping):
+                scen_pair_sym = scoped_bundle.scenarios_by_symbol.get(decision_v2.symbol)
+                if scen_pair_sym is not None:
+                    scen_dir: ScenarioEvalV1 = (
+                        scen_pair_sym.long_eval
+                        if side_dir == "LONG"
+                        else scen_pair_sym.short_eval
+                    )
+                    ev_net_bps = float(scen_dir.best_ev_bps)
+                    decision_payload["scenario_eval"] = scen_dir.model_dump(mode="json")
+                elif isinstance(cand_fc_dict, Mapping):
                     q_map = cand_fc_dict.get("return_quantiles_bps") or {}
                     q50_val = float(q_map.get("q50", 0.0))
                     spr_val = float((target_ctx.get("market_snapshot") or {}).get("spread_bps") or 0.0)
@@ -1540,6 +1679,7 @@ __all__ = [
     "format_external_advisory_line",
     "format_forecast_for_prompt",
     "format_market_feature_line",
+    "format_scenario_line",
     "format_tactical_indicators_line",
     "parse_structured_model_json",
     "scope_vst_status_to_symbols",

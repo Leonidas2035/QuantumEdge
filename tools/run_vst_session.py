@@ -543,6 +543,7 @@ async def run_persistent_session(
         effort_router=effort_router,
         position_sizer=position_sizer,
         order_fsm=order_fsm,
+        venue_profile=venue_profile,
         model_id=args.model,
         stage1_timeout_sec=args.stage1_timeout,
         stage2_timeout_sec=args.stage2_timeout,
@@ -779,6 +780,21 @@ async def run_persistent_session(
                 watcher.touch_feed_heartbeat()
 
                 forecasts = forecast_provider.build_forecasts(bundle)
+                if forecasts:
+                    for s_sym, s_fc in forecasts.items():
+                        c_ctx = bundle.contexts_by_symbol.get(s_sym) or {}
+                        c_snap = c_ctx.get("market_snapshot") or {}
+                        c_spr = float(
+                            c_snap.get("spread_bps")
+                            or venue_profile.get_spec(s_sym).typical_spread_bps
+                        )
+                        c_fund = float((c_ctx.get("derivatives") or {}).get("funding_rate") or 0.0001) * 10_000.0
+                        bundle.scenarios_by_symbol[s_sym] = orchestrator.scenario_engine.evaluate_from_bundle(
+                            symbol=s_sym,
+                            forecast=s_fc,
+                            live_spread_bps=c_spr,
+                            funding_8h_bps=abs(c_fund),
+                        )
                 regime_sig = _derive_regime_signature(
                     forecasts, bundle.contexts_by_symbol, serializer
                 )
@@ -921,8 +937,16 @@ async def run_persistent_session(
                         f"ra4h={float(fd.get('resid_alpha_4h_bps', 0.0)):+.1f}bps,real_oi={roi_ch}"
                     )
                 if feat_chunks or htf_status_str != "-":
+                    scens_map = getattr(bundle, "scenarios_by_symbol", None) or {}
+                    ev_chunks: list[str] = []
+                    for sym_s in sorted(scens_map.keys()):
+                        sc_o = scens_map[sym_s]
+                        ev_chunks.append(
+                            f"{sym_s}({sc_o.long_eval.best_ev_bps:+.1f}/{sc_o.short_eval.best_ev_bps:+.1f})"
+                        )
+                    ev_sfx = (" | EV(L/S)=" + ",".join(ev_chunks)) if ev_chunks else ""
                     print(
-                        f"  FEAT_HTF | htf_status={htf_status_str} | " + " | ".join(feat_chunks),
+                        f"  FEAT_HTF | htf_status={htf_status_str} | " + " | ".join(feat_chunks) + ev_sfx,
                         flush=True,
                     )
 

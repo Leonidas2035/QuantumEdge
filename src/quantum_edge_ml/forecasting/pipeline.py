@@ -6,47 +6,29 @@ producing a compact calibrated ForecastBundleV1 (~220-260 tokens/pair).
 
 from __future__ import annotations
 
-from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import math
-import warnings
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Literal
 
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
 from quantum_edge_core.contracts.optimization import ForecastBundleV1
+from quantum_edge_ml.forecasting.purged_cv import (
+    AdaptiveConformalCalibrator,
+    CalibrationMetrics,
+    PurgedWalkForwardCV,
+    WalkForwardFold,
+    compute_calibration_metrics,
+    purged_walk_forward_splits,
+)
 from quantum_edge_ml.forecasting.regime_hmm import CausalRegimeOutput, StickyCausalHMM
 from quantum_edge_ml.forecasting.volatility_gjr import (
     StabilizedGJRGARCH,
     VolatilityForecastV1,
 )
-
-
-def purged_walk_forward_splits(
-    n_samples: int,
-    *,
-    n_splits: int = 5,
-    label_horizon: int = 12,
-    embargo_bars: int = 6,
-) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Strictly chronological walk-forward splits with purge + embargo gap (zero label overlap)."""
-    fold_size = n_samples // (n_splits + 1)
-    if fold_size <= label_horizon + embargo_bars:
-        raise ValueError(
-            "Insufficient samples for requested n_splits / label_horizon / embargo_bars."
-        )
-    splits: list[tuple[np.ndarray, np.ndarray]] = []
-    for k in range(1, n_splits + 1):
-        test_start = k * fold_size
-        test_end = min(n_samples, test_start + fold_size)
-        train_end = max(0, test_start - label_horizon - embargo_bars)
-        train_idx = np.arange(0, train_end, dtype=np.int64)
-        test_idx = np.arange(test_start, test_end, dtype=np.int64)
-        assert int(train_idx[-1]) + label_horizon < int(test_idx[0]), "Leakage detected!"
-        splits.append((train_idx, test_idx))
-    return splits
 
 
 def compute_triple_barrier_labels(
@@ -115,89 +97,6 @@ def compute_triple_barrier_labels(
     }
 
 
-def compute_calibration_metrics(
-    y_true_probs: np.ndarray,
-    y_pred_probs: np.ndarray,
-    y_true_vals: np.ndarray,
-    quantile_preds_dict: Mapping[float | str, np.ndarray],
-    *,
-    n_bins: int = 10,
-) -> dict[str, float]:
-    """Compute Brier score, LogLoss, Pinball loss, CRPS approx, and 10-bin ECE."""
-    pred_p = np.asarray(y_pred_probs, dtype=np.float64)
-    true_raw = np.asarray(y_true_probs)
-
-    if pred_p.ndim == 1:
-        p_clip = np.clip(pred_p, 1e-12, 1.0 - 1e-12)
-        y_bin = true_raw.astype(np.float64)
-        brier = float(np.mean((p_clip - y_bin) ** 2))
-        logloss = float(-np.mean(y_bin * np.log(p_clip) + (1.0 - y_bin) * np.log(1.0 - p_clip)))
-        conf = np.where(p_clip >= 0.5, p_clip, 1.0 - p_clip)
-        correct = ((p_clip >= 0.5).astype(np.float64) == y_bin).astype(np.float64)
-    else:
-        n_rows, n_cls = pred_p.shape
-        p_clip = np.clip(pred_p, 1e-12, 1.0)
-        p_clip = p_clip / np.sum(p_clip, axis=1, keepdims=True)
-        if true_raw.ndim == 1:
-            onehot = np.zeros((n_rows, n_cls), dtype=np.float64)
-            onehot[np.arange(n_rows), true_raw.astype(np.int64)] = 1.0
-            true_idx = true_raw.astype(np.int64)
-        else:
-            onehot = true_raw.astype(np.float64)
-            true_idx = np.argmax(onehot, axis=1)
-        brier = float(np.mean(np.sum((p_clip - onehot) ** 2, axis=1)))
-        logloss = float(-np.mean(np.sum(onehot * np.log(p_clip), axis=1)))
-        pred_idx = np.argmax(p_clip, axis=1)
-        conf = np.max(p_clip, axis=1)
-        correct = (pred_idx == true_idx).astype(np.float64)
-
-    # 10-bin Expected Calibration Error (ECE)
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    ece = 0.0
-    n_tot = max(len(conf), 1)
-    for b in range(n_bins):
-        lo, hi = bins[b], bins[b + 1]
-        mask = (conf >= lo) & (conf <= hi if b == n_bins - 1 else conf < hi)
-        cnt = int(np.sum(mask))
-        if cnt > 0:
-            acc_b = float(np.mean(correct[mask]))
-            conf_b = float(np.mean(conf[mask]))
-            ece += (cnt / n_tot) * abs(acc_b - conf_b)
-
-    # Pinball loss & CRPS approximation over quantile grid
-    y_val = np.asarray(y_true_vals, dtype=np.float64)
-    parsed_q: list[tuple[float, np.ndarray]] = []
-    for k, q_arr in quantile_preds_dict.items():
-        tau = (
-            float(k)
-            if isinstance(k, (int, float))
-            else float(str(k).lstrip("qQ")) / (100.0 if float(str(k).lstrip("qQ")) > 1.0 else 1.0)
-        )
-        parsed_q.append((tau, np.asarray(q_arr, dtype=np.float64)))
-    parsed_q.sort(key=lambda item: item[0])
-
-    pinballs: list[float] = []
-    for tau, q_hat in parsed_q:
-        u = y_val - q_hat
-        pb = float(np.mean(np.maximum(tau * u, (tau - 1.0) * u)))
-        pinballs.append(pb)
-
-    pinball_mean = float(np.mean(pinballs)) if pinballs else 0.0
-    if len(parsed_q) >= 2:
-        taus = np.array([t for t, _ in parsed_q], dtype=np.float64)
-        crps = float(2.0 * np.trapezoid(pinballs, taus) / max(taus[-1] - taus[0], 1e-6))
-    else:
-        crps = 2.0 * pinball_mean
-
-    return {
-        "brier_score": round(brier, 6),
-        "log_loss": round(logloss, 6),
-        "pinball_loss": round(pinball_mean, 6),
-        "crps_approx": round(crps, 6),
-        "ece": round(ece, 6),
-    }
-
-
 class CausalHMMFilter:
     """Strictly causal forward-only HMM filter backed by StickyCausalHMM (zero Baum-Welch smoothing)."""
 
@@ -260,43 +159,6 @@ class EGARCHVolatilityModel:
     ) -> tuple[float, float]:
         return self.gjr.forecast_vol_bps(
             log_returns, horizon_steps=horizon_steps, simulations=simulations
-        )
-
-
-@dataclass(slots=True)
-class AdaptiveConformalCalibrator:
-    """Online Adaptive Conformal Inference (Gibbs & Candes, 2021) + CQR."""
-
-    alpha_target: float = 0.20
-    gamma: float = 0.02
-    window: int = 100
-    alpha_t: float = 0.20
-    scores: deque[float] = field(default_factory=lambda: deque(maxlen=100))
-
-    def __post_init__(self) -> None:
-        if self.scores.maxlen != self.window:
-            self.scores = deque(self.scores, maxlen=self.window)
-
-    def adjust_interval(self, q_lo: float, q_hi: float) -> tuple[float, float]:
-        if len(self.scores) < 20:
-            return q_lo, q_hi
-        arr = np.asarray(self.scores, dtype=np.float64)
-        q_lvl = float(np.clip(1.0 - self.alpha_t, 0.0, 1.0))
-        n = len(arr)
-        adj_lvl = min(1.0, math.ceil((n + 1) * q_lvl) / n) if q_lvl < 1.0 else 1.0
-        q_hat = (
-            float(np.quantile(arr, adj_lvl, method="higher"))
-            if adj_lvl < 1.0
-            else float(np.max(arr))
-        )
-        return q_lo - q_hat, q_hi + q_hat
-
-    def update(self, y_true: float, q_lo_raw: float, q_hi_raw: float) -> None:
-        lo_adj, hi_adj = self.adjust_interval(q_lo_raw, q_hi_raw)
-        err_t = 0.0 if (lo_adj <= y_true <= hi_adj) else 1.0
-        self.scores.append(max(q_lo_raw - y_true, y_true - q_hi_raw))
-        self.alpha_t = float(
-            np.clip(self.alpha_t + self.gamma * (self.alpha_target - err_t), 0.005, 0.995)
         )
 
 
@@ -703,15 +565,18 @@ class ForecastPipeline:
 
 __all__ = [
     "AdaptiveConformalCalibrator",
+    "CalibrationMetrics",
     "CausalHMMFilter",
     "CausalRegimeOutput",
     "EGARCHVolatilityModel",
     "ForecastBundleV1",
     "ForecastPipeline",
     "MultiHeadLGBMForecaster",
+    "PurgedWalkForwardCV",
     "ShadowTSFMChallenger",
     "StabilizedGJRGARCH",
     "VolatilityForecastV1",
+    "WalkForwardFold",
     "compute_calibration_metrics",
     "compute_triple_barrier_labels",
     "purged_walk_forward_splits",

@@ -29,6 +29,7 @@ from quantum_edge_core.orchestrator.deterministic_orchestrator import (
     format_external_advisory_line,
     format_forecast_for_prompt,
     format_market_feature_line,
+    format_scenario_line,
     format_tactical_indicators_line,
     serialize_stage2_candidate,
 )
@@ -514,6 +515,11 @@ class PrefixContextAssembler:
             )
             if feat_line:
                 p2_parts.append(feat_line)
+            scen_line = format_scenario_line(
+                (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)
+            )
+            if scen_line:
+                p2_parts.append(scen_line)
             tac_line = format_tactical_indicators_line(self.serializer, sym, ctx)
             if tac_line:
                 p2_parts.append(tac_line)
@@ -586,6 +592,11 @@ class PrefixContextAssembler:
         )
         if feat_line:
             p2_parts.append(feat_line)
+        scen_line = format_scenario_line(
+            (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)
+        )
+        if scen_line:
+            p2_parts.append(scen_line)
         p2_parts.append(cand_text)
         p2_parts.append("OUTPUT_CONTRACT: Return ONLY valid JSON matching STAGE2_SCHEMA.")
         return self._finalize(p1_slow, "\n".join(p2_parts), images, ResyncMode.CACHE_HIT)

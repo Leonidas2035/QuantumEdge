@@ -141,6 +141,7 @@ class HoldBlockerCode(str, Enum):
     NO_LIQ_ASYMMETRY = "NO_LIQ_ASYMMETRY"
     ACTIVE_POSITION_ON_TRACK = "ACTIVE_POSITION_ON_TRACK"
     EXHAUSTION_HIGH_MAE = "EXHAUSTION_HIGH_MAE"
+    NEGATIVE_EV_NET = "NEGATIVE_EV_NET"
 
 
 def _truncate_str_400(value: Any) -> Any:
@@ -453,6 +454,64 @@ class MarketFeatureSetV1(BaseModel):
         )
 
 
+class ScenarioEvalV1(BaseModel):
+    """Deterministic expected-value evaluation net of spread, maker/taker fees, slippage, and funding (QE-07)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    symbol: str
+    direction: Literal["LONG", "SHORT"]
+    recommended_order_type: Literal["MARKET", "LIMIT"]
+    ev_net_market_bps: float
+    ev_net_limit_filled_bps: float
+    ev_uncond_limit_bps: float
+    best_ev_bps: float
+    payoff_ratio: float
+    risk_asymmetry: float
+    rt_cost_market_bps: float
+    rt_cost_limit_bps: float
+    passes_ev_floor: bool
+
+    def to_compact_prompt_line(self) -> str:
+        """Render ~28-35 token SCEN_DIR line."""
+        return (
+            f"SCEN_{self.direction}|{self.symbol.upper()}"
+            f"|rec={self.recommended_order_type}"
+            f"|ev={self.best_ev_bps:+.1f}bps"
+            f"|mkt={self.ev_net_market_bps:+.1f}"
+            f"|lmt={self.ev_net_limit_filled_bps:+.1f}"
+            f"|pr={self.payoff_ratio:.2f}"
+            f"|pass={'Y' if self.passes_ev_floor else 'N'}"
+        )
+
+
+class SymbolScenariosV1(BaseModel):
+    """Paired LONG and SHORT ScenarioEvalV1 evaluations for one symbol."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    symbol: str
+    long_eval: ScenarioEvalV1
+    short_eval: ScenarioEvalV1
+
+    def best_direction(self) -> ScenarioEvalV1:
+        return (
+            self.long_eval
+            if self.long_eval.best_ev_bps >= self.short_eval.best_ev_bps
+            else self.short_eval
+        )
+
+    def to_compact_prompt_line(self) -> str:
+        """Render compact ~35-40 SP-token SCEN_V1 line for Stage-1/Stage-2 P2."""
+        le = self.long_eval
+        se = self.short_eval
+        return (
+            f"SCEN_V1|{self.symbol.upper()}"
+            f"|L:ev={le.best_ev_bps:+.1f}/rec={le.recommended_order_type}/pass={'Y' if le.passes_ev_floor else 'N'}"
+            f"|S:ev={se.best_ev_bps:+.1f}/rec={se.recommended_order_type}/pass={'Y' if se.passes_ev_floor else 'N'}"
+        )
+
+
 __all__ = [
     "DecisionAuditV1",
     "DecisionEventV1",
@@ -461,7 +520,9 @@ __all__ = [
     "HoldBlockerCode",
     "MarketFeatureSetV1",
     "RequestStatus",
+    "ScenarioEvalV1",
     "ScreeningDecisionV1",
+    "SymbolScenariosV1",
     "ThinkingLevel",
     "TradeDecisionV2",
     "TransportChannel",

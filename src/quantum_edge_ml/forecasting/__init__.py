@@ -1,18 +1,42 @@
-"""QuantumEdge causal quantitative forecasting package (Phase 6 + QE-06B Hardening)."""
+"""QuantumEdge causal quantitative forecasting package (Phase 6 + QE-06B + QE-07/QE-08)."""
 
 from quantum_edge_ml.forecasting.pipeline import (
-    AdaptiveConformalCalibrator,
     CausalHMMFilter,
     EGARCHVolatilityModel,
     ForecastBundleV1,
     ForecastPipeline,
     MultiHeadLGBMForecaster,
     ShadowTSFMChallenger,
-    compute_calibration_metrics,
     compute_triple_barrier_labels,
+)
+from quantum_edge_ml.forecasting.purged_cv import (
+    AdaptiveConformalCalibrator,
+    CalibrationMetrics,
+    PurgedWalkForwardCV,
+    WalkForwardFold,
+    brier_score,
+    compute_calibration_metrics,
+    crps_from_quantiles,
+    expected_calibration_error,
+    interval_coverage,
+    log_loss,
+    pinball_loss,
     purged_walk_forward_splits,
+    run_purged_walk_forward_baseline,
 )
 from quantum_edge_ml.forecasting.regime_hmm import CausalRegimeOutput, StickyCausalHMM
+from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
+from quantum_edge_ml.forecasting.tsfm_shadow import (
+    Chronos2ShadowAdapter,
+    KronosSmallShadowAdapter,
+    MAX_SAFE_RTX4060_VRAM_MIB,
+    TSFMShadowManager,
+    TSFMShadowResult,
+    TimesFM25ShadowAdapter,
+    check_cuda_vram_guard,
+    compute_ensemble_disagreement,
+    evaluate_tsfm_promotion_gate,
+)
 from quantum_edge_ml.forecasting.volatility_gjr import (
     StabilizedGJRGARCH,
     VolatilityForecastV1,
@@ -20,17 +44,37 @@ from quantum_edge_ml.forecasting.volatility_gjr import (
 
 __all__ = [
     "AdaptiveConformalCalibrator",
+    "CalibrationMetrics",
     "CausalHMMFilter",
     "CausalRegimeOutput",
+    "Chronos2ShadowAdapter",
     "EGARCHVolatilityModel",
     "ForecastBundleV1",
     "ForecastPipeline",
+    "KronosSmallShadowAdapter",
+    "MAX_SAFE_RTX4060_VRAM_MIB",
     "MultiHeadLGBMForecaster",
+    "PurgedWalkForwardCV",
+    "ScenarioEngine",
     "ShadowTSFMChallenger",
     "StabilizedGJRGARCH",
     "StickyCausalHMM",
+    "TSFMShadowManager",
+    "TSFMShadowResult",
+    "TimesFM25ShadowAdapter",
     "VolatilityForecastV1",
+    "WalkForwardFold",
+    "brier_score",
+    "check_cuda_vram_guard",
     "compute_calibration_metrics",
+    "compute_ensemble_disagreement",
     "compute_triple_barrier_labels",
+    "crps_from_quantiles",
+    "evaluate_tsfm_promotion_gate",
+    "expected_calibration_error",
+    "interval_coverage",
+    "log_loss",
+    "pinball_loss",
     "purged_walk_forward_splits",
+    "run_purged_walk_forward_baseline",
 ]
