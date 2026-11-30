@@ -71,3 +71,4 @@ hub.log*
 !.env.Example
 !.env.template
 models/*.gguf
+*.sqlite3
