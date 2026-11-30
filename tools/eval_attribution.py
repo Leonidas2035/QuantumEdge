@@ -57,7 +57,7 @@ def main(argv=None):
     parser.add_argument("--journal", type=Path, default=Path("runtime/lean_trade_journal.jsonl"))
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--out-md", type=Path)
-    parser.add_argument("--lambda-z", type=float, default=7.0, help="PH threshold (calibrated 40-trade default: 7)")
+    parser.add_argument("--lambda-z", type=float, default=7.8, help="PH threshold (calibrated 40-trade default: 7.8)")
     args = parser.parse_args(argv)
     engine = AlphaAttributionEngine(lambda_z=args.lambda_z)
     trades, holds = synthetic_inputs() if args.synthetic else engine.load_from_runtime(

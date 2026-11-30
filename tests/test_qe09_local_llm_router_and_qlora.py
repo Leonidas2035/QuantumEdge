@@ -162,6 +162,7 @@ def test_local_llamacpp_transport_gbnf_schema_zero_think_and_zero_cloud_iecu(
                 stage="stage1_screen",
                 system_prompt="Screen pairs strictly.",
                 user_payload={"pairs": ["BTCUSDT", "BNBUSDT"]},
+                allowed_symbols=["BTCUSDT", "BNBUSDT"],
                 response_model=ScreeningDecisionV1,
             )
         )
@@ -176,6 +177,15 @@ def test_local_llamacpp_transport_gbnf_schema_zero_think_and_zero_cloud_iecu(
         assert sent["chat_template_kwargs"]["enable_thinking"] is False
         assert sent["response_format"]["type"] == "json_schema"
         assert sent["response_format"]["json_schema"]["strict"] is True
+
+        branches = sent["response_format"]["json_schema"]["schema"]["oneOf"]
+        drill, hold = [b["properties"] for b in branches]
+        assert drill["stage1_action"]["const"] == "DRILL_DOWN"
+        assert drill["candidate_symbol"] == {"type": "string", "enum": ["BTCUSDT", "BNBUSDT"]}
+        assert hold["candidate_symbol"] == {"type": "null"}
+        assert "NONE" not in hold["hold_blocker_code"]["enum"]
+        assert all(not b["additionalProperties"] and set(b["required"]) == set(b["properties"]) for b in branches)
+        assert sent["max_tokens"] == 192
 
         # Second call simulates an accidental <think>...</think> leak and verifies clean strip + flag
         parsed2, _ = asyncio.run(

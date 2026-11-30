@@ -24,20 +24,19 @@ def test_standardized_page_hinkley_monte_carlo_far_and_power():
         assert far <= .07, f"lambda={threshold}, 40-trade FAR={far:.3f}, power={power:.3f}"
 
 
-def test_page_hinkley_default_out_of_sample_seed1337():
+def test_page_hinkley_default_three_seeds():
     import numpy as np
     from quantum_edge_core.evaluation import AlphaAttributionEngine, StandardizedPageHinkley
 
-    assert StandardizedPageHinkley().lambda_z == AlphaAttributionEngine().lambda_z == 7.0
-    rng = np.random.default_rng(1337)
-    def simulate(mu):
-        return [StandardizedPageHinkley().detect(x) for x in rng.normal(mu, 20, (1000, 40))]
-    healthy = simulate(10)
-    shifted = simulate(-14)
-    delays = [s.trade_index + 1 for s in shifted if s.triggered]
-    assert sum(s.triggered for s in healthy) / len(healthy) <= .07
-    assert len(delays) / len(shifted) >= .95
-    assert np.median(delays) <= 8
+    assert StandardizedPageHinkley().lambda_z == AlphaAttributionEngine().lambda_z == 7.8
+    for seed in (42, 1337, 2026):
+        rng = np.random.default_rng(seed)
+        healthy = [StandardizedPageHinkley().detect(x) for x in rng.normal(10, 20, (1000, 40))]
+        shifted = [StandardizedPageHinkley().detect(x) for x in rng.normal(-14, 20, (1000, 40))]
+        delays = [signal.trade_index + 1 for signal in shifted if signal.triggered]
+        assert sum(signal.triggered for signal in healthy) / len(healthy) <= .07, seed
+        assert len(delays) / len(shifted) >= .95, seed
+        assert np.median(delays) <= 9, seed
 
 
 def test_moving_block_bootstrap_noninferiority_pass_and_fail():

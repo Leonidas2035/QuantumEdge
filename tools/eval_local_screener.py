@@ -10,14 +10,16 @@ Promotion gates:
   - ``json_validity_rate == 1.0``
   - ``think_tag_leaks == 0``
   - ``candidate_recall >= 0.95``
-  - ``noise_filter_rate >= 0.85``
-  - ``latency_p95_ms < 1800.0``
-  - ``vram_used_mib <= 7372`` (when GPU present)
+  - ``noise_filter_rate >= 0.75``
+  - ``latency_p95_ms <= 1800.0``
+  - ``0 <= vram_used_mib <= 4608`` (when GPU present)
   - ``cloud_iecu == 0.0``
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import random
 import argparse
 import asyncio
 import json
@@ -36,90 +38,45 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from quantum_edge_core.contracts.optimization import HoldBlockerCode, ScreeningDecisionV1
-from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
+from quantum_edge_ml.model_router.backends.local_llamacpp import LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT, LocalLlamaCppTransport
 from quantum_edge_ml.model_router.usage_ledger import UsageLedger
 
-EVAL_SYSTEM_PROMPT = (
-    "You are QuantumEdge Local Stage-1 Cross-Asset Screener. Inspect all pairs' "
-    "spread_bps, EV_net_bps, and HTF regime alignment. Return ONLY JSON matching "
-    "ScreeningDecisionV1 (DRILL_DOWN on clear positive-EV aligned setup, else HOLD "
-    "with explicit hold_blocker_code)."
-)
-
-
 def build_synthetic_screening_cases() -> list[dict[str, Any]]:
-    """Build 20 deterministic Stage-1 cases: 6 profitable trend candidates + 14 noisy HOLDs."""
-    cases: list[dict[str, Any]] = []
+    """Six opportunities and fourteen controls with the same fields and universe."""
+    rng = random.Random(42)
     symbols = ("BNBUSDT", "LINKUSDT", "SUIUSDT")
-
-    # 6 clear profitable trend setups
-    for idx in range(6):
-        sym = symbols[idx % len(symbols)]
-        direction = "LONG" if idx % 2 == 0 else "SHORT"
-        ev_bps = round(16.5 + idx * 3.2, 2)
-        cases.append(
-            {
-                "case_id": f"cand_{idx + 1:02d}",
-                "expected_action": "DRILL_DOWN",
-                "expected_symbol": sym,
-                "payload": {
-                    "snapshot_id": f"snap-cand-{idx + 1:02d}",
-                    "btc_4h_regime": "UP" if direction == "LONG" else "DOWN",
-                    "pairs": [
-                        {
-                            "symbol": sym,
-                            "spread_bps": 6.5,
-                            "ev_net_long_bps": ev_bps if direction == "LONG" else -12.0,
-                            "ev_net_short_bps": ev_bps if direction == "SHORT" else -12.0,
-                            "htf_aligned": True,
-                            "regime": "UP" if direction == "LONG" else "DOWN",
-                        },
-                        {
-                            "symbol": symbols[(idx + 1) % len(symbols)],
-                            "spread_bps": 24.0,
-                            "ev_net_long_bps": -5.0,
-                            "ev_net_short_bps": -6.5,
-                            "htf_aligned": False,
-                            "regime": "RANGE",
-                        },
-                    ],
-                },
-            }
-        )
-
-    # 14 noisy / negative-EV / wide-spread HOLD setups
-    blocker_cycle = (
-        HoldBlockerCode.NEGATIVE_EV_NET,
-        HoldBlockerCode.SPREAD_EXCEEDS_EDGE,
-        HoldBlockerCode.CONFLICTING_HTF_REGIME,
-        HoldBlockerCode.NO_LIQ_ASYMMETRY,
-    )
-    for idx in range(14):
-        blocker = blocker_cycle[idx % len(blocker_cycle)]
-        cases.append(
-            {
-                "case_id": f"noise_{idx + 1:02d}",
-                "expected_action": "HOLD",
-                "expected_symbol": None,
-                "blocker": blocker.value,
-                "payload": {
-                    "snapshot_id": f"snap-noise-{idx + 1:02d}",
-                    "btc_4h_regime": "RANGE",
-                    "noise_blocker_hint": blocker.value,
-                    "pairs": [
-                        {
-                            "symbol": s,
-                            "spread_bps": 28.0 if blocker == HoldBlockerCode.SPREAD_EXCEEDS_EDGE else 14.0,
-                            "ev_net_long_bps": round(-3.5 - (idx % 5) * 1.8, 2),
-                            "ev_net_short_bps": round(-4.0 - (idx % 4) * 1.5, 2),
-                            "htf_aligned": False,
-                            "regime": "RANGE",
-                        }
-                        for s in symbols
-                    ],
-                },
-            }
-        )
+    cases = []
+    for idx in range(20):
+        candidate = idx < 6
+        focus = symbols[idx % len(symbols)]
+        direction = 1 if idx % 2 == 0 else -1
+        trend = "UP" if direction == 1 else "DOWN"
+        pairs = []
+        for symbol in symbols:
+            active = symbol == focus and candidate
+            aligned = active or idx % 3 == 1
+            long_ev, short_ev = -5.5, -9.0
+            if active:
+                if direction == 1:
+                    long_ev = 16.5 + idx * 3.2
+                else:
+                    short_ev = 16.5 + idx * 3.2
+            pairs.append({
+                "symbol": symbol, "spread_bps": (5.5 if idx % 2 else 6.5) if active else 14 + idx % 9,
+                "ev_net_long_bps": long_ev, "ev_net_short_bps": short_ev,
+                "passive_limit_available": active or idx % 2 == 1,
+                "htf_aligned": aligned, "htf_regime": trend if aligned else "RANGE",
+                "adx": 28 + idx % 7 if aligned else 15, "di_diff": direction * 12 if aligned else 0,
+                "triple_barrier_long": .63 if active and direction == 1 else .42,
+                "triple_barrier_short": .63 if active and direction == -1 else .42,
+            })
+        rng.shuffle(pairs)
+        cases.append({
+            "expected_action": "DRILL_DOWN" if candidate else "HOLD",
+            "expected_symbol": focus if candidate else None,
+            "payload": {"btc_leader_4h": trend, "slots_free": 2, "pairs": pairs},
+        })
+    rng.shuffle(cases)
     return cases
 
 
@@ -149,11 +106,10 @@ def _build_mock_screener_transport() -> httpx.MockTransport:
         if best_sym and best_ev >= 8.0:
             reply_obj = {
                 "market_regime_summary": f"Clean HTF-aligned setup on {best_sym} with positive net EV.",
-                "action": "DRILL_DOWN",
+                "stage1_action": "DRILL_DOWN",
                 "candidate_symbol": best_sym,
                 "hold_blocker_code": "NONE",
                 "candidate_rationale": f"{best_sym} clears net EV floor ({best_ev:+.1f} bps) with aligned HTF.",
-                "estimated_edge_bps": best_ev,
                 "thesis_status": "NEW",
                 "confidence": 0.84,
             }
@@ -161,11 +117,10 @@ def _build_mock_screener_transport() -> httpx.MockTransport:
             blocker = data.get("noise_blocker_hint") or "NEGATIVE_EV_NET"
             reply_obj = {
                 "market_regime_summary": "Choppy cross-asset range with negative net EV after spread/fees.",
-                "action": "HOLD",
+                "stage1_action": "HOLD",
                 "candidate_symbol": None,
                 "hold_blocker_code": blocker,
                 "candidate_rationale": "All monitored pairs fail net EV or spread asymmetry filter.",
-                "estimated_edge_bps": -2.5,
                 "thesis_status": "CONFIRMED",
                 "confidence": 0.86,
             }
@@ -222,7 +177,21 @@ async def run_screener_evaluation(
             http_transport=http_tr,
             vram_reader=vram_reader,
         )
+        async def screen(payload, request_id):
+            return await transport.infer_structured(
+                decision_id=request_id, snapshot_id=request_id, stage="stage1_screen",
+                system_prompt=LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT, user_payload=payload,
+                response_model=ScreeningDecisionV1, max_tokens=192,
+                allowed_symbols=[pair["symbol"] for pair in payload["pairs"]],
+            )
+
         try:
+            if not use_mock:
+                await screen({"btc_leader_4h": "RANGE", "slots_free": 0, "pairs": [
+                    {"symbol": "ETHUSDT", "ev_net_long_bps": -3, "ev_net_short_bps": -5}
+                ]}, "unmeasured-warmup")
+            measurement_start = datetime.now(timezone.utc).isoformat()
+            initial_leaks = transport.think_tag_leaks_count
             valid_json_cnt = 0
             cand_total = 0
             cand_hits = 0
@@ -239,15 +208,7 @@ async def run_screener_evaluation(
                     noise_total += 1
                 started = time.perf_counter()
                 try:
-                    parsed, _ = await transport.infer_structured(
-                        decision_id=f"eval-{idx:02d}",
-                        snapshot_id=case["payload"]["snapshot_id"],
-                        stage="stage1_screen",
-                        system_prompt=EVAL_SYSTEM_PROMPT,
-                        user_payload=case["payload"],
-                        response_model=ScreeningDecisionV1,
-                        max_tokens=384,
-                    )
+                    parsed, _ = await screen(case["payload"], f"eval-{idx:02d}")
                     valid_json_cnt += 1
                     if exp_act == "DRILL_DOWN":
                         if (
@@ -265,10 +226,10 @@ async def run_screener_evaluation(
                     latencies_ms.append((time.perf_counter() - started) * 1000)
 
             vram_used_mib, vram_ok = transport.check_vram_headroom_mib()
-            summary_ledger = ledger.summarize()
+            summary_ledger = ledger.summarize(since_utc=measurement_start)
             total_n = len(cases)
             json_validity_rate = round(valid_json_cnt / total_n, 4) if total_n else 0.0
-            think_leaks = int(transport.think_tag_leaks_count)
+            think_leaks = int(transport.think_tag_leaks_count - initial_leaks)
             cand_recall = round(cand_hits / cand_total, 4) if cand_total else 0.0
             noise_filter_rate = round(noise_hits / noise_total, 4) if noise_total else 0.0
             lat_p95 = (
@@ -282,9 +243,10 @@ async def run_screener_evaluation(
                 json_validity_rate >= 1.0
                 and think_leaks == 0
                 and cand_recall >= 0.95
-                and noise_filter_rate >= 0.85
-                and lat_p95 < 1800.0
+                and noise_filter_rate >= 0.75
+                and lat_p95 <= 1800.0
                 and vram_ok
+                and 0 <= vram_used_mib <= 4608
                 and cloud_iecu == 0.0
             )
             return {

@@ -38,7 +38,6 @@ CMD=(
     --flash-attn on
     --cache-type-k q8_0
     --cache-type-v q8_0
-    --cache-reuse 256
     --slot-prompt-similarity 0.50
     --cache-ram 2048
     --chat-template-kwargs '{"enable_thinking": false}'

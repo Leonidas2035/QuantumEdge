@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -173,6 +173,33 @@ class ScreeningDecisionV1(BaseModel):
     estimated_edge_bps: float = Field(0.0, ge=-500.0, le=2000.0)
     thesis_status: Literal["NEW", "CONFIRMED", "WEAKENED", "INVALIDATED"] = "CONFIRMED"
     confidence: float = Field(default=0.80, ge=0.0, le=1.0)
+
+    @classmethod
+    def gbnf_json_schema(cls, allowed_symbols: Sequence[str] | None = None) -> dict[str, Any]:
+        """Encode the local action/symbol relationship during constrained decoding."""
+        symbol = {"type": "string", "minLength": 4, "maxLength": 20, "pattern": "^[A-Z0-9]+$"}
+        if allowed_symbols is not None:
+            symbol = {"type": "string", "enum": list(dict.fromkeys(
+                _normalize_trading_symbol(value) for value in allowed_symbols
+            ))}
+        branches = []
+        for action in ("DRILL_DOWN", "HOLD"):
+            drill = action == "DRILL_DOWN"
+            if drill and symbol.get("enum") == []:
+                continue  # There is no legal candidate in an empty universe.
+            props = {
+                "stage1_action": {"const": action},
+                "candidate_symbol": symbol if drill else {"type": "null"},
+                "hold_blocker_code": {"const": "NONE"} if drill else {
+                    "type": "string", "enum": [code.value for code in HoldBlockerCode if code != HoldBlockerCode.NONE]},
+                "market_regime_summary": {"type": "string", "maxLength": 90},
+                "candidate_rationale": {"type": "string", "maxLength": 90},
+                "thesis_status": {"type": "string", "enum": ["NEW", "CONFIRMED", "WEAKENED", "INVALIDATED"]},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            }
+            branches.append({"type": "object", "properties": props, "required": list(props),
+                             "additionalProperties": False})
+        return {"title": cls.__name__, "oneOf": branches}
 
     @model_validator(mode="before")
     @classmethod

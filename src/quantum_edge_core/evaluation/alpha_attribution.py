@@ -87,7 +87,7 @@ class AttributionSummaryV1(_Record):
 class StandardizedPageHinkley:
     """One-sided detector for deterioration, using fixed in-control mean and scale."""
 
-    def __init__(self, mu0_bps=10.0, sigma0_bps=20.0, delta_z=0.25, lambda_z=7.0):
+    def __init__(self, mu0_bps=10.0, sigma0_bps=20.0, delta_z=0.25, lambda_z=7.8):
         if not all(map(math.isfinite, (mu0_bps, sigma0_bps, delta_z, lambda_z))) or sigma0_bps <= 0 or delta_z < 0 or lambda_z <= 0:
             raise ValueError("Invalid Page-Hinkley parameters")
         self.mu0_bps, self.sigma0_bps = mu0_bps, sigma0_bps
@@ -190,7 +190,7 @@ def _object(value):
 
 
 class AlphaAttributionEngine:
-    def __init__(self, *, lambda_z: float = 7.0):
+    def __init__(self, *, lambda_z: float = 7.8):
         self.lambda_z = lambda_z
 
     def evaluate(self, trades, holds=()) -> AttributionSummaryV1:

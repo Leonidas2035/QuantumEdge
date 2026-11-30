@@ -14,7 +14,7 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Mapping, Protocol, Sequence, TypeVar
 
 import numpy as np
@@ -66,7 +66,7 @@ from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_
 from quantum_edge_core.orchestrator.prompts import build_p0_static_prefix
 from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
 from quantum_edge_ml.forecasting.tsfm_shadow import TSFMShadowManager
-from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
+from quantum_edge_ml.model_router.backends.local_llamacpp import LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT, LocalLlamaCppTransport
 from quantum_edge_ml.model_router.backends.transport import (
     ImageAttachment,
     LLMRequest,
@@ -1290,7 +1290,10 @@ class DeterministicTradingOrchestrator:
         screen: ScreeningDecisionV1 | None = None
         if self.local_transport is not None and self.enable_local_stage1:
             try:
-                s1_local_resp = await self.local_transport.generate(s1_req)
+                symbols = sorted(set(scoped_vst["allowed_symbols"]).intersection(scoped_bundle.contexts_by_symbol))
+                local_req = replace(s1_req, system_instruction=LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT,
+                                    max_output_tokens=192, response_schema=ScreeningDecisionV1.gbnf_json_schema(symbols))
+                s1_local_resp = await self.local_transport.generate(local_req)
                 usage_ids.append(s1_local_resp.usage.record_id)
                 screen = parse_structured_model_json(s1_local_resp.text, ScreeningDecisionV1)
                 stage1_backend = "local_llamacpp"

@@ -16,7 +16,7 @@ import re
 import subprocess
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, TypeVar
 
 import httpx
 from pydantic import BaseModel
@@ -24,6 +24,7 @@ from pydantic import BaseModel
 import quantum_edge_core.execution.storage_policy as _storage_policy  # noqa: F401
 from quantum_edge_core.contracts.optimization import (
     RequestStatus,
+    ScreeningDecisionV1,
     ThinkingLevel,
     TransportChannel,
     UsageRecordV1,
@@ -37,6 +38,18 @@ from quantum_edge_ml.model_router.backends.transport import (
 
 if TYPE_CHECKING:
     from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+
+LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT = """Screen every pair, both LONG and SHORT. Output one JSON object.
+DRILL_DOWN if any side qualifies: net EV >= 8 bps or favorable triple-barrier probability >= 0.58;
+HTF and BTC_LEADER 4h agree with that side, ADX >= 22 and di_diff positive for LONG or negative for SHORT.
+Reject REJECT_HTF_BETA_CONFLICT. Require a passive LIMIT entry or spread <= 6 bps.
+Select the strongest qualifying side's exact input symbol, even when other pairs fail.
+HOLD if nothing qualifies, the market is flat without edge, or all slots are occupied with healthy theses.
+Use null symbol and a specific non-NONE blocker for HOLD. Use <=12 words and <=90 characters per text field.
+Examples (symbols illustrative):
+{"stage1_action":"DRILL_DOWN","candidate_symbol":"ETHUSDT","hold_blocker_code":"NONE","market_regime_summary":"Uptrend","candidate_rationale":"Aligned positive EV","thesis_status":"NEW","confidence":0.9}
+{"stage1_action":"HOLD","candidate_symbol":null,"hold_blocker_code":"NEGATIVE_EV_NET","market_regime_summary":"Range","candidate_rationale":"No positive edge","thesis_status":"CONFIRMED","confidence":0.9}"""
+
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -370,6 +383,7 @@ class LocalLlamaCppTransport(LLMTransport):
         user_payload: str | Mapping[str, Any] | BaseModel,
         response_model: type[TModel],
         max_tokens: int = 512,
+        allowed_symbols: Sequence[str] | None = None,
     ) -> tuple[TModel, LLMResponse]:
         """Typed structured inference helper using GBNF ``json_schema`` decoding."""
         if isinstance(user_payload, BaseModel):
@@ -379,6 +393,7 @@ class LocalLlamaCppTransport(LLMTransport):
         else:
             user_str = str(user_payload)
 
+        local_screen = stage == "stage1_screen" and response_model is ScreeningDecisionV1
         req = LLMRequest(
             decision_id=decision_id,
             stage=stage,
@@ -386,8 +401,9 @@ class LocalLlamaCppTransport(LLMTransport):
             system_instruction=system_prompt,
             p2_dynamic_tail=user_str,
             thinking_level=ThinkingLevel.LOW,
-            max_output_tokens=max_tokens,
-            response_schema=response_model.model_json_schema(),
+            max_output_tokens=min(192, max_tokens) if local_screen else max_tokens,
+            response_schema=(ScreeningDecisionV1.gbnf_json_schema(allowed_symbols) if local_screen
+                             else response_model.model_json_schema()),
             timeout_sec=self.timeout_sec,
             snapshot_id=snapshot_id,
         )
