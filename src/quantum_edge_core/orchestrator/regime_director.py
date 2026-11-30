@@ -28,24 +28,26 @@ class RegimeDirector:
             raise ValueError('interval and timeout must be positive')
         self.transport, self.model = transport, model
         self.interval_sec, self.timeout_sec = interval_sec, timeout_sec
-        self.directive = RegimeDirectiveV1(regime='PAUSE_VOLATILITY', max_dca_levels=1,
-            grid_spacing_mult=1.0, rationale='Awaiting first valid cloud directive')
+        self.directive = RegimeDirectiveV1(regime='ALLOW_BOTH_DCA', max_dca_levels=4,
+            grid_spacing_mult=1.0, rationale='Use deterministic entry filters until cloud update')
         self.last_attempt: float | None = None
         self.last_error: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._btc_spike_latched = False
+        self._refresh_requested = False
 
     def maybe_schedule(self, context: dict[str, Any], *, btc_15m_bps: float = 0,
                        hedge_opened: bool = False, now: float | None = None) -> bool:
         current = time.monotonic() if now is None else now
         spike = abs(btc_15m_bps) >= 60
-        triggered = (spike and not self._btc_spike_latched) or hedge_opened
+        self._refresh_requested |= (spike and not self._btc_spike_latched) or hedge_opened
         self._btc_spike_latched = spike
         due = self.last_attempt is None or current - self.last_attempt >= self.interval_sec
         if self._task is not None and not self._task.done():
             return False
-        if not (due or triggered):
+        if not (due or self._refresh_requested):
             return False
+        self._refresh_requested = False
         self.last_attempt = current
         self._task = asyncio.create_task(self._refresh(dict(context)))
         return True

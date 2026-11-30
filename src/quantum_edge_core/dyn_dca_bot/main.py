@@ -1,339 +1,321 @@
+"""Standalone DynDCA session. Market data, execution and model transports are injected."""
+
+from __future__ import annotations
+
 import asyncio
-import signal
-import sys
-import structlog
+import logging
+import math
 import time
-import collections
-import os
-from pathlib import Path
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
 
-from dotenv import load_dotenv
-
-from typing import Optional, Dict, Any, List
-
-from quantum_edge_core.logging_setup import setup_logging
-from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig
-from quantum_edge_core.dyn_dca_bot.market_data.l2_aggregator import L2Aggregator
-from quantum_edge_core.dyn_dca_bot.market_data.zmq_receiver import ZmqReceiver
-from quantum_edge_core.dyn_dca_bot.strategy.volatility_oracle import EnterpriseVolatilityOracle, MarketRegime
-from quantum_edge_core.dyn_dca_bot.strategy.dca_engine import DCAEngine
+from quantum_edge_core.contracts.lean import TradeDecision
 from quantum_edge_core.dyn_dca_bot.execution.order_router import OrderRouter
-from quantum_edge_core.dyn_dca_bot.execution.grid_manager import GridManager
-from quantum_edge_core.dyn_dca_bot.execution.telemetry import BotPublisher
+from quantum_edge_core.dyn_dca_bot.market_data.l2_aggregator import L2Aggregator
+from quantum_edge_core.dyn_dca_bot.strategy.volatility_oracle import EnterpriseVolatilityOracle
+from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
+from quantum_edge_core.orchestrator.regime_director import RegimeDirector
+from quantum_edge_core.ops.local_post_trade_reporter import LocalPostTradeReporter
+from quantum_edge_core.strategies.microstructure_features import (
+    compute_hurst_exponent,
+    compute_ofi_and_cvd_absorption,
+    detect_liquidation_sweep_and_oi_drop,
+)
+from quantum_edge_core.strategies.xrp_dca_hedge_engine import BasketState, XrpDcaHedgePlanner
 
-logger = structlog.get_logger(__name__)
-
-_SECRETS_PATH = Path(__file__).resolve().parents[3] / "config" / "secrets.local.env"
-
-
-def _load_secrets() -> None:
-    if _SECRETS_PATH.exists():
-        load_dotenv(dotenv_path=str(_SECRETS_PATH), override=False)
-        logger.info("Loaded secrets", path=str(_SECRETS_PATH))
-    else:
-        logger.warning("Secrets file not found", path=str(_SECRETS_PATH))
-
-
-if __name__ == "__main__":
-    _load_secrets()
-    setup_logging()
+logger = logging.getLogger(__name__)
 
 
-class BotState:
-    """Глобальний стан для обміну між ZMQ-потоком та торговим циклом."""
-    def __init__(self):
-        self.current_price: float = 0.0
-        self.current_walls: Dict[str, List[Dict[str, Any]]] = {"bid_walls": [], "ask_walls": []}
-        self.last_update_ts: float = 0.0
-        self.active_grid_orders: Dict[str, Dict[str, Any]] = {}
+@dataclass
+class MarketTick:
+    price: float
+    bid: float
+    ask: float
+    positions: list[dict] = field(default_factory=list)
+    orders: list[dict] = field(default_factory=list)
+    book: dict = field(default_factory=dict)
+    bars_1m: list[dict] = field(default_factory=list)
+    bars_5m: list[dict] = field(default_factory=list)
+    trades: list[dict] = field(default_factory=list)
+    oi: list[float] = field(default_factory=list)
+    funding_rate: float = 0.0
+    btc_15m_bps: float = 0.0
+    free_margin: float | None = None
+
+    @property
+    def spread_bps(self) -> float:
+        if not 0 < self.bid <= self.ask or not math.isfinite(self.ask):
+            return math.inf
+        return 20000 * (self.ask - self.bid) / (self.ask + self.bid)
 
 
 class DynDCAService:
-    def __init__(self):
-        self.config = DynDCAConfig.load()
-        self.running = False
-        self.state = BotState()
-        
-        # --- ІНІЦІАЛІЗАЦІЯ МОДУЛІВ (DEPENDENCY INJECTION) ---
-        
-        # 1. Market Data & Strategy
-        wall_threshold = 10.0
-        grid_spacing = 0.5
-        gamma = 1.2
-        
-        if hasattr(self.config, 'strategy') and isinstance(self.config.strategy, dict):
-            wall_threshold = self.config.strategy.get('wall_detection_threshold', 10.0)
-            grid_spacing = self.config.strategy.get('grid_spacing_pct', 0.5)
-            gamma = self.config.strategy.get('gamma', 1.2)
+    def __init__(self, planner: XrpDcaHedgePlanner, router: OrderRouter, director: RegimeDirector,
+                 watcher: PositionProtectionWatcher, *, reporter: LocalPostTradeReporter | None = None,
+                 tick_size: float = .0001, amount_step: float = 1.0) -> None:
+        self.planner = planner
+        self.config = planner.config
+        self.router, self.director, self.watcher, self.reporter = router, director, watcher, reporter
+        self.executor = router.bridge.executor
+        self.fsm = self.executor.order_fsm
+        self.aggregator = L2Aggregator()
+        self.oracle = EnterpriseVolatilityOracle()
+        self.planner.dca.tick_size = tick_size
+        self.amount_step = amount_step
+        self.actions: deque[str] = deque(maxlen=500)
+        self.closed_cycle_pnl = 0.0
+        self.last_watch = -math.inf
+
+    def _positions(self, tick: MarketTick) -> dict[str, dict]:
+        return {str(pos.get("positionSide") or pos.get("side")).upper(): pos
+                for pos in tick.positions if pos["symbol"] == self.config.symbol and pos["contracts"] > 0}
+
+    def features(self, tick: MarketTick) -> dict:
+        # Require recent public executions for absorption and calculate Hawkes in seconds.
+        cutoff = time.time() - 10
+        recent = sorted(
+            (trade for trade in tick.trades if cutoff <= (trade.get("timestamp") or 0) / 1000 <= cutoff + 12),
+            key=lambda trade: trade["timestamp"],
+        )
+        timestamps = [trade["timestamp"] / 1000 for trade in recent]
+        vol = self.oracle.from_snapshot(tick.bars_1m, tick.bars_5m, timestamps, tick.spread_bps)
+        flow = compute_ofi_and_cvd_absorption(recent, tick.book)
+        sweep = detect_liquidation_sweep_and_oi_drop(tick.bars_1m[-20:], tick.oi, tick.funding_rate)
+        absorption_id = None
+        if recent:
+            last = recent[-1]
+            absorption_id = str(last.get("id") or last["timestamp"])
+        return dict(
+            hurst=compute_hurst_exponent([bar["close"] for bar in tick.bars_1m]),
+            ofi=flow["ofi"], bullish_absorption=flow["bullish_absorption"],
+            bearish_absorption=flow["bearish_absorption"], long_liq_sweep=sweep["long_liq_sweep"],
+            short_liq_sweep=sweep["short_liq_sweep"], yang_zhang_bps=vol["yang_zhang_bps"],
+            grid_spacing_mult=vol["grid_spacing_mult"], absorption_id=absorption_id,
+        )
+
+    def _cost(self, qty: float, price: float, funding: float) -> float:
+        # Reserve one funding period and taker execution costs in estimates.
+        return qty * price * (self.watcher.venue_profile.taker_fee_bps / 10000 + abs(funding))
+
+    def _apply_fill(self, qty: float, price: float) -> None:
+        state = self.planner.state
+        pending = state.pending
+        action, side = pending["action"], pending["side"]
+        fee = self._cost(qty, price, pending["funding"])
+        if action in ("OPEN_BASKET", "ADD_DCA"):
+            new_qty = state.basket_qty + qty
+            state.basket_avg_entry = (state.basket_qty * state.basket_avg_entry + qty * price) / new_qty
+            state.basket_qty = new_qty
+            state.basket_side = side
+            state.basket_margin_used += qty * price / self.config.leverage
+            state.dca_levels_filled += 1
+            state.entry_costs_vst += fee
+            state.last_entry = price
+            state.last_absorption_id = pending["absorption_id"]
+            state.trailing_peak_vst = None
+        elif action == "OPEN_HEDGE":
+            state.hedge_active, state.hedge_side = True, side
+            state.hedge_entry, state.hedge_qty = price, qty
+            state.hedge_margin_used = qty * price / self.config.leverage
+            state.hedge_entry_costs_vst = fee
         else:
-            if hasattr(self.config, 'wall_detection_threshold'):
-                wall_threshold = self.config.wall_detection_threshold
-            if hasattr(self.config, 'grid_spacing_pct'):
-                grid_spacing = self.config.grid_spacing_pct
-            if hasattr(self.config, 'gamma'):
-                gamma = self.config.gamma
-
-        self.l2_aggregator = L2Aggregator(
-            max_depth_pct=5.0, 
-            wall_multiplier=wall_threshold
-        )
-        self.volatility_oracle = EnterpriseVolatilityOracle()
-        self.dca_engine = DCAEngine(
-            grid_spacing_pct=grid_spacing,
-            gamma=gamma
-        )
-        
-        # 2. ZMQ Receiver (передаємо оракул та агрегатор всередину, відкладаємо з'єднання)
-        self.zmq_receiver = ZmqReceiver(self.config, self.l2_aggregator, self.volatility_oracle, connect_now=False)
-        
-        # 3. Execution
-        self.order_router = OrderRouter(self.config)
-        self._grid_managers: Dict[str, GridManager] = {}
-        
-        # 4. Telemetry
-        telemetry_port = self.config.zmq_telemetry_port
-        self.telemetry = BotPublisher(port=telemetry_port)
-        self._initialized = False
-
-    async def warm_up(self):
-        self.volatility_history = collections.deque(maxlen=1000)
-        self.price_history = collections.deque(maxlen=1000)
-        symbol = getattr(self.config, 'symbol', 'BTCUSDT')
-        logger.info("Fetching historical volatility data from QuestDB for warm-up...", symbol=symbol)
-        try:
-            from quantum_edge_core.market_data.tsdb.query_builder import QuestDBQueryBuilder
-            db = QuestDBQueryBuilder()
-            history = await db.get_volatility_profile(symbol, hours=4)
-            logger.info("Received volatility profile from QuestDB. Appending to deques...", count=len(history))
-            for record in history:
-                self.volatility_history.append(record.get('atr_14', 0.0))
-                self.price_history.append(record.get('mid_price', 0.0))
-            logger.info("Warm-up complete.", volatility_len=len(self.volatility_history), price_len=len(self.price_history))
-        except Exception as e:
-            logger.error("Error during warm-up", error=str(e))
-
-    async def start(self):
-        self.running = True
-        
-        bot_id = getattr(self.config, 'bot_id', 'dyndca_v1')
-        logger.info("Starting DynDCA Microservice: Component wiring complete", bot_id=bot_id)
-        
-        await self.warm_up()
-        self.zmq_receiver.connect()
-        
-        # Запускаємо ZMQ слухача як фонове завдання
-        receiver_task = asyncio.create_task(self.zmq_receiver.start_listening(self.state))
-        
-        try:
-            while self.running:
-                await self._trading_loop_cycle()
-                await asyncio.sleep(1)  # Цикл прийняття рішень кожну секунду
-                
-        except asyncio.CancelledError:
-            logger.warning("Main loop cancelled")
-        finally:
-            receiver_task.cancel()
-            await self.shutdown()
-
-    async def _trading_loop_cycle(self):
-        """Ізольований цикл оцінки ринку та управління сіткою."""
-        if self.state.current_price <= 0:
-            logger.debug("Waiting for market data...")
-            return
-
-        # STALE_DATA check: reject processing if data is older than 5 seconds
-        if self.state.last_update_ts > 0 and (time.time() - self.state.last_update_ts) > 5.0:
-            logger.warning("STALE_DATA: Market data is older than 5 seconds. Skipping trading loop cycle.")
-            return
-
-        # 1. Запит до Оракула: який зараз режим?
-        oracle_state = self.volatility_oracle.evaluate_regime(l1_spread_bps=2.0, atr_pct=0.5) 
-        
-        if oracle_state.regime == MarketRegime.FLASH_CRASH and self._initialized:
-            logger.warning("FLASH CRASH detected by Oracle! Holding off new grid entries.")
-            return # Блокуємо нові ордери, поки ринок не заспокоїться
-
-        # 2. Первинна ініціалізація сітки (одноразова)
-        if not self._initialized and not self.state.active_grid_orders:
-            await self._initialize_grid(oracle_state)
-            self._initialized = True
-
-        # 3. Оновлення стану активних позицій (TP/закриття)
-        await self._update_grid_positions()
-
-        # 4. Розрахунок PnL та Публікація телеметрії
-        total_pnl = self._calculate_total_pnl()
-        active_count = len(self.state.active_grid_orders)
-        if self.telemetry:
-            self.telemetry.publish_status(
-                position_size=active_count,
-                avg_entry=0.0,
-                current_pnl=total_pnl
-            )
-
-    async def _initialize_grid(self, oracle_state):
-        """Places grid orders based on capital allocation and market regime."""
-        current_price = self.state.current_price
-        max_orders = getattr(self.config, 'max_orders_per_side', 15)
-
-        # Calculate order size per side (scale inversely with volatility multiplier: calm = larger order)
-        vol_mult = getattr(oracle_state, 'multiplier', 1.0)
-        qty_scale = 1.0 / vol_mult if vol_mult > 0 else 1.0
-
-        total_capital = getattr(self.config, 'total_capital_vst', 150000.0)
-        order_value = max(total_capital / (max_orders * 2), getattr(self.config, 'min_order_value_vst', 500.0))
-        qty = round((order_value / current_price) * qty_scale, 4)
-
-        regime = getattr(oracle_state, 'regime', None)
-        allow_long = regime in (MarketRegime.CALM,)
-        allow_short = regime in (MarketRegime.CHOPPY, MarketRegime.FLASH_CRASH)
-
-        logger.info("Initializing grid", price=current_price, qty=qty, order_value=order_value, sides=max_orders, regime=str(regime))
-
-        if allow_long:
-            # Place long orders (buy) below current price
-            for i in range(max_orders):
-                side = "buy"
-                next_price = self.dca_engine.calculate_next_order(
-                    current_price=current_price,
-                    average_entry=current_price,
-                    step_index=i,
-                    oracle_state=oracle_state,
-                    walls=self.state.current_walls,
-                    side=side
-                )
-                if not next_price:
-                    continue
-                order = self.order_router.place_limit_order(side=side, price=next_price, qty=qty, reduce_only=False, position_side='LONG')
-                if order and order.get("order_id"):
-                    mgr = GridManager(self.config, self.order_router)
-                    self.state.active_grid_orders[order["order_id"]] = {
-                        "side": side,
-                        "qty": qty,
-                        "entry": next_price,
-                        "mgr": mgr,
-                        "bin_side": "long",
-                        "filled": False,
-                    }
-                    self._grid_managers[order["order_id"]] = mgr
-                    logger.info("Grid long order placed", index=i, price=next_price, order_id=order["order_id"])
-
-        if allow_short:
-            # Place short orders (sell) above current price
-            for i in range(max_orders):
-                side = "sell"
-                next_price = self.dca_engine.calculate_next_order(
-                    current_price=current_price,
-                    average_entry=current_price,
-                    step_index=i,
-                    oracle_state=oracle_state,
-                    walls=self.state.current_walls,
-                    side=side
-                )
-                if not next_price:
-                    continue
-                order = self.order_router.place_limit_order(side=side, price=next_price, qty=qty, reduce_only=False, position_side='SHORT')
-                if order and order.get("order_id"):
-                    mgr = GridManager(self.config, self.order_router)
-                    self.state.active_grid_orders[order["order_id"]] = {
-                        "side": side,
-                        "qty": qty,
-                        "entry": next_price,
-                        "mgr": mgr,
-                        "bin_side": "short",
-                        "filled": False,
-                    }
-                    self._grid_managers[order["order_id"]] = mgr
-                    logger.info("Grid short order placed", index=i, price=next_price, order_id=order["order_id"])
-
-    async def _update_grid_positions(self):
-        """Update grid positions based on price fills and take profit."""
-        current_price = self.state.current_price
-        closed = []
-        for order_id, pos in list(self.state.active_grid_orders.items()):
-            entry = pos["entry"]
-            side = pos["side"]
-            filled = pos.get("filled", False)
-            
-            if not filled:
-                # Check if the limit order is filled
-                if side == "buy" and current_price <= entry:
-                    pos["filled"] = True
-                    mgr = self._grid_managers.get(order_id)
-                    if mgr:
-                        mgr.on_dca_order_filled(fill_price=entry, fill_qty=pos["qty"], side=side)
-                    logger.info("Grid order filled on exchange", order_id=order_id, price=entry, side=side)
-                elif side == "sell" and current_price >= entry:
-                    pos["filled"] = True
-                    mgr = self._grid_managers.get(order_id)
-                    if mgr:
-                        mgr.on_dca_order_filled(fill_price=entry, fill_qty=pos["qty"], side=side)
-                    logger.info("Grid order filled on exchange", order_id=order_id, price=entry, side=side)
+            hedge = action == "CLOSE_HEDGE"
+            size = state.hedge_qty if hedge else state.basket_qty
+            entry = state.hedge_entry if hedge else state.basket_avg_entry
+            entry_cost = state.hedge_entry_costs_vst if hedge else state.entry_costs_vst
+            fraction = min(1.0, qty / size)
+            pnl = (1 if side == "LONG" else -1) * (price - entry) * qty - fee - entry_cost * fraction
+            state.realized_cycle_pnl_vst += pnl
+            if fraction == 1:
+                self.fsm.release_dca_leg(self.config.symbol, side)
+                if self.reporter:
+                    self.reporter.submit({"action": action, "side": side, "estimated_net_vst": pnl})
+            if hedge:
+                state.hedge_qty *= 1 - fraction
+                state.hedge_margin_used *= 1 - fraction
+                state.hedge_entry_costs_vst *= 1 - fraction
+                if fraction == 1:
+                    state.hedge_active, state.hedge_side = False, None
+            elif fraction == 1:
+                self.closed_cycle_pnl += state.realized_cycle_pnl_vst
+                self.planner.state = BasketState()
             else:
-                # Position is active, check for TP
-                tp_hit = False
-                if side == "buy" and current_price >= entry * 1.005:
-                    tp_hit = True
-                elif side == "sell" and current_price <= entry * 0.995:
-                    tp_hit = True
+                state.basket_qty *= 1 - fraction
+                state.basket_margin_used *= 1 - fraction
+                state.entry_costs_vst *= 1 - fraction
+        self.planner.state.pending = None
+        self.planner.save_state()
+        self.actions.append(action)
 
-                if tp_hit:
-                    mgr = self._grid_managers.get(order_id)
-                    if mgr:
-                        mgr.on_tp_order_filled()
-                    closed.append(order_id)
-                    logger.info("Grid position closed (TP)", order_id=order_id, side=side, entry=entry, price=current_price)
+    async def _reconcile_pending(self, *, freeze_entries: bool = False) -> bool:
+        pending = self.planner.state.pending
+        if not pending:
+            return False
+        client_id = pending["client_id"]
+        entry = self.fsm.dca_entry(client_id)
+        ledger = self.executor.ledger.get(client_id)
+        if entry and entry["status"] == "FILLED":
+            self._apply_fill(entry["filled_qty"], entry["avg_price"])
+            return True
+        if not entry and ledger and ledger["status"] == "FILLED" and ledger.get("avg_price") and ledger.get("filled_qty"):
+            self._apply_fill(ledger["filled_qty"], ledger["avg_price"])
+            return True
+        if (entry and entry["status"] == "REJECTED") or not ledger or ledger["status"] == "REJECTED":
+            self.planner.state.pending = None
+            self.planner.save_state()
+            return True
+        order_id = (entry or {}).get("order_id") or ledger.get("exchange_order_id")
+        client = self.executor.exchange_client
+        try:
+            if order_id:
+                order = await asyncio.to_thread(client.fetch_order, order_id, "XRP/USDT:USDT")
+            elif callable(getattr(client, "fetch_orders", None)):
+                since = int((pending.get("submitted_at", time.time()) - 60) * 1000)
+                orders = await asyncio.to_thread(client.fetch_orders, "XRP/USDT:USDT", since, 100)
+                order = next((row for row in orders if row.get("clientOrderId") == client_id), None)
+                if not order or not order.get("id"):
+                    return True
+                order_id = str(order["id"])
+                if entry:
+                    self.fsm.settle_dca_entry(client_id, order_id=order_id)
+                self.executor.ledger.update_status(client_id, "SUBMITTED", order_id)
+            else:
+                return True
+        except Exception:
+            logger.warning("Awaiting confirmation for order %s", order_id)
+            return True
+        status = str(order.get("status") or "").lower()
+        if status not in ("closed", "filled", "canceled", "cancelled", "expired", "rejected"):
+            if entry and pending["action"] in ("OPEN_BASKET", "ADD_DCA") and (
+                freeze_entries or time.time() - pending.get("submitted_at", 0) > 30
+            ):
+                await asyncio.to_thread(self.executor.cancel_dca_entry, client_id)
+            return True
+        filled, avg = order.get("filled"), order.get("average")
+        if filled is None or not math.isfinite(float(filled)) or filled < 0:
+            return True
+        if filled and (avg is None or not math.isfinite(float(avg)) or avg <= 0):
+            return True
+        if entry:
+            self.fsm.settle_dca_entry(client_id, order_id=order_id, filled_qty=filled, avg_price=avg, terminal=True)
+        self.executor.ledger.update_status(client_id, "FILLED" if filled else "REJECTED", order_id,
+                                           filled_qty=filled, avg_price=avg)
+        if filled:
+            self._apply_fill(filled, avg)
+        else:
+            self.planner.state.pending = None
+            self.planner.save_state()
+        return True
 
-        for oid in closed:
-            self.state.active_grid_orders.pop(oid, None)
-            self._grid_managers.pop(oid, None)
-            # Only re-init if all grid orders are gone
-            if not self.state.active_grid_orders:
-                self._initialized = False
+    async def step(self, tick: MarketTick) -> str:
+        if not math.isfinite(tick.price) or tick.price <= 0 or not math.isfinite(tick.spread_bps):
+            return "INVALID_MARKET_DATA"
+        features = self.features(tick)
+        context = {"symbol": self.config.symbol, "spread_bps": tick.spread_bps,
+                   "btc_15m_bps": tick.btc_15m_bps, **features}
+        self.director.maybe_schedule(context, btc_15m_bps=tick.btc_15m_bps)
+        self.watcher.touch_feed_heartbeat()
+        if time.monotonic() - self.last_watch >= self.watcher.interval_sec:
+            self.last_watch = time.monotonic()
+            protection = await self.watcher.check_once({"open_positions": tick.positions, "open_orders": tick.orders})
+            if protection["actions"]:
+                self.actions.extend(protection["actions"])
+                return "POSITION_PROTECTION_ACTION"
+        pending_action = (self.planner.state.pending or {}).get("action")
+        if await self._reconcile_pending(freeze_entries=features["hurst"] > .55):
+            if pending_action == "OPEN_HEDGE" and self.planner.state.hedge_active:
+                self.director.maybe_schedule(context, hedge_opened=True)
+            return "ORDER_RECONCILIATION"
+        state = self.planner.state
+        positions = self._positions(tick)
+        expected = {side: qty for side, qty in ((state.basket_side, state.basket_qty),
+                    (state.hedge_side, state.hedge_qty)) if side and qty > 0}
+        if positions.keys() != expected.keys() or any(
+            not math.isclose(float(positions[side]["contracts"]), qty, rel_tol=1e-8)
+            for side, qty in expected.items()
+        ):
+            return "POSITION_RECONCILIATION_REQUIRED"
+        basket = positions.get(state.basket_side, {})
+        hedge = positions.get(state.hedge_side, {})
+        if any(row.get("unrealized_pnl") is None for row in positions.values()):
+            return "POSITION_PNL_UNAVAILABLE"
+        proposal = self.planner.propose(
+            price=tick.price, spread_bps=tick.spread_bps, **features, directive=self.director.directive,
+            basket_unrealized_pnl=float(basket.get("unrealized_pnl", 0)),
+            hedge_unrealized_pnl=float(hedge.get("unrealized_pnl", 0)),
+            est_close_fees=self._cost(state.basket_qty, tick.price, tick.funding_rate),
+            hedge_close_fees=self._cost(state.hedge_qty, tick.price, tick.funding_rate),
+        )
+        if proposal.side is None:
+            self.actions.append(proposal.reason)
+            return proposal.reason
+        opening = proposal.action.startswith("OPEN") or proposal.action == "ADD_DCA"
+        side = proposal.side
+        buy = (side == "LONG") == opening
+        price = tick.ask if buy else tick.bid
+        quantity = proposal.qty
+        passive = False
+        if opening:
+            if proposal.action == "OPEN_BASKET" and self.config.enable_magnet_effect and tick.book:
+                walls = self.aggregator.analyze_orderbook(tick.book)
+                candidate = self.planner.dca.magnet_price(tick.bid if buy else tick.ask, walls, "buy" if buy else "sell")
+                if candidate != (tick.bid if buy else tick.ask):
+                    price = min(price, candidate) if buy else max(price, candidate)
+                    passive = price < tick.ask if buy else price > tick.bid
+            valuation = max(price, tick.ask)
+            quantity = min(quantity, proposal.margin_vst * self.config.leverage / valuation)
+            quantity = math.floor(quantity / self.amount_step) * self.amount_step
+            if quantity <= 0 or (tick.free_margin is not None and tick.free_margin < proposal.margin_vst):
+                return "INSUFFICIENT_FREE_MARGIN"
+        else:
+            entry = state.hedge_entry if proposal.action == "CLOSE_HEDGE" else state.basket_avg_entry
+            sign = 1 if side == "LONG" else -1
+            entry_cost = state.hedge_entry_costs_vst if proposal.action == "CLOSE_HEDGE" else state.entry_costs_vst
+            realized = 0 if proposal.action == "CLOSE_HEDGE" else state.realized_cycle_pnl_vst
+            target = 0 if proposal.action == "CLOSE_HEDGE" else self.config.target_net_tp_vst
+            def estimate(quote: float) -> float:
+                return sign * (quote - entry) * quantity - self._cost(quantity, quote, tick.funding_rate) - entry_cost
+            if proposal.action == "CLOSE_BASKET":
+                # Preserve the funding-compensated target when the market has reached it.
+                # The executable quote can still qualify for a trailing exit below that target.
+                target_price = self.planner.grid.take_profit_price(entry, side, self.planner.dca.tick_size)
+                target_net = estimate(target_price)
+                if sign * (price - target_price) >= 0 and target_net > 0 and target_net + realized >= target:
+                    price = target_price
+            leg_net = estimate(price)
+            if leg_net <= 0 or leg_net + realized < target:
+                return "NO_LOSS_TP_VIOLATION"
+        action = ("OPEN_" if opening else "CLOSE_") + side
+        dec = TradeDecision(
+            decision_id=f"xrp-{uuid.uuid4().hex[:20]}", symbol=self.config.symbol, action=action,
+            order_type="LIMIT", entry_price=price, qty=quantity, margin_vst=proposal.margin_vst,
+            leverage=self.config.leverage, reason=proposal.reason,
+            sl_price=price * (.962 if side == "LONG" else 1.038) if opening else None,
+        )
+        client_id = self.executor.ledger.make_client_order_id(dec.decision_id, dec.symbol, dec.action)
+        state.pending = dict(client_id=client_id, action=proposal.action, side=side,
+                             funding=tick.funding_rate, absorption_id=features["absorption_id"],
+                             submitted_at=time.time())
+        self.planner.save_state()
+        result = await asyncio.to_thread(
+            self.router.submit, dec, price=tick.price, positions=tick.positions, orders=tick.orders,
+            level_limit=1 if proposal.action == "OPEN_HEDGE" else None,
+            immediate_or_cancel=not passive,
+        )
+        if result.status == "FILLED" and result.filled_qty > 0 and result.avg_price:
+            self._apply_fill(result.filled_qty, result.avg_price)
+            if proposal.action == "OPEN_HEDGE":
+                self.director.maybe_schedule(context, hedge_opened=True)
+        elif result.status == "REJECTED":
+            state.pending = None
+            self.planner.save_state()
+            self.actions.append(result.error or "REJECTED")
+            return result.error or "REJECTED"
+        return proposal.action
 
-    def _calculate_total_pnl(self) -> float:
-        total = 0.0
-        cp = self.state.current_price
-        for pos in self.state.active_grid_orders.values():
-            e = pos["entry"]
-            s = pos["side"]
-            q = pos["qty"]
-            if s == "buy":
-                total += (cp - e) * q
-            elif s == "sell":
-                total += (e - cp) * q
-        return total
-
-    async def shutdown(self):
-        logger.info("Initiating graceful shutdown for DynDCA...")
-        self.running = False
-        self.zmq_receiver.close()
-        if self.telemetry:
-            self.telemetry.close()
-        logger.info("Shutdown complete.")
-
-def handle_exception(loop, context):
-    msg = context.get("exception", context["message"])
-    logger.error("Caught exception", error=str(msg))
 
 if __name__ == "__main__":
-    setup_logging()
-    
-    service = DynDCAService()
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(sig, lambda: asyncio.create_task(service.shutdown()))
-        except NotImplementedError:
-            pass
+    from tools.run_xrp_dca_hedge import main
 
-    loop.set_exception_handler(handle_exception)
-    
-    try:
-        loop.run_until_complete(service.start())
-    except KeyboardInterrupt:
-        logger.info("Keyboard interrupt received.")
-    
-    loop.run_until_complete(service.shutdown())
+    raise SystemExit(main())

@@ -3,6 +3,7 @@ import structlog
 from typing import List, Dict, Any
 from dataclasses import dataclass
 from enum import Enum
+from quantum_edge_core.strategies.microstructure_features import compute_hawkes_and_yang_zhang_vol
 
 logger = structlog.get_logger(__name__)
 
@@ -49,6 +50,19 @@ class EnterpriseVolatilityOracle:
             self.ewma_variance = tick_return ** 2
         else:
             self.ewma_variance = (self.ewma_alpha * (tick_return ** 2)) + ((1 - self.ewma_alpha) * self.ewma_variance)
+
+    def from_snapshot(self, bars_1m, bars_5m, trade_timestamps, spread_bps):
+        bars = bars_5m[-15:]
+        ranges = [
+            max(bar["high"] - bar["low"], abs(bar["high"] - previous["close"]),
+                abs(bar["low"] - previous["close"]))
+            for previous, bar in zip(bars, bars[1:])
+        ]
+        atr_pct = 100 * float(np.mean(ranges)) / bars[-1]["close"] if ranges else 0.0
+        stats = compute_hawkes_and_yang_zhang_vol(bars_1m[-64:], trade_timestamps)
+        regime = self.evaluate_regime(spread_bps, atr_pct)
+        stats["grid_spacing_mult"] *= max(1.0, regime.multiplier)
+        return stats
 
     def evaluate_regime(self, l1_spread_bps: float, atr_pct: float) -> OracleState:
         """

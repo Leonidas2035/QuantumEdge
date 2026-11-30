@@ -151,16 +151,17 @@ class PositionProtectionWatcher:
             return 2.0
         return 0.0
 
-    async def check_once(self) -> dict[str, Any]:
-        if fetch_vst_status is not _ORIG_FETCH_VST_STATUS:
-            status = await asyncio.to_thread(fetch_vst_status, self.client)
-        else:
-            status = await asyncio.to_thread(
-                fetch_vst_positions_and_orders,
-                self.client,
-                fallback_symbols=tuple(sorted(self.allowed_symbols)),
-                cache_ttl_sec=self._effective_status_ttl_sec(),
-            )
+    async def check_once(self, status: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if status is None:
+            if fetch_vst_status is not _ORIG_FETCH_VST_STATUS:
+                status = await asyncio.to_thread(fetch_vst_status, self.client)
+            else:
+                status = await asyncio.to_thread(
+                    fetch_vst_positions_and_orders,
+                    self.client,
+                    fallback_symbols=tuple(sorted(self.allowed_symbols)),
+                    cache_ttl_sec=self._effective_status_ttl_sec(),
+                )
         all_positions = status.get("open_positions") or []
         all_orders = status.get("open_orders") or []
         actions_taken: list[str] = []

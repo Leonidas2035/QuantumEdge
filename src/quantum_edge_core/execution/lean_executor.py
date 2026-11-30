@@ -8,7 +8,9 @@ import math
 
 from quantum_edge_core.contracts.lean import OrderResult, TradeDecision
 from quantum_edge_core.execution.bingx_intent import build_bingx_order_params
-from quantum_edge_core.execution.bingx_vst_adapter import ensure_isolated_margin_and_leverage
+from quantum_edge_core.execution.bingx_vst_adapter import (
+    cancel_vst_order_by_id, ensure_isolated_margin_and_leverage,
+)
 from quantum_edge_core.execution.order_ledger import (
     OrderLedger,
     OrderThesisFSMStore,
@@ -46,6 +48,9 @@ class LeanExecutor:
         limit_order_ttl_sec: float = 1200.0,
         allow_hedge: bool = False,
         no_llm_loss_close: bool = False,
+        allow_same_side_dca: bool = False,
+        max_dca_levels: int = 4,
+        capital_budget_vst: float | None = None,
     ) -> None:
         self.exchange_client = exchange_client
         self.ledger = ledger
@@ -54,6 +59,15 @@ class LeanExecutor:
         self.limit_order_ttl_sec = float(limit_order_ttl_sec)
         self.allow_hedge = allow_hedge
         self.no_llm_loss_close = no_llm_loss_close
+        if allow_same_side_dca and (
+            not allow_hedge or order_fsm is None or capital_budget_vst is None
+            or not math.isfinite(capital_budget_vst) or capital_budget_vst <= 0
+            or not 1 <= max_dca_levels <= 4
+        ):
+            raise ValueError("DCA requires hedge mode, a durable FSM, a positive budget and 1–4 levels")
+        self.allow_same_side_dca = allow_same_side_dca
+        self.max_dca_levels = max_dca_levels
+        self.capital_budget_vst = capital_budget_vst
 
     def execute(
         self,
@@ -65,6 +79,8 @@ class LeanExecutor:
         open_positions: list[dict[str, Any]] | None = None,
         open_orders: list[dict[str, Any]] | None = None,
         protective_close: bool = False,
+        dca_level_limit: int | None = None,
+        immediate_or_cancel: bool = False,
     ) -> OrderResult:
         coid = self.ledger.make_client_order_id(
             decision.decision_id, decision.symbol, decision.action
@@ -87,11 +103,17 @@ class LeanExecutor:
         matched = [p for p in (open_positions or []) if same_symbol(p) and leg(p) == side and float(p.get('contracts') or 0) > 0]
         pnl = matched[0].get('unrealized_pnl') if matched else None
         is_open = decision.action in ('OPEN_LONG', 'OPEN_SHORT')
+        dca = self.allow_same_side_dca and is_open
+
+        def reject(reason: str) -> OrderResult:
+            return OrderResult(client_order_id=coid, symbol=decision.symbol,
+                               action=decision.action, status="REJECTED", error=reason)
+
         duplicate = any(same_symbol(p) and (not self.allow_hedge or leg(p) in (side, '')) and float(p.get('contracts') or 0) > 0 for p in (open_positions or []))
         duplicate |= any(same_symbol(o) and o.get('reduceOnly') is not True and (not self.allow_hedge or leg(o) in (side, '', 'BUY', 'SELL')) for o in (open_orders or []))
         if self.order_fsm and is_open:
             duplicate |= self.order_fsm.has_active_thesis(decision.symbol, side if self.allow_hedge else None)
-        if is_open and duplicate and (self.allow_hedge or open_positions is not None):
+        if is_open and duplicate and not dca and (self.allow_hedge or open_positions is not None):
             return OrderResult(client_order_id=coid, symbol=decision.symbol, action=decision.action, status='REJECTED', error='SAME_SIDE_LEG_ALREADY_OPEN')
         if self.allow_hedge and is_open and (open_positions is None or open_orders is None or self.order_fsm is None):
             return OrderResult(client_order_id=coid, symbol=decision.symbol, action=decision.action, status='REJECTED', error='HEDGE_STATE_UNAVAILABLE')
@@ -99,16 +121,52 @@ class LeanExecutor:
             return OrderResult(client_order_id=coid, symbol=decision.symbol, action=decision.action, status='REJECTED', error='POSITION_PNL_UNAVAILABLE')
         if matched and decision.action in ('CLOSE_LONG', 'CLOSE_SHORT'):
             position_qty = float(matched[0]['contracts'])
+        dca_validation: dict[str, Any] = {}
+        position_margins: dict[tuple[str, str], float] = {}
+        open_entry_margin = 0.0
+        entry_margin = decision.margin_vst
+        if dca:
+            assert self.order_fsm is not None
+            record = self.order_fsm.get_record(decision.symbol, side)
+            level = int(record["dca_level"]) if record and record["state"] != "FLAT" else 0
+            limit = min(self.max_dca_levels, dca_level_limit if dca_level_limit is not None else self.max_dca_levels)
+            if not 1 <= limit <= 4:
+                return reject("INVALID_DCA_LEVEL_LIMIT")
+            if matched and level == 0:
+                return reject("UNTRACKED_DCA_POSITION")
+            if matched and any(p.get("leverage") is None or float(p["leverage"]) != decision.leverage for p in matched):
+                return reject("DCA_LEVERAGE_MISMATCH")
+            if any(same_symbol(o) and o.get("reduceOnly") is not True
+                   and leg(o) in (side, "", "BUY", "SELL") for o in open_orders or []):
+                return reject("DCA_ENTRY_ORDER_ALREADY_OPEN")
+            try:
+                position_margins, open_entry_margin = self._snapshot_margin(open_positions or [], open_orders or [])
+                price = decision.entry_price if decision.order_type == "LIMIT" else max(
+                    current_price, decision.entry_price or 0
+                )
+                if price is None or not math.isfinite(price) or price <= 0:
+                    return reject("INVALID_DCA_PRICE")
+                if decision.qty is not None and decision.leverage:
+                    entry_margin = max(entry_margin, decision.qty * price / decision.leverage)
+                if not math.isfinite(entry_margin) or entry_margin <= 0:
+                    return reject("INVALID_MARGIN")
+            except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                return reject("CAPITAL_MARGIN_DATA_UNAVAILABLE")
+            dca_validation = dict(allow_same_side_dca=True, current_dca_level=level, max_dca_levels=limit,
+                capital_budget_vst=self.capital_budget_vst,
+                projected_total_margin_vst=sum(position_margins.values()) + open_entry_margin + entry_margin)
+            open_positions_count = max(open_positions_count, len(position_margins))
         # 2. 4-rule Risk Guard validation
         allowed, reason = self.risk_guard.validate(
-            decision=decision,
+            decision=decision.model_copy(update={"margin_vst": entry_margin}) if dca else decision,
             open_positions_count=open_positions_count,
             current_price=current_price,
             **({'allow_hedge': self.allow_hedge,
                 'no_llm_loss_close': self.no_llm_loss_close and not protective_close,
                 'open_position_unrealized_pnl_vst': float(pnl) if pnl is not None else None,
-                'same_side_position_exists': duplicate}
+                'same_side_position_exists': bool(matched) if dca else duplicate}
                if self.allow_hedge or self.no_llm_loss_close else {}),
+            **dca_validation,
         )
         if not allowed:
             return OrderResult(
@@ -140,10 +198,13 @@ class LeanExecutor:
                 self.order_fsm.open_thesis(symbol=decision.symbol, thesis_id=decision.decision_id,
                     direction=side, initial_state=OrderThesisState.PENDING_LIMIT,
                     decision_id=decision.decision_id, client_order_id=coid,
-                    ttl_sec=self.limit_order_ttl_sec, allow_hedge=True)
+                    ttl_sec=self.limit_order_ttl_sec, allow_hedge=True,
+                    **(dict(allow_same_side_dca=True, max_dca_levels=limit, capital_budget_vst=self.capital_budget_vst,
+                            entry_margin_vst=entry_margin, leverage=decision.leverage,
+                            position_margins=position_margins, open_entry_margin=open_entry_margin) if dca else {}))
             except Exception as exc:
                 self.ledger.update_status(coid, status='REJECTED', error=str(exc))
-                return OrderResult(client_order_id=coid, symbol=decision.symbol, action=decision.action, status='REJECTED', error=f'FSM_RESERVATION_FAILED: {exc}')
+                return reject(str(exc) if dca and isinstance(exc, ValueError) else f"FSM_RESERVATION_FAILED: {exc}")
 
         # 4. Canonical BingX Hedge Mode parameters & exchange ISOLATED / leverage enforcement
         intent = _ACTION_TO_INTENT[decision.action]
@@ -162,7 +223,9 @@ class LeanExecutor:
             except Exception as exc:
                 err_msg = f"ISOLATED_LEVERAGE_SETUP_FAILED: {exc}"
                 self.ledger.update_status(coid, status="REJECTED", error=err_msg)
-                if self.allow_hedge and self.order_fsm is not None:
+                if dca:
+                    self.order_fsm.settle_dca_entry(coid, terminal=True)
+                elif self.allow_hedge and self.order_fsm is not None:
                     self.order_fsm.transition(decision.symbol, OrderThesisState.FLAT, side=side, reason='SETUP_FAILED')
                 return OrderResult(
                     client_order_id=coid,
@@ -178,6 +241,8 @@ class LeanExecutor:
             "hedged": mapped["hedged"],
             "clientOrderId": coid,
         }
+        if immediate_or_cancel and decision.order_type == "LIMIT":
+            params["timeInForce"] = "IOC"
 
         if decision.action in ("OPEN_LONG", "OPEN_SHORT") and not mapped["reduceOnly"]:
             if decision.sl_price is not None:
@@ -220,7 +285,7 @@ class LeanExecutor:
         except Exception as exc:
             err_msg = str(exc)
             self.ledger.update_status(coid, status="UNKNOWN", error=err_msg)
-            if self.allow_hedge and is_open and self.order_fsm is not None:
+            if not dca and self.allow_hedge and is_open and self.order_fsm is not None:
                 try:
                     self.order_fsm.transition(decision.symbol, OrderThesisState.RECONCILING, side=side, reason='SUBMISSION_OUTCOME_UNKNOWN')
                 except Exception:
@@ -258,15 +323,38 @@ class LeanExecutor:
                 else limit_price
             )
         )
+        if self.allow_same_side_dca:
+            terminal = raw_status in ("closed", "filled", "canceled", "cancelled", "expired", "rejected")
+            if terminal and isinstance(order, dict) and order.get("filled") is not None:
+                final_status = "FILLED" if filled_qty > 0 else "REJECTED"
+            if terminal and (
+                not isinstance(order, dict) or order.get("filled") is None
+                or not math.isfinite(filled_qty) or filled_qty < 0
+            ):
+                final_status = "UNKNOWN"
+            elif final_status == "FILLED" and (
+                not isinstance(order, dict) or order.get("filled") is None or filled_qty <= 0
+                or order.get("average") is None or not avg_price or not math.isfinite(avg_price)
+                or not math.isfinite(filled_qty)
+            ):
+                final_status = "UNKNOWN"
+            if dca:
+                self.order_fsm.settle_dca_entry(
+                    coid, order_id=ex_id, filled_qty=filled_qty, avg_price=avg_price,
+                    terminal=final_status in ("FILLED", "REJECTED"),
+                )
 
         self.ledger.update_status(
             coid,
             status=final_status,
             exchange_order_id=ex_id,
+            **(dict(filled_qty=filled_qty, avg_price=avg_price) if self.allow_same_side_dca and final_status == "FILLED" else {}),
         )
         if self.order_fsm is not None:
             try:
-                if decision.action in ("OPEN_LONG", "OPEN_SHORT"):
+                if dca:
+                    pass  # Filled or pending state is already recorded with the reservation.
+                elif decision.action in ("OPEN_LONG", "OPEN_SHORT"):
                     direction = "LONG" if decision.action == "OPEN_LONG" else "SHORT"
                     if order_type == "limit" and final_status != "FILLED":
                         init_st = OrderThesisState.PENDING_LIMIT
@@ -289,12 +377,17 @@ class LeanExecutor:
                             ttl_sec=self.limit_order_ttl_sec,
                             replace_pending_limit=True,
                         )
-                elif decision.action in ("CLOSE_LONG", "CLOSE_SHORT"):
+                elif not is_open and final_status in ("FILLED", "SUBMITTED"):
+                    full_close = final_status == "FILLED" and (
+                        not self.allow_same_side_dca or (position_qty is not None and filled_qty >= position_qty)
+                    )
+                    if self.allow_same_side_dca and full_close:
+                        self.order_fsm.release_dca_leg(decision.symbol, side)
                     cur_st = self.order_fsm.get_state(decision.symbol, side if self.allow_hedge else None)
                     if cur_st != OrderThesisState.FLAT:
                         target_st = (
                             OrderThesisState.FLAT
-                            if final_status == "FILLED"
+                            if full_close
                             else OrderThesisState.CLOSING
                         )
                         self.order_fsm.transition(
@@ -318,3 +411,49 @@ class LeanExecutor:
             filled_qty=filled_qty,
             avg_price=avg_price,
         )
+
+    @staticmethod
+    def _snapshot_margin(positions, orders) -> tuple[dict[tuple[str, str], float], float]:
+        """Conservatively value snapshot exposure, rejecting incomplete sizing data."""
+        def positive(value) -> float:
+            number = float(value)
+            if not math.isfinite(number) or number <= 0:
+                raise ValueError("Invalid margin input")
+            return number
+
+        margins = {}
+        leverages = {}
+        for pos in positions:
+            if float(pos.get("contracts") or 0) == 0:
+                continue
+            symbol = str(pos["symbol"]).split(":")[0].replace("/", "").upper()
+            side = str(pos.get("positionSide") or pos.get("side") or "").upper()
+            qty = positive(pos["contracts"])
+            leverage = positive(pos["leverage"])
+            key = (symbol, side)
+            leverages[key] = leverage
+            valuation = qty * max(positive(pos["entry_price"]), positive(pos.get("mark_price") or pos["entry_price"])) / leverage
+            reported = float(pos.get("isolated_margin") or 0)
+            if not math.isfinite(reported) or reported < 0:
+                raise ValueError("Invalid isolated margin")
+            margins[key] = margins.get(key, 0) + max(valuation, reported)
+        pending = 0.0
+        for order in orders:
+            if str(order.get("reduceOnly")).lower() == "true":
+                continue
+            symbol = str(order["symbol"]).split(":")[0].replace("/", "").upper()
+            side = str(order.get("positionSide") or "").upper()
+            remaining = positive(order["amount"]) - float(order.get("filled") or 0)
+            if not math.isfinite(remaining) or remaining < 0:
+                raise ValueError("Invalid remaining amount")
+            pending += remaining * positive(order["price"]) / positive(order.get("leverage") or leverages.get((symbol, side), 1))
+        return margins, pending
+
+    def cancel_dca_entry(self, client_id: str) -> bool:
+        """Cancel only a known pending entry. Keep the budget reserved until terminal confirmation."""
+        if not self.allow_same_side_dca or self.order_fsm is None:
+            return False
+        entry = self.order_fsm.dca_entry(client_id)
+        if not entry or entry["status"] != "PENDING" or not entry["order_id"]:
+            return False
+        return bool(cancel_vst_order_by_id(self.exchange_client, entry["symbol"], entry["order_id"])["cancelled"])

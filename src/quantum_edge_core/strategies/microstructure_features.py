@@ -8,27 +8,42 @@ from typing import Any, Sequence
 from quantum_edge_core.market_data.wakeup_gate import HawkesTracker
 
 
-def compute_hurst_exponent(closes: Sequence[float], max_lag: int = 20) -> float:
-    """Estimate scaling of price displacements over multiple lags; insufficient data is neutral.
-
-    This variogram estimate distinguishes a bounded price process from directional
-    displacement. It is not a statistical guarantee of future mean reversion.
-    """
+def compute_hurst_exponent(
+    closes: Sequence[float], min_window: int = 8, max_window: int = 64
+) -> float:
+    """Estimate H from the scaling of the rescaled range of log returns."""
     values = [float(x) for x in closes]
-    if len(values) < 40 or max_lag < 4 or any(not math.isfinite(x) for x in values):
+    if min_window < 4 or max_window < min_window or any(
+        not math.isfinite(x) or x <= 0 for x in values
+    ):
         return 0.5
-    upper = min(max_lag, len(values) // 4)
+    logs = [math.log(x) for x in values]
+    returns = [b - a for a, b in zip(logs, logs[1:])]
     points = []
-    for lag in range(2, upper + 1):
-        diffs = [values[i] - values[i - lag] for i in range(lag, len(values))]
-        rms = math.sqrt(mean(x * x for x in diffs))
-        if rms > 1e-15:
-            points.append((math.log(lag), math.log(rms)))
+    window = min_window
+    while window <= min(max_window, len(returns) // 2):
+        ranges = []
+        for offset in range(0, len(returns) - window + 1, window):
+            sample = returns[offset:offset + window]
+            center = mean(sample)
+            deviation = math.sqrt(mean((r - center) ** 2 for r in sample))
+            if deviation <= 1e-15:
+                continue
+            total = low = high = 0.0
+            for value in sample:
+                total += value - center
+                low, high = min(low, total), max(high, total)
+            ranges.append((high - low) / deviation)
+        if ranges:
+            points.append((math.log(window), math.log(mean(ranges))))
+        window *= 2
     if len(points) < 3:
         return 0.5
     xmean, ymean = mean(x for x, _ in points), mean(y for _, y in points)
-    den = sum((x - xmean) ** 2 for x, _ in points)
-    return max(0.0, min(1.0, sum((x - xmean) * (y - ymean) for x, y in points) / den)) if den else 0.5
+    slope = sum((x - xmean) * (y - ymean) for x, y in points) / sum(
+        (x - xmean) ** 2 for x, _ in points
+    )
+    return max(0.0, min(1.0, slope))
 
 
 def compute_ofi_and_cvd_absorption(trades_or_bars: Sequence[dict[str, Any]], orderbook: dict[str, Any]) -> dict[str, float | bool]:

@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import hashlib
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -135,6 +136,7 @@ class OrderLedger:
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS orders (
@@ -150,6 +152,10 @@ class OrderLedger:
                     )
                     """
                 )
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)")}
+                for name in ("filled_qty", "avg_price"):
+                    if name not in cols:
+                        conn.execute(f"ALTER TABLE orders ADD COLUMN {name} REAL")
                 conn.commit()
             finally:
                 if self._memory_conn is None:
@@ -205,6 +211,9 @@ class OrderLedger:
         status: str,
         exchange_order_id: str | None = None,
         error: str | None = None,
+        *,
+        filled_qty: float | None = None,
+        avg_price: float | None = None,
     ) -> None:
         now = _utc_now_iso()
         with self._lock:
@@ -215,11 +224,11 @@ class OrderLedger:
                     UPDATE orders
                     SET status = ?,
                         exchange_order_id = COALESCE(?, exchange_order_id),
-                        error = ?,
+                        error = ?, filled_qty = COALESCE(?, filled_qty), avg_price = COALESCE(?, avg_price),
                         updated_at = ?
                     WHERE client_order_id = ?
                     """,
-                    (status, exchange_order_id, error, now, client_order_id),
+                    (status, exchange_order_id, error, filled_qty, avg_price, now, client_order_id),
                 )
                 conn.commit()
             finally:
@@ -293,6 +302,17 @@ class OrderThesisFSMStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_order_thesis_fsm_state ON order_thesis_fsm(state, limit_expires_at_utc)"
             )
+            columns = {r[1] for r in self._conn.execute("PRAGMA table_info(order_thesis_fsm)")}
+            for name in ("dca_level", "max_dca_levels"):
+                if name not in columns:
+                    self._conn.execute(f"ALTER TABLE order_thesis_fsm ADD COLUMN {name} INTEGER NOT NULL DEFAULT 1")
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS dca_entries (
+                    client_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
+                    margin REAL NOT NULL, leverage INTEGER NOT NULL, status TEXT NOT NULL,
+                    order_id TEXT, filled_qty REAL NOT NULL DEFAULT 0, avg_price REAL
+                )
+            """)
             self._conn.commit()
 
     def close(self) -> None:
@@ -315,7 +335,19 @@ class OrderThesisFSMStore:
                 args += (side.upper(),)
             query += " ORDER BY (state != 'FLAT') DESC LIMIT 1"
             row = self._conn.execute(query, args).fetchone()
-            return dict(row) if row is not None else None
+            if row is None:
+                return None
+            record = dict(row)
+            fills = self._conn.execute("""
+                SELECT order_id, filled_qty, avg_price FROM dca_entries
+                WHERE symbol=? AND direction=? AND status='FILLED' ORDER BY rowid
+            """, (sym, record["direction"])).fetchall()
+            if fills:
+                qty = sum(fill["filled_qty"] for fill in fills)
+                record["dca_filled_qty"] = qty
+                record["dca_avg_price"] = sum(fill["filled_qty"] * fill["avg_price"] for fill in fills) / qty
+                record["dca_order_ids"] = [fill["order_id"] for fill in fills if fill["order_id"]]
+            return record
 
     def get_state(self, symbol: str, side: str | None = None) -> OrderThesisState:
         rec = self.get_record(symbol, side)
@@ -346,6 +378,13 @@ class OrderThesisFSMStore:
         now_utc: datetime | None = None,
         replace_pending_limit: bool = False,
         allow_hedge: bool = False,
+        allow_same_side_dca: bool = False,
+        max_dca_levels: int = 4,
+        capital_budget_vst: float | None = None,
+        entry_margin_vst: float = 0.0,
+        leverage: int = 1,
+        position_margins: Mapping[tuple[str, str], float] | None = None,
+        open_entry_margin: float = 0.0,
     ) -> dict[str, Any]:
         """Open an active thesis on a FLAT symbol (raises ValueError if another thesis is active)."""
         sym = _norm_symbol(symbol)
@@ -363,7 +402,9 @@ class OrderThesisFSMStore:
         )
         dir_norm = str(direction or "").strip().upper() or "LONG"
 
-        with self._lock:
+        if allow_same_side_dca and not allow_hedge:
+            raise ValueError("DCA requires side-aware thesis tracking")
+        with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT * FROM order_thesis_fsm WHERE symbol = ? AND state != 'FLAT' "
@@ -373,7 +414,12 @@ class OrderThesisFSMStore:
             if row is not None:
                 cur_state = OrderThesisState(row["state"])
                 if cur_state != OrderThesisState.FLAT:
-                    if replace_pending_limit and not allow_hedge and cur_state == OrderThesisState.PENDING_LIMIT:
+                    if allow_same_side_dca and row["direction"] == dir_norm:
+                        if row["dca_level"] >= min(max_dca_levels, row["max_dca_levels"]):
+                            raise ValueError("MAX_DCA_LEVELS_REACHED")
+                        if cur_state not in (OrderThesisState.OPEN_PROTECTED, OrderThesisState.OPEN_UNPROTECTED):
+                            raise ValueError("DCA_LEG_NOT_OPEN")
+                    elif replace_pending_limit and not allow_hedge and cur_state == OrderThesisState.PENDING_LIMIT:
                         if row['direction'] != dir_norm:
                             self._conn.execute("DELETE FROM order_thesis_fsm WHERE symbol=? AND direction=?", (sym, row['direction']))
                     else:
@@ -382,6 +428,35 @@ class OrderThesisFSMStore:
                             f"SINGLE_ACTIVE_THESIS_VIOLATION: {sym} already in state {cur_state.value} "
                             f"(thesis_id={row['thesis_id']})"
                         )
+            if capital_budget_vst is not None and allow_same_side_dca:
+                if not client_order_id or entry_margin_vst <= 0:
+                    raise ValueError("DCA_RESERVATION_DATA_MISSING")
+                if self._conn.execute("SELECT 1 FROM dca_entries WHERE status = 'PENDING'").fetchone():
+                    raise ValueError("DCA_ENTRY_RECONCILIATION_REQUIRED")
+                committed = dict(position_margins or {})
+                for leg in self._conn.execute("""
+                    SELECT symbol, direction, SUM(margin) AS margin FROM dca_entries
+                    WHERE status = 'FILLED' GROUP BY symbol, direction
+                """):
+                    key = (leg["symbol"], leg["direction"])
+                    committed[key] = max(committed.get(key, 0), leg["margin"])
+                projected = sum(committed.values()) + open_entry_margin + entry_margin_vst
+                if not 0 < projected <= capital_budget_vst:
+                    raise ValueError("CAPITAL_BUDGET_EXCEEDED")
+                self._conn.execute(
+                    "INSERT INTO dca_entries(client_id,symbol,direction,margin,leverage,status) VALUES (?,?,?,?,?,'PENDING')",
+                    (client_order_id, sym, dir_norm, entry_margin_vst, leverage),
+                )
+                if row is not None:
+                    return dict(row)
+            elif allow_same_side_dca and row is not None:
+                self._conn.execute("""
+                    UPDATE order_thesis_fsm SET dca_level=dca_level+1, entry_order_id=?,
+                        client_order_id=?, updated_at_utc=? WHERE symbol=? AND direction=?
+                """, (entry_order_id, client_order_id, now_iso, sym, dir_norm))
+                return dict(self._conn.execute(
+                    "SELECT * FROM order_thesis_fsm WHERE symbol=? AND direction=?", (sym, dir_norm)
+                ).fetchone())
             self._conn.execute(
                 """
                 INSERT INTO order_thesis_fsm (
@@ -415,11 +490,67 @@ class OrderThesisFSMStore:
                     now_iso,
                 ),
             )
+            self._conn.execute("""
+                UPDATE order_thesis_fsm SET dca_level=?, max_dca_levels=? WHERE symbol=? AND direction=?
+            """, (0 if capital_budget_vst is not None else 1,
+                  max_dca_levels if allow_same_side_dca else 1, sym, dir_norm))
             self._conn.commit()
             out = self._conn.execute(
                 "SELECT * FROM order_thesis_fsm WHERE symbol = ? AND direction = ?", (sym, dir_norm)
             ).fetchone()
             return dict(out) if out is not None else {}
+
+    def dca_entry(self, client_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM dca_entries WHERE client_id=?", (client_id,)).fetchone()
+            return dict(row) if row else None
+
+    def settle_dca_entry(
+        self, client_id: str, *, order_id: str | None = None, filled_qty: float = 0,
+        avg_price: float | None = None, terminal: bool = False,
+    ) -> None:
+        """Settle once using confirmed venue facts. A partial live order remains reserved."""
+        if not math.isfinite(filled_qty) or filled_qty < 0:
+            raise ValueError("Invalid fill quantity")
+        if filled_qty and (avg_price is None or not math.isfinite(avg_price) or avg_price <= 0):
+            raise ValueError("Invalid fill price")
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            entry = self._conn.execute("SELECT * FROM dca_entries WHERE client_id=?", (client_id,)).fetchone()
+            if entry is None or entry["status"] != "PENDING":
+                return
+            if not terminal:
+                if order_id:
+                    self._conn.execute("UPDATE dca_entries SET order_id=? WHERE client_id=?", (order_id, client_id))
+                return
+            key = (entry["symbol"], entry["direction"])
+            if filled_qty > 0 and avg_price is not None:
+                self._conn.execute("""
+                    UPDATE dca_entries SET status='FILLED', order_id=COALESCE(?,order_id),
+                        filled_qty=?, avg_price=?, margin=? WHERE client_id=?
+                """, (order_id, filled_qty, avg_price, filled_qty * avg_price / entry["leverage"], client_id))
+                self._conn.execute("""
+                    UPDATE order_thesis_fsm SET dca_level=dca_level+1,
+                        state=CASE WHEN state IN ('PENDING_LIMIT','RECONCILING') THEN 'OPEN_UNPROTECTED' ELSE state END,
+                        entry_order_id=COALESCE(?,entry_order_id), updated_at_utc=?
+                    WHERE symbol=? AND direction=?
+                """, (order_id, _utc_now_iso(), *key))
+            elif filled_qty == 0:
+                self._conn.execute("UPDATE dca_entries SET status='REJECTED' WHERE client_id=?", (client_id,))
+                self._conn.execute("""
+                    UPDATE order_thesis_fsm SET state='FLAT' WHERE symbol=? AND direction=? AND dca_level=0
+                """, key)
+
+    def release_dca_leg(self, symbol: str, side: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("""
+                UPDATE dca_entries SET status='CLOSED' WHERE symbol=? AND direction=? AND status='FILLED'
+            """, (_norm_symbol(symbol), side))
+            self._conn.execute("""
+                UPDATE order_thesis_fsm SET state='FLAT', dca_level=0, updated_at_utc=?
+                WHERE symbol=? AND direction=?
+            """, (_utc_now_iso(), _norm_symbol(symbol), side))
 
     def transition(
         self,
@@ -523,6 +654,9 @@ class OrderThesisFSMStore:
                 by_leg.setdefault((sym, side), []).append(order)
         with self._lock:
             rows = [dict(r) for r in self._conn.execute("SELECT * FROM order_thesis_fsm WHERE state != 'FLAT'")]
+            reserved_legs = {tuple(row) for row in self._conn.execute(
+                "SELECT symbol,direction FROM dca_entries WHERE status='PENDING'"
+            )}
         keys = pos | set(by_leg) | {(r['symbol'], r['direction']) for r in rows}
         events: list[dict[str, Any]] = []
         for sym, side in sorted(keys):
@@ -540,6 +674,8 @@ class OrderThesisFSMStore:
             elif sym in unknown:
                 continue
             else:
+                if (sym, side) in reserved_legs:
+                    continue
                 if cur == OrderThesisState.RECONCILING and rec and rec.get('reason') == 'SUBMISSION_OUTCOME_UNKNOWN':
                     continue
                 # A submitted order can be absent from a stale exchange snapshot.

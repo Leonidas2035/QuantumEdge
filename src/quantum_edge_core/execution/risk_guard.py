@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import math
 from typing import Any, Literal
 
 from quantum_edge_core.contracts.lean import TradeDecision
@@ -211,6 +212,11 @@ class LeanRiskGuard:
         no_llm_loss_close: bool = False,
         open_position_unrealized_pnl_vst: float | None = None,
         same_side_position_exists: bool | None = None,
+        allow_same_side_dca: bool = False,
+        current_dca_level: int = 0,
+        max_dca_levels: int = 4,
+        capital_budget_vst: float | None = None,
+        projected_total_margin_vst: float | None = None,
     ) -> tuple[bool, str]:
         eff_htf = htf_verdict or self._pending_htf_verdicts.pop(
             str(decision.decision_id), None
@@ -219,11 +225,19 @@ class LeanRiskGuard:
                 and open_position_unrealized_pnl_vst is not None
                 and open_position_unrealized_pnl_vst < 0):
             return False, "HOLD_LOSING_POSITION_NO_LOSS_CLOSE"
-        if allow_hedge and decision.action in ("OPEN_LONG", "OPEN_SHORT") and same_side_position_exists:
-            return False, "SAME_SIDE_LEG_ALREADY_OPEN"
         # Exits and HOLD are never blocked by entry limits
         if decision.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT"):
             return True, "OK"
+        if allow_same_side_dca and current_dca_level >= max_dca_levels:
+            return False, "MAX_DCA_LEVELS_REACHED"
+        if allow_hedge and same_side_position_exists and not allow_same_side_dca:
+            return False, "SAME_SIDE_LEG_ALREADY_OPEN"
+        if capital_budget_vst is not None and (
+            projected_total_margin_vst is None
+            or not math.isfinite(projected_total_margin_vst)
+            or not 0 <= projected_total_margin_vst <= capital_budget_vst
+        ):
+            return False, "CAPITAL_BUDGET_EXCEEDED"
 
         # 0. Soft HTF Alignment Gate (QE-06B)
         if eff_htf is not None and eff_htf.status == "REJECT_HTF_BETA_CONFLICT":
@@ -257,7 +271,9 @@ class LeanRiskGuard:
             )
 
         # 3. Open positions cap
-        if open_positions_count >= self.config.max_open_positions:
+        if open_positions_count >= self.config.max_open_positions and not (
+            same_side_position_exists and allow_same_side_dca
+        ):
             return (
                 False,
                 f"MAX_OPEN_POSITIONS_REACHED: {open_positions_count} >= {self.config.max_open_positions}",

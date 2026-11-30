@@ -63,6 +63,8 @@ class L2Aggregator:
         # 2. Розрахунок середнього об'єму в робочій зоні
         total_volume = sum(vol for _, vol, _ in valid_levels)
         mean_volume = total_volume / len(valid_levels)
+        if mean_volume <= 0:
+            return walls
         threshold_volume = mean_volume * self.wall_multiplier
 
         # 3. Ідентифікація стін
