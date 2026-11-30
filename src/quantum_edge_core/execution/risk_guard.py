@@ -55,6 +55,7 @@ def evaluate_htf_alignment_gate(
     beta_metrics: Any | None = None,
     ev_net_bps: float = 0.0,
     htf_1h_di_aligned: bool = False,
+    is_hedge_entry: bool = False,
 ) -> HTFAlignmentVerdict:
     """Evaluate soft HTF alignment gate without reducing max_leverage=50 on trend-aligned setups."""
     sym = str(symbol or "").strip().upper()
@@ -63,6 +64,12 @@ def evaluate_htf_alignment_gate(
     reg = str(btc_4h_regime or "RANGE").strip().upper()
     if reg not in ("UP", "RANGE", "DOWN"):
         reg = "RANGE"
+
+    if is_hedge_entry:
+        aligned = sym == "BTCUSDT" or reg == "RANGE" or (side_u == "LONG" and reg == "UP") or (side_u == "SHORT" and reg == "DOWN")
+        return HTFAlignmentVerdict(status="ALIGNED" if aligned else "COUNTER_TREND_SCALED",
+            size_multiplier=1.0 if aligned else 0.5, max_leverage_cap=50 if aligned else 10,
+            require_limit_order=True, reason="HEDGE_TREND_ALIGNED" if aligned else "HEDGE_COUNTER_TREND_SCALED")
 
     if sym == "BTCUSDT" or side_u == "FLAT" or reg == "RANGE":
         return HTFAlignmentVerdict(
@@ -200,10 +207,20 @@ class LeanRiskGuard:
         current_price: float,
         *,
         htf_verdict: HTFAlignmentVerdict | None = None,
+        allow_hedge: bool = False,
+        no_llm_loss_close: bool = False,
+        open_position_unrealized_pnl_vst: float | None = None,
+        same_side_position_exists: bool | None = None,
     ) -> tuple[bool, str]:
         eff_htf = htf_verdict or self._pending_htf_verdicts.pop(
             str(decision.decision_id), None
         )
+        if (no_llm_loss_close and decision.action in ("CLOSE_LONG", "CLOSE_SHORT")
+                and open_position_unrealized_pnl_vst is not None
+                and open_position_unrealized_pnl_vst < 0):
+            return False, "HOLD_LOSING_POSITION_NO_LOSS_CLOSE"
+        if allow_hedge and decision.action in ("OPEN_LONG", "OPEN_SHORT") and same_side_position_exists:
+            return False, "SAME_SIDE_LEG_ALREADY_OPEN"
         # Exits and HOLD are never blocked by entry limits
         if decision.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT"):
             return True, "OK"

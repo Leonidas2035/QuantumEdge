@@ -104,6 +104,10 @@ class HarnessBridge:
         current_price: float,
         open_positions_count: int = 0,
         position_qty: float | None = None,
+        *,
+        open_positions: list[dict[str, Any]] | None = None,
+        open_orders: list[dict[str, Any]] | None = None,
+        protective_close: bool = False,
     ) -> OrderResult:
         parsed = (
             decision
@@ -115,6 +119,8 @@ class HarnessBridge:
             current_price=current_price,
             open_positions_count=open_positions_count,
             position_qty=position_qty,
+            **({'open_positions': open_positions, 'open_orders': open_orders, 'protective_close': protective_close}
+               if open_positions is not None or open_orders is not None or protective_close else {}),
         )
         self._append_journal(parsed, result)
         return result

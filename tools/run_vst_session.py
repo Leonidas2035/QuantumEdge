@@ -351,6 +351,7 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"API_RL_RETRIES={api.get('rate_limit_retries', 0)}",
         "```",
         f"- **Mode / Transport / Model:** `{'DRY_RUN' if summary.get('dry_run') else 'LIVE_VST'}` / `{summary.get('transport')}` / `{summary.get('model')}` (reuse_session=`{summary.get('reuse_session')}`)",
+        f"- **Trading style / scalp TP:** `{summary.get('trading_style', 'standard')}` / `{summary.get('scalp_tp_vst')}` VST",
         f"- **Universe:** `{','.join(summary.get('symbols') or [])}` | **Prefix Hash Stable:** `{summary.get('prefix_hash_stable')}` (`{summary.get('unique_prefix_hashes')}`)",
     ]
     ext_adv = summary.get("external_advisory") if isinstance(summary.get("external_advisory"), dict) else None
@@ -458,6 +459,17 @@ async def run_persistent_session(
     started_utc = datetime.now(timezone.utc).isoformat()
     symbols = tuple(s.strip().upper() for s in str(args.symbols).split(",") if s.strip())
     runner_mode = getattr(args, "mode", "polling")
+    trading_style = getattr(args, 'trading_style', 'standard')
+    allow_hedge = bool(getattr(args, 'allow_hedge', False) or trading_style == 'scalp-hedge')
+    no_llm_loss_close = bool(getattr(args, 'no_llm_loss_close', False) or trading_style == 'scalp-hedge')
+    scalp_tp_vst = getattr(args, 'scalp_tp_vst', None)
+    if scalp_tp_vst is None and trading_style == 'scalp-hedge':
+        scalp_tp_vst = 40.0
+    if scalp_tp_vst is not None and not 30 <= scalp_tp_vst <= 50:
+        raise ValueError('scalp-tp-vst must be between 30 and 50')
+    min_ev_floor_bps = getattr(args, 'min_ev_floor_bps', None)
+    if min_ev_floor_bps is None:
+        min_ev_floor_bps = 1.5 if trading_style == 'scalp-hedge' else 8.0
     shm = ShmSnapshotStore(getattr(args, "shm_dir", DEFAULT_SHM_DIR))
     dry_run = not bool(args.live_vst)
     reuse_session = bool(getattr(args, "reuse_session", False) or getattr(args, "reuse_agy_session", False))
@@ -539,6 +551,8 @@ async def run_persistent_session(
         risk_guard,
         order_fsm=order_fsm,
         limit_order_ttl_sec=limit_ttl_sec,
+        allow_hedge=allow_hedge,
+        no_llm_loss_close=no_llm_loss_close,
     )
     bridge = HarnessBridge(executor, journal_path=args.journal_path)
     snapshot_store = SnapshotStore()
@@ -549,6 +563,7 @@ async def run_persistent_session(
         snapshot_store=snapshot_store,
         include_images=False,
         risk_limits=risk_cfg,
+        trading_style=trading_style,
     )
     forecast_provider = LocalForecastProvider(refit_interval_sec=900.0)
     effort_router = ReasoningEffortRouter(model_id=args.model)
@@ -580,6 +595,8 @@ async def run_persistent_session(
         model_id=args.model,
         stage1_timeout_sec=args.stage1_timeout,
         stage2_timeout_sec=args.stage2_timeout,
+        trading_style=trading_style, allow_hedge=allow_hedge, no_llm_loss_close=no_llm_loss_close,
+        scalp_tp_vst=scalp_tp_vst, min_ev_floor_bps=min_ev_floor_bps,
     )
     watcher = PositionProtectionWatcher(
         ex_client,
@@ -595,6 +612,7 @@ async def run_persistent_session(
         order_fsm=order_fsm,
         thesis_store=thesis_store,
         dry_run=dry_run,
+        allow_hedge=allow_hedge, scalp_take_profit_vst=scalp_tp_vst,
     )
     watcher_runs = 0
     watcher_actions: list[str] = []
@@ -662,7 +680,7 @@ async def run_persistent_session(
     )
     print(
         f"[START] QuantumEdge VST Session | mode={'DRY_RUN' if dry_run else 'LIVE_VST'} "
-        f"| transport={args.transport} | model={args.model} | reuse_session={reuse_session} "
+        f"| transport={args.transport} | model={args.model} | reuse_session={reuse_session} | style={trading_style} | scalp_tp_vst={scalp_tp_vst} "
         f"| symbols={','.join(symbols)} | TFs=1d/4h(P1)+1h/15m/5m(P2) "
         f"| cap={args.max_margin_vst} VST x {args.max_leverage}x | start_equity={start_equity_vst} VST",
         flush=True,
@@ -796,6 +814,8 @@ async def run_persistent_session(
             "duration_sec": duration_sec,
             "dry_run": dry_run,
             "transport": args.transport,
+            "trading_style": trading_style,
+            "scalp_tp_vst": scalp_tp_vst,
             "model": args.model,
             "reuse_session": reuse_session,
             "symbols": list(symbols),
@@ -1420,6 +1440,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--protection-idle-interval-sec", type=float, default=25.0, help="PositionProtectionWatcher FLAT idle interval in seconds (default: 25.0)")
     parser.add_argument("--symbols", default=",".join(QUANTUMEDGE_DEFAULT_UNIVERSE), help="Comma-separated symbols (default: BNBUSDT,LINKUSDT,SUIUSDT)")
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
+    parser.add_argument('--trading-style', choices=('standard', 'scalp-hedge'), default='standard')
+    parser.add_argument('--allow-hedge', action='store_true')
+    parser.add_argument('--no-llm-loss-close', action='store_true')
+    parser.add_argument('--scalp-tp-vst', type=float, default=None)
+    parser.add_argument('--min-ev-floor-bps', type=float, default=None)
     parser.add_argument("--transport", choices=("mock", "agy-proxy", "agy-direct", "codex-direct", "gemini-direct"), default="agy-direct", help="LLM transport (default: agy-direct)")
     parser.add_argument("--codex-bin", default=None)
     parser.add_argument("--codex-reasoning-effort", choices=("low", "medium", "high"), default=None)

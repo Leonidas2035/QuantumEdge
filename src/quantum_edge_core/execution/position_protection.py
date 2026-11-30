@@ -70,6 +70,8 @@ class PositionProtectionWatcher:
         order_fsm: OrderThesisFSMStore | None = None,
         thesis_store: Any | None = None,
         dry_run: bool = False,
+        allow_hedge: bool = False,
+        scalp_take_profit_vst: float | None = None,
     ) -> None:
         self.client = exchange_client
         self.bridge = bridge
@@ -92,6 +94,9 @@ class PositionProtectionWatcher:
         self.order_fsm = order_fsm
         self.thesis_store = thesis_store
         self.dry_run = dry_run
+        self.allow_hedge = allow_hedge
+        self.scalp_take_profit_vst = scalp_take_profit_vst
+        self._harvest_pending: set[tuple[str, str]] = set()
         self._last_feed_ts = time.time()
         self._be_moved_positions: dict[tuple[str, str], float] = {}
         self._position_first_seen_ts: dict[tuple[str, str], float] = {}
@@ -174,6 +179,7 @@ class PositionProtectionWatcher:
             for p in positions
             if str(p.get("symbol") or "").strip() and float(p.get("contracts") or 0.0) > 0
         }
+        self._harvest_pending.intersection_update(active_pos_keys)
         for stale_key in [k for k in self._be_moved_positions if k not in active_pos_keys]:
             del self._be_moved_positions[stale_key]
         for stale_seen in [k for k in self._position_first_seen_ts if k not in active_pos_keys]:
@@ -264,17 +270,20 @@ class PositionProtectionWatcher:
                         if res_c.get("cancelled"):
                             expired_limit_ids.add(oid)
                             actions_taken.append(f"EXPIRED_STALE_LIMIT:{sym_o}:{oid}")
-                            if self.order_fsm is not None and sym_o not in active_pos_symbols:
+                            order_side = str(ord_obj.get('positionSide') or '').upper()
+                            active_same_leg = (sym_o, order_side) in active_pos_keys if self.allow_hedge else sym_o in active_pos_symbols
+                            if self.order_fsm is not None and not active_same_leg and (not self.allow_hedge or order_side in ('LONG', 'SHORT')):
                                 try:
-                                    if self.order_fsm.get_state(sym_o) != OrderThesisState.FLAT:
+                                    if self.order_fsm.get_state(sym_o, order_side if self.allow_hedge else None) != OrderThesisState.FLAT:
                                         self.order_fsm.transition(
                                             sym_o,
                                             OrderThesisState.FLAT,
                                             reason=f"EXPIRED_STALE_LIMIT:{oid}",
+                                            **({'side': order_side} if self.allow_hedge else {}),
                                         )
                                 except Exception:
                                     pass
-                            if self.thesis_store is not None and hasattr(
+                            if not self.allow_hedge and self.thesis_store is not None and hasattr(
                                 self.thesis_store, "mark_expired_by_symbol"
                             ):
                                 try:
@@ -312,6 +321,7 @@ class PositionProtectionWatcher:
 
             sym_orders = [
                 o for o in scoped_orders if str(o.get("symbol") or "").upper() == sym
+                and (not self.allow_hedge or str(o.get('positionSide') or '').upper() == pos_side)
             ]
             has_sl = any(
                 "STOP" in str(o.get("rawType") or o.get("type") or "").upper()
@@ -402,9 +412,32 @@ class PositionProtectionWatcher:
                         current_price=mark,
                         open_positions_count=len(positions),
                         position_qty=qty,
+                        **({'open_positions': positions, 'open_orders': scoped_orders, 'protective_close': True} if self.allow_hedge else {}),
                     )
                     invalidate_vst_status_cache(self.client)
                 actions_taken.append(f"EMERGENCY_{close_action}:{sym}")
+                continue
+
+            pnl = pos.get('unrealized_pnl')
+            pending_close = any(o.get('reduceOnly') is True and str(o.get('positionSide') or '').upper() == pos_side
+                                and str(o.get('rawType') or o.get('type') or '').upper() in ('MARKET', 'LIMIT') for o in sym_orders)
+            if (self.scalp_take_profit_vst is not None and pnl is not None and pos_side in ('LONG', 'SHORT')
+                    and qty > 0 and float(pnl) >= self.scalp_take_profit_vst and (sym, pos_side) not in self._harvest_pending and not pending_close):
+                close_action = f'CLOSE_{pos_side}'
+                dec = TradeDecision.model_validate({'decision_id': f'prot-scalp-{sym.lower()}-{uuid.uuid4().hex[:12]}',
+                    'symbol': sym, 'action': close_action, 'order_type': 'MARKET', 'qty': qty,
+                    'reason': f'SCALP_TP_HARVEST_{pos_side}'})
+                if not self.dry_run:
+                    result = await asyncio.to_thread(self.bridge.submit_decision, dec, current_price=mark,
+                        open_positions_count=len(positions), position_qty=qty, open_positions=positions,
+                        open_orders=scoped_orders, protective_close=True)
+                    if result.status in ('SUBMITTED', 'FILLED', 'UNKNOWN'):
+                        self._harvest_pending.add((sym, pos_side))
+                    else:
+                        actions_taken.append(f'SCALP_TP_REJECTED_{pos_side}:{sym}:{result.status}')
+                        continue
+                    invalidate_vst_status_cache(self.client)
+                actions_taken.append(f'SCALP_TP_HARVEST_{pos_side}:{sym}')
                 continue
 
             if not (self.enable_breakeven_sl and qty > 0 and mark > 0):
@@ -539,6 +572,7 @@ class PositionProtectionWatcher:
                     positions,
                     remaining_orders_list,
                     sorted(self.allowed_symbols),
+                    **({'allow_hedge': True} if self.allow_hedge else {}),
                 )
                 for ev in rec_events:
                     if ev.get("expired_thesis") and self.thesis_store is not None and hasattr(

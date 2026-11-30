@@ -174,12 +174,20 @@ class ReasoningEffortRouter:
         scenarios_by_symbol: Mapping[str, Any] | None = None,
         open_positions_count: int = 0,
         force_macro_sync: bool = False,
+        min_ev_escalate_bps: float = 8.0,
+        scalp_hedge_mode: bool = False,
+        has_underwater_position: bool = False,
     ) -> tuple[bool, str]:
         """Deterministically decide whether local Stage-1 escalates to cloud Stage-2."""
         if force_macro_sync:
             return True, "SCHEDULED_MACRO_SYNC"
 
         act = getattr(screen, "stage1_action", screen.action)
+        if scalp_hedge_mode:
+            if has_underwater_position and float(getattr(screen, "confidence", 0.80)) < 0.85:
+                return True, "UNDERWATER_POSITION_ALERT"
+            if self._extract_max_best_ev_bps(scenarios_by_symbol) >= min_ev_escalate_bps:
+                return True, "SCALP_EV_ESCALATION"
         if act == "DRILL_DOWN":
             return True, "LOCAL_STAGE1_CANDIDATE"
 

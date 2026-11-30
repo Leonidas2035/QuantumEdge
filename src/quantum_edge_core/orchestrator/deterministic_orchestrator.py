@@ -1115,6 +1115,11 @@ class DeterministicTradingOrchestrator:
         model_id: str = "gemini-4-carbon",
         stage1_timeout_sec: float = 90.0,
         stage2_timeout_sec: float = 150.0,
+        trading_style: Literal['standard', 'scalp-hedge'] = 'standard',
+        allow_hedge: bool = False,
+        no_llm_loss_close: bool = False,
+        scalp_tp_vst: float | None = None,
+        min_ev_floor_bps: float = 8.0,
     ) -> None:
         self.transport = transport
         self.ledger = ledger
@@ -1124,7 +1129,12 @@ class DeterministicTradingOrchestrator:
         self.position_sizer = position_sizer
         self.order_fsm = order_fsm or getattr(getattr(bridge, "executor", None), "order_fsm", None)
         self.venue_profile = venue_profile or build_venue_profile("BINGX_VST")
-        self.scenario_engine = scenario_engine or ScenarioEngine(self.venue_profile)
+        self.scenario_engine = scenario_engine or ScenarioEngine(self.venue_profile, min_ev_floor_bps=min_ev_floor_bps)
+        self.trading_style = trading_style
+        self.allow_hedge = allow_hedge
+        self.no_llm_loss_close = no_llm_loss_close
+        self.scalp_tp_vst = scalp_tp_vst
+        self.min_ev_floor_bps = min_ev_floor_bps
         self.shadow_manager = shadow_manager
         self.enable_scenario_ev_pre_filter = bool(enable_scenario_ev_pre_filter)
         self.local_transport = local_transport
@@ -1203,6 +1213,7 @@ class DeterministicTradingOrchestrator:
                     scoped_vst.get("open_positions") or [],
                     scoped_vst.get("open_orders") or [],
                     list(bundle.contexts_by_symbol.keys()),
+                    **({'allow_hedge': True} if self.allow_hedge else {}),
                 )
                 t_store = getattr(self.assembler, "thesis_store", None)
                 if t_store is not None and hasattr(t_store, "mark_expired_by_symbol"):
@@ -1291,7 +1302,10 @@ class DeterministicTradingOrchestrator:
         if self.local_transport is not None and self.enable_local_stage1:
             try:
                 symbols = sorted(set(scoped_vst["allowed_symbols"]).intersection(scoped_bundle.contexts_by_symbol))
-                local_req = replace(s1_req, system_instruction=LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT,
+                local_instruction = LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT
+                if self.trading_style == 'scalp-hedge':
+                    local_instruction += ' DRILL_DOWN for EV >= 1.5 bps, or directional HMM >= 0.75 and ADX >= 18, or an underwater position when the setup reverses.'
+                local_req = replace(s1_req, system_instruction=local_instruction,
                                     max_output_tokens=192, response_schema=ScreeningDecisionV1.gbnf_json_schema(symbols))
                 s1_local_resp = await self.local_transport.generate(local_req)
                 usage_ids.append(s1_local_resp.usage.record_id)
@@ -1327,6 +1341,9 @@ class DeterministicTradingOrchestrator:
                 scenarios_by_symbol=scoped_bundle.scenarios_by_symbol,
                 open_positions_count=open_pos_cnt,
                 force_macro_sync=force_macro_sync,
+                **({'scalp_hedge_mode': True, 'min_ev_escalate_bps': self.min_ev_floor_bps,
+                    'has_underwater_position': any(p.get('unrealized_pnl') is not None and float(p['unrealized_pnl']) < 0 for p in scoped_vst.get('open_positions', []))}
+                   if self.trading_style == 'scalp-hedge' else {}),
             )
             if not should_escalate:
                 fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
@@ -1465,12 +1482,14 @@ class DeterministicTradingOrchestrator:
 
         # Pre-Stage-2 EV Filter: skip expensive Stage-2 call ONLY when both LONG & SHORT are strictly negative EV on a FLAT symbol
         active_cand_pos, _ = self._find_open_position(scoped_bundle.vst_status, cand_sym)
+        underwater_cand = any(p.get('unrealized_pnl') is not None and float(p['unrealized_pnl']) < 0
+                              for p in self._find_open_positions(scoped_bundle.vst_status, cand_sym))
         if (
             self.enable_scenario_ev_pre_filter
-            and active_cand_pos is None
+            and (not underwater_cand if self.trading_style == 'scalp-hedge' else active_cand_pos is None)
             and cand_scen is not None
-            and cand_scen.long_eval.best_ev_bps < 0.0
-            and cand_scen.short_eval.best_ev_bps < 0.0
+            and cand_scen.long_eval.best_ev_bps < (-5.0 if self.trading_style == 'scalp-hedge' else 0.0)
+            and cand_scen.short_eval.best_ev_bps < (-5.0 if self.trading_style == 'scalp-hedge' else 0.0)
         ):
             neg_dec = TradeDecisionV2(
                 regime_read=screen.market_regime_summary
@@ -1580,7 +1599,8 @@ class DeterministicTradingOrchestrator:
         if ok_val and decision_v2.action != "HOLD":
             target_ctx = scoped_bundle.contexts_by_symbol[decision_v2.symbol]
             active_side, pos_qty = self._find_open_position(
-                scoped_bundle.vst_status, decision_v2.symbol
+                scoped_bundle.vst_status, decision_v2.symbol,
+                side=(decision_v2.action.removeprefix('CLOSE_') if self.allow_hedge and decision_v2.action in ('CLOSE_LONG', 'CLOSE_SHORT') else None),
             )
             lean_dict = decision_v2.to_lean_decision_dict(
                 decision_id, active_position_side=active_side
@@ -1645,6 +1665,7 @@ class DeterministicTradingOrchestrator:
                     beta_metrics=feat_sym,
                     ev_net_bps=ev_net_bps,
                     htf_1h_di_aligned=di_1h_aligned,
+                    is_hedge_entry=self.allow_hedge and any(str(p.get('positionSide') or p.get('side') or '').upper() == ('SHORT' if side_dir == 'LONG' else 'LONG') for p in self._find_open_positions(scoped_bundle.vst_status, decision_v2.symbol)),
                 )
                 decision_payload["htf_alignment"] = {
                     "status": htf_verdict.status,
@@ -1654,8 +1675,8 @@ class DeterministicTradingOrchestrator:
                     "reason": htf_verdict.reason,
                 }
                 if (
-                    htf_verdict.status == "COUNTER_TREND_SCALED"
-                    and htf_verdict.require_limit_order
+                    htf_verdict.require_limit_order
+                    and htf_verdict.status in ("ALIGNED", "COUNTER_TREND_SCALED")
                 ):
                     lean_dict["order_type"] = "LIMIT"
                     if lean_dict.get("entry_price") is None and ref_price > 0:
@@ -1787,6 +1808,7 @@ class DeterministicTradingOrchestrator:
                 replaced_entry_ids: list[str] = []
                 if (
                     not dry_run
+                    and not self.allow_hedge
                     and decision_v2.action in ("OPEN_LONG", "OPEN_SHORT")
                     and decision_v2.order_type == "LIMIT"
                 ):
@@ -1820,6 +1842,7 @@ class DeterministicTradingOrchestrator:
                         scoped_bundle.vst_status.get("open_positions_count") or 0
                     ),
                     position_qty=pos_qty,
+                    **({'open_positions': list(scoped_vst.get('open_positions') or []), 'open_orders': list(scoped_vst.get('open_orders') or [])} if self.allow_hedge or self.no_llm_loss_close else {}),
                 )
                 exec_res = res.model_dump(mode="json")
                 if replaced_entry_ids:
@@ -1851,18 +1874,23 @@ class DeterministicTradingOrchestrator:
         return audit
 
     @staticmethod
+    def _find_open_positions(vst_status: dict[str, Any], symbol: str) -> list[dict[str, Any]]:
+        return [p for p in vst_status.get('open_positions') or [] if str(p.get('symbol') or '').upper() == symbol.upper()]
+
+    @staticmethod
     def _find_open_position(
-        vst_status: dict[str, Any], symbol: str
+        vst_status: dict[str, Any], symbol: str, side: str | None = None
     ) -> tuple[Literal["LONG", "SHORT"] | None, float | None]:
         for pos in vst_status.get("open_positions") or []:
             if str(pos.get("symbol") or "").upper() == symbol.upper():
                 side_raw = str(pos.get("positionSide") or pos.get("side") or "").upper()
-                side: Literal["LONG", "SHORT"] | None = (
+                found_side: Literal["LONG", "SHORT"] | None = (
                     "LONG"
                     if "LONG" in side_raw
                     else ("SHORT" if "SHORT" in side_raw else None)
                 )
-                return side, float(pos.get("contracts") or 0.0)
+                if side is None or side == found_side:
+                    return found_side, float(pos.get("contracts") or 0.0)
         return None, None
 
     @staticmethod

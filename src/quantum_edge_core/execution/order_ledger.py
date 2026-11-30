@@ -257,6 +257,7 @@ class OrderThesisFSMStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             apply_sqlite_wal_pragmas(self._conn)
+            self._conn.execute("BEGIN IMMEDIATE")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS order_thesis_fsm (
@@ -274,6 +275,21 @@ class OrderThesisFSMStore:
                 )
                 """
             )
+            # Preserve legacy symbol-only rows while allowing a separate record per leg.
+            pk = [r[1] for r in self._conn.execute("PRAGMA table_info(order_thesis_fsm)") if r[5]]
+            if pk == ["symbol"]:
+                self._conn.execute("ALTER TABLE order_thesis_fsm RENAME TO order_thesis_fsm_legacy")
+                self._conn.execute("""CREATE TABLE order_thesis_fsm (
+                    symbol TEXT NOT NULL, thesis_id TEXT, decision_id TEXT,
+                    direction TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+                    entry_order_id TEXT, client_order_id TEXT, limit_expires_at_utc TEXT,
+                    reason TEXT, opened_at_utc TEXT, updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY(symbol, direction))""")
+                self._conn.execute("""INSERT INTO order_thesis_fsm
+                    SELECT symbol, thesis_id, decision_id, COALESCE(direction, ''), state,
+                    entry_order_id, client_order_id, limit_expires_at_utc, reason,
+                    opened_at_utc, updated_at_utc FROM order_thesis_fsm_legacy""")
+                self._conn.execute("DROP TABLE order_thesis_fsm_legacy")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_order_thesis_fsm_state ON order_thesis_fsm(state, limit_expires_at_utc)"
             )
@@ -289,20 +305,32 @@ class OrderThesisFSMStore:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def get_record(self, symbol: str) -> dict[str, Any] | None:
+    def get_record(self, symbol: str, side: str | None = None) -> dict[str, Any] | None:
         sym = _norm_symbol(symbol)
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM order_thesis_fsm WHERE symbol = ?",
-                (sym,),
-            ).fetchone()
+            query = "SELECT * FROM order_thesis_fsm WHERE symbol = ?"
+            args: tuple[Any, ...] = (sym,)
+            if side is not None:
+                query += " AND direction = ?"
+                args += (side.upper(),)
+            query += " ORDER BY (state != 'FLAT') DESC LIMIT 1"
+            row = self._conn.execute(query, args).fetchone()
             return dict(row) if row is not None else None
 
-    def get_state(self, symbol: str) -> OrderThesisState:
-        rec = self.get_record(symbol)
+    def get_state(self, symbol: str, side: str | None = None) -> OrderThesisState:
+        rec = self.get_record(symbol, side)
         if rec is None:
             return OrderThesisState.FLAT
         return OrderThesisState(rec["state"])
+
+    def has_active_thesis(self, symbol: str, side: str | None = None) -> bool:
+        with self._lock:
+            sql = "SELECT 1 FROM order_thesis_fsm WHERE symbol=? AND state != 'FLAT'"
+            args: tuple[Any, ...] = (_norm_symbol(symbol),)
+            if side is not None:
+                sql += " AND direction IN (?, '')"
+                args += (side.upper(),)
+            return self._conn.execute(sql + " LIMIT 1", args).fetchone() is not None
 
     def open_thesis(
         self,
@@ -317,6 +345,7 @@ class OrderThesisFSMStore:
         ttl_sec: float = 1200.0,
         now_utc: datetime | None = None,
         replace_pending_limit: bool = False,
+        allow_hedge: bool = False,
     ) -> dict[str, Any]:
         """Open an active thesis on a FLAT symbol (raises ValueError if another thesis is active)."""
         sym = _norm_symbol(symbol)
@@ -335,16 +364,20 @@ class OrderThesisFSMStore:
         dir_norm = str(direction or "").strip().upper() or "LONG"
 
         with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
-                "SELECT * FROM order_thesis_fsm WHERE symbol = ?",
-                (sym,),
+                "SELECT * FROM order_thesis_fsm WHERE symbol = ? AND state != 'FLAT' "
+                + ("AND direction IN (?, '') " if allow_hedge else "") + "LIMIT 1",
+                (sym, dir_norm) if allow_hedge else (sym,),
             ).fetchone()
             if row is not None:
                 cur_state = OrderThesisState(row["state"])
                 if cur_state != OrderThesisState.FLAT:
-                    if replace_pending_limit and cur_state == OrderThesisState.PENDING_LIMIT:
-                        pass
+                    if replace_pending_limit and not allow_hedge and cur_state == OrderThesisState.PENDING_LIMIT:
+                        if row['direction'] != dir_norm:
+                            self._conn.execute("DELETE FROM order_thesis_fsm WHERE symbol=? AND direction=?", (sym, row['direction']))
                     else:
+                        self._conn.rollback()
                         raise ValueError(
                             f"SINGLE_ACTIVE_THESIS_VIOLATION: {sym} already in state {cur_state.value} "
                             f"(thesis_id={row['thesis_id']})"
@@ -356,7 +389,7 @@ class OrderThesisFSMStore:
                     entry_order_id, client_order_id, limit_expires_at_utc,
                     reason, opened_at_utc, updated_at_utc
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(symbol) DO UPDATE SET
+                ON CONFLICT(symbol, direction) DO UPDATE SET
                     thesis_id = excluded.thesis_id,
                     decision_id = excluded.decision_id,
                     direction = excluded.direction,
@@ -384,7 +417,7 @@ class OrderThesisFSMStore:
             )
             self._conn.commit()
             out = self._conn.execute(
-                "SELECT * FROM order_thesis_fsm WHERE symbol = ?", (sym,)
+                "SELECT * FROM order_thesis_fsm WHERE symbol = ? AND direction = ?", (sym, dir_norm)
             ).fetchone()
             return dict(out) if out is not None else {}
 
@@ -396,6 +429,7 @@ class OrderThesisFSMStore:
         reason: str = "",
         entry_order_id: str | None = None,
         now_utc: datetime | None = None,
+        side: str | None = None,
     ) -> dict[str, Any]:
         """Validate and persist state transition according to ALLOWED_FSM_TRANSITIONS."""
         sym = _norm_symbol(symbol)
@@ -403,10 +437,12 @@ class OrderThesisFSMStore:
         now_iso = _utc_now_iso(now_utc)
 
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM order_thesis_fsm WHERE symbol = ?",
-                (sym,),
-            ).fetchone()
+            query = "SELECT * FROM order_thesis_fsm WHERE symbol = ?"
+            args: tuple[Any, ...] = (sym,)
+            if side is not None:
+                query += " AND direction = ?"
+                args += (side.upper(),)
+            row = self._conn.execute(query + " ORDER BY (state != 'FLAT') DESC LIMIT 1", args).fetchone()
             cur = OrderThesisState(row["state"]) if row is not None else OrderThesisState.FLAT
             if dst not in ALLOWED_FSM_TRANSITIONS[cur]:
                 raise ValueError(
@@ -425,9 +461,9 @@ class OrderThesisFSMStore:
                         symbol, thesis_id, decision_id, direction, state,
                         entry_order_id, client_order_id, limit_expires_at_utc,
                         reason, opened_at_utc, updated_at_utc
-                    ) VALUES (?, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?)
+                    ) VALUES (?, NULL, NULL, ?, ?, ?, NULL, ?, ?, ?, ?)
                     """,
-                    (sym, dst.value, entry_order_id, exp_iso, reason, now_iso, now_iso),
+                    (sym, side.upper() if side else '', dst.value, entry_order_id, exp_iso, reason, now_iso, now_iso),
                 )
             else:
                 self._conn.execute(
@@ -438,13 +474,13 @@ class OrderThesisFSMStore:
                         limit_expires_at_utc = ?,
                         reason = ?,
                         updated_at_utc = ?
-                    WHERE symbol = ?
+                    WHERE symbol = ? AND direction = ?
                     """,
-                    (dst.value, entry_order_id, exp_iso, reason, now_iso, sym),
+                    (dst.value, entry_order_id, exp_iso, reason, now_iso, sym, row['direction']),
                 )
             self._conn.commit()
             updated = self._conn.execute(
-                "SELECT * FROM order_thesis_fsm WHERE symbol = ?", (sym,)
+                "SELECT * FROM order_thesis_fsm WHERE symbol = ? AND direction = ?", (sym, row['direction'] if row is not None else (side.upper() if side else ''))
             ).fetchone()
             res = dict(updated) if updated is not None else {"symbol": sym, "state": dst.value}
             res["previous_state"] = cur.value
@@ -469,6 +505,59 @@ class OrderThesisFSMStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def _reconcile_legs(self, positions: Sequence[Mapping[str, Any]], orders: Sequence[Mapping[str, Any]],
+                        allowed_symbols: Sequence[str] | None, *, now_utc: datetime | None) -> list[dict[str, Any]]:
+        allowed = {_norm_symbol(s) for s in allowed_symbols} if allowed_symbols is not None else None
+        def key(obj: Mapping[str, Any]) -> tuple[str, str]:
+            sym = _norm_symbol(str(obj.get('symbol') or ''))
+            side = str(obj.get('positionSide') or obj.get('side') or '').upper()
+            return sym, side if side in ('LONG', 'SHORT') else ''
+        pos = {key(p) for p in positions if float(p.get('contracts') or 0) > 0}
+        by_leg: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+        unknown: set[str] = set()
+        for order in orders:
+            sym, side = key(order)
+            if not side:
+                unknown.add(sym)
+            else:
+                by_leg.setdefault((sym, side), []).append(order)
+        with self._lock:
+            rows = [dict(r) for r in self._conn.execute("SELECT * FROM order_thesis_fsm WHERE state != 'FLAT'")]
+        keys = pos | set(by_leg) | {(r['symbol'], r['direction']) for r in rows}
+        events: list[dict[str, Any]] = []
+        for sym, side in sorted(keys):
+            if not sym or side not in ('LONG', 'SHORT') or (allowed is not None and sym not in allowed):
+                continue
+            rec = self.get_record(sym, side)
+            cur = OrderThesisState(rec['state']) if rec else OrderThesisState.FLAT
+            leg_orders = by_leg.get((sym, side), [])
+            has_sl = any('STOP' in str(o.get('rawType') or o.get('type') or '').upper() and 'PROFIT' not in str(o.get('rawType') or o.get('type') or '').upper() for o in leg_orders)
+            has_entry = any(o.get('reduceOnly') is not True and str(o.get('rawType') or o.get('type') or '').upper() == 'LIMIT' for o in leg_orders)
+            if (sym, side) in pos:
+                dst = OrderThesisState.OPEN_PROTECTED if has_sl else OrderThesisState.OPEN_UNPROTECTED
+            elif has_entry:
+                dst = OrderThesisState.PENDING_LIMIT
+            elif sym in unknown:
+                continue
+            else:
+                if cur == OrderThesisState.RECONCILING and rec and rec.get('reason') == 'SUBMISSION_OUTCOME_UNKNOWN':
+                    continue
+                # A submitted order can be absent from a stale exchange snapshot.
+                # Retain its reservation until its TTL has elapsed.
+                if cur == OrderThesisState.PENDING_LIMIT and rec and rec.get('limit_expires_at_utc') and rec['limit_expires_at_utc'] > _utc_now_iso(now_utc):
+                    continue
+                dst = OrderThesisState.FLAT
+            if cur == dst:
+                continue
+            if dst not in ALLOWED_FSM_TRANSITIONS[cur]:
+                self.transition(sym, OrderThesisState.RECONCILING, side=side, reason='RECONCILE_INTERMEDIATE', now_utc=now_utc)
+            self.transition(sym, dst, side=side, reason=f'RECONCILED:{cur.value}->{dst.value}', now_utc=now_utc)
+            events.append({'symbol': sym, 'side': side, 'thesis_id': rec.get('thesis_id') if rec else None,
+                           'from_state': cur.value, 'to_state': dst.value,
+                           'expired_thesis': cur == OrderThesisState.PENDING_LIMIT and dst == OrderThesisState.FLAT,
+                           'closed_position': cur in (OrderThesisState.OPEN_PROTECTED, OrderThesisState.OPEN_UNPROTECTED, OrderThesisState.CLOSING) and dst == OrderThesisState.FLAT})
+        return events
+
     def reconcile_with_exchange(
         self,
         open_positions: Sequence[Mapping[str, Any]],
@@ -476,8 +565,11 @@ class OrderThesisFSMStore:
         allowed_symbols: Sequence[str] | None = None,
         *,
         now_utc: datetime | None = None,
+        allow_hedge: bool = False,
     ) -> list[dict[str, Any]]:
         """Reconcile SQLite FSM state against live/mock exchange positions and orders."""
+        if allow_hedge:
+            return self._reconcile_legs(open_positions, open_orders, allowed_symbols, now_utc=now_utc)
         allowed_set = (
             {_norm_symbol(s) for s in allowed_symbols if str(s).strip()}
             if allowed_symbols is not None

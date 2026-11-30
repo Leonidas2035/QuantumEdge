@@ -361,12 +361,18 @@ class PrefixContextAssembler:
         include_images: bool = False,
         extra_reference_playbook: str = "",
         risk_limits: RiskConfig | Mapping[str, Any] | None = None,
+        trading_style: str = 'standard',
+        allow_hedge: bool = False,
+        no_llm_loss_close: bool = False,
+        scalp_tp_vst: float | None = None,
+        min_ev_floor_bps: float = 8.0,
     ) -> None:
         self.serializer = serializer or MarketContextSerializer()
         self.thesis_store = thesis_store or ThesisMemoryStore()
         self.snapshot_store = snapshot_store or SnapshotStore()
         self.include_images = include_images
         self.risk_limits = risk_limits
+        self.trading_style = trading_style
         self.last_resync_mode: ResyncMode | None = None
         self.p0_static = build_p0_static_prefix(
             extra_reference_playbook=extra_reference_playbook
@@ -576,6 +582,8 @@ class PrefixContextAssembler:
             "=== P2_STAGE2_DEEP_DRILLDOWN ===",
             json.dumps(s2_header, separators=(",", ":"), sort_keys=True),
         ]
+        if self.trading_style == 'scalp-hedge':
+            p2_parts.append('EXEC_PROFILE_V1|style=SCALP_HEDGE|target_net_tp_vst=30..50|no_loss_close=YES|hedge_on_setup_flip=YES|prefer_limit=YES|note=Harvest 30-50 VST profits quickly; NEVER close underwater legs at a loss; open opposing hedge leg when setup flips.')
         intra_delta = self._intra_hour_thesis_delta()
         if intra_delta:
             p2_parts.append(intra_delta)
