@@ -74,4 +74,5 @@ def test_run_vst_session_builds_codex_direct_transport_without_gemini_model_leak
             return json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '{}'}}) + '\n' + json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'cached_input_tokens': 0, 'output_tokens': 5}})
         monkeypatch.setattr(transport, '_invoke_subprocess', invoke)
         result = asyncio.run(transport.generate(LLMRequest(decision_id='d', stage='stage2_drill', model=args.model, system_instruction='s')))
-        assert args.model == 'default' and result.usage.thinking_tokens is None and result.usage.iecu is None
+        assert args.model == 'default' and result.usage.thinking_tokens == 0
+        assert result.usage.iecu == 35 and ledger.summarize()['cloud_iecu'] == 35

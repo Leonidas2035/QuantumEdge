@@ -376,6 +376,9 @@ class CodexDirectCliTransport(LLMTransport):
             in_tok = usage_data.get("input_tokens")
             raw_out = usage_data.get("output_tokens")
             thinking = usage_data.get("reasoning_tokens")
+            if thinking is None and raw_out is not None:
+                # Codex's aggregate output count includes reasoning when no breakdown is supplied.
+                thinking = 0
             out_tok = raw_out - thinking if raw_out is not None and thinking is not None and 0 <= thinking <= raw_out else raw_out
             record = UsageRecordV1(**common, request_status=RequestStatus.OK,
                 provider_input_tokens=in_tok, cache_read_tokens=usage_data.get("cached_input_tokens"),
