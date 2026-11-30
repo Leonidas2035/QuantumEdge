@@ -288,3 +288,14 @@ def test_xrp_overnight_profile_allows_vst_spread_and_50x_order_under_pair_cap(tm
             service.fsm.close()
 
     asyncio.run(run())
+
+
+def test_vst_entry_order_leverage_is_counted_in_shared_margin():
+    from quantum_edge_core.execution.lean_executor import LeanExecutor
+    from tools.run_xrp_dca_hedge import _normalize_vst_order
+
+    order = _normalize_vst_order({"symbol": "SUI/USDT:USDT", "amount": 40_000, "price": .65,
+                                  "info": {"positionSide": "LONG", "leverage": "50X", "reduceOnly": "false"}})
+    positions, pending = LeanExecutor._snapshot_margin([], [order])
+    assert positions == {}
+    assert pending == 520

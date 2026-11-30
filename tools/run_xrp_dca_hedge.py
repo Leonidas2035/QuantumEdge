@@ -95,15 +95,8 @@ class VstMarketSource:
         status = fetch_vst_status(self.client, fallback_symbols=(self.config.symbol,),
                                   rate_limiter=self.limiter)
         # A strict order read prevents the adapter's degraded fallback from appearing empty.
-        orders = self.limiter.call_with_rate_limit(self.client.fetch_open_orders)
-        for order in orders:
-            info = order.get("info") or {}
-            order["symbol"] = str(order["symbol"]).split(":")[0].replace("/", "")
-            order["positionSide"] = order.get("positionSide") or info.get("positionSide")
-            if order.get("reduceOnly") is None:
-                order["reduceOnly"] = info.get("reduceOnly")
-            if isinstance(order.get("reduceOnly"), str):
-                order["reduceOnly"] = order["reduceOnly"].lower() == "true"
+        orders = [_normalize_vst_order(order) for order in
+                  self.limiter.call_with_rate_limit(self.client.fetch_open_orders)]
         status["open_orders"] = orders
         ctx = fetch_full_vst_context(self.client, self.config.symbol, timeframes=("1m", "5m"),
             ohlcv_limit=160, include_analytics=False, shared_vst_status=status, rate_limiter=self.limiter,
@@ -124,6 +117,25 @@ class VstMarketSource:
             status["open_positions"], orders, book, bars["1m"], bars["5m"], trades, oi,
             float(ctx.derivatives.get("funding_rate") or 0), btc_bps,
             ctx.account_state.get("free_margin_vst"))
+
+
+def _normalize_vst_order(raw: dict) -> dict:
+    order = dict(raw)
+    info = order.get("info") or {}
+    order["symbol"] = str(order["symbol"]).split(":")[0].replace("/", "")
+    order["positionSide"] = order.get("positionSide") or info.get("positionSide")
+    if order.get("reduceOnly") is None:
+        order["reduceOnly"] = info.get("reduceOnly")
+    if isinstance(order.get("reduceOnly"), str):
+        order["reduceOnly"] = order["reduceOnly"].lower() == "true"
+    # VST reports working order leverage as strings such as "50X".
+    leverage = order.get("leverage") or info.get("leverage")
+    try:
+        value = float(str(leverage).strip().lower().removesuffix("x"))
+    except (TypeError, ValueError):
+        value = 0.0
+    order["leverage"] = value if math.isfinite(value) and value >= 1 else None
+    return order
 
 
 class MockDirectorTransport:
