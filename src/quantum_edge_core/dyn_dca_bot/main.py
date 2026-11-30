@@ -259,13 +259,27 @@ class DynDCAService:
         if opening:
             if proposal.action == "OPEN_BASKET" and self.config.enable_magnet_effect and tick.book:
                 walls = self.aggregator.analyze_orderbook(tick.book)
-                candidate = self.planner.dca.magnet_price(tick.bid if buy else tick.ask, walls, "buy" if buy else "sell")
-                if candidate != (tick.bid if buy else tick.ask):
+                quote, order_side = (tick.bid, "buy") if buy else (tick.ask, "sell")
+                candidate = self.planner.dca.magnet_price(quote, walls, order_side)
+                if candidate != self.planner.dca.magnet_price(quote, {}, order_side):
                     price = min(price, candidate) if buy else max(price, candidate)
                     passive = price < tick.ask if buy else price > tick.bid
             valuation = max(price, tick.ask)
             quantity = min(quantity, proposal.margin_vst * self.config.leverage / valuation)
             quantity = math.floor(quantity / self.amount_step) * self.amount_step
+            open_notional = max(
+                sum(float(row["contracts"]) * max(valuation, float(row["entry_price"]))
+                    for row in positions.values()),
+                (state.basket_margin_used + state.hedge_margin_used) * self.config.leverage,
+            )
+            pending_notional = 0.0
+            for order in tick.orders:
+                if order["symbol"] == self.config.symbol and str(order.get("reduceOnly")).lower() != "true":
+                    if order.get("amount") is None or order.get("price") is None:
+                        return "PAIR_NOTIONAL_DATA_UNAVAILABLE"
+                    pending_notional += max(0, float(order["amount"]) - float(order.get("filled") or 0)) * float(order["price"])
+            if open_notional + pending_notional + quantity * valuation > self.config.pair_margin_cap_vst * self.config.leverage:
+                return "PAIR_NOTIONAL_CAP"
             if quantity <= 0 or (tick.free_margin is not None and tick.free_margin < proposal.margin_vst):
                 return "INSUFFICIENT_FREE_MARGIN"
         else:
@@ -287,11 +301,13 @@ class DynDCAService:
             if leg_net <= 0 or leg_net + realized < target:
                 return "NO_LOSS_TP_VIOLATION"
         action = ("OPEN_" if opening else "CLOSE_") + side
+        # Stay inside the canonical liquidation buffer at both 20x and 50x.
+        sl_distance = min(.038, .95 * self.executor.risk_guard.config.liquidation_safety_factor / self.config.leverage)
         dec = TradeDecision(
             decision_id=f"xrp-{uuid.uuid4().hex[:20]}", symbol=self.config.symbol, action=action,
             order_type="LIMIT", entry_price=price, qty=quantity, margin_vst=proposal.margin_vst,
             leverage=self.config.leverage, reason=proposal.reason,
-            sl_price=price * (.962 if side == "LONG" else 1.038) if opening else None,
+            sl_price=price * (1 - sl_distance if side == "LONG" else 1 + sl_distance) if opening else None,
         )
         client_id = self.executor.ledger.make_client_order_id(dec.decision_id, dec.symbol, dec.action)
         state.pending = dict(client_id=client_id, action=proposal.action, side=side,

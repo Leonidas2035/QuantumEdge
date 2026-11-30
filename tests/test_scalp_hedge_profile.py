@@ -188,3 +188,40 @@ def test_scalp_profile_escalates_local_hold_to_cloud_stage2(tmp_path):
         assert result.decision_payload['escalation_reason'] == 'SCALP_EV_ESCALATION'
         asyncio.run(local.close())
         store.close()
+
+
+def test_overnight_scalp_tp_accepts_90_and_preserves_default():
+    from tools.run_vst_session import _resolve_scalp_tp_vst, build_parser
+
+    args = build_parser().parse_args(["--trading-style", "scalp-hedge", "--scalp-tp-vst", "90"])
+    assert _resolve_scalp_tp_vst(args.scalp_tp_vst, args.trading_style) == 90
+    assert _resolve_scalp_tp_vst(None, "scalp-hedge") == 40
+    assert _resolve_scalp_tp_vst(500, "scalp-hedge") == 500
+    with pytest.raises(ValueError, match="between 30 and 500"):
+        _resolve_scalp_tp_vst(500.01, "scalp-hedge")
+
+
+def test_scalp_bridge_sizes_market_entry_against_existing_pair_notional(tmp_path):
+    from quantum_edge_core.contracts.lean import TradeDecision
+    from quantum_edge_core.execution.harness_bridge import PaperExchangeClient
+    from quantum_edge_core.execution.lean_executor import LeanExecutor
+    from quantum_edge_core.execution.order_ledger import OrderLedger, OrderThesisFSMStore
+    from quantum_edge_core.execution.risk_guard import LeanRiskGuard, RiskConfig
+    from tools.run_vst_session import _ScalpSessionBridge
+
+    venue = PaperExchangeClient()
+    guard = LeanRiskGuard(RiskConfig.for_qe_isolated_50x(symbols=("BNBUSDT",)))
+    with OrderThesisFSMStore(tmp_path / "fsm.sqlite") as fsm:
+        executor = LeanExecutor(venue, OrderLedger(tmp_path / "orders.sqlite"), guard,
+                                order_fsm=fsm, allow_hedge=True)
+        bridge = _ScalpSessionBridge(executor, tmp_path / "journal.jsonl")
+        result = bridge.submit_decision(
+            TradeDecision(decision_id="overnight-cap", symbol="BNBUSDT", action="OPEN_SHORT",
+                          order_type="MARKET", qty=10_000, leverage=50, margin_vst=1000,
+                          sl_price=101, reason="test"),
+            current_price=100, open_positions_count=1, position_qty=400,
+            open_positions=[{"symbol": "BNBUSDT", "positionSide": "LONG", "contracts": 400,
+                             "mark_price": 100}], open_orders=[],
+        )
+    assert result.status == "SUBMITTED"
+    assert venue.submitted_orders[0]["amount"] == 100

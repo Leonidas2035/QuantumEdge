@@ -21,7 +21,12 @@ class DynDCAConfig:
     target_net_tp_vst: float = 12.0
     trailing_pullback_vst: float = 3.0
     max_allowed_spread_bps: float = 12.0
+    max_spread_grid_ratio: float = 0.35
     enable_magnet_effect: bool = True
+
+    @property
+    def pair_margin_cap_vst(self) -> float:
+        return min(self.capital_budget_vst, 1000.0, 50_000.0 / self.leverage)
 
     @property
     def total_tp_pct(self) -> float:

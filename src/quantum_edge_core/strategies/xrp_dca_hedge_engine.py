@@ -12,6 +12,7 @@ from quantum_edge_core.orchestrator.regime_director import RegimeDirectiveV1
 from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig
 from quantum_edge_core.dyn_dca_bot.execution.grid_manager import GridManager
 from quantum_edge_core.dyn_dca_bot.strategy.dca_engine import DCAEngine
+from quantum_edge_core.execution.venue_profile import build_venue_profile
 
 Side = Literal['LONG', 'SHORT']
 
@@ -66,8 +67,11 @@ class XrpDcaHedgePlanner:
         trailing_pullback_vst = self.config.trailing_pullback_vst
         base_step_bps = self.config.grid_spacing_pct * 100
         max_allowed_spread_bps = self.config.max_allowed_spread_bps
-        if self.config.symbol != 'XRPUSDT' or not 1 <= leverage <= 20 or not 0 < self.config.hedge_ratio <= .6:
-            raise ValueError('DynDCA requires XRPUSDT, leverage up to 20 and hedge ratio up to 0.60')
+        max_leverage = min(50, build_venue_profile("BINGX_VST").get_spec("XRPUSDT").max_leverage)
+        if self.config.symbol != 'XRPUSDT' or not 1 <= leverage <= max_leverage or not 0 < self.config.hedge_ratio <= .6:
+            raise ValueError(f'DynDCA requires XRPUSDT, leverage up to {max_leverage} and hedge ratio up to 0.60')
+        if not 0 < self.config.max_spread_grid_ratio <= 1:
+            raise ValueError('max_spread_grid_ratio must be in (0, 1]')
         if len(self.config.safety_margins_vst) != 3 or any(
             not math.isfinite(m) or m <= 0 for m in self.config.safety_margins_vst
         ):
@@ -130,10 +134,11 @@ class XrpDcaHedgePlanner:
                 self.save_state()
             if close:
                 return TradeProposal('CLOSE_BASKET', 'TRAILING_TAKE_PROFIT', state.basket_side, qty=state.basket_qty, grid_step_bps=step)
-        if spread_bps > self.max_allowed_spread_bps or spread_bps > .35 * step:
+        if spread_bps > self.max_allowed_spread_bps or spread_bps > self.config.max_spread_grid_ratio * step:
             return TradeProposal('HOLD', 'SPREAD_TOO_WIDE', grid_step_bps=step)
         used = state.basket_margin_used + state.hedge_margin_used
-        margin_cap = min(self.capital_budget_vst, self.capital_budget_vst * .96)
+        pair_cap = self.config.pair_margin_cap_vst
+        margin_cap = .96 * pair_cap
         if state.basket_side and not state.hedge_active and state.dca_levels_filled >= 3 and basket_unrealized_pnl < 0 and hurst > .58:
             breakout = ofi <= -.30 if state.basket_side == 'LONG' else ofi >= .30
             if breakout:
@@ -153,7 +158,7 @@ class XrpDcaHedgePlanner:
             if not side or (directive.regime == 'LONG_DCA_ONLY' and side != 'LONG') or (directive.regime == 'SHORT_DCA_ONLY' and side != 'SHORT'):
                 return TradeProposal('HOLD', 'NO_ALLOWED_ENTRY', grid_step_bps=step)
             margin = self.base_margin_vst
-            if used + margin > margin_cap:
+            if margin > .6 * pair_cap:
                 return TradeProposal('HOLD', 'CAPITAL_BUDGET_EXCEEDED', grid_step_bps=step)
             return TradeProposal('OPEN_BASKET', 'ABSORPTION_OR_SWEEP', side, margin, margin * self.leverage / price, step)
         if hurst > .55:
@@ -167,7 +172,7 @@ class XrpDcaHedgePlanner:
         fresh = absorption_id is None or absorption_id != state.last_absorption_id
         if absorbed and fresh and adverse >= step and state.dca_levels_filled in (1, 2, 3):
             margin = self.config.safety_margins_vst[state.dca_levels_filled - 1]
-            if used + margin <= margin_cap and state.basket_margin_used + margin <= .6 * self.capital_budget_vst:
+            if used + margin <= margin_cap and state.basket_margin_used + margin <= .6 * pair_cap:
                 return TradeProposal('ADD_DCA', 'ADVERSE_MOVE_AND_ABSORPTION', state.basket_side, margin, margin * self.leverage / price, step)
             return TradeProposal('HOLD', 'CAPITAL_BUDGET_EXCEEDED', grid_step_bps=step)
         return TradeProposal('HOLD', 'WAIT_FOR_SETUP', grid_step_bps=step)

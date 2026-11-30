@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import faulthandler
 import json
+import math
 import os
 import signal
 import subprocess
@@ -34,7 +35,7 @@ SRC_DIR = ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from quantum_edge_core.contracts.lean import TradeDecision
+from quantum_edge_core.contracts.lean import OrderResult, TradeDecision
 from quantum_edge_core.contracts.optimization import (
     RequestStatus,
     TransportChannel,
@@ -450,6 +451,49 @@ def _build_codex_transport(args: argparse.Namespace, ledger: UsageLedger) -> Cod
     )
 
 
+def _resolve_scalp_tp_vst(value: float | None, style: str) -> float | None:
+    if value is None:
+        return 40.0 if style == "scalp-hedge" else None
+    if not 30.0 <= value <= 500.0:
+        raise ValueError("scalp-tp-vst must be between 30 and 500")
+    return value
+
+
+class _ScalpSessionBridge(HarnessBridge):
+    """Apply the session's per-symbol cap to actual entry quantity before submission."""
+
+    def submit_decision(self, decision, current_price, open_positions_count=0, position_qty=None, **kwargs):
+        trade = decision if isinstance(decision, TradeDecision) else TradeDecision.model_validate(decision)
+        if trade.action in ("OPEN_LONG", "OPEN_SHORT"):
+            ref = (trade.entry_price or current_price) if trade.order_type == "LIMIT" else max(
+                trade.entry_price or 0.0, current_price,
+            )
+            cap = self.executor.risk_guard.config.max_notional_per_pair_vst
+            try:
+                existing = sum(
+                    abs(float(pos["contracts"])) * max(float(pos.get("mark_price") or ref), ref)
+                    for pos in kwargs.get("open_positions") or [] if pos["symbol"] == trade.symbol
+                )
+                pending = sum(
+                    max(0, float(order["amount"]) - float(order.get("filled") or 0)) * float(order["price"])
+                    for order in kwargs.get("open_orders") or [] if order["symbol"] == trade.symbol
+                    and str(order.get("reduceOnly")).lower() != "true"
+                )
+                available = min(trade.margin_vst * (trade.leverage or 1), cap - existing - pending)
+                qty = math.floor(available / ref * 1_000_000) / 1_000_000
+            except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+                qty = 0
+            if qty <= 0 or not math.isfinite(ref) or ref <= 0:
+                result = OrderResult(
+                    client_order_id=self.executor.ledger.make_client_order_id(trade.decision_id, trade.symbol, trade.action),
+                    symbol=trade.symbol, action=trade.action, status="REJECTED", error="SCALP_PAIR_NOTIONAL_UNAVAILABLE",
+                )
+                self._append_journal(trade, result)
+                return result
+            trade = trade.model_copy(update={"qty": qty})
+        return super().submit_decision(trade, current_price, open_positions_count, position_qty, **kwargs)
+
+
 async def run_persistent_session(
     args: argparse.Namespace,
     *,
@@ -465,11 +509,7 @@ async def run_persistent_session(
     trading_style = getattr(args, 'trading_style', 'standard')
     allow_hedge = bool(getattr(args, 'allow_hedge', False) or trading_style == 'scalp-hedge')
     no_llm_loss_close = bool(getattr(args, 'no_llm_loss_close', False) or trading_style == 'scalp-hedge')
-    scalp_tp_vst = getattr(args, 'scalp_tp_vst', None)
-    if scalp_tp_vst is None and trading_style == 'scalp-hedge':
-        scalp_tp_vst = 40.0
-    if scalp_tp_vst is not None and not 30 <= scalp_tp_vst <= 50:
-        raise ValueError('scalp-tp-vst must be between 30 and 50')
+    scalp_tp_vst = _resolve_scalp_tp_vst(getattr(args, "scalp_tp_vst", None), trading_style)
     min_ev_floor_bps = getattr(args, 'min_ev_floor_bps', None)
     if min_ev_floor_bps is None:
         min_ev_floor_bps = 1.5 if trading_style == 'scalp-hedge' else 8.0
@@ -492,7 +532,8 @@ async def run_persistent_session(
         max_margin_vst=args.max_margin_vst,
         max_leverage=args.max_leverage,
         max_open_positions=args.max_open_positions,
-        max_notional_per_pair_vst=args.max_notional_vst,
+        max_notional_per_pair_vst=min(args.max_notional_vst, args.max_margin_vst * args.max_leverage)
+        if trading_style == "scalp-hedge" else args.max_notional_vst,
     )
     risk_guard = LeanRiskGuard(risk_cfg)
 
@@ -559,7 +600,8 @@ async def run_persistent_session(
         allow_hedge=allow_hedge,
         no_llm_loss_close=no_llm_loss_close,
     )
-    bridge = HarnessBridge(executor, journal_path=args.journal_path)
+    bridge_type = _ScalpSessionBridge if trading_style == "scalp-hedge" else HarnessBridge
+    bridge = bridge_type(executor, journal_path=args.journal_path)
     snapshot_store = SnapshotStore()
     serializer = MarketContextSerializer()
     assembler = PrefixContextAssembler(

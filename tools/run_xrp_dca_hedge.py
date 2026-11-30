@@ -138,6 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--live-vst", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
     parser.add_argument("--config", type=Path, default=Path("config/dca.yaml"))
+    parser.add_argument("--state-dir", type=Path, default=Path("runtime"))
     parser.add_argument("--symbol", choices=["XRPUSDT"])
     parser.add_argument("--capital-budget-vst", type=float)
     parser.add_argument("--leverage", type=int)
@@ -156,17 +157,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_service(config, path, venue, director, *, reporter=None, tick_size=.0001, amount_step=1.0):
+    planner = XrpDcaHedgePlanner(path / "xrp_dca_hedge_state.sqlite3", config=config)
     fsm = OrderThesisFSMStore(path / "orders.sqlite3")
     guard = LeanRiskGuard(RiskConfig.for_qe_isolated_50x(symbols=(config.symbol,),
-        max_margin_vst=config.capital_budget_vst, max_leverage=config.leverage, max_open_positions=2,
-        max_notional_per_pair_vst=config.capital_budget_vst * config.leverage))
+        max_margin_vst=config.pair_margin_cap_vst, max_leverage=config.leverage,
+        max_open_positions=5 if config.capital_budget_vst > config.pair_margin_cap_vst else 2,
+        max_notional_per_pair_vst=50_000.0))
     executor = LeanExecutor(venue, OrderLedger(path / "orders.sqlite3"), guard, order_fsm=fsm,
         allow_hedge=True, no_llm_loss_close=True, allow_same_side_dca=True, max_dca_levels=4,
         capital_budget_vst=config.capital_budget_vst)
     bridge = HarnessBridge(executor, path / "trades.jsonl")
     watcher = PositionProtectionWatcher(venue, bridge, allowed_symbols=(config.symbol,),
         strict_prefix=True, order_fsm=fsm, allow_hedge=True, enable_breakeven_sl=False)
-    planner = XrpDcaHedgePlanner(path / "xrp_dca_hedge_state.sqlite3", config=config)
     return DynDCAService(planner, OrderRouter(bridge), director, watcher,
                          reporter=reporter, tick_size=tick_size, amount_step=amount_step)
 
@@ -210,6 +212,7 @@ async def run(args, path: Path) -> None:
         loop.add_signal_handler(sig, stop.set)
     deadline = loop.time() + 60 * args.duration_minutes
     first = True
+    last_action = None
     try:
         while not stop.is_set() and loop.time() < deadline:
             tick = await asyncio.to_thread(snapshot)
@@ -219,7 +222,10 @@ async def run(args, path: Path) -> None:
                 print(f"[START] XRPUSDT mode={'VST' if network else 'DRY_RUN'} "
                       f"spread_bps={tick.spread_bps:.2f} budget_vst={config.capital_budget_vst}", flush=True)
                 first = False
-            await service.step(tick)
+            action = await service.step(tick)
+            if action != last_action:
+                print(f"[XRP] action={action} spread_bps={tick.spread_bps:.2f}", flush=True)
+                last_action = action
             try:
                 await asyncio.wait_for(stop.wait(), timeout=min(args.tick_interval_sec,
                                                                max(0, deadline - loop.time())))
@@ -260,8 +266,8 @@ def main(argv=None) -> int:
     structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.INFO))
     try:
         if args.live_vst:
-            path = Path("runtime")
-            path.mkdir(exist_ok=True)
+            path = args.state_dir
+            path.mkdir(parents=True, exist_ok=True)
             with (path / "xrp_dca.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 asyncio.run(run(args, path))

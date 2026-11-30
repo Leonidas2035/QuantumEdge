@@ -244,3 +244,47 @@ def test_pending_reservation_survives_restart_and_prevents_second_order(tmp_path
     finally:
         restarted.fsm.close()
         restarted.planner.close()
+
+
+def test_xrp_overnight_profile_allows_vst_spread_and_50x_order_under_pair_cap(tmp_path):
+    from dataclasses import replace
+
+    from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig
+    from tools.run_xrp_dca_hedge import MockDirectorTransport, ReplayVenue, build_service
+
+    class CaptureVenue(ReplayVenue):
+        def create_order(self, **kwargs):
+            self.params = kwargs["params"]
+            return super().create_order(**kwargs)
+
+    async def run():
+        venue = CaptureVenue(50)
+        config = replace(DynDCAConfig.load(), leverage=50, capital_budget_vst=4000)
+        assert (config.base_margin_vst + sum(config.safety_margins_vst)) * (1 + config.hedge_ratio) * 50 == 48_000
+        director = RegimeDirector(MockDirectorTransport())
+        service = build_service(config, tmp_path, venue, director)
+        service.features = lambda _: dict(
+            hurst=.4, ofi=.3, bullish_absorption=True, bearish_absorption=False,
+            absorption_id="snapshot-one",
+        )
+        tick = venue.tick_at(1.0)
+        tick.bid, tick.ask = 1 - .0013425, 1 + .0013425
+        try:
+            assert service.executor.risk_guard.config.max_notional_per_pair_vst == 50_000
+            assert service.executor.capital_budget_vst == 4000
+            assert await service.step(tick) == "OPEN_BASKET"
+            stop = venue.params["stopLoss"]["triggerPrice"]
+            assert (tick.ask - stop) / tick.ask < .8 / 50
+            assert venue.positions["LONG"]["leverage"] == 50
+
+            action = service.planner.propose(
+                price=.985, spread_bps=35.01, hurst=.4, ofi=.3,
+                bullish_absorption=True, bearish_absorption=False, directive=director.directive,
+            )
+            assert action.reason == "SPREAD_TOO_WIDE"
+        finally:
+            await director.close()
+            service.planner.close()
+            service.fsm.close()
+
+    asyncio.run(run())

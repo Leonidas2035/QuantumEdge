@@ -10,5 +10,6 @@ base_profit_pct: 0.45
 funding_comp_pct: 0.20
 target_net_tp_vst: 12.0
 trailing_pullback_vst: 3.0
-max_allowed_spread_bps: 12.0
+max_allowed_spread_bps: 35.0
+max_spread_grid_ratio: 0.85
 enable_magnet_effect: true
