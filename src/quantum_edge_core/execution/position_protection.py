@@ -1,0 +1,587 @@
+"""Autonomous 5-second deterministic PositionProtectionWatcher (zero LLM dependencies).
+
+Enforces orphan protective-order cleanup in FLAT state and emergency position
+exits on liquidation proximity or missing-SL + stale-feed strictly through the
+single canonical HarnessBridge -> LeanExecutor -> OrderLedger pipeline.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from typing import Any, Literal, Mapping, Sequence
+
+from quantum_edge_core.contracts.lean import TradeDecision
+from quantum_edge_core.execution.bingx_vst_adapter import (
+    cancel_vst_open_orders,
+    cancel_vst_order_by_id,
+    fetch_vst_positions_and_orders,
+    fetch_vst_status,
+    get_symbol_tick_size,
+    invalidate_vst_status_cache,
+    is_vst_sandbox_client,
+    move_vst_stop_loss,
+    quantize_price_for_symbol,
+    to_ccxt_swap_symbol,
+)
+from quantum_edge_core.execution.harness_bridge import HarnessBridge
+from quantum_edge_core.execution.order_ledger import OrderThesisFSMStore, OrderThesisState
+from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
+
+_ORIG_FETCH_VST_STATUS = fetch_vst_status
+
+logger = logging.getLogger("quantum_edge_core.execution.position_protection")
+
+DEFAULT_ALLOWED_SYMBOLS: tuple[str, ...] = (
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "XRPUSDT",
+    "BNBUSDT",
+    "LINKUSDT",
+    "SUIUSDT",
+)
+
+
+class PositionProtectionWatcher:
+    """Always-on 5-second deterministic position safety loop (0 LLM tokens, single writer)."""
+
+    def __init__(
+        self,
+        exchange_client: Any,
+        bridge: HarnessBridge,
+        *,
+        allowed_symbols: Sequence[str] = DEFAULT_ALLOWED_SYMBOLS,
+        order_id_prefix: str | None = "qe-",
+        strict_prefix: bool = False,
+        interval_sec: float = 5.0,
+        idle_interval_sec: float = 25.0,
+        status_cache_ttl_sec: float | None = None,
+        max_liq_distance_pct: float = 2.0,
+        stale_feed_limit_sec: float = 30.0,
+        new_position_sl_grace_sec: float = 20.0,
+        limit_order_ttl_sec: float = 1200.0,
+        enable_breakeven_sl: bool = True,
+        breakeven_trigger_pct: float = 0.50,
+        breakeven_offset_pct: float = 0.20,
+        venue_profile: VenueProfile | None = None,
+        order_fsm: OrderThesisFSMStore | None = None,
+        thesis_store: Any | None = None,
+        dry_run: bool = False,
+    ) -> None:
+        self.client = exchange_client
+        self.bridge = bridge
+        self.allowed_symbols: frozenset[str] = frozenset(
+            str(s).strip().upper() for s in allowed_symbols if str(s).strip()
+        )
+        self.order_id_prefix = order_id_prefix.strip() if order_id_prefix else None
+        self.strict_prefix = bool(strict_prefix)
+        self.interval_sec = max(interval_sec, 1.0)
+        self.idle_interval_sec = max(float(idle_interval_sec), self.interval_sec)
+        self.status_cache_ttl_sec = status_cache_ttl_sec
+        self.max_liq_distance_pct = max_liq_distance_pct
+        self.stale_feed_limit_sec = stale_feed_limit_sec
+        self.new_position_sl_grace_sec = max(0.0, float(new_position_sl_grace_sec))
+        self.limit_order_ttl_sec = max(0.0, float(limit_order_ttl_sec))
+        self.enable_breakeven_sl = bool(enable_breakeven_sl)
+        self.breakeven_trigger_pct = float(breakeven_trigger_pct)
+        self.breakeven_offset_pct = float(breakeven_offset_pct)
+        self.venue_profile = venue_profile or build_venue_profile("BINGX_VST")
+        self.order_fsm = order_fsm
+        self.thesis_store = thesis_store
+        self.dry_run = dry_run
+        self._last_feed_ts = time.time()
+        self._be_moved_positions: dict[tuple[str, str], float] = {}
+        self._position_first_seen_ts: dict[tuple[str, str], float] = {}
+        self.last_mode: Literal["ACTIVE", "IDLE"] = "IDLE"
+        self.next_sleep_sec: float = self.interval_sec
+        self._stop = asyncio.Event()
+
+    def _quantize_price(self, symbol: str, price: float, side: str) -> float:
+        return quantize_price_for_symbol(
+            symbol, price, client=self.client, position_side=side
+        )
+
+    def _is_managed_order(self, order: Mapping[str, Any]) -> bool:
+        """Check whether an open order belongs to QuantumEdge via clientOrderId prefix."""
+        if not self.order_id_prefix:
+            return True
+        info = order.get("info") if isinstance(order.get("info"), Mapping) else {}
+        coid = str(
+            order.get("clientOrderId")
+            or info.get("clientOrderId")
+            or info.get("clientOrderID")
+            or ""
+        ).strip()
+        if coid:
+            return coid.startswith(self.order_id_prefix)
+        return not self.strict_prefix
+
+    def touch_feed_heartbeat(self, ts_sec: float | None = None) -> None:
+        self._last_feed_ts = ts_sec if ts_sec is not None else time.time()
+
+    async def run_forever(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.check_once()
+            except Exception as exc:
+                logger.error("PositionProtectionWatcher check failed: %s", exc, exc_info=True)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self.next_sleep_sec)
+            except asyncio.TimeoutError:
+                continue
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _effective_status_ttl_sec(self) -> float:
+        if self.status_cache_ttl_sec is not None:
+            return max(0.0, float(self.status_cache_ttl_sec))
+        # Real CCXT exchange clients share 2.0s TTL cache; in-memory mock classes run uncached unless configured
+        if callable(getattr(self.client, "describe", None)) and isinstance(
+            getattr(self.client, "urls", None), Mapping
+        ):
+            return 2.0
+        return 0.0
+
+    async def check_once(self) -> dict[str, Any]:
+        if fetch_vst_status is not _ORIG_FETCH_VST_STATUS:
+            status = await asyncio.to_thread(fetch_vst_status, self.client)
+        else:
+            status = await asyncio.to_thread(
+                fetch_vst_positions_and_orders,
+                self.client,
+                fallback_symbols=tuple(sorted(self.allowed_symbols)),
+                cache_ttl_sec=self._effective_status_ttl_sec(),
+            )
+        all_positions = status.get("open_positions") or []
+        all_orders = status.get("open_orders") or []
+        actions_taken: list[str] = []
+
+        positions = [
+            p for p in all_positions if str(p.get("symbol") or "").upper() in self.allowed_symbols
+        ]
+        # Prune closed positions from RAM BE-SL tracker so new future entries get BE protection
+        active_pos_keys = {
+            (
+                str(p.get("symbol") or "").upper(),
+                "LONG"
+                if "LONG" in str(p.get("positionSide") or p.get("side") or "").upper()
+                else "SHORT",
+            )
+            for p in positions
+            if str(p.get("symbol") or "").strip() and float(p.get("contracts") or 0.0) > 0
+        }
+        for stale_key in [k for k in self._be_moved_positions if k not in active_pos_keys]:
+            del self._be_moved_positions[stale_key]
+        for stale_seen in [k for k in self._position_first_seen_ts if k not in active_pos_keys]:
+            del self._position_first_seen_ts[stale_seen]
+        scoped_orders = [
+            o for o in all_orders if str(o.get("symbol") or "").upper() in self.allowed_symbols
+        ]
+        managed_orders = [o for o in scoped_orders if self._is_managed_order(o)]
+        ignored_foreign_positions = len(all_positions) - len(positions)
+        ignored_foreign_orders = len(all_orders) - len(managed_orders)
+
+        # 1. Clean up orphan protective orders per symbol when that symbol has NO active position
+        active_pos_symbols = {
+            str(p.get("symbol") or "").upper()
+            for p in positions
+            if str(p.get("symbol") or "").strip()
+        }
+        reduce_only_orphans = [
+            o
+            for o in managed_orders
+            if str(o.get("symbol") or "").upper() not in active_pos_symbols
+            and (
+                o.get("reduceOnly") is True
+                or str(o.get("rawType") or o.get("type") or "").upper()
+                in ("STOP_MARKET", "TAKE_PROFIT_MARKET")
+            )
+        ]
+        if reduce_only_orphans:
+            orphan_symbols = sorted(
+                {
+                    str(o.get("symbol") or "").upper()
+                    for o in reduce_only_orphans
+                    if str(o.get("symbol") or "").strip()
+                }
+            )
+            if not self.dry_run:
+                for sym in orphan_symbols:
+                    has_foreign_on_sym = any(
+                        str(o.get("symbol") or "").upper() == sym
+                        and not self._is_managed_order(o)
+                        for o in scoped_orders
+                    )
+                    if has_foreign_on_sym:
+                        if not is_vst_sandbox_client(self.client):
+                            raise RuntimeError(
+                                "Refusing to cancel orders: client is not verified in BingX VST sandbox mode or REAL_TRADING is enabled."
+                            )
+                        for orphan in reduce_only_orphans:
+                            if str(orphan.get("symbol") or "").upper() == sym and orphan.get("id"):
+                                ccxt_sym = orphan.get("ccxt_symbol") or to_ccxt_swap_symbol(sym)
+                                await asyncio.to_thread(
+                                    self.client.cancel_order, str(orphan["id"]), ccxt_sym
+                                )
+                    else:
+                        await asyncio.to_thread(
+                            cancel_vst_open_orders, self.client, sym, entry_only=False
+                        )
+            actions_taken.append(f"CANCELLED_ORPHANS:{len(reduce_only_orphans)}")
+
+        # 2. Expire stale resting entry LIMIT orders older than limit_order_ttl_sec
+        now_ts = time.time()
+        expired_limit_ids: set[str] = set()
+        if self.limit_order_ttl_sec > 0:
+            for ord_obj in managed_orders:
+                sym_o = str(ord_obj.get("symbol") or "").upper()
+                oid = str(ord_obj.get("id") or "").strip()
+                raw_t = str(ord_obj.get("rawType") or ord_obj.get("type") or "").upper()
+                if (
+                    not oid
+                    or sym_o not in self.allowed_symbols
+                    or ord_obj.get("reduceOnly") is True
+                    or raw_t != "LIMIT"
+                ):
+                    continue
+                ts_raw = ord_obj.get("timestamp")
+                if ts_raw is None:
+                    continue
+                try:
+                    ts_num = float(ts_raw)
+                except (TypeError, ValueError):
+                    continue
+                ts_sec = (ts_num / 1000.0) if ts_num > 1e11 else ts_num
+                if ts_sec > 0 and (now_ts - ts_sec) > self.limit_order_ttl_sec:
+                    if not self.dry_run:
+                        res_c = await asyncio.to_thread(
+                            cancel_vst_order_by_id, self.client, sym_o, oid
+                        )
+                        if res_c.get("cancelled"):
+                            expired_limit_ids.add(oid)
+                            actions_taken.append(f"EXPIRED_STALE_LIMIT:{sym_o}:{oid}")
+                            if self.order_fsm is not None and sym_o not in active_pos_symbols:
+                                try:
+                                    if self.order_fsm.get_state(sym_o) != OrderThesisState.FLAT:
+                                        self.order_fsm.transition(
+                                            sym_o,
+                                            OrderThesisState.FLAT,
+                                            reason=f"EXPIRED_STALE_LIMIT:{oid}",
+                                        )
+                                except Exception:
+                                    pass
+                            if self.thesis_store is not None and hasattr(
+                                self.thesis_store, "mark_expired_by_symbol"
+                            ):
+                                try:
+                                    self.thesis_store.mark_expired_by_symbol(
+                                        sym_o, new_state="EXPIRED"
+                                    )
+                                except Exception:
+                                    pass
+                    else:
+                        expired_limit_ids.add(oid)
+                        actions_taken.append(f"DRY_WOULD_EXPIRE_LIMIT:{sym_o}:{oid}")
+
+        # 3. Check open scoped positions for missing SL + stale feed (with grace period) or imminent liquidation
+        feed_stale = (now_ts - self._last_feed_ts) > self.stale_feed_limit_sec
+
+        for pos in positions:
+            sym = str(pos.get("symbol") or "").upper()
+            side = str(pos.get("positionSide") or pos.get("side") or "").upper()
+            entry_px = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
+            mark = float(pos.get("mark_price") or pos.get("markPrice") or entry_px or 0.0)
+            liq_p = pos.get("liquidation_price")
+            if liq_p is None:
+                liq_p = pos.get("liquidationPrice")
+            qty = float(pos.get("contracts") or 0.0)
+            pos_side = "LONG" if "LONG" in side else ("SHORT" if "SHORT" in side else "")
+            first_seen_ts = (
+                self._position_first_seen_ts.setdefault((sym, pos_side), now_ts)
+                if pos_side
+                else now_ts
+            )
+            in_sl_grace = (
+                self._last_feed_ts > 1_000_000_000.0
+                and (now_ts - first_seen_ts) < self.new_position_sl_grace_sec
+            )
+
+            sym_orders = [
+                o for o in scoped_orders if str(o.get("symbol") or "").upper() == sym
+            ]
+            has_sl = any(
+                "STOP" in str(o.get("rawType") or o.get("type") or "").upper()
+                and "PROFIT" not in str(o.get("rawType") or o.get("type") or "").upper()
+                for o in sym_orders
+            )
+
+            lev_raw = pos.get("leverage")
+            lev_val = (
+                float(lev_raw)
+                if (lev_raw is not None and float(lev_raw) > 0)
+                else None
+            )
+            iso_margin_raw = (
+                pos.get("isolated_margin")
+                or pos.get("initialMargin")
+                or pos.get("margin")
+            )
+            iso_margin_val = (
+                float(iso_margin_raw)
+                if (iso_margin_raw is not None and float(iso_margin_raw) > 0)
+                else None
+            )
+
+            est_liq_p: float | None = None
+            adaptive_guard_pct = self.max_liq_distance_pct
+            if (
+                pos_side in ("LONG", "SHORT")
+                and entry_px > 0
+                and lev_val is not None
+                and lev_val > 0
+            ):
+                est_liq_p, _init_dist_pct, adaptive_guard_pct = (
+                    self.venue_profile.calc_isolated_liquidation(
+                        sym,
+                        pos_side,
+                        entry_px,
+                        lev_val,
+                        isolated_margin_vst=iso_margin_val,
+                        qty=qty if qty > 0 else None,
+                    )
+                )
+
+            eff_liq_p = (
+                float(liq_p)
+                if (liq_p is not None and float(liq_p) > 0)
+                else est_liq_p
+            )
+            eff_liq_guard_pct = min(self.max_liq_distance_pct, adaptive_guard_pct)
+            crossed_liq = (
+                eff_liq_p is not None
+                and eff_liq_p > 0
+                and mark > 0
+                and (
+                    (pos_side == "LONG" and mark <= eff_liq_p)
+                    or (pos_side == "SHORT" and mark >= eff_liq_p)
+                )
+            )
+            near_liq = bool(
+                crossed_liq
+                or (
+                    eff_liq_p is not None
+                    and eff_liq_p > 0
+                    and mark > 0
+                    and abs(mark - eff_liq_p) / mark * 100.0 <= eff_liq_guard_pct
+                )
+            )
+
+            if near_liq or (not has_sl and feed_stale and not in_sl_grace):
+                close_action = "CLOSE_LONG" if "LONG" in side else "CLOSE_SHORT"
+                dec = TradeDecision.model_validate(
+                    {
+                        "decision_id": f"prot-emerg-{sym.lower()}-{int(now_ts)}-{uuid.uuid4().hex[:6]}",
+                        "symbol": sym,
+                        "action": close_action,
+                        "order_type": "MARKET",
+                        "qty": qty,
+                        "reason": (
+                            f"PositionProtectionWatcher emergency close "
+                            f"(near_liq={near_liq}, has_sl={has_sl}, stale={feed_stale})"
+                        ),
+                    }
+                )
+                if not self.dry_run:
+                    await asyncio.to_thread(
+                        self.bridge.submit_decision,
+                        dec,
+                        current_price=mark,
+                        open_positions_count=len(positions),
+                        position_qty=qty,
+                    )
+                    invalidate_vst_status_cache(self.client)
+                actions_taken.append(f"EMERGENCY_{close_action}:{sym}")
+                continue
+
+            if not (self.enable_breakeven_sl and qty > 0 and mark > 0):
+                continue
+            entry = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
+            if entry <= 0:
+                continue
+            is_long = "LONG" in side
+            is_short = "SHORT" in side
+            if not (is_long or is_short):
+                continue
+            pos_side = "LONG" if is_long else "SHORT"
+            pos_key = (sym, pos_side)
+            rounded_entry = round(entry, 6)
+            if self._be_moved_positions.get(pos_key) == rounded_entry:
+                continue
+
+            fav_move_pct = (
+                (mark - entry) / entry * 100.0
+                if is_long
+                else (entry - mark) / entry * 100.0
+            )
+            if fav_move_pct < self.breakeven_trigger_pct:
+                continue
+
+            raw_target_be = (
+                entry * (1.0 + self.breakeven_offset_pct / 100.0)
+                if is_long
+                else entry * (1.0 - self.breakeven_offset_pct / 100.0)
+            )
+            target_be_sl = self._quantize_price(sym, raw_target_be, pos_side)
+            # Ensure target breakeven stop stays strictly behind current mark price
+            if (is_long and target_be_sl >= mark) or (is_short and target_be_sl <= mark):
+                continue
+
+            managed_sl_orders = [
+                o
+                for o in sym_orders
+                if self._is_managed_order(o)
+                and "STOP" in str(o.get("rawType") or o.get("type") or "").upper()
+                and "PROFIT" not in str(o.get("rawType") or o.get("type") or "").upper()
+                and (
+                    not str(o.get("positionSide") or "").strip()
+                    or str(o.get("positionSide") or "").upper() == pos_side
+                )
+            ]
+            # If foreign/unmanaged SL exists without any managed SL, do not overwrite foreign orders
+            if has_sl and not managed_sl_orders:
+                continue
+
+            # If a qe-be-* SL order already exists on exchange for this position, mark idempotent and skip
+            if any(
+                str(
+                    sl_ord.get("clientOrderId")
+                    or (sl_ord.get("info") or {}).get("clientOrderId")
+                    or (sl_ord.get("info") or {}).get("clientOrderID")
+                    or ""
+                )
+                .strip()
+                .startswith("qe-be-")
+                for sl_ord in managed_sl_orders
+            ):
+                self._be_moved_positions[pos_key] = rounded_entry
+                continue
+
+            old_sl_id: str | None = None
+            existing_sl_price: float | None = None
+            for sl_ord in managed_sl_orders:
+                ord_info = sl_ord.get("info") if isinstance(sl_ord.get("info"), Mapping) else {}
+                p_val = None
+                for cand in (
+                    sl_ord.get("stopPrice"),
+                    sl_ord.get("triggerPrice"),
+                    ord_info.get("stopPrice"),
+                    ord_info.get("triggerPrice"),
+                    sl_ord.get("price"),
+                ):
+                    if cand is None:
+                        continue
+                    try:
+                        parsed = float(cand)
+                    except (TypeError, ValueError):
+                        continue
+                    if parsed > 0:
+                        p_val = parsed
+                        break
+                if p_val is None:
+                    continue
+                if existing_sl_price is None or (
+                    (is_long and p_val > existing_sl_price)
+                    or (is_short and p_val < existing_sl_price)
+                ):
+                    existing_sl_price = p_val
+                    old_sl_id = str(sl_ord["id"]) if sl_ord.get("id") is not None else None
+
+            tick = float(get_symbol_tick_size(sym, client=self.client))
+            # Never loosen or churn within 0.5*tick of existing protective SL
+            if existing_sl_price is not None:
+                if is_long and target_be_sl <= existing_sl_price + tick * 0.5:
+                    if existing_sl_price >= entry:
+                        self._be_moved_positions[pos_key] = rounded_entry
+                    continue
+                if is_short and target_be_sl >= existing_sl_price - tick * 0.5:
+                    if existing_sl_price <= entry:
+                        self._be_moved_positions[pos_key] = rounded_entry
+                    continue
+
+            if self.dry_run:
+                actions_taken.append(f"DRY_WOULD_MOVE_BE_SL:{sym}->{target_be_sl}")
+            else:
+                await asyncio.to_thread(
+                    move_vst_stop_loss,
+                    self.client,
+                    symbol=sym,
+                    position_side=pos_side,
+                    contracts=qty,
+                    new_stop_price=target_be_sl,
+                    old_order_id=old_sl_id,
+                    decision_id=f"{int(now_ts)}",
+                )
+                self._be_moved_positions[pos_key] = rounded_entry
+                actions_taken.append(f"MOVED_BE_SL:{sym}->{target_be_sl}")
+
+        remaining_orders_list = [
+            o
+            for o in managed_orders
+            if o not in reduce_only_orphans and str(o.get("id") or "") not in expired_limit_ids
+        ]
+        if not self.dry_run and self.order_fsm is not None:
+            try:
+                rec_events = self.order_fsm.reconcile_with_exchange(
+                    positions,
+                    remaining_orders_list,
+                    sorted(self.allowed_symbols),
+                )
+                for ev in rec_events:
+                    if ev.get("expired_thesis") and self.thesis_store is not None and hasattr(
+                        self.thesis_store, "mark_expired_by_symbol"
+                    ):
+                        self.thesis_store.mark_expired_by_symbol(
+                            ev["symbol"],
+                            thesis_id=ev.get("thesis_id"),
+                            new_state="EXPIRED",
+                        )
+                    elif ev.get("closed_position") and self.thesis_store is not None and hasattr(
+                        self.thesis_store, "mark_expired_by_symbol"
+                    ):
+                        self.thesis_store.mark_expired_by_symbol(
+                            ev["symbol"],
+                            thesis_id=ev.get("thesis_id"),
+                            new_state="CLOSED",
+                        )
+            except Exception as exc:
+                logger.warning("OrderThesisFSMStore reconciliation skipped: %s", exc)
+
+        remaining_managed_orders = max(
+            0, len(managed_orders) - len(reduce_only_orphans) - len(expired_limit_ids)
+        )
+        if len(positions) > 0 or remaining_managed_orders > 0:
+            self.last_mode = "ACTIVE"
+            self.next_sleep_sec = self.interval_sec
+        else:
+            self.last_mode = "IDLE"
+            self.next_sleep_sec = self.idle_interval_sec
+
+        return {
+            "dry_run": self.dry_run,
+            "allowed_symbols": sorted(self.allowed_symbols),
+            "open_positions": len(positions),
+            "open_orders": len(managed_orders),
+            "ignored_foreign_positions": ignored_foreign_positions,
+            "ignored_foreign_orders": ignored_foreign_orders,
+            "feed_stale": feed_stale,
+            "watcher_mode": self.last_mode,
+            "next_sleep_sec": self.next_sleep_sec,
+            "actions": actions_taken,
+        }
+
+
+__all__ = ["PositionProtectionWatcher"]

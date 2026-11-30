@@ -2,36 +2,218 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from quantum_edge_core.contracts.lean import TradeDecision
+
+QUANTUMEDGE_DEFAULT_UNIVERSE: tuple[str, ...] = ("BNBUSDT", "LINKUSDT", "SUIUSDT")
+
+
+@dataclass(frozen=True, slots=True)
+class HTFAlignmentVerdict:
+    """Soft macro-beta alignment verdict gating counter-trend altcoin entries vs BTC 4h regime."""
+
+    status: Literal[
+        "ALIGNED",
+        "NEUTRAL",
+        "COUNTER_TREND_SCALED",
+        "REJECT_HTF_BETA_CONFLICT",
+    ]
+    size_multiplier: float
+    max_leverage_cap: int
+    require_limit_order: bool
+    reason: str
+
+
+def _extract_beta_fields(beta_metrics: Any | None) -> tuple[float, float, float]:
+    if beta_metrics is None:
+        return 1.0, 0.0, 0.0
+    if isinstance(beta_metrics, Mapping):
+        b = beta_metrics.get("beta_to_btc")
+        c = beta_metrics.get("corr_to_btc")
+        ra = beta_metrics.get("resid_alpha_4h_bps")
+    else:
+        b = getattr(beta_metrics, "beta_to_btc", None)
+        c = getattr(beta_metrics, "corr_to_btc", None)
+        ra = getattr(beta_metrics, "resid_alpha_4h_bps", None)
+    return (
+        float(b) if b is not None else 1.0,
+        float(c) if c is not None else 0.0,
+        float(ra) if ra is not None else 0.0,
+    )
+
+
+def evaluate_htf_alignment_gate(
+    *,
+    symbol: str,
+    side: str,
+    btc_4h_regime: Literal["UP", "RANGE", "DOWN"] | str = "RANGE",
+    btc_4h_p_down: float = 0.0,
+    btc_4h_p_up: float = 0.0,
+    beta_metrics: Any | None = None,
+    ev_net_bps: float = 0.0,
+    htf_1h_di_aligned: bool = False,
+) -> HTFAlignmentVerdict:
+    """Evaluate soft HTF alignment gate without reducing max_leverage=50 on trend-aligned setups."""
+    sym = str(symbol or "").strip().upper()
+    side_raw = str(side or "").strip().upper()
+    side_u = "LONG" if "LONG" in side_raw else ("SHORT" if "SHORT" in side_raw else "FLAT")
+    reg = str(btc_4h_regime or "RANGE").strip().upper()
+    if reg not in ("UP", "RANGE", "DOWN"):
+        reg = "RANGE"
+
+    if sym == "BTCUSDT" or side_u == "FLAT" or reg == "RANGE":
+        return HTFAlignmentVerdict(
+            status="ALIGNED",
+            size_multiplier=1.0,
+            max_leverage_cap=50,
+            require_limit_order=False,
+            reason=f"ALIGNED_OR_RANGE({sym},{reg})",
+        )
+
+    if (side_u == "LONG" and reg == "UP") or (side_u == "SHORT" and reg == "DOWN"):
+        return HTFAlignmentVerdict(
+            status="ALIGNED",
+            size_multiplier=1.0,
+            max_leverage_cap=50,
+            require_limit_order=False,
+            reason=f"TREND_ALIGNED_BTC_4H_{reg}",
+        )
+
+    # Counter-trend altcoin (LONG vs BTC 4h DOWN, or SHORT vs BTC 4h UP)
+    beta, corr, ra4h = _extract_beta_fields(beta_metrics)
+    dom_prob = float(btc_4h_p_down) if reg == "DOWN" else float(btc_4h_p_up)
+    alpha_ok = (ra4h >= 35.0) if side_u == "LONG" else (ra4h <= -35.0)
+
+    if (
+        dom_prob >= 0.70
+        and beta >= 0.85
+        and corr >= 0.55
+        and not alpha_ok
+        and not bool(htf_1h_di_aligned)
+    ):
+        return HTFAlignmentVerdict(
+            status="REJECT_HTF_BETA_CONFLICT",
+            size_multiplier=0.0,
+            max_leverage_cap=0,
+            require_limit_order=True,
+            reason=(
+                f"REJECT_HTF_BETA_CONFLICT: {sym} {side_u} vs BTC_4H_{reg} "
+                f"(p={dom_prob:.2f}, beta={beta:.2f}, corr={corr:.2f}, ra4h={ra4h:+.1f}bps)"
+            ),
+        )
+
+    if alpha_ok or float(ev_net_bps) >= 25.0 or bool(htf_1h_di_aligned):
+        return HTFAlignmentVerdict(
+            status="COUNTER_TREND_SCALED",
+            size_multiplier=0.35,
+            max_leverage_cap=10,
+            require_limit_order=True,
+            reason=(
+                f"COUNTER_TREND_SCALED: {sym} {side_u} vs BTC_4H_{reg} "
+                f"(ra4h={ra4h:+.1f}bps, ev={float(ev_net_bps):.1f}bps, di1h={bool(htf_1h_di_aligned)})"
+            ),
+        )
+
+    return HTFAlignmentVerdict(
+        status="REJECT_HTF_BETA_CONFLICT",
+        size_multiplier=0.0,
+        max_leverage_cap=0,
+        require_limit_order=True,
+        reason=(
+            f"REJECT_HTF_BETA_CONFLICT: {sym} {side_u} lacks idiosyncratic alpha/EV vs BTC_4H_{reg} "
+            f"(ra4h={ra4h:+.1f}bps, ev={float(ev_net_bps):.1f}bps)"
+        ),
+    )
 
 
 @dataclass(slots=True)
 class RiskConfig:
-    allowed_symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
+    allowed_symbols: tuple[str, ...] = (
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "XRPUSDT",
+        "BNBUSDT",
+        "LINKUSDT",
+        "SUIUSDT",
+    )
     max_margin_vst: float = 1000.0
     max_leverage: int = 50
     max_open_positions: int = 3
+    max_notional_per_pair_vst: float = 50_000.0
     require_sl_on_open: bool = True
+    require_isolated_margin: bool = True
+    enforce_sl_before_liquidation: bool = True
+    liquidation_safety_factor: float = 0.80
     entry_enabled: bool = True
+
+    @classmethod
+    def for_qe_isolated_50x(
+        cls,
+        *,
+        symbols: Sequence[str] = QUANTUMEDGE_DEFAULT_UNIVERSE,
+        max_margin_vst: float = 1000.0,
+        max_leverage: int = 50,
+        max_open_positions: int = 3,
+        max_notional_per_pair_vst: float = 50_000.0,
+    ) -> RiskConfig:
+        """Build isolated-margin 50x RiskConfig scoped strictly to the session universe."""
+        cleaned = tuple(str(s).strip().upper() for s in symbols if str(s).strip())
+        return cls(
+            allowed_symbols=cleaned or QUANTUMEDGE_DEFAULT_UNIVERSE,
+            max_margin_vst=float(max_margin_vst),
+            max_leverage=int(max_leverage),
+            max_open_positions=int(max_open_positions),
+            max_notional_per_pair_vst=float(max_notional_per_pair_vst),
+            require_sl_on_open=True,
+            require_isolated_margin=True,
+            enforce_sl_before_liquidation=True,
+            liquidation_safety_factor=0.80,
+            entry_enabled=True,
+        )
 
 
 class LeanRiskGuard:
-    """Enforces 4 essential pre-trade safety checks on entries without blocking exits."""
+    """Enforces pre-trade safety checks on entries without blocking exits."""
 
     def __init__(self, config: RiskConfig | None = None) -> None:
         self.config = config or RiskConfig()
+        self._pending_htf_verdicts: dict[str, HTFAlignmentVerdict] = {}
+
+    def bind_next_htf_verdict(
+        self, decision_id: str, verdict: HTFAlignmentVerdict | None
+    ) -> None:
+        """Bind a pre-computed HTFAlignmentVerdict for a specific decision_id prior to bridge submission."""
+        if verdict is None or not decision_id:
+            return
+        if len(self._pending_htf_verdicts) > 64:
+            self._pending_htf_verdicts.clear()
+        self._pending_htf_verdicts[str(decision_id)] = verdict
 
     def validate(
         self,
         decision: TradeDecision,
         open_positions_count: int,
         current_price: float,
+        *,
+        htf_verdict: HTFAlignmentVerdict | None = None,
     ) -> tuple[bool, str]:
+        eff_htf = htf_verdict or self._pending_htf_verdicts.pop(
+            str(decision.decision_id), None
+        )
         # Exits and HOLD are never blocked by entry limits
         if decision.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT"):
             return True, "OK"
+
+        # 0. Soft HTF Alignment Gate (QE-06B)
+        if eff_htf is not None and eff_htf.status == "REJECT_HTF_BETA_CONFLICT":
+            reason_str = eff_htf.reason
+            if not reason_str.startswith("REJECT_HTF_BETA_CONFLICT"):
+                reason_str = f"REJECT_HTF_BETA_CONFLICT: {reason_str}"
+            return False, reason_str
 
         # 1. Entry enabled & allowed symbol
         if not self.config.entry_enabled:
@@ -39,7 +221,7 @@ class LeanRiskGuard:
         if decision.symbol not in self.config.allowed_symbols:
             return False, f"SYMBOL_NOT_ALLOWED: {decision.symbol}"
 
-        # 2. Margin and leverage bounds
+        # 2. Margin, leverage, and max notional per pair bounds
         if decision.margin_vst <= 0 or decision.margin_vst > self.config.max_margin_vst:
             return (
                 False,
@@ -50,6 +232,12 @@ class LeanRiskGuard:
                 False,
                 f"INVALID_LEVERAGE: leverage={decision.leverage} must be in [1, {self.config.max_leverage}]",
             )
+        notional_vst = float(decision.margin_vst) * float(decision.leverage)
+        if notional_vst > self.config.max_notional_per_pair_vst:
+            return (
+                False,
+                f"MAX_NOTIONAL_EXCEEDED: notional={notional_vst:.2f} > max_notional_per_pair_vst={self.config.max_notional_per_pair_vst:.2f}",
+            )
 
         # 3. Open positions cap
         if open_positions_count >= self.config.max_open_positions:
@@ -58,13 +246,13 @@ class LeanRiskGuard:
                 f"MAX_OPEN_POSITIONS_REACHED: {open_positions_count} >= {self.config.max_open_positions}",
             )
 
-        # 4. Stop-loss presence and directional validity
+        # 4. Stop-loss presence, directional validity, and SL-before-liquidation buffer
+        ref_price = (
+            decision.entry_price
+            if (decision.entry_price is not None and decision.entry_price > 0)
+            else current_price
+        )
         if self.config.require_sl_on_open:
-            ref_price = (
-                decision.entry_price
-                if (decision.entry_price is not None and decision.entry_price > 0)
-                else current_price
-            )
             if decision.sl_price is None or decision.sl_price <= 0:
                 return False, "MISSING_STOP_LOSS: sl_price is required for opening positions"
             if ref_price <= 0:
@@ -78,6 +266,20 @@ class LeanRiskGuard:
                 return (
                     False,
                     f"INVALID_STOP_LOSS: OPEN_SHORT requires sl_price ({decision.sl_price}) > ref_price ({ref_price})",
+                )
+
+        if (
+            self.config.enforce_sl_before_liquidation
+            and decision.leverage >= 10
+            and ref_price > 0
+            and decision.sl_price is not None
+        ):
+            sl_distance_pct = abs(ref_price - decision.sl_price) / ref_price
+            max_sl_distance_pct = self.config.liquidation_safety_factor / float(decision.leverage)
+            if sl_distance_pct > max_sl_distance_pct:
+                return (
+                    False,
+                    f"SL_BEYOND_LIQUIDATION_BUFFER: sl_dist={sl_distance_pct * 100.0:.2f}% > max_safe={max_sl_distance_pct * 100.0:.2f}% at {decision.leverage}x",
                 )
 
         return True, "OK"

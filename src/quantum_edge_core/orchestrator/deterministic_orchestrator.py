@@ -1,0 +1,1916 @@
+"""Deterministic 2-Stage Progressive Disclosure Orchestrator & RAM-First PreFetchCoordinator.
+
+Eliminates O(N^2) ReAct loops by gathering all 4 asset contexts in RAM prior to
+inference, running a fast Stage-1 cross-asset screen (thinking_level=LOW), and
+drilling down on at most 1 candidate in Stage-2 before delegating execution to
+the canonical HarnessBridge -> LeanRiskGuard -> LeanExecutor -> OrderLedger pipeline.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, Mapping, Protocol, Sequence, TypeVar
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel
+
+from quantum_edge_core.contracts.lean import TradeDecision
+from quantum_edge_core.contracts.optimization import (
+    CritiqueVerdictV1,
+    DecisionAuditV1,
+    ExternalAdvisoryV1,
+    ForecastBundleV1,
+    HoldBlockerCode,
+    MarketFeatureSetV1,
+    ScenarioEvalV1,
+    ScreeningDecisionV1,
+    SymbolScenariosV1,
+    ThinkingLevel,
+    TradeDecisionV2,
+)
+from quantum_edge_core.execution.analytics_enricher import compute_btc_beta
+from quantum_edge_core.execution.bingx_vst_adapter import (
+    ApiBudgetStats,
+    BingXRestRateLimiter,
+    GLOBAL_API_BUDGET_STATS,
+    OhlcvRamTtlCache,
+    _exec_rest_call,
+    cancel_vst_order_by_id,
+    fetch_full_vst_context,
+    fetch_vst_status,
+    is_vst_sandbox_client,
+    normalize_compact_symbol,
+    to_ccxt_swap_symbol,
+)
+from quantum_edge_core.execution.harness_bridge import HarnessBridge
+from quantum_edge_core.execution.market_context_serializer import (
+    MarketContextSerializer,
+    _compute_macd,
+    _compute_rsi_wilder,
+    resolve_tf_hierarchy,
+)
+from quantum_edge_core.execution.position_sizer import ConvictionPositionSizer
+from quantum_edge_core.execution.risk_guard import (
+    HTFAlignmentVerdict,
+    RiskConfig,
+    evaluate_htf_alignment_gate,
+)
+from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
+from quantum_edge_core.orchestrator.prompts import build_p0_static_prefix
+from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
+from quantum_edge_ml.forecasting.tsfm_shadow import TSFMShadowManager
+from quantum_edge_ml.model_router.backends.local_llamacpp import LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT, LocalLlamaCppTransport
+from quantum_edge_ml.model_router.backends.transport import (
+    ImageAttachment,
+    LLMRequest,
+    LLMTransport,
+)
+from quantum_edge_ml.model_router.reasoning_router import ReasoningEffortRouter
+from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+
+logger = logging.getLogger("quantum_edge_core.orchestrator.deterministic_orchestrator")
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+def extract_account_risk_limits(
+    bundle: Any,
+    override: RiskConfig | Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build compact session risk_limits block for P2.account so the LLM sees actual caps."""
+    if isinstance(override, RiskConfig):
+        return {
+            "max_margin_vst": override.max_margin_vst,
+            "max_leverage": override.max_leverage,
+            "max_notional_vst": override.max_notional_per_pair_vst,
+            "max_open_pos": override.max_open_positions,
+        }
+    if isinstance(override, Mapping):
+        return {
+            "max_margin_vst": override.get("max_margin_vst", 1000.0),
+            "max_leverage": override.get("max_leverage", 50),
+            "max_notional_vst": override.get("max_notional_vst", override.get("max_notional_per_pair_vst", 50_000.0)),
+            "max_open_pos": override.get("max_open_pos", override.get("max_open_positions", 3)),
+        }
+    vst_rl = (getattr(bundle, "vst_status", None) or {}).get("risk_limits")
+    if isinstance(vst_rl, Mapping):
+        return dict(vst_rl)
+    for ctx in (getattr(bundle, "contexts_by_symbol", None) or {}).values():
+        ctx_rl = (ctx or {}).get("risk_limits")
+        if isinstance(ctx_rl, Mapping) and ctx_rl:
+            return {
+                "max_margin_vst": ctx_rl.get("max_margin_vst", 1000.0),
+                "max_leverage": ctx_rl.get("max_leverage", 50),
+                "max_notional_vst": ctx_rl.get(
+                    "max_notional_vst",
+                    float(ctx_rl.get("max_margin_vst", 1000.0)) * float(ctx_rl.get("max_leverage", 50)),
+                ),
+                "max_open_pos": ctx_rl.get("max_open_positions", ctx_rl.get("max_open_pos", 3)),
+            }
+    dflt = RiskConfig()
+    return {
+        "max_margin_vst": dflt.max_margin_vst,
+        "max_leverage": dflt.max_leverage,
+        "max_notional_vst": dflt.max_notional_per_pair_vst,
+        "max_open_pos": dflt.max_open_positions,
+    }
+
+
+class LocalForecastProvider:
+    """In-RAM cached ForecastPipeline manager producing calibrated ForecastBundleV1 per cycle."""
+
+    def __init__(
+        self,
+        *,
+        horizon: Literal["5m", "15m", "1h"] = "15m",
+        timeframe: str = "15m",
+        horizon_steps: int = 3,
+        refit_interval_sec: float = 900.0,
+        random_state: int = 42,
+    ) -> None:
+        self.horizon = horizon
+        self.timeframe = timeframe
+        self.horizon_steps = int(horizon_steps)
+        self.refit_interval_sec = float(refit_interval_sec)
+        self.random_state = int(random_state)
+        self._pipelines: dict[str, tuple[float, Any]] = {}
+        self._hmm_1h: dict[str, tuple[float, Any]] = {}
+        self.last_used_tf_by_symbol: dict[str, str] = {}
+        self.last_hmm_tf_by_symbol: dict[str, str] = {}
+
+    @staticmethod
+    def _bars_to_ohlcv_df(bars: Sequence[Any]) -> pd.DataFrame:
+        rows: list[dict[str, float]] = []
+        for b in bars:
+            if isinstance(b, Mapping):
+                rows.append(
+                    {
+                        "ts": float(b.get("ts") if b.get("ts") is not None else b.get("timestamp", 0)),
+                        "open": float(b["open"]),
+                        "high": float(b["high"]),
+                        "low": float(b["low"]),
+                        "close": float(b["close"]),
+                        "volume": float(b.get("volume", 0.0)),
+                    }
+                )
+            elif isinstance(b, (list, tuple)) and len(b) >= 6:
+                rows.append(
+                    {
+                        "ts": float(b[0]),
+                        "open": float(b[1]),
+                        "high": float(b[2]),
+                        "low": float(b[3]),
+                        "close": float(b[4]),
+                        "volume": float(b[5]),
+                    }
+                )
+        rows.sort(key=lambda r: r["ts"])
+        return pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"]).astype(float)
+
+    def build_forecasts(
+        self,
+        bundle: PreFetchedBundle,
+        *,
+        now_monotonic: float | None = None,
+    ) -> dict[str, ForecastBundleV1]:
+        """Fit/reuse cached in-RAM ForecastPipelines (15m LGBM + 1h CausalHMM) and return ForecastBundleV1."""
+        from quantum_edge_ml.forecasting.pipeline import CausalHMMFilter, ForecastPipeline
+
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        out: dict[str, ForecastBundleV1] = {}
+        for sym, ctx in bundle.contexts_by_symbol.items():
+            ohlcv = (ctx or {}).get("ohlcv_by_tf") or {}
+            chosen_tf: str | None = None
+            bars: Sequence[Any] = ()
+            seen_tfs: set[str] = set()
+            for cand_tf in (self.timeframe, "15m", "1h", "5m"):
+                if cand_tf in seen_tfs:
+                    continue
+                seen_tfs.add(cand_tf)
+                cand_bars = ohlcv.get(cand_tf) or []
+                if len(cand_bars) >= 40:
+                    chosen_tf = cand_tf
+                    bars = cand_bars
+                    break
+            if len(bars) < 40 or chosen_tf is None:
+                continue
+            self.last_used_tf_by_symbol[sym] = chosen_tf
+            try:
+                df = self._bars_to_ohlcv_df(bars)
+                if len(df) < 40 or df["close"].nunique() < 5:
+                    continue
+                cached = self._pipelines.get(sym)
+                if cached is None or (now - cached[0]) >= self.refit_interval_sec:
+                    pipe = ForecastPipeline.fit_from_ohlcv(
+                        df,
+                        horizon_steps=self.horizon_steps,
+                        random_state=self.random_state,
+                    )
+                    self._pipelines[sym] = (now, pipe)
+                else:
+                    pipe = cached[1]
+
+                hmm_features_override: np.ndarray | None = None
+                self.last_hmm_tf_by_symbol[sym] = chosen_tf
+                bars_1h = ohlcv.get("1h") or []
+                if len(bars_1h) >= 60:
+                    df_1h = self._bars_to_ohlcv_df(bars_1h)
+                    if len(df_1h) >= 60 and df_1h["close"].nunique() >= 5:
+                        hmm_1h_x, _ = ForecastPipeline.build_causal_features(df_1h)
+                        cached_h = self._hmm_1h.get(sym)
+                        if cached_h is None or (now - cached_h[0]) >= self.refit_interval_sec:
+                            hmm_1h = CausalHMMFilter(
+                                n_states=3, random_state=self.random_state
+                            ).fit(hmm_1h_x)
+                            self._hmm_1h[sym] = (now, hmm_1h)
+                        else:
+                            hmm_1h = cached_h[1]
+                        pipe.hmm = hmm_1h
+                        hmm_features_override = hmm_1h_x
+                        self.last_hmm_tf_by_symbol[sym] = "1h"
+
+                out[sym] = pipe.predict_bundle(
+                    symbol=sym,
+                    ohlcv_df=df,
+                    hmm_features=hmm_features_override,
+                    horizon=self.horizon,
+                    horizon_steps=self.horizon_steps,
+                )
+            except Exception as exc:
+                logger.warning("LocalForecastProvider failed soft for %s: %s", sym, exc)
+        return out
+
+
+def scope_vst_status_to_symbols(
+    vst_status: Mapping[str, Any],
+    allowed_symbols: Sequence[str],
+) -> dict[str, Any]:
+    """Return a copy of vst_status filtered strictly to allowed_symbols.
+
+    Prevents manual trades or sibling bots on shared demo/live accounts from
+    polluting LLM prompts, ReasoningEffortRouter exposure, or LeanRiskGuard caps.
+    """
+    allowed = {
+        normalize_compact_symbol(str(s)) or str(s).strip().upper()
+        for s in allowed_symbols
+        if str(s).strip()
+    }
+    scoped = dict(vst_status)
+    all_positions = list(vst_status.get("open_positions") or [])
+    all_orders = list(vst_status.get("open_orders") or [])
+
+    scoped_positions = [
+        dict(p)
+        for p in all_positions
+        if (normalize_compact_symbol(str(p.get("symbol") or "")) or str(p.get("symbol") or "").strip().upper())
+        in allowed
+    ]
+    scoped_orders = [
+        dict(o)
+        for o in all_orders
+        if (normalize_compact_symbol(str(o.get("symbol") or "")) or str(o.get("symbol") or "").strip().upper())
+        in allowed
+    ]
+
+    scoped["open_positions"] = scoped_positions
+    scoped["open_orders"] = scoped_orders
+    scoped["open_positions_count"] = len(scoped_positions)
+    scoped["open_orders_count"] = len(scoped_orders)
+    scoped["open_positions_symbols"] = sorted(
+        {
+            normalize_compact_symbol(str(p.get("symbol") or ""))
+            for p in scoped_positions
+            if p.get("symbol")
+        }
+    )
+    scoped["open_orders_symbols"] = sorted(
+        {
+            normalize_compact_symbol(str(o.get("symbol") or ""))
+            for o in scoped_orders
+            if o.get("symbol")
+        }
+    )
+    scoped["allowed_symbols"] = sorted(allowed)
+    scoped["ignored_foreign_positions_count"] = len(all_positions) - len(scoped_positions)
+    scoped["ignored_foreign_orders_count"] = len(all_orders) - len(scoped_orders)
+    return scoped
+
+
+def format_forecast_for_prompt(
+    forecast: ForecastBundleV1 | Mapping[str, Any] | None,
+) -> Any:
+    """Render ForecastBundleV1 (or compatible dict) via dense compact wire string."""
+    if forecast is None:
+        return None
+    if isinstance(forecast, ForecastBundleV1):
+        return forecast.to_compact_prompt_str()
+    if isinstance(forecast, Mapping):
+        try:
+            return ForecastBundleV1.model_validate(forecast).to_compact_prompt_str()
+        except Exception:
+            return dict(forecast)
+    return forecast
+
+
+def format_external_advisory_line(advisory: Any) -> str:
+    """Render compact EXT_MACRO_V1 line for Stage-1/Stage-2 P2 when advisory is available."""
+    if advisory is None:
+        return ""
+    status = getattr(advisory, "status", None)
+    if status == "UNAVAILABLE":
+        return ""
+    if hasattr(advisory, "to_compact_prompt_line"):
+        return str(advisory.to_compact_prompt_line())
+    if isinstance(advisory, Mapping) and advisory.get("status") != "UNAVAILABLE":
+        try:
+            return ExternalAdvisoryV1.model_validate(advisory).to_compact_prompt_line()
+        except Exception:
+            return ""
+    return ""
+
+
+def format_market_feature_line(feat: MarketFeatureSetV1 | Mapping[str, Any] | None) -> str:
+    """Render compact FEAT_V1 line for Stage-1/Stage-2 P2 when MarketFeatureSetV1 is available."""
+    if feat is None:
+        return ""
+    if isinstance(feat, MarketFeatureSetV1):
+        return feat.to_compact_prompt_line()
+    if isinstance(feat, Mapping) and feat.get("symbol"):
+        try:
+            return MarketFeatureSetV1.model_validate(feat).to_compact_prompt_line()
+        except Exception:
+            return ""
+    return ""
+
+
+def format_scenario_line(scen: SymbolScenariosV1 | Mapping[str, Any] | None) -> str:
+    """Render compact SCEN_V1 line for Stage-1/Stage-2 P2 when ScenarioEngine eval is present."""
+    if scen is None:
+        return ""
+    if isinstance(scen, SymbolScenariosV1):
+        return scen.to_compact_prompt_line()
+    if isinstance(scen, Mapping) and scen.get("symbol") and "long_eval" in scen and "short_eval" in scen:
+        try:
+            return SymbolScenariosV1.model_validate(scen).to_compact_prompt_line()
+        except Exception:
+            return ""
+    return ""
+
+
+def format_btc_leader_line(market_leader: Mapping[str, Any] | None) -> str:
+    """Render compact read-only BTC_LEADER macro pulse line for Stage-1/Stage-2 P2."""
+    if not isinstance(market_leader, Mapping) or market_leader.get("px") is None:
+        return ""
+    return (
+        f"BTC_LEADER|px={market_leader.get('px')}"
+        f"|15m={market_leader.get('chg_15m_bps', 0.0)}bps"
+        f"|1h={market_leader.get('chg_1h_bps', 0.0)}bps"
+        f"|4h={market_leader.get('chg_4h_bps', 0.0)}bps"
+        f"|rsi15m={market_leader.get('rsi14_15m', 50.0)}"
+        f"|mc15m={market_leader.get('macd_15m', 'FLAT')}"
+        f"|trend={market_leader.get('trend', 'RANGE')}"
+    )
+
+
+def _fetch_btc_leader_pulse(
+    client: Any,
+    *,
+    ohlcv_cache: OhlcvRamTtlCache | None = None,
+    rate_limiter: BingXRestRateLimiter | None = None,
+    api_stats: ApiBudgetStats | None = None,
+) -> dict[str, Any] | None:
+    """Read-only BTCUSDT macro pulse + 4h StickyCausalHMM regime & 15m closes in RAM."""
+    if not hasattr(client, "fetch_ohlcv"):
+        return None
+    target_stats = api_stats or GLOBAL_API_BUDGET_STATS
+    try:
+        from quantum_edge_ml.forecasting.regime_hmm import StickyCausalHMM
+
+        ccxt_sym = to_ccxt_swap_symbol("BTCUSDT")
+
+        def _get_tf_closes(tf: str, limit: int) -> list[float]:
+            if ohlcv_cache is not None:
+                cached = ohlcv_cache.get("BTCUSDT", tf, limit)
+                if cached is not None:
+                    target_stats.inc_cache_hit(1)
+                    return [float(b["close"]) for b in cached]
+            raw = (
+                _exec_rest_call(
+                    client,
+                    client.fetch_ohlcv,
+                    ccxt_sym,
+                    timeframe=tf,
+                    limit=limit,
+                    rate_limiter=rate_limiter,
+                    stats=target_stats,
+                )
+                or []
+            )
+            parsed = [
+                {
+                    "ts": int(b[0]),
+                    "open": float(b[1]),
+                    "high": float(b[2]),
+                    "low": float(b[3]),
+                    "close": float(b[4]),
+                    "volume": float(b[5]),
+                }
+                for b in raw
+            ]
+            if ohlcv_cache is not None and parsed:
+                ohlcv_cache.put("BTCUSDT", tf, limit, parsed)
+            return [b["close"] for b in parsed]
+
+        closes_15m_list = _get_tf_closes("15m", 120)
+        if len(closes_15m_list) < 2:
+            return None
+        try:
+            closes_1h_list = _get_tf_closes("1h", 240)
+        except Exception:
+            closes_1h_list = []
+        # Derive causal 4h closes aligned to the latest 1h bar (zero extra 4h REST call)
+        closes_4h_list = closes_1h_list[-1::-4][::-1] if len(closes_1h_list) >= 8 else []
+
+        closes_15m = np.array(closes_15m_list, dtype=np.float64)
+        px = float(closes_15m[-1])
+        if px <= 0:
+            return None
+        prev_15m = float(closes_15m[-2])
+        chg_15m_bps = ((px - prev_15m) / prev_15m * 10_000.0) if prev_15m > 0 else 0.0
+
+        chg_1h_bps = 0.0
+        if len(closes_1h_list) >= 2 and float(closes_1h_list[-2]) > 0:
+            c1 = float(closes_1h_list[-2])
+            chg_1h_bps = (float(closes_1h_list[-1]) - c1) / c1 * 10_000.0
+        elif len(closes_15m) >= 5 and float(closes_15m[-5]) > 0:
+            c1 = float(closes_15m[-5])
+            chg_1h_bps = (px - c1) / c1 * 10_000.0
+
+        chg_4h_bps = 0.0
+        if len(closes_1h_list) >= 5 and float(closes_1h_list[-5]) > 0:
+            c4 = float(closes_1h_list[-5])
+            chg_4h_bps = (float(closes_1h_list[-1]) - c4) / c4 * 10_000.0
+        elif len(closes_15m) >= 17 and float(closes_15m[-17]) > 0:
+            c4 = float(closes_15m[-17])
+            chg_4h_bps = (px - c4) / c4 * 10_000.0
+
+        rsi14_15m = round(float(_compute_rsi_wilder(closes_15m, 14)[-1]), 1)
+        macd_l, sig_l, hist = _compute_macd(closes_15m)
+        if float(hist[-1]) > 0 and float(macd_l[-1]) >= float(sig_l[-1]):
+            macd_15m = "BULL"
+        elif float(hist[-1]) < 0 and float(macd_l[-1]) <= float(sig_l[-1]):
+            macd_15m = "BEAR"
+        else:
+            macd_15m = "FLAT"
+
+        if chg_4h_bps >= 15.0 or (chg_1h_bps >= 10.0 and macd_15m == "BULL"):
+            trend = "BULL"
+        elif chg_4h_bps <= -15.0 or (chg_1h_bps <= -10.0 and macd_15m == "BEAR"):
+            trend = "BEAR"
+        else:
+            trend = "RANGE"
+
+        # 4h StickyCausalHMM regime with deterministic fallback on short mock series
+        btc_4h_regime: Literal["UP", "RANGE", "DOWN"] = "RANGE"
+        btc_4h_p_down = 0.25
+        btc_4h_p_up = 0.25
+        hmm_src = (
+            closes_4h_list
+            if len(closes_4h_list) >= 40
+            else (closes_1h_list if len(closes_1h_list) >= 60 else [])
+        )
+        if len(hmm_src) >= 40 and len(set(hmm_src)) >= 5:
+            try:
+                hmm_out = StickyCausalHMM().fit(hmm_src).latest_state(hmm_src)
+                btc_4h_regime = hmm_out.dominant_regime
+                btc_4h_p_down = round(hmm_out.p_down, 3)
+                btc_4h_p_up = round(hmm_out.p_up, 3)
+            except Exception:
+                pass
+        else:
+            if chg_4h_bps <= -80.0:
+                btc_4h_regime, btc_4h_p_down, btc_4h_p_up = "DOWN", 0.72, 0.10
+            elif chg_4h_bps >= 80.0:
+                btc_4h_regime, btc_4h_p_down, btc_4h_p_up = "UP", 0.10, 0.72
+
+        return {
+            "symbol": "BTCUSDT",
+            "px": round(px, 2),
+            "chg_15m_bps": round(chg_15m_bps, 1),
+            "chg_1h_bps": round(chg_1h_bps, 1),
+            "chg_4h_bps": round(chg_4h_bps, 1),
+            "rsi14_15m": rsi14_15m,
+            "macd_15m": macd_15m,
+            "trend": trend,
+            "btc_4h_regime": btc_4h_regime,
+            "btc_4h_p_down": btc_4h_p_down,
+            "btc_4h_p_up": btc_4h_p_up,
+            "_closes_15m": closes_15m_list,
+        }
+    except Exception:
+        return None
+
+
+def format_tactical_indicators_line(
+    serializer: MarketContextSerializer,
+    symbol: str,
+    ctx: Mapping[str, Any],
+) -> str:
+    """Render compact tactical TF indicators (1h/15m/5m or legacy) for Stage-1 screening."""
+    ohlcv = (ctx or {}).get("ohlcv_by_tf") or {}
+    _, tact_tfs = resolve_tf_hierarchy(ohlcv)
+    chunks: list[str] = []
+    for tf in tact_tfs:
+        bars = ohlcv.get(tf) or []
+        if not bars:
+            continue
+        p = serializer.build_structural_profile(tf, bars)
+        chunks.append(
+            f"{tf}:rsi={p['rsi14']},adx={p['adx14']},di={p['di_diff']},mc={p['macd_cross']},"
+            f"bb={p['bb_pos']},div={p['rsi_div']}/{p['macd_div']}"
+        )
+    if not chunks:
+        return ""
+    return f"TAC_IND|{symbol.upper()}|" + "|".join(chunks)
+
+
+def serialize_stage2_candidate(
+    serializer: MarketContextSerializer,
+    cand_ctx: Mapping[str, Any],
+    *,
+    include_images: bool,
+    ohlcv_tail: int = 25,
+) -> tuple[str, list[ImageAttachment]]:
+    """Serialize Stage-2 candidate context without duplicating 25-bar tactical candles."""
+    if include_images:
+        ser_cand = serializer.serialize_single_asset(
+            cand_ctx,
+            mode="hybrid_webp",
+            ohlcv_tail=ohlcv_tail,
+            include_full_liqmap=True,
+        )
+        return ser_cand.text, ser_cand.images
+
+    snap = cand_ctx.get("market_snapshot") or {}
+    sym = str(snap.get("symbol") or "UNKNOWN").upper()
+    micro = cand_ctx.get("microstructure_and_liquidity") or {}
+    ohlcv = cand_ctx.get("ohlcv_by_tf") or {}
+    sections: list[str] = []
+
+    header_obj = {
+        "sym": sym,
+        "bid": snap.get("bid"),
+        "ask": snap.get("ask"),
+        "last": snap.get("last_price"),
+        "spr_bps": snap.get("spread_bps"),
+        "stale": snap.get("is_stale"),
+        "deriv": cand_ctx.get("derivatives"),
+        "of": (micro.get("orderflow") or {}).get("metrics", {}),
+        "comp": {
+            "sig": (micro.get("composite_signal") or {}).get("signal"),
+            "score": (micro.get("composite_signal") or {}).get("score"),
+            "c": (micro.get("composite_signal") or {}).get("components"),
+        },
+    }
+    sections.append("META:" + json.dumps(header_obj, separators=(",", ":"), sort_keys=True))
+
+    if "liqmap" in micro:
+        sections.append(serializer.encode_liqmap_csv(micro["liqmap"]))
+    if "orderbook" in cand_ctx:
+        sections.append(serializer.encode_orderbook_csv(cand_ctx["orderbook"], top_n=15))
+
+    strat_tfs, tact_tfs = resolve_tf_hierarchy(ohlcv)
+    for tf in (*strat_tfs, *tact_tfs):
+        bars = ohlcv.get(tf) or []
+        if not bars:
+            continue
+        ref_hash = hashlib.sha256(
+            json.dumps(bars, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).hexdigest()[:12]
+        prof = serializer.build_structural_profile(tf, bars)
+        sections.append(
+            f"PROF_{tf}:"
+            + serializer.encode_structural_profile_wire(prof)
+            + f"|ref={ref_hash}"
+        )
+        if tf in tact_tfs:
+            # Lossless OHLCV_TICK_V1 for tactical TFs only (no duplicate DELTA_BPS_V1)
+            sections.append(serializer.encode_ohlcv_tick_delta(sym, tf, bars[-ohlcv_tail:]))
+
+    return "\n".join(sections), []
+
+
+class EffortRouterProtocol(Protocol):
+    """Protocol for Phase 6 adaptive reasoning effort routing."""
+
+    def select_level(
+        self,
+        *,
+        symbol: str,
+        ctx: dict[str, Any],
+        forecast: dict[str, Any] | None,
+        vst_status: dict[str, Any],
+        stage: int = 2,
+    ) -> tuple[float, ThinkingLevel]: ...
+
+
+@dataclass(slots=True)
+class AssembledStagePrompt:
+    """Normalized 3-layer prompt payload consumed by DeterministicTradingOrchestrator."""
+
+    p0_static: str
+    p1_slow: str
+    p2_dynamic: str
+    images: list[ImageAttachment] = field(default_factory=list)
+    prefix_hash: str = ""
+    context_hash: str = ""
+
+
+class StagePromptAssemblerProtocol(Protocol):
+    """Protocol implemented by StatelessStagePromptAssembler (Phase 3) and PrefixContextAssembler (Phase 4)."""
+
+    def assemble_stage1(
+        self,
+        *,
+        bundle: PreFetchedBundle,
+        trigger_summary: str,
+        forecasts_by_symbol: dict[str, dict[str, Any] | ForecastBundleV1] | None = None,
+    ) -> AssembledStagePrompt: ...
+
+    def assemble_stage2(
+        self,
+        *,
+        bundle: PreFetchedBundle,
+        candidate_symbol: str,
+        stage1_summary: dict[str, Any],
+        forecast: dict[str, Any] | ForecastBundleV1 | None = None,
+    ) -> AssembledStagePrompt: ...
+
+
+@dataclass(slots=True)
+class PreFetchedBundle:
+    """In-memory multi-asset snapshot gathered before LLM invocation (zero SSD writes)."""
+
+    snapshot_id: str
+    vst_status: dict[str, Any]
+    contexts_by_symbol: dict[str, dict[str, Any]]
+    fetch_ms: float
+    market_leader: dict[str, Any] | None = None
+    external_advisory: ExternalAdvisoryV1 | None = None
+    features_by_symbol: dict[str, MarketFeatureSetV1] = field(default_factory=dict)
+    scenarios_by_symbol: dict[str, SymbolScenariosV1] = field(default_factory=dict)
+
+
+class PreFetchCoordinator:
+    """Parallel in-memory collector for VST status and pair-scoped FullMarketContexts."""
+
+    def __init__(
+        self,
+        exchange_client: Any,
+        symbols: Sequence[str] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"),
+        risk_config: RiskConfig | None = None,
+        *,
+        include_btc_leader: bool = True,
+        ohlcv_cache: OhlcvRamTtlCache | None = None,
+        market_bridge: Any | None = None,
+        replay_recorder: Any | None = None,
+        rate_limiter: BingXRestRateLimiter | None = None,
+        api_stats: ApiBudgetStats | None = None,
+        external_intel_client: Any | None = None,
+    ) -> None:
+        self.client = exchange_client
+        self.symbols = tuple(s.upper() for s in symbols)
+        self.risk_config = risk_config or RiskConfig()
+        self.include_btc_leader = bool(include_btc_leader)
+        self.ohlcv_cache = ohlcv_cache if ohlcv_cache is not None else OhlcvRamTtlCache()
+        self.market_bridge = market_bridge
+        self.replay_recorder = replay_recorder
+        self.rate_limiter = rate_limiter
+        self.api_stats = api_stats
+        self.external_intel_client = external_intel_client
+
+    async def fetch_all(self, *, include_analytics: bool = True) -> PreFetchedBundle:
+        t0 = time.perf_counter()
+        raw_vst_status = await asyncio.to_thread(
+            fetch_vst_status,
+            self.client,
+            fallback_symbols=self.symbols,
+            rate_limiter=self.rate_limiter,
+            stats=self.api_stats,
+        )
+        ctx_tasks = [
+            asyncio.to_thread(
+                fetch_full_vst_context,
+                self.client,
+                sym,
+                self.risk_config,
+                ("5m", "15m", "1h", "4h", "1d"),
+                100,
+                50,
+                include_analytics,
+                ohlcv_cache=self.ohlcv_cache,
+                market_bridge=self.market_bridge,
+                shared_vst_status=raw_vst_status,
+                rate_limiter=self.rate_limiter,
+                api_stats=self.api_stats,
+            )
+            for sym in self.symbols
+        ]
+        fetch_btc = self.include_btc_leader and "BTCUSDT" not in self.symbols
+        btc_task = (
+            asyncio.to_thread(
+                _fetch_btc_leader_pulse,
+                self.client,
+                ohlcv_cache=self.ohlcv_cache,
+                rate_limiter=self.rate_limiter,
+                api_stats=self.api_stats,
+            )
+            if fetch_btc
+            else None
+        )
+        if btc_task is not None:
+            market_leader, *ctx_models = await asyncio.gather(btc_task, *ctx_tasks)
+        else:
+            ctx_models = list(await asyncio.gather(*ctx_tasks))
+            market_leader = None
+        vst_status = scope_vst_status_to_symbols(raw_vst_status, self.symbols)
+        contexts = {
+            sym: m.model_dump(mode="json") for sym, m in zip(self.symbols, ctx_models)
+        }
+        btc_closes_15m: list[float] = []
+        btc_reg: Literal["UP", "RANGE", "DOWN"] = "RANGE"
+        btc_p_dn = 0.0
+        btc_p_up = 0.0
+        if isinstance(market_leader, dict):
+            btc_closes_15m = list(market_leader.pop("_closes_15m", None) or [])
+            reg_raw = str(market_leader.get("btc_4h_regime") or "RANGE").upper()
+            if reg_raw in ("UP", "RANGE", "DOWN"):
+                btc_reg = reg_raw  # type: ignore[assignment]
+            btc_p_dn = float(market_leader.get("btc_4h_p_down") or 0.0)
+            btc_p_up = float(market_leader.get("btc_4h_p_up") or 0.0)
+        elif "BTCUSDT" in contexts:
+            btc_bars_15m = ((contexts["BTCUSDT"].get("ohlcv_by_tf") or {}).get("15m")) or []
+            btc_closes_15m = [float(b["close"]) for b in btc_bars_15m if isinstance(b, Mapping) and b.get("close")]
+
+        features_by_symbol: dict[str, MarketFeatureSetV1] = {}
+        for sym, ctx in contexts.items():
+            micro = ctx.get("microstructure_and_liquidity") or {}
+            mf_raw = dict(micro.get("market_features") or {})
+            ohlcv_sym = ctx.get("ohlcv_by_tf") or {}
+            sym_bars_15m = ohlcv_sym.get("15m") or ohlcv_sym.get("1h") or []
+            sym_closes = [float(b["close"]) for b in sym_bars_15m if isinstance(b, Mapping) and b.get("close")]
+            if sym == "BTCUSDT":
+                beta_val, corr_val, ra_last, ra_4h = 1.0, 1.0, 0.0, 0.0
+            elif len(sym_closes) >= 10 and len(btc_closes_15m) >= 10:
+                bm = compute_btc_beta(sym_closes, btc_closes_15m)
+                beta_val = bm.beta_to_btc
+                corr_val = bm.corr_to_btc
+                ra_last = bm.resid_alpha_last_bps
+                ra_4h = bm.resid_alpha_4h_bps
+            else:
+                beta_val = float(mf_raw.get("beta_to_btc", 1.0))
+                corr_val = float(mf_raw.get("corr_to_btc", 0.0))
+                ra_last = float(mf_raw.get("resid_alpha_last_bps", 0.0))
+                ra_4h = float(mf_raw.get("resid_alpha_4h_bps", 0.0))
+
+            deriv = ctx.get("derivatives") or {}
+            liq_sec = micro.get("liqmap") or {}
+            feat_obj = MarketFeatureSetV1(
+                symbol=sym,
+                oi_current=mf_raw.get("oi_current", deriv.get("open_interest")),
+                oi_delta_1h_pct=mf_raw.get("oi_delta_1h_pct"),
+                oi_delta_4h_pct=mf_raw.get("oi_delta_4h_pct"),
+                oi_series_points=int(mf_raw.get("oi_series_points") or liq_sec.get("oi_series_points") or 0),
+                liqmap_used_real_oi=bool(mf_raw.get("liqmap_used_real_oi") or liq_sec.get("used_real_oi")),
+                beta_to_btc=beta_val,
+                corr_to_btc=corr_val,
+                resid_alpha_last_bps=ra_last,
+                resid_alpha_4h_bps=ra_4h,
+                btc_4h_regime=btc_reg,
+                btc_4h_p_down=btc_p_dn,
+                btc_4h_p_up=btc_p_up,
+            )
+            features_by_symbol[sym] = feat_obj
+            if isinstance(micro, dict):
+                micro["market_features"] = feat_obj.model_dump(mode="json")
+        external_advisory: ExternalAdvisoryV1 | None = None
+        if self.external_intel_client is not None:
+            bingx_prices = {
+                sym: float(m.market_snapshot.last_price)
+                for sym, m in zip(self.symbols, ctx_models)
+                if m.market_snapshot.last_price > 0
+            }
+            try:
+                external_advisory = await asyncio.to_thread(
+                    self.external_intel_client.get_advisory,
+                    self.symbols,
+                    bingx_prices=bingx_prices,
+                )
+            except Exception as exc:
+                logger.warning("PreFetchCoordinator external_intel failed soft: %s", exc)
+                external_advisory = None
+        snap_id = f"snap-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
+        bundle = PreFetchedBundle(
+            snapshot_id=snap_id,
+            vst_status=vst_status,
+            contexts_by_symbol=contexts,
+            fetch_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            market_leader=market_leader,
+            external_advisory=external_advisory,
+            features_by_symbol=features_by_symbol,
+        )
+        if self.replay_recorder is not None and hasattr(self.replay_recorder, "record_bundle"):
+            self.replay_recorder.record_bundle(bundle)
+        return bundle
+
+
+class StatelessStagePromptAssembler:
+    """Phase 3 prompt assembler supporting both text-only OAuth proxy and multimodal WebP."""
+
+    def __init__(
+        self,
+        serializer: MarketContextSerializer | None = None,
+        *,
+        include_images: bool = False,
+        extra_reference_playbook: str = "",
+        risk_limits: RiskConfig | Mapping[str, Any] | None = None,
+    ) -> None:
+        self.serializer = serializer or MarketContextSerializer()
+        self.include_images = include_images
+        self.risk_limits = risk_limits
+        self.p0_static = build_p0_static_prefix(
+            extra_reference_playbook=extra_reference_playbook
+        )
+        self._last_p1_by_snapshot: dict[str, str] = {}
+
+    def _build_p1_slow(self, contexts_by_symbol: dict[str, dict[str, Any]]) -> str:
+        parts: list[str] = ["=== P1_MACRO_STRUCTURE ==="]
+        for sym in sorted(contexts_by_symbol.keys()):
+            ctx = contexts_by_symbol[sym]
+            ohlcv = ctx.get("ohlcv_by_tf") or {}
+            strat_tfs, _ = resolve_tf_hierarchy(ohlcv)
+            for tf in strat_tfs:
+                bars = ohlcv.get(tf) or []
+                if bars:
+                    prof = self.serializer.build_structural_profile(tf, bars)
+                    parts.append(
+                        f"MACRO|{sym}|{tf}|"
+                        + self.serializer.encode_structural_profile_wire(prof)
+                    )
+            liq = (ctx.get("microstructure_and_liquidity") or {}).get("liqmap") or {}
+            if liq.get("status") == "OK":
+                top_liq = {
+                    "near_L": liq.get("nearest_long_liq"),
+                    "near_S": liq.get("nearest_short_liq"),
+                    "strong": liq.get("strongest_zone"),
+                }
+                parts.append(
+                    f"MACRO_LIQ|{sym}|"
+                    + json.dumps(top_liq, separators=(",", ":"), sort_keys=True)
+                )
+        return "\n".join(parts)
+
+    def _get_p1_for_bundle(self, bundle: PreFetchedBundle) -> str:
+        cached = self._last_p1_by_snapshot.get(bundle.snapshot_id)
+        if cached is not None:
+            return cached
+        p1 = self._build_p1_slow(bundle.contexts_by_symbol)
+        # Keep bounded in RAM (at most 4 recent snapshot prefixes)
+        if len(self._last_p1_by_snapshot) >= 4:
+            self._last_p1_by_snapshot.clear()
+        self._last_p1_by_snapshot[bundle.snapshot_id] = p1
+        return p1
+
+    def assemble_stage1(
+        self,
+        *,
+        bundle: PreFetchedBundle,
+        trigger_summary: str,
+        forecasts_by_symbol: dict[str, dict[str, Any] | ForecastBundleV1] | None = None,
+        current_seq: int = 0,
+        regime_signature: str = "DEFAULT",
+    ) -> AssembledStagePrompt:
+        _ = (current_seq, regime_signature)
+        p1_slow = self._get_p1_for_bundle(bundle)
+        p2_parts: list[str] = [
+            "=== P2_STAGE1_SCREENING ===",
+            json.dumps(
+                {
+                    "snapshot_id": bundle.snapshot_id,
+                    "trigger": trigger_summary,
+                    "account": {
+                        "free_vst": (bundle.vst_status.get("balance_vst") or {}).get("free"),
+                        "open_pos": bundle.vst_status.get("open_positions", []),
+                        "open_ord_cnt": bundle.vst_status.get("open_orders_count", 0),
+                        "risk_limits": extract_account_risk_limits(bundle, self.risk_limits),
+                    },
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ),
+        ]
+        btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
+        if btc_line:
+            p2_parts.append(btc_line)
+        ext_line = format_external_advisory_line(getattr(bundle, "external_advisory", None))
+        if ext_line:
+            p2_parts.append(ext_line)
+        for sym in sorted(bundle.contexts_by_symbol.keys()):
+            ctx = bundle.contexts_by_symbol[sym]
+            snap = ctx.get("market_snapshot") or {}
+            micro = ctx.get("microstructure_and_liquidity") or {}
+            fc_fmt = format_forecast_for_prompt((forecasts_by_symbol or {}).get(sym))
+            row: dict[str, Any] = {
+                "sym": sym,
+                "last": snap.get("last_price"),
+                "spr_bps": snap.get("spread_bps"),
+                "of_imb10": (micro.get("orderflow") or {}).get("imbalance"),
+                "cvd": (micro.get("orderflow") or {}).get("cvd_or_delta"),
+                "comp_sig": (micro.get("composite_signal") or {}).get("signal"),
+                "comp_score": (micro.get("composite_signal") or {}).get("score"),
+                "funding": (ctx.get("derivatives") or {}).get("funding_rate"),
+            }
+            if not isinstance(fc_fmt, str):
+                row["forecast"] = fc_fmt
+            p2_parts.append(
+                "PAIR_SUM|" + json.dumps(row, separators=(",", ":"), sort_keys=True)
+            )
+            if isinstance(fc_fmt, str):
+                p2_parts.append(fc_fmt)
+            feat_line = format_market_feature_line(
+                (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
+            )
+            if feat_line:
+                p2_parts.append(feat_line)
+            scen_line = format_scenario_line(
+                (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)
+            )
+            if scen_line:
+                p2_parts.append(scen_line)
+            tac_line = format_tactical_indicators_line(self.serializer, sym, ctx)
+            if tac_line:
+                p2_parts.append(tac_line)
+            bars_5m = (ctx.get("ohlcv_by_tf") or {}).get("5m") or []
+            if bars_5m:
+                p2_parts.append(
+                    self.serializer.encode_ohlcv_delta_bps(sym, "5m", bars_5m, tail=10)
+                )
+        p2_parts.append("OUTPUT_CONTRACT: Return ONLY valid JSON matching STAGE1_SCHEMA.")
+        images = (
+            [self.serializer.render_screening_grid_webp(bundle.contexts_by_symbol, tf="15m")]
+            if self.include_images
+            else []
+        )
+        return self._finalize(p1_slow, "\n".join(p2_parts), images)
+
+    def assemble_stage2(
+        self,
+        *,
+        bundle: PreFetchedBundle,
+        candidate_symbol: str,
+        stage1_summary: dict[str, Any],
+        forecast: dict[str, Any] | ForecastBundleV1 | None = None,
+    ) -> AssembledStagePrompt:
+        p1_slow = self._get_p1_for_bundle(bundle)
+        sym = candidate_symbol.upper()
+        cand_ctx = bundle.contexts_by_symbol[sym]
+        cand_text, images = serialize_stage2_candidate(
+            self.serializer,
+            cand_ctx,
+            include_images=self.include_images,
+            ohlcv_tail=25,
+        )
+        fc_fmt = format_forecast_for_prompt(forecast)
+        s2_header: dict[str, Any] = {
+            "snapshot_id": bundle.snapshot_id,
+            "candidate": sym,
+            "stage1": stage1_summary,
+            "account": {
+                "free_vst": (bundle.vst_status.get("balance_vst") or {}).get("free"),
+                "open_pos": bundle.vst_status.get("open_positions", []),
+                "open_orders": bundle.vst_status.get("open_orders", []),
+                "risk_limits": extract_account_risk_limits(bundle, self.risk_limits),
+            },
+        }
+        if not isinstance(fc_fmt, str):
+            s2_header["forecast"] = fc_fmt
+
+        p2_parts = [
+            "=== P2_STAGE2_DEEP_DRILLDOWN ===",
+            json.dumps(s2_header, separators=(",", ":"), sort_keys=True),
+        ]
+        btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
+        if btc_line:
+            p2_parts.append(btc_line)
+        ext_line = format_external_advisory_line(getattr(bundle, "external_advisory", None))
+        if ext_line:
+            p2_parts.append(ext_line)
+        if isinstance(fc_fmt, str):
+            p2_parts.append(fc_fmt)
+        feat_line = format_market_feature_line(
+            (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
+        )
+        if feat_line:
+            p2_parts.append(feat_line)
+        scen_line = format_scenario_line(
+            (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)
+        )
+        if scen_line:
+            p2_parts.append(scen_line)
+        p2_parts.append(cand_text)
+        p2_parts.append("OUTPUT_CONTRACT: Return ONLY valid JSON matching STAGE2_SCHEMA.")
+        return self._finalize(p1_slow, "\n".join(p2_parts), images)
+
+    def observe_cache_result(self, cache_read_tokens: int | None) -> bool:
+        """No-op hook in Phase 3; overridden/delegated in Phase 4 SnapshotStore."""
+        _ = cache_read_tokens
+        return False
+
+    def upsert_thesis(
+        self,
+        *,
+        decision_id: str,
+        decision: TradeDecisionV2,
+        snapshot_id: str,
+    ) -> None:
+        """No-op hook in Phase 3; overridden/delegated in Phase 4 ThesisMemoryStore."""
+        _ = (decision_id, decision, snapshot_id)
+
+    def _finalize(
+        self,
+        p1_slow: str,
+        p2_dynamic: str,
+        images: list[ImageAttachment],
+    ) -> AssembledStagePrompt:
+        prefix_hash = hashlib.sha256(
+            (self.p0_static + "\n" + p1_slow).encode("utf-8")
+        ).hexdigest()[:16]
+        context_hash = hashlib.sha256(
+            (prefix_hash + "\n" + p2_dynamic).encode("utf-8")
+        ).hexdigest()[:16]
+        return AssembledStagePrompt(
+            p0_static=self.p0_static,
+            p1_slow=p1_slow,
+            p2_dynamic=p2_dynamic,
+            images=images,
+            prefix_hash=prefix_hash,
+            context_hash=context_hash,
+        )
+
+
+def parse_structured_model_json(raw_text: str, model_cls: type[ModelT]) -> ModelT:
+    """Resiliently parse Pydantic JSON even when wrapped in markdown code fences."""
+    stripped = raw_text.strip()
+    try:
+        return model_cls.model_validate_json(stripped)
+    except Exception:
+        pass
+
+    candidate = stripped
+    if candidate.startswith("```"):
+        lines = candidate.splitlines()
+        if len(lines) >= 3 and lines[-1].strip().startswith("```"):
+            candidate = "\n".join(lines[1:-1]).strip()
+            try:
+                return model_cls.model_validate_json(candidate)
+            except Exception:
+                pass
+
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start != -1 and end > start:
+        obj = json.loads(candidate[start : end + 1])
+        return model_cls.model_validate(obj)
+
+    return model_cls.model_validate_json(stripped)
+
+
+class DeterministicTradingOrchestrator:
+    """2-Stage Progressive Disclosure orchestrator coupled to HarnessBridge."""
+
+    def __init__(
+        self,
+        *,
+        transport: LLMTransport,
+        ledger: UsageLedger,
+        bridge: HarnessBridge,
+        assembler: Any | None = None,
+        effort_router: EffortRouterProtocol | None = None,
+        position_sizer: ConvictionPositionSizer | None = None,
+        order_fsm: Any | None = None,
+        venue_profile: VenueProfile | None = None,
+        scenario_engine: ScenarioEngine | None = None,
+        shadow_manager: TSFMShadowManager | None = None,
+        enable_scenario_ev_pre_filter: bool = True,
+        local_transport: LocalLlamaCppTransport | LLMTransport | None = None,
+        enable_local_stage1: bool = True,
+        enable_adversarial_critic: bool = False,
+        model_id: str = "gemini-4-carbon",
+        stage1_timeout_sec: float = 90.0,
+        stage2_timeout_sec: float = 150.0,
+    ) -> None:
+        self.transport = transport
+        self.ledger = ledger
+        self.assembler = assembler or StatelessStagePromptAssembler(include_images=False)
+        self.bridge = bridge
+        self.effort_router = effort_router
+        self.position_sizer = position_sizer
+        self.order_fsm = order_fsm or getattr(getattr(bridge, "executor", None), "order_fsm", None)
+        self.venue_profile = venue_profile or build_venue_profile("BINGX_VST")
+        self.scenario_engine = scenario_engine or ScenarioEngine(self.venue_profile)
+        self.shadow_manager = shadow_manager
+        self.enable_scenario_ev_pre_filter = bool(enable_scenario_ev_pre_filter)
+        self.local_transport = local_transport
+        self.enable_local_stage1 = bool(enable_local_stage1)
+        self.enable_adversarial_critic = bool(enable_adversarial_critic)
+        self.model_id = model_id
+        self.stage1_timeout_sec = float(stage1_timeout_sec)
+        self.stage2_timeout_sec = float(stage2_timeout_sec)
+
+    def _get_risk_config(self) -> RiskConfig:
+        executor = getattr(self.bridge, "executor", None)
+        guard = getattr(executor, "risk_guard", None)
+        cfg = getattr(guard, "config", None)
+        return cfg if isinstance(cfg, RiskConfig) else RiskConfig()
+
+    def _notify_cache_result(
+        self,
+        cache_read_tokens: int | None,
+        *,
+        prompt_tokens: int | None = None,
+    ) -> None:
+        if hasattr(self.assembler, "snapshot_store") and hasattr(
+            self.assembler.snapshot_store, "observe_cache_result"
+        ):
+            self.assembler.snapshot_store.observe_cache_result(
+                cache_read_tokens, prompt_tokens=prompt_tokens, stage="stage2_drill"
+            )
+        elif hasattr(self.assembler, "observe_cache_result"):
+            self.assembler.observe_cache_result(cache_read_tokens)
+
+    def _notify_thesis_upsert(
+        self,
+        *,
+        decision_id: str,
+        decision: TradeDecisionV2,
+        snapshot_id: str,
+    ) -> None:
+        if hasattr(self.assembler, "thesis_store") and hasattr(
+            self.assembler.thesis_store, "upsert_from_decision"
+        ):
+            self.assembler.thesis_store.upsert_from_decision(
+                decision_id=decision_id,
+                decision=decision,
+                snapshot_id=snapshot_id,
+            )
+        elif hasattr(self.assembler, "upsert_thesis"):
+            self.assembler.upsert_thesis(
+                decision_id=decision_id,
+                decision=decision,
+                snapshot_id=snapshot_id,
+            )
+
+    async def run_decision_cycle(
+        self,
+        bundle: PreFetchedBundle,
+        *,
+        trigger_summary: str = "HEARTBEAT_1H",
+        forecasts_by_symbol: dict[str, dict[str, Any] | ForecastBundleV1] | None = None,
+        dry_run: bool = False,
+        current_seq: int = 0,
+        regime_signature: str = "DEFAULT",
+        force_macro_sync: bool = False,
+    ) -> DecisionAuditV1:
+        decision_id = f"qe-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+        usage_ids: list[str] = []
+
+        # Defensive symbol scoping so foreign positions/orders never reach LLM, router, or RiskGuard
+        risk_cfg = self._get_risk_config()
+        scoped_vst = scope_vst_status_to_symbols(
+            bundle.vst_status, list(bundle.contexts_by_symbol.keys())
+        )
+        scoped_vst["risk_limits"] = extract_account_risk_limits(bundle, risk_cfg)
+        if not dry_run and self.order_fsm is not None and hasattr(self.order_fsm, "reconcile_with_exchange"):
+            try:
+                rec_events = self.order_fsm.reconcile_with_exchange(
+                    scoped_vst.get("open_positions") or [],
+                    scoped_vst.get("open_orders") or [],
+                    list(bundle.contexts_by_symbol.keys()),
+                )
+                t_store = getattr(self.assembler, "thesis_store", None)
+                if t_store is not None and hasattr(t_store, "mark_expired_by_symbol"):
+                    for ev in rec_events:
+                        if ev.get("expired_thesis"):
+                            t_store.mark_expired_by_symbol(
+                                ev["symbol"],
+                                thesis_id=ev.get("thesis_id"),
+                                new_state="EXPIRED",
+                            )
+                        elif ev.get("closed_position"):
+                            t_store.mark_expired_by_symbol(
+                                ev["symbol"],
+                                thesis_id=ev.get("thesis_id"),
+                                new_state="CLOSED",
+                            )
+            except Exception as exc:
+                logger.warning("Pre-cycle OrderThesisFSMStore reconciliation skipped: %s", exc)
+        scenarios_map: dict[str, SymbolScenariosV1] = dict(
+            getattr(bundle, "scenarios_by_symbol", None) or {}
+        )
+        if forecasts_by_symbol:
+            for s_sym, s_fc in forecasts_by_symbol.items():
+                if s_sym in scenarios_map or s_sym not in bundle.contexts_by_symbol:
+                    continue
+                try:
+                    c_ctx = bundle.contexts_by_symbol[s_sym]
+                    c_snap = c_ctx.get("market_snapshot") or {}
+                    c_spr = float(
+                        c_snap.get("spread_bps")
+                        or self.venue_profile.get_spec(s_sym).typical_spread_bps
+                    )
+                    c_fund = float((c_ctx.get("derivatives") or {}).get("funding_rate") or 0.0001) * 10_000.0
+                    c_comp = ((c_ctx.get("microstructure_and_liquidity") or {}).get("composite_signal") or {}).get("components") or {}
+                    c_px = float(c_snap.get("last_price") or 0.0)
+                    c_atr = float(c_comp.get("atr") or 0.0)
+                    c_atr_bps = (c_atr / c_px * 10_000.0) if (c_px > 0 and c_atr > 0) else 40.0
+                    scenarios_map[s_sym] = self.scenario_engine.evaluate_from_bundle(
+                        symbol=s_sym,
+                        forecast=s_fc,
+                        live_spread_bps=c_spr,
+                        funding_8h_bps=abs(c_fund),
+                        atr_15m_bps=max(10.0, c_atr_bps),
+                    )
+                except Exception:
+                    continue
+
+        scoped_bundle = PreFetchedBundle(
+            snapshot_id=bundle.snapshot_id,
+            vst_status=scoped_vst,
+            contexts_by_symbol=bundle.contexts_by_symbol,
+            fetch_ms=bundle.fetch_ms,
+            market_leader=bundle.market_leader,
+            external_advisory=bundle.external_advisory,
+            features_by_symbol=dict(getattr(bundle, "features_by_symbol", None) or {}),
+            scenarios_by_symbol=scenarios_map,
+        )
+
+        # === STAGE 1: Cross-Asset Screening (Local-First with fail-soft Cloud fallback) ===
+        s1_prompt = self.assembler.assemble_stage1(
+            bundle=scoped_bundle,
+            trigger_summary=trigger_summary,
+            forecasts_by_symbol=forecasts_by_symbol,
+            current_seq=current_seq,
+            regime_signature=regime_signature,
+        )
+        s1_req = LLMRequest(
+            decision_id=decision_id,
+            stage="stage1_screen",
+            model=self.model_id,
+            system_instruction=s1_prompt.p0_static,
+            p1_slow_prefix=s1_prompt.p1_slow,
+            p2_dynamic_tail=s1_prompt.p2_dynamic,
+            images=s1_prompt.images,
+            thinking_level=ThinkingLevel.LOW,
+            max_output_tokens=8_192,
+            response_schema=ScreeningDecisionV1.model_json_schema(),
+            timeout_sec=self.stage1_timeout_sec,
+            prefix_hash=s1_prompt.prefix_hash,
+            context_hash=s1_prompt.context_hash,
+            snapshot_id=scoped_bundle.snapshot_id,
+        )
+        stage1_backend = "cloud"
+        local_stage1_used = False
+        screen: ScreeningDecisionV1 | None = None
+        if self.local_transport is not None and self.enable_local_stage1:
+            try:
+                symbols = sorted(set(scoped_vst["allowed_symbols"]).intersection(scoped_bundle.contexts_by_symbol))
+                local_req = replace(s1_req, system_instruction=LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT,
+                                    max_output_tokens=192, response_schema=ScreeningDecisionV1.gbnf_json_schema(symbols))
+                s1_local_resp = await self.local_transport.generate(local_req)
+                usage_ids.append(s1_local_resp.usage.record_id)
+                screen = parse_structured_model_json(s1_local_resp.text, ScreeningDecisionV1)
+                stage1_backend = "local_llamacpp"
+                local_stage1_used = True
+            except Exception as local_exc:
+                logger.warning(
+                    "Local Stage-1 failed (%s); falling back fail-soft to cloud transport.",
+                    local_exc,
+                )
+                stage1_backend = "cloud_fallback"
+                screen = None
+
+        if screen is None:
+            s1_resp = await self.transport.generate(s1_req)
+            usage_ids.append(s1_resp.usage.record_id)
+            screen = parse_structured_model_json(s1_resp.text, ScreeningDecisionV1)
+
+        escalation_reason: str | None = None
+        if local_stage1_used:
+            esc_router = (
+                self.effort_router
+                if (
+                    self.effort_router is not None
+                    and hasattr(self.effort_router, "should_escalate_to_cloud")
+                )
+                else ReasoningEffortRouter(model_id=self.model_id)
+            )
+            open_pos_cnt = int(scoped_bundle.vst_status.get("open_positions_count") or 0)
+            should_escalate, escalation_reason = esc_router.should_escalate_to_cloud(  # type: ignore[attr-defined]
+                screen=screen,
+                scenarios_by_symbol=scoped_bundle.scenarios_by_symbol,
+                open_positions_count=open_pos_cnt,
+                force_macro_sync=force_macro_sync,
+            )
+            if not should_escalate:
+                fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
+                primary_sym = screen.candidate_symbol or fallback_sym
+                reg_str = (
+                    screen.market_regime_summary
+                    if len(screen.market_regime_summary) >= 8
+                    else f"Stage1: {screen.market_regime_summary}"
+                )
+                edge_str = (
+                    screen.candidate_rationale
+                    if len(screen.candidate_rationale) >= 8
+                    else f"Stage1: {screen.candidate_rationale}"
+                )
+                hold_blocker = (
+                    screen.hold_blocker_code
+                    if screen.hold_blocker_code != HoldBlockerCode.NONE
+                    else HoldBlockerCode.NO_LIQ_ASYMMETRY
+                )
+                hold_decision = TradeDecisionV2(
+                    regime_read=reg_str,
+                    primary_edge=edge_str,
+                    counter_thesis="Local Stage-1 screen sufficient; zero cloud escalation.",
+                    action="HOLD",
+                    symbol=primary_sym,
+                    hold_blocker_code=hold_blocker,
+                    thesis_status=screen.thesis_status,
+                    confidence=screen.confidence,
+                )
+                hold_payload = hold_decision.model_dump(mode="json")
+                hold_payload["stage1_backend"] = stage1_backend
+                hold_payload["escalation_reason"] = escalation_reason
+                local_model_id = getattr(self.local_transport, "model_name", self.model_id)
+                audit = DecisionAuditV1(
+                    decision_id=decision_id,
+                    snapshot_id=scoped_bundle.snapshot_id,
+                    context_hash=s1_prompt.context_hash,
+                    prefix_hash=s1_prompt.prefix_hash,
+                    model_provider_id=str(local_model_id),
+                    thinking_level=ThinkingLevel.LOW,
+                    usage_record_ids=usage_ids,
+                    decision_payload=hold_payload,
+                    validator_passed=True,
+                    validator_reason="LOCAL_STAGE1_FAST_HOLD",
+                    execution_result={"status": "SKIPPED_HOLD"},
+                )
+                self.ledger.record_decision_audit(audit)
+                return audit
+        elif screen.action == "HOLD":
+            fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
+            primary_sym = screen.candidate_symbol or fallback_sym
+            reg_str = (
+                screen.market_regime_summary
+                if len(screen.market_regime_summary) >= 8
+                else f"Stage1: {screen.market_regime_summary}"
+            )
+            edge_str = (
+                screen.candidate_rationale
+                if len(screen.candidate_rationale) >= 8
+                else f"Stage1: {screen.candidate_rationale}"
+            )
+            hold_decision = TradeDecisionV2(
+                regime_read=reg_str,
+                primary_edge=edge_str,
+                counter_thesis="No asymmetric edge cleared Stage-1 screening.",
+                action="HOLD",
+                symbol=primary_sym,
+                hold_blocker_code=screen.hold_blocker_code,
+                thesis_status="CONFIRMED",
+                confidence=0.80,
+            )
+            hold_payload = hold_decision.model_dump(mode="json")
+            if self.local_transport is not None:
+                hold_payload["stage1_backend"] = stage1_backend
+            audit = DecisionAuditV1(
+                decision_id=decision_id,
+                snapshot_id=scoped_bundle.snapshot_id,
+                context_hash=s1_prompt.context_hash,
+                prefix_hash=s1_prompt.prefix_hash,
+                model_provider_id=self.model_id,
+                thinking_level=ThinkingLevel.LOW,
+                usage_record_ids=usage_ids,
+                decision_payload=hold_payload,
+                validator_passed=True,
+                validator_reason="STAGE1_FAST_HOLD",
+                execution_result={"status": "SKIPPED_HOLD"},
+            )
+            self.ledger.record_decision_audit(audit)
+            return audit
+
+        # === STAGE 2: Candidate Deep Drill-Down ===
+        cand_sym = str(screen.candidate_symbol or "").strip().upper()
+        if not cand_sym and local_stage1_used:
+            # Resolve target symbol when a local HOLD was escalated (e.g. LOW_CONF_HIGH_EV_ESCALATION)
+            for pos_obj in scoped_bundle.vst_status.get("open_positions") or []:
+                ps = str(pos_obj.get("symbol") or "").strip().upper()
+                if ps in scoped_bundle.contexts_by_symbol:
+                    cand_sym = ps
+                    break
+            if not cand_sym and scoped_bundle.scenarios_by_symbol:
+                best_sym_ev = float("-inf")
+                for s_k, s_v in scoped_bundle.scenarios_by_symbol.items():
+                    if s_k in scoped_bundle.contexts_by_symbol:
+                        ev_k = float(s_v.best_direction().best_ev_bps)
+                        if ev_k > best_sym_ev:
+                            best_sym_ev = ev_k
+                            cand_sym = s_k
+            if not cand_sym:
+                cand_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
+        if cand_sym not in scoped_bundle.contexts_by_symbol:
+            oos_reason = f"SYMBOL_OUT_OF_SCOPE:{cand_sym}"
+            audit = DecisionAuditV1(
+                decision_id=decision_id,
+                snapshot_id=scoped_bundle.snapshot_id,
+                context_hash=s1_prompt.context_hash,
+                prefix_hash=s1_prompt.prefix_hash,
+                model_provider_id=self.model_id,
+                thinking_level=ThinkingLevel.LOW,
+                usage_record_ids=usage_ids,
+                decision_payload=screen.model_dump(mode="json"),
+                validator_passed=False,
+                validator_reason=oos_reason,
+                execution_result={"status": "REJECTED", "reason": oos_reason},
+            )
+            self.ledger.record_decision_audit(audit)
+            return audit
+
+        cand_ctx = scoped_bundle.contexts_by_symbol[cand_sym]
+        cand_fc = (forecasts_by_symbol or {}).get(cand_sym)
+        cand_fc_dict = (
+            cand_fc.model_dump()
+            if isinstance(cand_fc, ForecastBundleV1)
+            else (dict(cand_fc) if isinstance(cand_fc, Mapping) else None)
+        )
+        cand_scen = scoped_bundle.scenarios_by_symbol.get(cand_sym)
+
+        # Pre-Stage-2 EV Filter: skip expensive Stage-2 call ONLY when both LONG & SHORT are strictly negative EV on a FLAT symbol
+        active_cand_pos, _ = self._find_open_position(scoped_bundle.vst_status, cand_sym)
+        if (
+            self.enable_scenario_ev_pre_filter
+            and active_cand_pos is None
+            and cand_scen is not None
+            and cand_scen.long_eval.best_ev_bps < 0.0
+            and cand_scen.short_eval.best_ev_bps < 0.0
+        ):
+            neg_dec = TradeDecisionV2(
+                regime_read=screen.market_regime_summary
+                if len(screen.market_regime_summary) >= 8
+                else f"Scenario pre-filter on {cand_sym}",
+                primary_edge=(
+                    f"Blocked Stage-2 drill-down: EV_net(L={cand_scen.long_eval.best_ev_bps:+.1f}bps, "
+                    f"S={cand_scen.short_eval.best_ev_bps:+.1f}bps) strictly negative."
+                ),
+                counter_thesis="Favorable spread compression or stronger barrier odds could flip EV positive.",
+                action="HOLD",
+                symbol=cand_sym,
+                hold_blocker_code=HoldBlockerCode.NEGATIVE_EV_NET,
+                thesis_status="CONFIRMED",
+                confidence=0.80,
+            )
+            neg_payload = neg_dec.model_dump(mode="json")
+            neg_payload["scenario_eval"] = cand_scen.model_dump(mode="json")
+            audit = DecisionAuditV1(
+                decision_id=decision_id,
+                snapshot_id=scoped_bundle.snapshot_id,
+                context_hash=s1_prompt.context_hash,
+                prefix_hash=s1_prompt.prefix_hash,
+                model_provider_id=self.model_id,
+                thinking_level=ThinkingLevel.LOW,
+                usage_record_ids=usage_ids,
+                decision_payload=neg_payload,
+                validator_passed=True,
+                validator_reason="SCENARIO_EV_PREFILTER_HOLD",
+                execution_result={"status": "SKIPPED_HOLD"},
+            )
+            self.ledger.record_decision_audit(audit)
+            return audit
+
+        if self.shadow_manager is not None and cand_fc_dict is not None:
+            try:
+                bars_15m = (cand_ctx.get("ohlcv_by_tf") or {}).get("15m") or []
+                if len(bars_15m) >= 16:
+                    sh_df = LocalForecastProvider._bars_to_ohlcv_df(bars_15m)
+                    q_m = cand_fc_dict.get("return_quantiles_bps") or {}
+                    lgbm_q50 = float(q_m.get("q50", 0.0))
+                    lgbm_iqr = float(q_m.get("q75", 15.0)) - float(q_m.get("q25", -15.0))
+                    sh_eval = self.shadow_manager.evaluate_symbol(
+                        sh_df,
+                        lgbm_q50_bps=lgbm_q50,
+                        lgbm_iqr_bps=lgbm_iqr,
+                    )
+                    if float(sh_eval.get("disagreement_score") or 0.0) > 0.0:
+                        cand_fc_dict["tsfm_disagreement"] = float(sh_eval["disagreement_score"])
+            except Exception:
+                pass
+
+        if self.effort_router is not None:
+            complexity_score, s2_level = self.effort_router.select_level(
+                symbol=cand_sym,
+                ctx=cand_ctx,
+                forecast=cand_fc_dict,
+                vst_status=scoped_bundle.vst_status,
+                stage=2,
+            )
+        else:
+            complexity_score, s2_level = None, ThinkingLevel.MEDIUM
+
+        s2_prompt = self.assembler.assemble_stage2(
+            bundle=scoped_bundle,
+            candidate_symbol=cand_sym,
+            stage1_summary=screen.model_dump(mode="json"),
+            forecast=cand_fc,
+        )
+        s2_resp = await self.transport.generate(
+            LLMRequest(
+                decision_id=decision_id,
+                stage="stage2_drill",
+                model=self.model_id,
+                system_instruction=s2_prompt.p0_static,
+                p1_slow_prefix=s2_prompt.p1_slow,
+                p2_dynamic_tail=s2_prompt.p2_dynamic,
+                images=s2_prompt.images,
+                thinking_level=s2_level,
+                max_output_tokens=16_384,
+                response_schema=TradeDecisionV2.model_json_schema(),
+                timeout_sec=self.stage2_timeout_sec,
+                prefix_hash=s2_prompt.prefix_hash,
+                context_hash=s2_prompt.context_hash,
+                snapshot_id=scoped_bundle.snapshot_id,
+            )
+        )
+        usage_ids.append(s2_resp.usage.record_id)
+        decision_v2 = parse_structured_model_json(s2_resp.text, TradeDecisionV2)
+        self._notify_cache_result(
+            s2_resp.usage.cache_read_tokens,
+            prompt_tokens=s2_resp.usage.provider_input_tokens,
+        )
+
+        if decision_v2.symbol not in scoped_bundle.contexts_by_symbol:
+            ok_val, val_reason = False, f"SYMBOL_OUT_OF_SCOPE:{decision_v2.symbol}"
+        else:
+            target_ctx = scoped_bundle.contexts_by_symbol[decision_v2.symbol]
+            ok_val, val_reason = self._post_validate_trade(decision_v2, target_ctx)
+        exec_res: dict[str, Any] | None = None
+        decision_payload = decision_v2.model_dump(mode="json")
+        if self.local_transport is not None:
+            decision_payload["stage1_backend"] = stage1_backend
+        if escalation_reason is not None:
+            decision_payload["escalation_reason"] = escalation_reason
+
+        if ok_val and decision_v2.action != "HOLD":
+            target_ctx = scoped_bundle.contexts_by_symbol[decision_v2.symbol]
+            active_side, pos_qty = self._find_open_position(
+                scoped_bundle.vst_status, decision_v2.symbol
+            )
+            lean_dict = decision_v2.to_lean_decision_dict(
+                decision_id, active_position_side=active_side
+            )
+            ref_price = float(
+                (target_ctx.get("market_snapshot") or {}).get("last_price") or 0.0
+            )
+            htf_verdict: HTFAlignmentVerdict | None = None
+            feat_sym: MarketFeatureSetV1 | None = None
+            if decision_v2.action in ("OPEN_LONG", "OPEN_SHORT"):
+                side_dir = "LONG" if decision_v2.action == "OPEN_LONG" else "SHORT"
+                feat_sym = scoped_bundle.features_by_symbol.get(decision_v2.symbol)
+                ml_hdr = scoped_bundle.market_leader if isinstance(scoped_bundle.market_leader, Mapping) else {}
+                btc_reg_v = (
+                    feat_sym.btc_4h_regime
+                    if feat_sym is not None
+                    else str(ml_hdr.get("btc_4h_regime") or "RANGE")
+                )
+                btc_pdn_v = (
+                    feat_sym.btc_4h_p_down
+                    if feat_sym is not None
+                    else float(ml_hdr.get("btc_4h_p_down") or 0.0)
+                )
+                btc_pup_v = (
+                    feat_sym.btc_4h_p_up
+                    if feat_sym is not None
+                    else float(ml_hdr.get("btc_4h_p_up") or 0.0)
+                )
+                ev_net_bps = 0.0
+                scen_pair_sym = scoped_bundle.scenarios_by_symbol.get(decision_v2.symbol)
+                if scen_pair_sym is not None:
+                    scen_dir: ScenarioEvalV1 = (
+                        scen_pair_sym.long_eval
+                        if side_dir == "LONG"
+                        else scen_pair_sym.short_eval
+                    )
+                    ev_net_bps = float(scen_dir.best_ev_bps)
+                    decision_payload["scenario_eval"] = scen_dir.model_dump(mode="json")
+                elif isinstance(cand_fc_dict, Mapping):
+                    q_map = cand_fc_dict.get("return_quantiles_bps") or {}
+                    q50_val = float(q_map.get("q50", 0.0))
+                    spr_val = float((target_ctx.get("market_snapshot") or {}).get("spread_bps") or 0.0)
+                    dir_q50 = q50_val if side_dir == "LONG" else -q50_val
+                    ev_net_bps = dir_q50 - spr_val - 10.0
+
+                di_1h_aligned = False
+                bars_1h_cand = ((target_ctx.get("ohlcv_by_tf") or {}).get("1h")) or []
+                if len(bars_1h_cand) >= 15:
+                    try:
+                        p_1h = MarketContextSerializer().build_structural_profile("1h", bars_1h_cand)
+                        di_1h = float(p_1h.get("di_diff") or 0.0)
+                        di_1h_aligned = (di_1h > 5.0) if side_dir == "LONG" else (di_1h < -5.0)
+                    except Exception:
+                        di_1h_aligned = False
+
+                htf_verdict = evaluate_htf_alignment_gate(
+                    symbol=decision_v2.symbol,
+                    side=side_dir,
+                    btc_4h_regime=btc_reg_v,
+                    btc_4h_p_down=btc_pdn_v,
+                    btc_4h_p_up=btc_pup_v,
+                    beta_metrics=feat_sym,
+                    ev_net_bps=ev_net_bps,
+                    htf_1h_di_aligned=di_1h_aligned,
+                )
+                decision_payload["htf_alignment"] = {
+                    "status": htf_verdict.status,
+                    "size_multiplier": htf_verdict.size_multiplier,
+                    "max_leverage_cap": htf_verdict.max_leverage_cap,
+                    "require_limit_order": htf_verdict.require_limit_order,
+                    "reason": htf_verdict.reason,
+                }
+                if (
+                    htf_verdict.status == "COUNTER_TREND_SCALED"
+                    and htf_verdict.require_limit_order
+                ):
+                    lean_dict["order_type"] = "LIMIT"
+                    if lean_dict.get("entry_price") is None and ref_price > 0:
+                        lean_dict["entry_price"] = ref_price
+
+            if self.position_sizer is not None and decision_v2.action in ("OPEN_LONG", "OPEN_SHORT"):
+                sizing = self.position_sizer.size_order(
+                    decision=decision_v2,
+                    ctx=target_ctx,
+                    forecast=cand_fc,
+                    risk_config=risk_cfg,
+                    current_price=ref_price,
+                    market_leader=scoped_bundle.market_leader,
+                    htf_verdict=htf_verdict,
+                )
+                lean_dict["margin_vst"] = sizing.margin_vst
+                lean_dict["leverage"] = sizing.leverage
+                decision_payload["sizing"] = sizing.to_audit_dict()
+
+            # === STAGE 3: Post-Stage-2 Local Adversarial Critic (QE-09) ===
+            if (
+                self.enable_adversarial_critic
+                and self.local_transport is not None
+                and decision_v2.action in ("OPEN_LONG", "OPEN_SHORT")
+            ):
+                critic_sys = (
+                    "You are the Adversarial Risk Critic for QuantumEdge 50x Isolated Perpetuals. "
+                    "Audit the proposed trade against spread, net EV, HTF alignment, OI/beta features, "
+                    "and macro regime. Return ONLY JSON matching CritiqueVerdictV1: "
+                    "severity='PASS' if consistent, 'WARN' (with suggested_size_mult in 0.25..1.0) if "
+                    "moderate counter-risk exists, or 'VETO_DATA_CONFLICT' (approved=false) if severe "
+                    "contradiction or negative edge/data conflict is present."
+                )
+                critic_payload = {
+                    "decision": {
+                        "symbol": decision_v2.symbol,
+                        "action": decision_v2.action,
+                        "order_type": lean_dict.get("order_type", decision_v2.order_type),
+                        "entry_price": lean_dict.get("entry_price", decision_v2.entry_price),
+                        "sl_price": decision_v2.sl_price,
+                        "tp_price": decision_v2.tp_price,
+                        "margin_vst": lean_dict.get("margin_vst"),
+                        "leverage": lean_dict.get("leverage"),
+                        "confidence": decision_v2.confidence,
+                        "regime_read": decision_v2.regime_read,
+                        "primary_edge": decision_v2.primary_edge,
+                        "counter_thesis": decision_v2.counter_thesis,
+                    },
+                    "market_snapshot": target_ctx.get("market_snapshot") or {},
+                    "scenario_eval": decision_payload.get("scenario_eval"),
+                    "market_features": (
+                        feat_sym.model_dump(mode="json") if feat_sym is not None else None
+                    ),
+                    "external_advisory": (
+                        scoped_bundle.external_advisory.model_dump(mode="json")
+                        if hasattr(scoped_bundle.external_advisory, "model_dump")
+                        else scoped_bundle.external_advisory
+                    ),
+                    "htf_alignment": decision_payload.get("htf_alignment"),
+                }
+                try:
+                    if hasattr(self.local_transport, "infer_structured"):
+                        verdict, critic_resp = await self.local_transport.infer_structured(  # type: ignore[attr-defined]
+                            decision_id=decision_id,
+                            snapshot_id=scoped_bundle.snapshot_id,
+                            stage="adversarial_critic",
+                            system_prompt=critic_sys,
+                            user_payload=critic_payload,
+                            response_model=CritiqueVerdictV1,
+                            max_tokens=384,
+                        )
+                    else:
+                        critic_req = LLMRequest(
+                            decision_id=decision_id,
+                            stage="adversarial_critic",
+                            model=getattr(self.local_transport, "model_name", self.model_id),
+                            system_instruction=critic_sys,
+                            p2_dynamic_tail=json.dumps(
+                                critic_payload, separators=(",", ":"), sort_keys=True
+                            ),
+                            thinking_level=ThinkingLevel.LOW,
+                            max_output_tokens=384,
+                            response_schema=CritiqueVerdictV1.model_json_schema(),
+                            snapshot_id=scoped_bundle.snapshot_id,
+                        )
+                        critic_resp = await self.local_transport.generate(critic_req)
+                        verdict = parse_structured_model_json(critic_resp.text, CritiqueVerdictV1)
+                    usage_ids.append(critic_resp.usage.record_id)
+                    decision_payload["critic_verdict"] = verdict.model_dump(mode="json")
+
+                    if verdict.severity == "VETO_DATA_CONFLICT" or not verdict.approved:
+                        ok_val = False
+                        val_reason = "LOCAL_CRITIC_VETO_DATA_CONFLICT"
+                        exec_res = {
+                            "status": "REJECTED",
+                            "reason": "LOCAL_CRITIC_VETO_DATA_CONFLICT",
+                        }
+                    elif verdict.severity == "WARN":
+                        mult = float(verdict.suggested_size_mult)
+                        lean_dict["margin_vst"] = round(
+                            float(lean_dict.get("margin_vst") or 0.0) * mult, 4
+                        )
+                        decision_payload["margin_vst"] = lean_dict["margin_vst"]
+                        if lean_dict.get("qty") is not None:
+                            lean_dict["qty"] = round(float(lean_dict["qty"]) * mult, 6)
+                            decision_payload["qty"] = lean_dict["qty"]
+                        if isinstance(decision_payload.get("sizing"), dict):
+                            sz_d = decision_payload["sizing"]
+                            if sz_d.get("margin_vst") is not None:
+                                sz_d["margin_vst"] = round(float(sz_d["margin_vst"]) * mult, 2)
+                            if sz_d.get("notional_vst") is not None:
+                                sz_d["notional_vst"] = round(float(sz_d["notional_vst"]) * mult, 2)
+                            if sz_d.get("est_loss_at_sl_vst") is not None:
+                                sz_d["est_loss_at_sl_vst"] = round(
+                                    float(sz_d["est_loss_at_sl_vst"]) * mult, 2
+                                )
+                            sz_d["critic_size_mult"] = mult
+                except Exception as critic_exc:
+                    logger.warning(
+                        "Local Adversarial Critic unavailable (%s); continuing fail-soft to LeanRiskGuard.",
+                        critic_exc,
+                    )
+                    decision_payload["critic_verdict"] = {
+                        "status": "UNAVAILABLE",
+                        "error": str(critic_exc)[:160],
+                    }
+
+            if ok_val:
+                replaced_entry_ids: list[str] = []
+                if (
+                    not dry_run
+                    and decision_v2.action in ("OPEN_LONG", "OPEN_SHORT")
+                    and decision_v2.order_type == "LIMIT"
+                ):
+                    ex_client = getattr(
+                        getattr(self.bridge, "executor", None), "exchange_client", None
+                    )
+                    if ex_client is not None and is_vst_sandbox_client(ex_client):
+                        for ord_obj in scoped_bundle.vst_status.get("open_orders") or []:
+                            if (
+                                str(ord_obj.get("symbol") or "").upper() == decision_v2.symbol.upper()
+                                and ord_obj.get("reduceOnly") is not True
+                                and str(ord_obj.get("rawType") or ord_obj.get("type") or "").upper()
+                                == "LIMIT"
+                                and ord_obj.get("id")
+                            ):
+                                oid_str = str(ord_obj["id"])
+                                c_res = cancel_vst_order_by_id(
+                                    ex_client, decision_v2.symbol, oid_str
+                                )
+                                if c_res.get("cancelled"):
+                                    replaced_entry_ids.append(oid_str)
+
+                lean_dec = TradeDecision.model_validate(lean_dict)
+                rg_inst = getattr(getattr(self.bridge, "executor", None), "risk_guard", None)
+                if rg_inst is not None and hasattr(rg_inst, "bind_next_htf_verdict"):
+                    rg_inst.bind_next_htf_verdict(lean_dec.decision_id, htf_verdict)
+                res = self.bridge.submit_decision(
+                    lean_dec,
+                    current_price=ref_price,
+                    open_positions_count=int(
+                        scoped_bundle.vst_status.get("open_positions_count") or 0
+                    ),
+                    position_qty=pos_qty,
+                )
+                exec_res = res.model_dump(mode="json")
+                if replaced_entry_ids:
+                    exec_res["replaced_entry_order_ids"] = replaced_entry_ids
+                if not dry_run and res.status not in ("REJECTED", "UNKNOWN"):
+                    self._notify_thesis_upsert(
+                        decision_id=decision_id,
+                        decision=decision_v2,
+                        snapshot_id=scoped_bundle.snapshot_id,
+                    )
+        elif decision_v2.action == "HOLD":
+            exec_res = {"status": "SKIPPED_HOLD"}
+
+        audit = DecisionAuditV1(
+            decision_id=decision_id,
+            snapshot_id=scoped_bundle.snapshot_id,
+            context_hash=s2_prompt.context_hash,
+            prefix_hash=s2_prompt.prefix_hash,
+            model_provider_id=self.model_id,
+            thinking_level=s2_level,
+            complexity_score=complexity_score,
+            usage_record_ids=usage_ids,
+            decision_payload=decision_payload,
+            validator_passed=ok_val,
+            validator_reason=val_reason,
+            execution_result=exec_res,
+        )
+        self.ledger.record_decision_audit(audit)
+        return audit
+
+    @staticmethod
+    def _find_open_position(
+        vst_status: dict[str, Any], symbol: str
+    ) -> tuple[Literal["LONG", "SHORT"] | None, float | None]:
+        for pos in vst_status.get("open_positions") or []:
+            if str(pos.get("symbol") or "").upper() == symbol.upper():
+                side_raw = str(pos.get("positionSide") or pos.get("side") or "").upper()
+                side: Literal["LONG", "SHORT"] | None = (
+                    "LONG"
+                    if "LONG" in side_raw
+                    else ("SHORT" if "SHORT" in side_raw else None)
+                )
+                return side, float(pos.get("contracts") or 0.0)
+        return None, None
+
+    @staticmethod
+    def _post_validate_trade(
+        dec: TradeDecisionV2, cand_ctx: dict[str, Any]
+    ) -> tuple[bool, str]:
+        if dec.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT", "REDUCE"):
+            return True, "OK"
+        snap = cand_ctx.get("market_snapshot") or {}
+        ref_price = float(dec.entry_price or snap.get("last_price") or 0.0)
+        spread_bps = float(snap.get("spread_bps") or 0.0)
+        if ref_price <= 0 or dec.sl_price is None or dec.tp_price is None:
+            return False, "MISSING_PRICE_OR_SL_TP"
+        if dec.action == "OPEN_LONG" and not (dec.sl_price < ref_price < dec.tp_price):
+            return False, f"INVALID_LONG_BRACKET({dec.sl_price}, {ref_price}, {dec.tp_price})"
+        if dec.action == "OPEN_SHORT" and not (dec.tp_price < ref_price < dec.sl_price):
+            return False, f"INVALID_SHORT_BRACKET({dec.tp_price}, {ref_price}, {dec.sl_price})"
+
+        tp_bps = abs(dec.tp_price - ref_price) / ref_price * 10_000.0
+        if (
+            dec.order_type == "MARKET"
+            and spread_bps >= 15.0
+            and tp_bps < max(70.0, 2.5 * spread_bps)
+        ):
+            return (
+                False,
+                f"ALT_MARKET_SPREAD_VIOLATION(spr={spread_bps:.1f}bps,tp={tp_bps:.1f}bps)",
+            )
+        return True, "OK"
+
+
+__all__ = [
+    "AssembledStagePrompt",
+    "DeterministicTradingOrchestrator",
+    "EffortRouterProtocol",
+    "LocalForecastProvider",
+    "PreFetchCoordinator",
+    "PreFetchedBundle",
+    "StagePromptAssemblerProtocol",
+    "StatelessStagePromptAssembler",
+    "extract_account_risk_limits",
+    "format_btc_leader_line",
+    "format_external_advisory_line",
+    "format_forecast_for_prompt",
+    "format_market_feature_line",
+    "format_scenario_line",
+    "format_tactical_indicators_line",
+    "parse_structured_model_json",
+    "scope_vst_status_to_symbols",
+    "serialize_stage2_candidate",
+]

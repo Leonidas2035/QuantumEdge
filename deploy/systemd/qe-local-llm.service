@@ -1,0 +1,19 @@
+[Unit]
+Description=QuantumEdge Local llama.cpp inference server
+
+[Service]
+Type=simple
+User=layman
+WorkingDirectory=/home/layman/QuantumEdge
+Environment=PYTHONPATH=/home/layman/QuantumEdge/src:/home/layman/QuantumEdge
+Environment=REAL_TRADING=false
+ExecStart=/home/layman/QuantumEdge/deploy/scripts/start_local_llm.sh
+Restart=on-failure
+RestartSec=10s
+MemoryMax=6G
+CPUQuota=200%
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

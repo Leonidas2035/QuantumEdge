@@ -1,14 +1,16 @@
-"""Market analytics enricher integrating liqmap, orderflow, and composite_signal into FullMarketContext.
+"""Market analytics enricher integrating liqmap (with real OI & dedup), orderflow, composite_signal, and BtcBetaMetrics.
 
 Strictly read-only and fail-soft:
 - Zero exchange mutations (never places or cancels orders).
 - Zero array/byte truncation.
+- Strictly causal OI alignment (asof <= bar_ts, zero future leakage) + LiqMap level deduplication.
 - Independent fail-soft isolation per analytics module (liqmap, orderflow, composite_signal).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 import sys
 from typing import Any
@@ -38,6 +40,179 @@ from tools.orderflow.detectors import (
     detect_spoofing,
     detect_trades_delta,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class BtcBetaMetrics:
+    """Rolling cross-sectional beta, correlation, and idiosyncratic residual alpha vs BTCUSDT."""
+
+    beta_to_btc: float = 1.0
+    corr_to_btc: float = 0.0
+    resid_alpha_last_bps: float = 0.0
+    resid_alpha_4h_bps: float = 0.0
+    sample_bars: int = 0
+
+
+def compute_btc_beta(
+    asset_closes: Sequence[float] | np.ndarray,
+    btc_closes: Sequence[float] | np.ndarray,
+    *,
+    window: int = 96,
+    bars_4h: int = 16,
+) -> BtcBetaMetrics:
+    """Compute causal rolling beta, correlation, 1-bar residual alpha, and 4h residual alpha (bps)."""
+    a = np.asarray(asset_closes, dtype=np.float64)
+    b = np.asarray(btc_closes, dtype=np.float64)
+    a = a[np.isfinite(a) & (a > 0)]
+    b = b[np.isfinite(b) & (b > 0)]
+    m = min(len(a), len(b))
+    if m < 10:
+        return BtcBetaMetrics()
+
+    r_a = np.diff(np.log(np.maximum(a[-m:], 1e-12)))
+    r_b = np.diff(np.log(np.maximum(b[-m:], 1e-12)))
+    w = min(len(r_a), max(8, int(window)))
+    ra_w = r_a[-w:]
+    rb_w = r_b[-w:]
+
+    var_b = float(np.var(rb_w))
+    std_a = float(np.std(ra_w))
+    std_b = float(np.std(rb_w))
+
+    if var_b > 1e-12 and std_b > 1e-8:
+        cov_ab = float(np.mean((ra_w - np.mean(ra_w)) * (rb_w - np.mean(rb_w))))
+        beta = float(np.clip(cov_ab / var_b, -3.0, 5.0))
+        corr = (
+            float(np.clip(cov_ab / max(std_a * std_b, 1e-12), -1.0, 1.0))
+            if std_a > 1e-8
+            else 0.0
+        )
+    else:
+        beta = 1.0
+        corr = 0.0
+
+    resid_last = float((r_a[-1] - beta * r_b[-1]) * 10_000.0)
+    k4 = min(len(r_a), max(1, int(bars_4h)))
+    cum_a_4h = float(np.sum(r_a[-k4:]))
+    cum_b_4h = float(np.sum(r_b[-k4:]))
+    resid_4h = float((cum_a_4h - beta * cum_b_4h) * 10_000.0)
+
+    return BtcBetaMetrics(
+        beta_to_btc=round(beta, 4),
+        corr_to_btc=round(corr, 4),
+        resid_alpha_last_bps=round(resid_last, 2),
+        resid_alpha_4h_bps=round(resid_4h, 2),
+        sample_bars=w,
+    )
+
+
+def _parse_oi_history_points(oi_history: Any) -> list[tuple[float, float]]:
+    if not isinstance(oi_history, Sequence) or isinstance(oi_history, (str, bytes)):
+        return []
+    by_ts: dict[float, float] = {}
+    for item in oi_history:
+        ts_val: float | None = None
+        oi_val: float | None = None
+        if isinstance(item, Mapping):
+            raw_t = item.get("ts") if item.get("ts") is not None else item.get("timestamp")
+            raw_o = (
+                item.get("oi")
+                if item.get("oi") is not None
+                else (
+                    item.get("open_interest")
+                    if item.get("open_interest") is not None
+                    else item.get("openInterest")
+                )
+            )
+            try:
+                ts_val = float(raw_t) if raw_t is not None else None
+                oi_val = float(raw_o) if raw_o is not None else None
+            except (TypeError, ValueError):
+                continue
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            try:
+                ts_val = float(item[0])
+                oi_val = float(item[1])
+            except (TypeError, ValueError):
+                continue
+        if ts_val is not None and oi_val is not None and np.isfinite(ts_val) and np.isfinite(oi_val) and oi_val > 0:
+            by_ts[ts_val] = oi_val
+    return sorted(by_ts.items(), key=lambda p: p[0])
+
+
+def align_oi_series_to_ohlcv(
+    ohlcv_rows: Sequence[Any],
+    oi_history: Sequence[Any] | None,
+) -> list[float] | None:
+    """Strictly causal asof (oi_ts <= bar_ts) alignment of OI to OHLCV bars.
+
+    Returns ``None`` when fewer than 10 OHLCV bars have a valid causal OI observation.
+    """
+    norm_bars = _normalize_ohlcv_bars(ohlcv_rows)
+    if len(norm_bars) < 10:
+        return None
+    pts = _parse_oi_history_points(oi_history)
+    if len(pts) < 2:
+        return None
+
+    oi_ts = np.array([p[0] for p in pts], dtype=np.float64)
+    oi_vals = np.array([p[1] for p in pts], dtype=np.float64)
+
+    aligned: list[float] = []
+    valid_count = 0
+    for row in norm_bars:
+        bar_t = float(row[0])
+        # searchsorted(..., side="right") - 1 gives largest index with oi_ts[idx] <= bar_t
+        idx = int(np.searchsorted(oi_ts, bar_t, side="right")) - 1
+        if idx >= 0:
+            aligned.append(float(oi_vals[idx]))
+            valid_count += 1
+        else:
+            aligned.append(float("nan"))
+
+    if valid_count < 10:
+        return None
+    return aligned
+
+
+def _build_paired_oi_series(
+    ohlcv_rows: Sequence[Sequence[float]],
+    aligned_oi: Sequence[float] | None,
+) -> list[tuple[float, float]] | None:
+    if aligned_oi is None or len(aligned_oi) != len(ohlcv_rows):
+        return None
+    paired = [
+        (float(row[0]), float(val))
+        for row, val in zip(ohlcv_rows, aligned_oi)
+        if val is not None and np.isfinite(val) and float(val) > 0
+    ]
+    return paired if len(paired) >= 10 else None
+
+
+def _compute_oi_deltas_from_history(
+    oi_current: float | None,
+    oi_history: Any,
+) -> tuple[float | None, float | None, int]:
+    pts = _parse_oi_history_points(oi_history)
+    n_pts = len(pts)
+    if n_pts == 0:
+        return None, None, 0
+    cur_val = float(oi_current) if (oi_current is not None and float(oi_current) > 0) else float(pts[-1][1])
+    cur_ts = float(pts[-1][0])
+    oi_ts = np.array([p[0] for p in pts], dtype=np.float64)
+    oi_vals = np.array([p[1] for p in pts], dtype=np.float64)
+
+    def _delta_at_lag_ms(lag_ms: float) -> float | None:
+        target_ts = cur_ts - lag_ms
+        idx = int(np.searchsorted(oi_ts, target_ts, side="right")) - 1
+        if idx < 0:
+            return None
+        base_oi = float(oi_vals[idx])
+        if base_oi <= 0:
+            return None
+        return round((cur_val - base_oi) / base_oi * 100.0, 3)
+
+    return _delta_at_lag_ms(3_600_000.0), _delta_at_lag_ms(14_400_000.0), n_pts
 
 
 def _to_ccxt_swap_symbol(symbol: str) -> str:
@@ -92,6 +267,53 @@ def _select_timeframe(
     return None, []
 
 
+def _deduplicate_liqmap_zones(
+    zones: Sequence[Mapping[str, Any]],
+    *,
+    current_regime: str,
+) -> list[dict[str, Any]]:
+    """Merge duplicate rounded price levels per side (keep max intensity/conf, sum volume)."""
+    merged_by_key: dict[tuple[str, float], dict[str, Any]] = {}
+    for raw_z in zones:
+        z = dict(raw_z)
+        side = str(z.get("side") or "")
+        price = float(z["price"])
+        key = (side, price)
+        existing = merged_by_key.get(key)
+        if existing is None:
+            merged_by_key[key] = z
+            continue
+
+        if float(z.get("intensity") or 0.0) > float(existing.get("intensity") or 0.0):
+            existing["intensity"] = float(z["intensity"])
+            existing["dist_pct"] = z.get("dist_pct", existing.get("dist_pct"))
+        if existing.get("volume") is not None or z.get("volume") is not None:
+            existing["volume"] = round(
+                float(existing.get("volume") or 0.0) + float(z.get("volume") or 0.0), 6
+            )
+        b = _liq_bucket(existing["intensity"])
+        d = _liq_dist_bucket(existing["dist_pct"])
+        new_conf = (
+            _load_liq_confidence(current_regime, d, b, side) if (b and d) else None
+        )
+        old_conf = existing.get("confidence")
+        z_conf = z.get("confidence")
+        cands = [c for c in (old_conf, z_conf, new_conf) if isinstance(c, (int, float))]
+        existing["confidence"] = max(cands) if cands else (new_conf or old_conf)
+
+    # Secondary guard: if opposite sides ever rounded onto the exact same price, keep higher intensity
+    by_price: dict[float, dict[str, Any]] = {}
+    for z in merged_by_key.values():
+        p = float(z["price"])
+        prev = by_price.get(p)
+        if prev is None or float(z.get("intensity") or 0.0) > float(prev.get("intensity") or 0.0):
+            by_price[p] = z
+
+    deduped = list(by_price.values())
+    deduped.sort(key=lambda item: float(item.get("intensity") or 0.0), reverse=True)
+    return deduped
+
+
 def _compute_liqmap_section(
     symbol: str,
     ohlcv_by_tf: Mapping[str, Sequence[Any]],
@@ -105,27 +327,34 @@ def _compute_liqmap_section(
     if not tf_used or len(ohlcv_rows) < 10:
         raise ValueError("Insufficient OHLCV bars (need >= 10) for liqmap heatmap")
 
-    hm = build_heatmap(ohlcv_rows, price_bins=140, oi_series=None)
+    aligned_oi = align_oi_series_to_ohlcv(ohlcv_rows, (derivatives or {}).get("oi_history"))
+    paired_oi = _build_paired_oi_series(ohlcv_rows, aligned_oi)
+    used_real_oi = paired_oi is not None
+
+    hm = build_heatmap(ohlcv_rows, price_bins=140, oi_series=paired_oi)
     current_regime = classify_regime(ohlcv_rows, len(ohlcv_rows))
     last_price = float(hm["meta"]["last_price"])
     price_decimals = 6 if last_price < 1.0 else (4 if last_price < 100.0 else 2)
 
-    zones: list[dict[str, Any]] = []
+    raw_zones: list[dict[str, Any]] = []
     centers = hm["price_levels"]
     for raw_zone in hm["zones"]:
         z = dict(raw_zone)
-        if price_decimals > 2 and centers:
+        if price_decimals > 2 and centers is not None and len(centers) > 0:
             nearest_center = min(centers, key=lambda c: abs(float(c) - float(z["price"])))
-            if abs(nearest_center - float(z["price"])) <= max(float(hm["meta"]["bin_width"]), 0.01):
+            if abs(float(nearest_center) - float(z["price"])) <= max(float(hm["meta"]["bin_width"]), 0.01):
                 z["price"] = round(float(nearest_center), price_decimals)
                 z["dist_pct"] = round((z["price"] - last_price) / last_price * 100.0, 3)
+        else:
+            z["price"] = round(float(z["price"]), price_decimals)
         b = _liq_bucket(z["intensity"])
         d = _liq_dist_bucket(z["dist_pct"])
         z["confidence"] = (
             _load_liq_confidence(current_regime, d, b, z["side"]) if (b and d) else None
         )
-        zones.append(z)
+        raw_zones.append(z)
 
+    zones = _deduplicate_liqmap_zones(raw_zones, current_regime=current_regime)
     longs = [z for z in zones if z["side"] == "LONG_LIQ"]
     shorts = [z for z in zones if z["side"] == "SHORT_LIQ"]
     nearest_long = max(longs, key=lambda z: z["price"]) if longs else None
@@ -141,6 +370,8 @@ def _compute_liqmap_section(
         "last_price": round(last_price, price_decimals),
         "funding_rate": (derivatives or {}).get("funding_rate"),
         "open_interest": (derivatives or {}).get("open_interest"),
+        "used_real_oi": used_real_oi,
+        "oi_series_points": len(paired_oi) if paired_oi is not None else 0,
         "zones": zones,
         "nearest_long_liq": nearest_long,
         "nearest_short_liq": nearest_short,
@@ -246,7 +477,6 @@ def _compute_orderflow_section(
         if book_snap["timestamp"] <= 0:
             book_snap["timestamp"] = trade_events[0]["timestamp"]
         events = [book_snap, *trade_events]
-        # Window covers recent 10 minutes of trade prints
         cvd_val = float(detect_trades_delta(events, window_ms=600_000))
         icebergs = detect_icebergs(events)
         spoofing = detect_spoofing(events)
@@ -318,13 +548,17 @@ def _compute_composite_section(
         ohlcv_rows,
         columns=["timestamp", "open", "high", "low", "close", "volume"],
     )
+    df.index = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
     funding_raw = (derivatives or {}).get("funding_rate")
     funding_rate = float(funding_raw) if funding_raw is not None else 0.0
+
+    aligned_oi = align_oi_series_to_ohlcv(ohlcv_rows, (derivatives or {}).get("oi_history"))
+    paired_oi = _build_paired_oi_series(ohlcv_rows, aligned_oi)
 
     res = calculate_composite_score(
         df,
         funding_rate=funding_rate,
-        oi_series=None,
+        oi_series=paired_oi,
         liq_zones=liq_zones,
     )
     score = int(res["score"])
@@ -353,6 +587,7 @@ def _compute_composite_section(
             "volume_flow": float(res["volume_flow"]),
             "liq_map": float(res["liq_map"]),
             "atr": round(atr_val, 6),
+            "used_real_oi": paired_oi is not None,
         },
         "error": None,
     }
@@ -365,8 +600,9 @@ def compute_market_analytics(
     derivatives: dict[str, Any],
     ticker: dict[str, Any] | None = None,
     client: Any = None,
+    btc_ohlcv_15m: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute untruncated liqmap, orderflow, and composite_signal sections with fail-soft isolation."""
+    """Compute untruncated liqmap, orderflow, composite_signal, and market_features with fail-soft isolation."""
     _ = ticker
     extra_provider_gets = 0
 
@@ -382,6 +618,8 @@ def compute_market_analytics(
             "zones": [],
             "nearest_long_liq": None,
             "nearest_short_liq": None,
+            "used_real_oi": False,
+            "oi_series_points": 0,
             "summary": None,
             "error": str(exc),
         }
@@ -425,9 +663,55 @@ def compute_market_analytics(
             "error": str(exc),
         }
 
+    oi_cur_raw = (derivatives or {}).get("open_interest")
+    oi_cur = float(oi_cur_raw) if oi_cur_raw is not None else None
+    d1h, d4h, hist_pts = _compute_oi_deltas_from_history(
+        oi_cur, (derivatives or {}).get("oi_history")
+    )
+
+    beta_metrics = BtcBetaMetrics(
+        beta_to_btc=1.0,
+        corr_to_btc=1.0 if symbol.strip().upper() == "BTCUSDT" else 0.0,
+    )
+    if btc_ohlcv_15m:
+        _, asset_15m = _select_timeframe(ohlcv_by_tf, preferred=("15m", "1h", "5m"), min_bars=10)
+        btc_rows = _normalize_ohlcv_bars(btc_ohlcv_15m)
+        if len(asset_15m) >= 10 and len(btc_rows) >= 10:
+            beta_metrics = compute_btc_beta(
+                [r[4] for r in asset_15m],
+                [r[4] for r in btc_rows],
+            )
+
+    market_features = {
+        "symbol": symbol.strip().upper(),
+        "oi_current": oi_cur,
+        "oi_delta_1h_pct": d1h,
+        "oi_delta_4h_pct": d4h,
+        "oi_series_points": max(int(liqmap_section.get("oi_series_points") or 0), hist_pts),
+        "liqmap_used_real_oi": bool(liqmap_section.get("used_real_oi", False)),
+        "beta_to_btc": beta_metrics.beta_to_btc,
+        "corr_to_btc": beta_metrics.corr_to_btc,
+        "resid_alpha_last_bps": beta_metrics.resid_alpha_last_bps,
+        "resid_alpha_4h_bps": beta_metrics.resid_alpha_4h_bps,
+    }
+
     return {
         "liqmap": liqmap_section,
         "orderflow": orderflow_section,
         "composite_signal": composite_section,
+        "market_features": market_features,
         "_provider_gets": extra_provider_gets,
     }
+
+
+# Canonical alias referenced by Roadmap v2.0 QE-06B
+enrich_vst_context = compute_market_analytics
+
+
+__all__ = [
+    "BtcBetaMetrics",
+    "align_oi_series_to_ohlcv",
+    "compute_btc_beta",
+    "compute_market_analytics",
+    "enrich_vst_context",
+]

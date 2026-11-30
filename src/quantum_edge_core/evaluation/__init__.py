@@ -1,0 +1,31 @@
+"""Offline attribution, paired strategy evaluation and soak acceptance."""
+from .acceptance_matrix import (
+    AcceptanceMatrixInputV1,
+    AcceptanceMatrixReportV1,
+    GateEvaluationV1,
+    evaluate_14_gate_acceptance_matrix,
+)
+from .alpha_attribution import (
+    AlphaAttributionEngine,
+    AttributionSummaryV1,
+    DriftSignal,
+    HoldDecisionInput,
+    StandardizedPageHinkley,
+    TradeRecordInput,
+    moving_block_bootstrap_noninferiority,
+)
+from .model_arena import (
+    ArenaArmId,
+    ArenaDecisionSample,
+    ArenaReportV1,
+    BlindModelArena,
+    load_hermes_standalone_readonly,
+)
+
+__all__ = [
+    "AcceptanceMatrixInputV1", "AcceptanceMatrixReportV1", "GateEvaluationV1",
+    "evaluate_14_gate_acceptance_matrix", "AlphaAttributionEngine", "AttributionSummaryV1",
+    "DriftSignal", "HoldDecisionInput", "StandardizedPageHinkley", "TradeRecordInput",
+    "moving_block_bootstrap_noninferiority", "ArenaArmId", "ArenaDecisionSample",
+    "ArenaReportV1", "BlindModelArena", "load_hermes_standalone_readonly",
+]
