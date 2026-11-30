@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from quantum_edge_ml.model_router.backends.transport import (
         AgyDirectCliTransport,
         AgyProxyTransport,
+        CodexDirectCliTransport,
         ImageAttachment,
         LLMRequest,
         LLMResponse,
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AgyDirectCliTransport",
     "AgyProxyTransport",
+    "CodexDirectCliTransport",
     "ImageAttachment",
     "LLMRequest",
     "LLMResponse",
@@ -34,6 +36,7 @@ def __getattr__(name: str) -> Any:
     if name in {
         "AgyDirectCliTransport",
         "AgyProxyTransport",
+        "CodexDirectCliTransport",
         "ImageAttachment",
         "LLMRequest",
         "LLMResponse",

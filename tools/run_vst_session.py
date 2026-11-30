@@ -87,6 +87,7 @@ from quantum_edge_core.orchestrator.prefix_context_assembler import (
 from quantum_edge_ml.model_router.backends.transport import (
     AgyDirectCliTransport,
     AgyProxyTransport,
+    CodexDirectCliTransport,
     ImageAttachment,
     LLMRequest,
     LLMResponse,
@@ -438,6 +439,13 @@ def _render_session_report(summary: dict[str, Any]) -> str:
 _render_session_markdown = _render_session_report
 
 
+def _build_codex_transport(args: argparse.Namespace, ledger: UsageLedger) -> CodexDirectCliTransport:
+    if args.model == "gemini-4-carbon":
+        args.model = "default"
+    return CodexDirectCliTransport(ledger, codex_bin=getattr(args, "codex_bin", None),
+                                   reasoning_effort_override=getattr(args, "codex_reasoning_effort", None))
+
+
 async def run_persistent_session(
     args: argparse.Namespace,
     *,
@@ -506,6 +514,11 @@ async def run_persistent_session(
         )
     elif args.transport == "agy-proxy":
         transport = AgyProxyTransport(usage_ledger, base_url=args.proxy_url, record_to_ledger=True)
+    elif args.transport == "codex-direct":
+        transport = _build_codex_transport(args, usage_ledger)
+    elif args.transport == "gemini-direct":
+        from quantum_edge_ml.model_router.backends.google_gemini import GeminiDirectClient
+        transport = GeminiDirectClient(usage_ledger)
     else:
         transport = AgyDirectCliTransport(
             usage_ledger,
@@ -1407,7 +1420,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--protection-idle-interval-sec", type=float, default=25.0, help="PositionProtectionWatcher FLAT idle interval in seconds (default: 25.0)")
     parser.add_argument("--symbols", default=",".join(QUANTUMEDGE_DEFAULT_UNIVERSE), help="Comma-separated symbols (default: BNBUSDT,LINKUSDT,SUIUSDT)")
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
-    parser.add_argument("--transport", choices=("agy-direct", "agy-proxy", "mock"), default="agy-direct", help="LLM transport (default: agy-direct)")
+    parser.add_argument("--transport", choices=("mock", "agy-proxy", "agy-direct", "codex-direct", "gemini-direct"), default="agy-direct", help="LLM transport (default: agy-direct)")
+    parser.add_argument("--codex-bin", default=None)
+    parser.add_argument("--codex-reasoning-effort", choices=("low", "medium", "high"), default=None)
     parser.add_argument("--proxy-url", default="http://127.0.0.1:8045/v1", help="Proxy URL if --transport agy-proxy")
     parser.add_argument("--local-llm-url", default=None, help="Optional local llama-server URL (e.g. http://127.0.0.1:8081/v1) for 0-IECU Stage-1 screening")
     parser.add_argument("--local-llm-model", default="qwen3.5-4b-q4_k_m", help="Local llama-server model alias (default: qwen3.5-4b-q4_k_m)")

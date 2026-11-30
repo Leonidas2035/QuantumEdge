@@ -8,12 +8,13 @@ import base64
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
 
 import httpx
 
@@ -23,7 +24,6 @@ from quantum_edge_core.contracts.optimization import (
     TransportChannel,
     UsageRecordV1,
 )
-from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir
 
 if TYPE_CHECKING:
     from quantum_edge_ml.model_router.usage_ledger import UsageLedger
@@ -280,6 +280,130 @@ DEFAULT_AGY_BIN = os.environ.get("AGY_BIN", "/home/layman/.local/bin/agy")
 AGY_SESSION_RESUME_FLAG = "--resume"
 
 
+def _codex_strict_schema(value: Any) -> Any:
+    """Make object schemas strict without mutating the caller's schema."""
+    if isinstance(value, list):
+        return [_codex_strict_schema(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {key: _codex_strict_schema(item) for key, item in value.items() if key != "default"}
+    if result.get("type") == "object" or "properties" in result:
+        result["additionalProperties"] = False
+        result["required"] = list(result.get("properties", {}))
+    return result
+
+
+class CodexDirectCliTransport(LLMTransport):
+    """Stateless Codex CLI transport with native JSONL usage telemetry."""
+
+    def __init__(self, ledger: UsageLedger, *, codex_bin: str | None = None,
+                 sandbox_cwd: Path | None = None, reasoning_effort_override: str | None = None,
+                 extra_args: Sequence[str] = ()) -> None:
+        super().__init__(ledger)
+        self.codex_bin = codex_bin or shutil.which("codex") or "codex"
+        self.sandbox_cwd = Path(sandbox_cwd or "/dev/shm/quantumedge/codex_exec_cwd")
+        if reasoning_effort_override not in (None, "low", "medium", "high"):
+            raise ValueError("Invalid Codex reasoning effort")
+        self.reasoning_effort_override = reasoning_effort_override
+        self.extra_args = tuple(extra_args)
+
+    async def _invoke_subprocess(self, cmd: list[str], prompt_text: str, timeout_sec: float) -> str:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, cwd=str(self.sandbox_cwd),
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(prompt_text.encode()), timeout_sec)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            raise
+        out = stdout.decode("utf-8", errors="replace")
+        if proc.returncode:
+            raise RuntimeError(f"codex exited {proc.returncode}: {stderr.decode('utf-8', errors='replace')} {out}")
+        return out
+
+    async def generate(self, req: LLMRequest) -> LLMResponse:
+        start = time.perf_counter()
+        prompt = f"[SYSTEM]\n{req.system_instruction}\n\n[USER]\n{req.combined_user_text}\n\nRETURN ONLY VALID JSON MATCHING SCHEMA. DO NOT RUN SHELL COMMANDS OR INSPECT FILES."
+        level = self.reasoning_effort_override or ("high" if req.thinking_level == ThinkingLevel.XHIGH else req.thinking_level.value)
+        common = dict(record_id=f"codex-{uuid.uuid4().hex}", decision_id=req.decision_id,
+                      stage=req.stage, transport=TransportChannel.CODEX_DIRECT, model_provider_id=req.model,
+                      thinking_level=ThinkingLevel(level), retry_of=req.retry_of, input_chars=len(prompt),
+                      timeout_ms=req.timeout_sec * 1000, prefix_hash=req.prefix_hash,
+                      context_hash=req.context_hash, snapshot_id=req.snapshot_id)
+        schema_path = self.sandbox_cwd / f".schema_{uuid.uuid4().hex}.json"
+        output_path = self.sandbox_cwd / f".last_{uuid.uuid4().hex}.json"
+        try:
+            if req.images:
+                raise ValueError("Codex direct transport does not support image attachments")
+            self.sandbox_cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if any((parent / name).exists() for parent in (self.sandbox_cwd, *self.sandbox_cwd.parents) for name in (".git", "AGENTS.md")):
+                raise ValueError("Codex workspace has a Git repository or AGENTS.md in its ancestry")
+            if any(not (p.name.startswith(".schema_") or p.name.startswith(".last_")) for p in self.sandbox_cwd.iterdir()):
+                raise ValueError("Codex workspace must be empty")
+            cmd = [self.codex_bin, "exec", "--skip-git-repo-check", "-C", str(self.sandbox_cwd),
+                   "-s", "read-only", "--json", "--ephemeral", "-o", str(output_path)]
+            if req.response_schema is not None:
+                schema_path.write_text(json.dumps(_codex_strict_schema(req.response_schema)), encoding="utf-8")
+                cmd += ["--output-schema", str(schema_path)]
+            if req.model and req.model != "default":
+                cmd += ["-m", req.model]
+            cmd += ["-c", f"model_reasoning_effort={level}", *self.extra_args, "-"]
+            stdout = await self._invoke_subprocess(cmd, prompt, req.timeout_sec)
+            usage_data: dict[str, Any] = {}
+            fallback = ""
+            for line in stdout.splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+                    usage_data = event["usage"]
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "agent_message":
+                    fallback = str(item.get("text") or "")
+                if event.get("type") in ("turn.failed", "error"):
+                    raise RuntimeError(str(event.get("error") or event.get("message") or event))
+            result = output_path.read_text(encoding="utf-8") if output_path.exists() else fallback
+            if not result.strip():
+                raise RuntimeError("Codex returned no final message")
+            in_tok = usage_data.get("input_tokens")
+            raw_out = usage_data.get("output_tokens")
+            thinking = usage_data.get("reasoning_tokens")
+            out_tok = raw_out - thinking if raw_out is not None and thinking is not None and 0 <= thinking <= raw_out else raw_out
+            record = UsageRecordV1(**common, request_status=RequestStatus.OK,
+                provider_input_tokens=in_tok, cache_read_tokens=usage_data.get("cached_input_tokens"),
+                output_tokens=out_tok, thinking_tokens=thinking,
+                total_tokens=in_tok + raw_out if in_tok is not None and raw_out is not None else None,
+                output_chars=len(result), latency_ms=round((time.perf_counter() - start) * 1000, 2))
+            self.ledger.record_usage(record)
+            return LLMResponse(text=result, usage=record)
+        except Exception as exc:
+            timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+            quota = any(word in str(exc).lower() for word in ("rate limit", "usage limit", "quota"))
+            status = RequestStatus.TIMEOUT if timeout else RequestStatus.QUOTA_REACHED if quota else RequestStatus.ERROR
+            self.ledger.record_usage(UsageRecordV1(**common, request_status=status, error_code=str(exc)[:180],
+                latency_ms=round((time.perf_counter() - start) * 1000, 2), is_censored=timeout))
+            if quota:
+                raise RuntimeError(f"codex quota exceeded: {exc}") from exc
+            raise
+        finally:
+            schema_path.unlink(missing_ok=True)
+            output_path.unlink(missing_ok=True)
+
+    async def count_tokens(self, model: str, text_parts: list[str], images: list[ImageAttachment] | None = None) -> dict[str, int]:
+        raise NotImplementedError("Codex CLI does not expose token counting")
+
+    async def close(self) -> None:
+        pass
+
+
 class AgyDirectCliTransport(LLMTransport):
     """Direct subprocess adapter invoking `/home/layman/.local/bin/agy` without HTTP proxy.
 
@@ -304,6 +428,8 @@ class AgyDirectCliTransport(LLMTransport):
         max_resume_turns: int = 4,
     ) -> None:
         super().__init__(ledger)
+        from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir
+
         self.agy_bin = agy_bin
         self.workdir = Path(workdir) if workdir is not None else get_ram_tmp_dir("agy_stateless_ws")
         self.workdir.mkdir(parents=True, exist_ok=True)

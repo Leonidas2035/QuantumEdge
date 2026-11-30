@@ -26,6 +26,7 @@ class TransportChannel(str, Enum):
     GEMINI_INTERACTIONS = "gemini_interactions"
     GEMINI_OPENAI_COMPAT = "gemini_openai_compat"
     AGY_CLI_PROXY = "agy_cli_proxy"
+    CODEX_DIRECT = "codex_direct"
     LOCAL_LLAMACPP = "local_llamacpp"
 
 
