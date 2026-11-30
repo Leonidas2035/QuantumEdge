@@ -443,8 +443,11 @@ _render_session_markdown = _render_session_report
 def _build_codex_transport(args: argparse.Namespace, ledger: UsageLedger) -> CodexDirectCliTransport:
     if args.model == "gemini-4-carbon":
         args.model = "default"
-    return CodexDirectCliTransport(ledger, codex_bin=getattr(args, "codex_bin", None),
-                                   reasoning_effort_override=getattr(args, "codex_reasoning_effort", None))
+    return CodexDirectCliTransport(
+        ledger, codex_bin=getattr(args, "codex_bin", None),
+        reasoning_effort_override=getattr(args, "codex_reasoning_effort", None),
+        reuse_session=bool(getattr(args, "reuse_session", False)),
+    )
 
 
 async def run_persistent_session(
@@ -472,7 +475,9 @@ async def run_persistent_session(
         min_ev_floor_bps = 1.5 if trading_style == 'scalp-hedge' else 8.0
     shm = ShmSnapshotStore(getattr(args, "shm_dir", DEFAULT_SHM_DIR))
     dry_run = not bool(args.live_vst)
-    reuse_session = bool(getattr(args, "reuse_session", False) or getattr(args, "reuse_agy_session", False))
+    reuse_session = bool(getattr(args, "reuse_session", False) or (
+        args.transport == "agy-direct" and getattr(args, "reuse_agy_session", False)
+    ))
     event_log_arg = getattr(args, "event_log_path", None)
     event_log_path = Path(event_log_arg) if event_log_arg is not None else None
     report_out_arg = getattr(args, "report_out", None)
@@ -921,7 +926,9 @@ async def run_persistent_session(
                     if assembler.last_resync_mode is not None
                     else "UNKNOWN"
                 )
-                if resync_mode_val == "RESYNC" and hasattr(transport, "reset_session"):
+                # Codex sends changed P0/P1 sections in the resumed turn.
+                if (resync_mode_val == "RESYNC" and hasattr(transport, "reset_session")
+                        and not isinstance(transport, CodexDirectCliTransport)):
                     transport.reset_session()
 
                 dp = audit.decision_payload
@@ -1453,8 +1460,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-llm-model", default="qwen3.5-4b-q4_k_m", help="Local llama-server model alias (default: qwen3.5-4b-q4_k_m)")
     parser.add_argument("--enable-local-critic", action="store_true", default=False, help="Enable post-Stage-2 local Adversarial Critic when --local-llm-url is set")
     reuse_grp = parser.add_mutually_exclusive_group()
-    reuse_grp.add_argument("--reuse-session", dest="reuse_session", action="store_true", default=False, help="Enable fail-soft --resume chaining in AgyDirectCliTransport (opt-in)")
-    reuse_grp.add_argument("--no-reuse-session", dest="reuse_session", action="store_false", help="Disable --resume chaining in AgyDirectCliTransport (stateless default)")
+    reuse_grp.add_argument("--reuse-session", dest="reuse_session", action="store_true", default=False, help="Reuse CLI history with agy-direct or codex-direct (Codex persists session files)")
+    reuse_grp.add_argument("--no-reuse-session", dest="reuse_session", action="store_false", help="Start a fresh CLI session for each request (default)")
     parser.add_argument("--reuse-agy-session", action="store_true", default=False, help=argparse.SUPPRESS)
     parser.add_argument("--max-margin-vst", type=float, default=1000.0)
     parser.add_argument("--max-leverage", type=int, default=50)

@@ -8,6 +8,7 @@ import base64
 import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -294,11 +295,21 @@ def _codex_strict_schema(value: Any) -> Any:
 
 
 class CodexDirectCliTransport(LLMTransport):
-    """Stateless Codex CLI transport with native JSONL usage telemetry."""
+    """Codex CLI transport with native JSONL usage and opt-in thread reuse."""
+
+    _OUTPUT_INSTRUCTION = "RETURN ONLY VALID JSON MATCHING SCHEMA. DO NOT RUN SHELL COMMANDS OR INSPECT FILES."
+    _MISSING_SESSION = re.compile(
+        r"no (?:saved )?(?:session|thread) (?:found|with)|"
+        r"(?:session|thread) (?:not found|(?:is )?invalid|(?:does not|doesn't) exist)|"
+        r"invalid (?:session|thread)(?: id)?|no rollout found|"
+        r"(?:session|thread)\b[^\n]{0,100}\bnot found",
+        re.IGNORECASE,
+    )
 
     def __init__(self, ledger: UsageLedger, *, codex_bin: str | None = None,
                  sandbox_cwd: Path | None = None, reasoning_effort_override: str | None = None,
-                 extra_args: Sequence[str] = ()) -> None:
+                 extra_args: Sequence[str] = (), reuse_session: bool = False,
+                 max_session_turns: int = 30) -> None:
         super().__init__(ledger)
         self.codex_bin = codex_bin or shutil.which("codex") or "codex"
         self.sandbox_cwd = Path(sandbox_cwd or "/dev/shm/quantumedge/codex_exec_cwd")
@@ -306,6 +317,30 @@ class CodexDirectCliTransport(LLMTransport):
             raise ValueError("Invalid Codex reasoning effort")
         self.reasoning_effort_override = reasoning_effort_override
         self.extra_args = tuple(extra_args)
+        if max_session_turns < 1:
+            raise ValueError("max_session_turns must be positive")
+        self.reuse_session = reuse_session
+        self.max_session_turns = max_session_turns
+        self._session_lock = asyncio.Lock()
+        self.reset_session()
+
+    def reset_session(self) -> None:
+        self._active_thread_id: str | None = None
+        self._session_turns = 0
+        self._system_instruction = ""
+        self._p1_slow_prefix = ""
+
+    def _format_prompt(self, req: LLMRequest, thread_id: str | None) -> str:
+        if thread_id is None:
+            return f"[SYSTEM]\n{req.system_instruction}\n\n[USER]\n{req.combined_user_text}\n\n{self._OUTPUT_INSTRUCTION}"
+
+        parts = ["Use the latest cycle data below. Earlier cycle data and decisions are historical."]
+        if req.system_instruction != self._system_instruction:
+            parts.append(f"[SYSTEM REPLACEMENT]\n{req.system_instruction}")
+        if req.p1_slow_prefix != self._p1_slow_prefix:
+            parts.append(f"[P1 REPLACEMENT]\n{req.p1_slow_prefix}")
+        parts.extend((f"[CURRENT CYCLE]\n{req.p2_dynamic_tail}", self._OUTPUT_INSTRUCTION))
+        return "\n\n".join(parts)
 
     async def _invoke_subprocess(self, cmd: list[str], prompt_text: str, timeout_sec: float) -> str:
         proc = await asyncio.create_subprocess_exec(
@@ -327,12 +362,43 @@ class CodexDirectCliTransport(LLMTransport):
         return out
 
     async def generate(self, req: LLMRequest) -> LLMResponse:
+        deadline = time.perf_counter() + req.timeout_sec
+        if not self.reuse_session:
+            return await self._generate_attempt(req, None, f"codex-{uuid.uuid4().hex}", req.retry_of, deadline)
+        async with self._session_lock:
+            if self._session_turns >= self.max_session_turns:
+                self.reset_session()
+            thread_id = self._active_thread_id
+            record_id = f"codex-{uuid.uuid4().hex}"
+            try:
+                return await self._generate_attempt(req, thread_id, record_id, req.retry_of, deadline)
+            except (Exception, asyncio.CancelledError) as exc:
+                self.reset_session()
+                if (
+                    thread_id is None
+                    or not isinstance(exc, RuntimeError)
+                    or self._is_quota_error(exc)
+                    or not self._MISSING_SESSION.search(str(exc))
+                ):
+                    raise
+                return await self._generate_attempt(
+                    req, None, f"codex-{uuid.uuid4().hex}", record_id, deadline,
+                )
+
+    @staticmethod
+    def _is_quota_error(exc: Exception) -> bool:
+        return any(word in str(exc).lower() for word in ("rate limit", "usage limit", "quota"))
+
+    async def _generate_attempt(
+        self, req: LLMRequest, thread_id: str | None, record_id: str,
+        retry_of: str | None, deadline: float,
+    ) -> LLMResponse:
         start = time.perf_counter()
-        prompt = f"[SYSTEM]\n{req.system_instruction}\n\n[USER]\n{req.combined_user_text}\n\nRETURN ONLY VALID JSON MATCHING SCHEMA. DO NOT RUN SHELL COMMANDS OR INSPECT FILES."
+        prompt = self._format_prompt(req, thread_id)
         level = self.reasoning_effort_override or ("high" if req.thinking_level == ThinkingLevel.XHIGH else req.thinking_level.value)
-        common = dict(record_id=f"codex-{uuid.uuid4().hex}", decision_id=req.decision_id,
+        common = dict(record_id=record_id, decision_id=req.decision_id,
                       stage=req.stage, transport=TransportChannel.CODEX_DIRECT, model_provider_id=req.model,
-                      thinking_level=ThinkingLevel(level), retry_of=req.retry_of, input_chars=len(prompt),
+                      thinking_level=ThinkingLevel(level), retry_of=retry_of, input_chars=len(prompt),
                       timeout_ms=req.timeout_sec * 1000, prefix_hash=req.prefix_hash,
                       context_hash=req.context_hash, snapshot_id=req.snapshot_id)
         schema_path = self.sandbox_cwd / f".schema_{uuid.uuid4().hex}.json"
@@ -345,17 +411,31 @@ class CodexDirectCliTransport(LLMTransport):
                 raise ValueError("Codex workspace has a Git repository or AGENTS.md in its ancestry")
             if any(not (p.name.startswith(".schema_") or p.name.startswith(".last_")) for p in self.sandbox_cwd.iterdir()):
                 raise ValueError("Codex workspace must be empty")
-            cmd = [self.codex_bin, "exec", "--skip-git-repo-check", "-C", str(self.sandbox_cwd),
-                   "-s", "read-only", "--json", "--ephemeral", "-o", str(output_path)]
+            cmd = [self.codex_bin, "exec"]
+            if thread_id:
+                # Resume takes its cwd from the subprocess and has no -s or -C option.
+                cmd += ["resume", "-c", 'sandbox_mode="read-only"']
+            else:
+                cmd += ["-C", str(self.sandbox_cwd), "-s", "read-only"]
+            cmd += ["--skip-git-repo-check", "--json", "-o", str(output_path)]
+            if not self.reuse_session:
+                cmd.append("--ephemeral")
             if req.response_schema is not None:
                 schema_path.write_text(json.dumps(_codex_strict_schema(req.response_schema)), encoding="utf-8")
                 cmd += ["--output-schema", str(schema_path)]
             if req.model and req.model != "default":
                 cmd += ["-m", req.model]
-            cmd += ["-c", f"model_reasoning_effort={level}", *self.extra_args, "-"]
-            stdout = await self._invoke_subprocess(cmd, prompt, req.timeout_sec)
+            cmd += ["-c", f"model_reasoning_effort={level}", *self.extra_args]
+            if thread_id:
+                cmd.append(thread_id)
+            cmd.append("-")
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                raise TimeoutError("Codex request deadline expired")
+            stdout = await self._invoke_subprocess(cmd, prompt, remaining if self.reuse_session else req.timeout_sec)
             usage_data: dict[str, Any] = {}
             fallback = ""
+            reported_id: str | None = None
             for line in stdout.splitlines():
                 try:
                     event = json.loads(line)
@@ -365,11 +445,20 @@ class CodexDirectCliTransport(LLMTransport):
                     continue
                 if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
                     usage_data = event["usage"]
+                if self.reuse_session and event.get("type") in ("thread.started", "session.started"):
+                    value = event.get("thread_id") or event.get("session_id")
+                    if isinstance(value, str):
+                        try:
+                            reported_id = str(uuid.UUID(value))
+                        except ValueError:
+                            pass
                 item = event.get("item")
                 if isinstance(item, dict) and item.get("type") == "agent_message":
                     fallback = str(item.get("text") or "")
                 if event.get("type") in ("turn.failed", "error"):
                     raise RuntimeError(str(event.get("error") or event.get("message") or event))
+            if thread_id and reported_id and thread_id != reported_id:
+                raise RuntimeError("Codex resumed a different thread than requested")
             result = output_path.read_text(encoding="utf-8") if output_path.exists() else fallback
             if not result.strip():
                 raise RuntimeError("Codex returned no final message")
@@ -380,19 +469,27 @@ class CodexDirectCliTransport(LLMTransport):
                 # Codex's aggregate output count includes reasoning when no breakdown is supplied.
                 thinking = 0
             out_tok = raw_out - thinking if raw_out is not None and thinking is not None and 0 <= thinking <= raw_out else raw_out
+            interaction_id = reported_id or thread_id
             record = UsageRecordV1(**common, request_status=RequestStatus.OK,
                 provider_input_tokens=in_tok, cache_read_tokens=usage_data.get("cached_input_tokens"),
                 output_tokens=out_tok, thinking_tokens=thinking,
                 total_tokens=in_tok + raw_out if in_tok is not None and raw_out is not None else None,
-                output_chars=len(result), latency_ms=round((time.perf_counter() - start) * 1000, 2))
+                output_chars=len(result), latency_ms=round((time.perf_counter() - start) * 1000, 2),
+                interaction_id=interaction_id)
             self.ledger.record_usage(record)
-            return LLMResponse(text=result, usage=record)
+            if self.reuse_session and interaction_id:
+                self._active_thread_id = interaction_id
+                self._session_turns += 1
+                self._system_instruction = req.system_instruction
+                self._p1_slow_prefix = req.p1_slow_prefix
+            return LLMResponse(text=result, usage=record, interaction_id=interaction_id)
         except Exception as exc:
             timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
-            quota = any(word in str(exc).lower() for word in ("rate limit", "usage limit", "quota"))
+            quota = self._is_quota_error(exc)
             status = RequestStatus.TIMEOUT if timeout else RequestStatus.QUOTA_REACHED if quota else RequestStatus.ERROR
             self.ledger.record_usage(UsageRecordV1(**common, request_status=status, error_code=str(exc)[:180],
-                latency_ms=round((time.perf_counter() - start) * 1000, 2), is_censored=timeout))
+                latency_ms=round((time.perf_counter() - start) * 1000, 2), is_censored=timeout,
+                interaction_id=thread_id))
             if quota:
                 raise RuntimeError(f"codex quota exceeded: {exc}") from exc
             raise
@@ -404,7 +501,8 @@ class CodexDirectCliTransport(LLMTransport):
         raise NotImplementedError("Codex CLI does not expose token counting")
 
     async def close(self) -> None:
-        pass
+        async with self._session_lock:
+            self.reset_session()
 
 
 class AgyDirectCliTransport(LLMTransport):
