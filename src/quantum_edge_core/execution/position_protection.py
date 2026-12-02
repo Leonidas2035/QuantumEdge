@@ -11,6 +11,7 @@ import asyncio
 import logging
 import time
 import uuid
+import json
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
 
@@ -81,6 +82,22 @@ class PositionProtectionWatcher:
         self.usage_ledger = usage_ledger
         self._tracked_legs = {}
         self._pending_closed = {}
+        if order_ledger is not None:
+            with order_ledger._lock:
+                conn = order_ledger._connect()
+                try:
+                    conn.execute("CREATE TABLE IF NOT EXISTS watcher_reconciliation (decision_id TEXT NOT NULL, side TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(decision_id, side))")
+                    for row in conn.execute("SELECT payload FROM watcher_reconciliation"):
+                        tracked = json.loads(row[0])
+                        pos = tracked["position"]
+                        if pos["symbol"] not in allowed_symbols:
+                            continue
+                        key = (pos["symbol"], str(pos.get("positionSide") or pos.get("side")).upper())
+                        self._tracked_legs[key] = tracked
+                    conn.commit()
+                finally:
+                    if order_ledger._memory_conn is None:
+                        conn.close()
         self.client = exchange_client
         self.bridge = bridge
         self.allowed_symbols: frozenset[str] = frozenset(
@@ -149,9 +166,19 @@ class PositionProtectionWatcher:
             gross_pnl_vst=gross, fees_vst=fees, funding_vst=funding, realized_net_pnl_vst=gross-fees+funding,
             exit_order_id=str(closing[-1].get("order") or ""), exit_reason=exit_reason,
             opened_at_utc=opened_at_utc, closed_at_utc=datetime.fromtimestamp(max(int(f["timestamp"]) for f in closing)/1000, timezone.utc).isoformat())
+        rec["fees_complete"] = all((f.get("fee") or {}).get("cost") is not None for f in leg_fills)
+        rec["funding_history_available"] = bool(income)
         self.order_ledger.record_closed_trade(rec)
         if self.usage_ledger is not None:
-            self.usage_ledger.update_decision_outcome(decision_id, outcome_pnl_vst=rec["realized_net_pnl_vst"], execution_extra={"exit_reason": exit_reason, "fees_vst": fees})
+            self.usage_ledger.update_decision_outcome(decision_id, outcome_pnl_vst=rec["realized_net_pnl_vst"], execution_extra={"exit_reason": exit_reason, "fees_vst": fees, "fees_complete": rec["fees_complete"], "funding_history_available": rec["funding_history_available"]})
+        with self.order_ledger._lock:
+            conn = self.order_ledger._connect()
+            try:
+                conn.execute("DELETE FROM watcher_reconciliation WHERE decision_id=? AND side=?", (decision_id, side))
+                conn.commit()
+            finally:
+                if self.order_ledger._memory_conn is None:
+                    conn.close()
         return rec
 
     def _quantize_price(self, symbol: str, price: float, side: str) -> float:
@@ -234,6 +261,8 @@ class PositionProtectionWatcher:
             for key in self._tracked_legs.keys() - active_pos_keys:
                 self._pending_closed[key] = self._tracked_legs[key]
             for key, tracked in list(self._pending_closed.items()):
+                if key in active_pos_keys:
+                    continue
                 if await self.reconcile_closed_trade_pnl(**tracked) is not None:
                     del self._pending_closed[key]
             current = {}
@@ -243,7 +272,19 @@ class PositionProtectionWatcher:
                 record = self.order_fsm.get_record(*key) if self.order_fsm else None
                 if old or record:
                     current[key] = dict(old) if old else dict(decision_id=record["decision_id"], opened_at_utc=record["opened_at_utc"])
-                    current[key]["position"] = dict(p)
+                    previous = current[key].get("position") or {}
+                    # Retain original whole-leg quantity across partial closes.
+                    if float(p.get("contracts") or 0) >= float(previous.get("contracts") or 0):
+                        current[key]["position"] = dict(p)
+                    with self.order_ledger._lock:
+                        conn = self.order_ledger._connect()
+                        try:
+                            conn.execute("INSERT OR REPLACE INTO watcher_reconciliation VALUES (?,?,?)",
+                                (current[key]["decision_id"], key[1], json.dumps(current[key])))
+                            conn.commit()
+                        finally:
+                            if self.order_ledger._memory_conn is None:
+                                conn.close()
             self._tracked_legs = current
         self._harvest_pending.intersection_update(active_pos_keys)
         for stale_key in [k for k in self._be_moved_positions if k not in active_pos_keys]:
@@ -301,8 +342,7 @@ class PositionProtectionWatcher:
                                 )
                     else:
                         await asyncio.to_thread(
-                            fetch_vst_trade_fills, fetch_vst_income_history,
-    cancel_vst_open_orders, self.client, sym, entry_only=False
+                            cancel_vst_open_orders, self.client, sym, entry_only=False
                         )
             actions_taken.append(f"CANCELLED_ORPHANS:{len(reduce_only_orphans)}")
 

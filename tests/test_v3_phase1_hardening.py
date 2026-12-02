@@ -153,3 +153,101 @@ def test_gbnf_manage_open_position_router_and_features(tmp_path):
         print('P1_TOKEN_METRICS=', tokens)
         assert tokens[0] >= 4096 and tokens[1] <= 7500 and tokens[2] >= 2050
         assert 'ARENA_STANDARD' in s2.p2_dynamic
+
+
+def test_p1_g3_exact_sui34_and_link178_risk_budget_reproduction(monkeypatch):
+    sizer = ConvictionPositionSizer()
+    for symbol, spread, conviction, expected in [('SUIUSDT',28.32,.6971,35.4565), ('LINKUSDT',25.70,.5296,32.944)]:
+        monkeypatch.setattr(sizer, 'compute_risk_score', lambda **kw: (1-conviction, {}))
+        d = TradeDecision(decision_id=symbol, symbol=symbol, action='OPEN_LONG', entry_price=1,
+            sl_price=.995, margin_vst=175, leverage=20, reason='historical conviction/spread reproduction')
+        result = sizer.size_order(decision=d, ctx={'market_snapshot':{'spread_bps':spread}}, forecast=None,
+            risk_config=RiskConfig(), venue_profile=build_venue_profile())
+        assert 25 <= result.est_loss_at_sl_vst <= 40
+        assert abs(result.est_loss_at_sl_vst-expected) < .03
+        assert 1 <= result.leverage <= 50 and result.notional_vst < 10000
+
+
+def test_p1_g4_scripted_orchestrator_invalidation_cycle_executes_close_long(tmp_path, monkeypatch):
+    import asyncio, json
+    from dataclasses import replace
+    from quantum_edge_core.contracts.optimization import TradeDecisionV2
+    from quantum_edge_core.execution.order_ledger import OrderLedger, OrderThesisFSMStore, OrderThesisState
+    from quantum_edge_core.execution.lean_executor import LeanExecutor
+    from quantum_edge_core.execution.harness_bridge import HarnessBridge, PaperExchangeClient
+    from quantum_edge_core.orchestrator.prefix_context_assembler import PrefixContextAssembler, ThesisMemoryStore
+    from quantum_edge_core.orchestrator.deterministic_orchestrator import DeterministicTradingOrchestrator
+    from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+    from quantum_edge_ml.model_router.backends.transport import LLMResponse
+    from test_phase3_orchestrator import _make_4pair_bundle
+    from tests.test_qe09_local_llm_router_and_qlora import _CountingCloudTransport
+    from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
+    pos = {'symbol':'SUIUSDT','positionSide':'LONG','contracts':100,'entry_price':.6696,'mark_price':.6684,'unrealized_pnl':-62.11}
+    base = _make_4pair_bundle(open_positions=[pos])
+    ctx = next(iter(base.contexts_by_symbol.values())).copy()
+    ctx['market_snapshot'] = {'symbol':'SUIUSDT','bid':.6683,'ask':.6702,'last_price':.6684,'spread_bps':28.32}
+    bundle = replace(base, contexts_by_symbol={'SUIUSDT':ctx})
+    sc = ScenarioEngine().evaluate_from_bundle(symbol='SUIUSDT', forecast={}, live_spread_bps=28.32)
+    bundle.scenarios_by_symbol = {'SUIUSDT':sc.model_copy(update={'short_eval':sc.short_eval.model_copy(update={'best_ev_bps':-27.5})})}
+    store = ThesisMemoryStore(tmp_path/'thesis.sqlite')
+    fsm = OrderThesisFSMStore(tmp_path/'fsm.sqlite')
+    fsm.open_thesis(symbol='SUIUSDT', direction='LONG', thesis_id='entry', decision_id='entry', initial_state=OrderThesisState.OPEN_PROTECTED, allow_hedge=True)
+    store.upsert_from_decision(decision_id='entry', snapshot_id='s', decision=TradeDecisionV2(symbol='SUIUSDT', action='OPEN_LONG', invalidation_price=.6685, regime_read='range regime', primary_edge='test edge',counter_thesis='breakdown',confidence=.8,margin_vst=10,leverage=10,sl_price=.66,tp_price=.69))
+    with UsageLedger(tmp_path/'usage.sqlite') as usage:
+        cloud = _CountingCloudTransport(usage, [json.dumps({'symbol':'SUIUSDT','action':'CLOSE_LONG','regime_read':'broken thesis','primary_edge':'invalidation breached','counter_thesis':'rebound','thesis_status':'INVALIDATED','confidence':.9})])
+        local = _CountingCloudTransport(usage, [json.dumps({'action':'HOLD','market_regime_summary':'range','candidate_rationale':'no entry','hold_blocker_code':'NEGATIVE_EV_NET','confidence':.9})])
+        paper = PaperExchangeClient()
+        bridge = HarnessBridge(LeanExecutor(paper,OrderLedger(tmp_path/'orders.sqlite'),order_fsm=fsm,allow_hedge=True,no_llm_loss_close=True),tmp_path/'journal')
+        orch = DeterministicTradingOrchestrator(transport=cloud,ledger=usage,bridge=bridge,assembler=PrefixContextAssembler(thesis_store=store),order_fsm=fsm,local_transport=local,trading_style='scalp-hedge',allow_hedge=True,no_llm_loss_close=True)
+        result = asyncio.run(orch.run_decision_cycle(bundle, dry_run=False))
+        assert result.decision_payload['escalation_reason'] == 'INVALIDATION_BREACH_ESCALATION'
+        assert result.execution_result['status'] in ('SUBMITTED','FILLED')
+        assert paper.submitted_orders[0]['params']['positionSide'] == 'LONG'
+        assert paper.submitted_orders[0]['side'] == 'sell'
+    fsm.close(); store.close()
+
+
+def test_p1_g5_reconciliation_partial_exits_incomplete_income_and_process_restart(tmp_path, monkeypatch):
+    import asyncio
+    from quantum_edge_core.execution.order_ledger import OrderLedger, OrderThesisFSMStore, OrderThesisState
+    from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
+    from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+    from quantum_edge_core.contracts.optimization import DecisionAuditV1, ThinkingLevel
+    fills = [{'positionSide':'LONG','side':'sell','amount':40,'price':1.4,'timestamp':2000000000000,'fee':{'cost':.4}},
+             {'positionSide':'LONG','side':'sell','amount':60,'price':1.6,'timestamp':2000000001000,'fee':{'cost':.6}}]
+    monkeypatch.setattr('quantum_edge_core.execution.position_protection.fetch_vst_trade_fills', lambda *a, **k: fills)
+    monkeypatch.setattr('quantum_edge_core.execution.position_protection.fetch_vst_income_history', lambda *a, **k: [])
+    fsm_path, order_path, usage_path = [tmp_path/n for n in ('fsm.sqlite','orders.sqlite','usage.sqlite')]
+    fsm = OrderThesisFSMStore(fsm_path)
+    fsm.open_thesis(symbol='SUIUSDT',direction='LONG',thesis_id='entry',decision_id='entry',initial_state=OrderThesisState.OPEN_PROTECTED,allow_hedge=True)
+    usage = UsageLedger(usage_path)
+    usage.record_decision_audit(DecisionAuditV1(decision_id='entry',snapshot_id='s',context_hash='c',prefix_hash='p',model_provider_id='test',thinking_level=ThinkingLevel.LOW,decision_payload={},validator_passed=True))
+    class Bridge:
+        pass
+    watcher = PositionProtectionWatcher(object(), Bridge(), allowed_symbols=['SUIUSDT'],order_fsm=fsm,order_ledger=OrderLedger(order_path),usage_ledger=usage,allow_hedge=True,enable_breakeven_sl=False)
+    position = {'symbol':'SUIUSDT','positionSide':'LONG','contracts':100,'entry_price':1,'mark_price':1.5,'unrealized_pnl':50,'liquidation_price':.1}
+    # Capture an owned position durably before restart without invoking protection actions.
+    watcher.dry_run = False
+    monkeypatch.setattr(watcher,'_quantize_price', lambda *a: 1)
+    asyncio.run(watcher.check_once({'open_positions':[position],'open_orders':[{'symbol':'SUIUSDT','positionSide':'LONG','type':'STOP_MARKET','id':'sl'}]}))
+    # The first partial exit must not replace the whole-leg quantity with the remainder.
+    remaining = {**position, 'contracts':60, 'unrealized_pnl':18}
+    asyncio.run(watcher.check_once({'open_positions':[remaining],'open_orders':[{'symbol':'SUIUSDT','positionSide':'LONG','type':'STOP_MARKET','id':'sl'}]}))
+    fsm.close(); usage.close()
+    fsm = OrderThesisFSMStore(fsm_path)
+    with UsageLedger(usage_path) as usage:
+        orders = OrderLedger(order_path)
+        restarted = PositionProtectionWatcher(object(),Bridge(),allowed_symbols=['SUIUSDT'],order_fsm=fsm,order_ledger=orders,usage_ledger=usage,allow_hedge=True)
+        asyncio.run(restarted.check_once({'open_positions':[],'open_orders':[]}))
+        asyncio.run(restarted.check_once({'open_positions':[],'open_orders':[]}))
+        rows = orders.list_closed_trades(['SUIUSDT'])
+        assert len(rows) == 1
+        assert abs(rows[0]['exit_price']-1.52)<1e-9
+        assert rows[0]['fees_vst']==1 and abs(rows[0]['realized_net_pnl_vst']-51)<1e-9
+        assert usage._conn.execute('SELECT outcome_pnl_vst FROM decision_audits').fetchone()[0] == rows[0]['realized_net_pnl_vst']
+        fills[0]['fee'] = {}
+        rec = asyncio.run(restarted.reconcile_closed_trade_pnl(position, decision_id='incomplete-fees', opened_at_utc='2026-12-01T00:00:00+00:00'))
+        assert rec['fees_complete'] is False and rec['funding_history_available'] is False
+        assert abs(rec['fees_vst']-.6)<1e-9
+        assert abs(rec['realized_net_pnl_vst']-51.4)<1e-9
+    fsm.close()

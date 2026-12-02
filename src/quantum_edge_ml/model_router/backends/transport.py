@@ -337,7 +337,7 @@ def _compute_codex_turn_delta(*, stream_usage: dict, rollout_last_usage: dict | 
     if rollout_last_usage is not None:
         values = [rollout_last_usage.get("input_tokens"), rollout_last_usage.get("cached_input_tokens"),
                   rollout_last_usage.get("output_tokens"), rollout_last_usage.get("reasoning_output_tokens")]
-    elif is_resumed_turn and stream_usage.get("usage_scope") != "turn" and stream["input_tokens"] is not None and stream["input_tokens"] >= previous[0]:
+    elif is_resumed_turn and stream_usage.get("usage_scope") != "turn" and stream["input_tokens"] is not None and stream["input_tokens"] > previous[0]:
         values = [max(0, stream[key] - previous[i]) if stream[key] is not None else None for i, key in enumerate(fields)]
     else:
         values = [stream[key] for key in fields]
@@ -353,7 +353,7 @@ def _compute_codex_turn_delta(*, stream_usage: dict, rollout_last_usage: dict | 
     for i, key in enumerate(fields):
         current = stream[key]
         delta = (inp, cached, raw, thinking)[i]
-        if stream_usage.get("usage_scope") == "turn" or current is None:
+        if stream_usage.get("usage_scope") == "turn" or current is None or (is_resumed_turn and stream["input_tokens"] is not None and stream["input_tokens"] <= previous[0]):
             next_values.append(previous[i] + (delta or 0) if is_resumed_turn else (delta or 0))
         else:
             next_values.append(current)

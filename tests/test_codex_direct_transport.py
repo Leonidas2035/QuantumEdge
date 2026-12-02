@@ -176,3 +176,16 @@ def test_codex_reuse_session_rotates_at_cap_and_falls_back_on_missing_thread(tmp
         assert rows[4]["retry_of"] == rows[3]["record_id"]
         assert rows[5]["request_status"] == RequestStatus.QUOTA_REACHED.value
         assert list(transport.sandbox_cwd.iterdir()) == []
+
+
+def test_codex_usage_fallback_distinguishes_equal_input_from_cumulative_totals():
+    from quantum_edge_ml.model_router.backends.transport import _CodexThreadTotals, _compute_codex_turn_delta
+    previous = _CodexThreadTotals(100, 0, 5, 0)
+    turn, totals = _compute_codex_turn_delta(stream_usage={'input_tokens':100,'cached_input_tokens':80,'output_tokens':5}, rollout_last_usage=None, prev_totals=previous, is_resumed_turn=True)
+    assert turn['input_tokens']==100 and turn['cached_input_tokens']==80
+    assert totals.input_tokens == 200
+    previous = _CodexThreadTotals(97857, 10000, 5000, 300)
+    turn, totals = _compute_codex_turn_delta(stream_usage={'input_tokens':138666,'cached_input_tokens':46480,'output_tokens':5635,'reasoning_tokens':520}, rollout_last_usage=None, prev_totals=previous, is_resumed_turn=True)
+    assert (turn['input_tokens'],turn['cached_input_tokens'],turn['output_tokens'],turn['reasoning_tokens']) == (40809,36480,415,220)
+    assert turn['input_tokens']-turn['cached_input_tokens']+.05*turn['cached_input_tokens']+5*(turn['output_tokens']+turn['reasoning_tokens'])==9328
+    assert totals.input_tokens==138666
