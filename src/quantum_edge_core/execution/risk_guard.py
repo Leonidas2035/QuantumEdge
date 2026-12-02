@@ -8,6 +8,7 @@ import math
 from typing import Any, Literal
 
 from quantum_edge_core.contracts.lean import TradeDecision
+from quantum_edge_core.execution.venue_profile import VenueProfile
 
 QUANTUMEDGE_DEFAULT_UNIVERSE: tuple[str, ...] = ("BNBUSDT", "LINKUSDT", "SUIUSDT")
 
@@ -156,6 +157,12 @@ class RiskConfig:
     require_isolated_margin: bool = True
     enforce_sl_before_liquidation: bool = True
     liquidation_safety_factor: float = 0.80
+    min_risk_per_trade_vst: float = 25.0
+    max_risk_per_trade_vst: float = 40.0
+    risk_budget_tolerance_pct: float = 0.05
+    min_sl_floor_bps: float = 25.0
+    sl_spread_mult: float = 1.8
+    enforce_risk_budget_cap: bool = True
     entry_enabled: bool = True
 
     @classmethod
@@ -217,13 +224,20 @@ class LeanRiskGuard:
         max_dca_levels: int = 4,
         capital_budget_vst: float | None = None,
         projected_total_margin_vst: float | None = None,
+        thesis_invalidated: bool = False,
+        opposing_hedge_ev_bps: float | None = None,
+        min_ev_floor_bps: float = 8.0,
+        venue_profile: VenueProfile | None = None,
+        live_spread_bps: float | None = None,
     ) -> tuple[bool, str]:
         eff_htf = htf_verdict or self._pending_htf_verdicts.pop(
             str(decision.decision_id), None
         )
         if (no_llm_loss_close and decision.action in ("CLOSE_LONG", "CLOSE_SHORT")
                 and open_position_unrealized_pnl_vst is not None
-                and open_position_unrealized_pnl_vst < 0):
+                and open_position_unrealized_pnl_vst < 0
+                and not (thesis_invalidated and (not allow_hedge or opposing_hedge_ev_bps is None
+                         or opposing_hedge_ev_bps < min_ev_floor_bps))):
             return False, "HOLD_LOSING_POSITION_NO_LOSS_CLOSE"
         # Exits and HOLD are never blocked by entry limits
         if decision.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT"):
@@ -314,5 +328,23 @@ class LeanRiskGuard:
                     False,
                     f"SL_BEYOND_LIQUIDATION_BUFFER: sl_dist={sl_distance_pct * 100.0:.2f}% > max_safe={max_sl_distance_pct * 100.0:.2f}% at {decision.leverage}x",
                 )
+
+        if venue_profile is not None and decision.sl_price is not None and ref_price > 0:
+            sl_rate = abs(ref_price - decision.sl_price) / ref_price
+            side = "LONG" if decision.action == "OPEN_LONG" else "SHORT"
+            _, liq_dist_pct, _ = venue_profile.calc_isolated_liquidation(decision.symbol, side, ref_price, decision.leverage)
+            if self.config.enforce_sl_before_liquidation and sl_rate > self.config.liquidation_safety_factor * liq_dist_pct / 100:
+                return False, "SL_BEYOND_MMR_LIQUIDATION_BUFFER"
+            floor = venue_profile.min_sl_distance_bps(decision.symbol, live_spread_bps, floor_bps=self.config.min_sl_floor_bps, spread_mult=self.config.sl_spread_mult)
+            if sl_rate * 10000 < floor - 0.5:
+                return False, "SL_BELOW_SPREAD_FLOOR"
+            spread = live_spread_bps if live_spread_bps is not None else venue_profile.get_spec(decision.symbol).typical_spread_bps
+            if not venue_profile.allow_signal_spread_override:
+                spread = max(spread, venue_profile.get_spec(decision.symbol).typical_spread_bps)
+            exit_cost = 0.5 * max(0.0, spread) + venue_profile.taker_fee_bps + (3.0 if venue_profile.is_sandbox else 2.0)
+            entry_cost = venue_profile.maker_fee_bps if decision.order_type == "LIMIT" else exit_cost
+            loss = notional_vst * (sl_rate + (entry_cost + exit_cost) / 10000)
+            if self.config.enforce_risk_budget_cap and loss > self.config.max_risk_per_trade_vst * (1 + self.config.risk_budget_tolerance_pct):
+                return False, "RISK_BUDGET_EXCEEDED"
 
         return True, "OK"

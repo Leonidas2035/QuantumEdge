@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from quantum_edge_core.execution.risk_guard import RiskConfig
+from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
 
 
 def _clip01(val: float) -> float:
@@ -236,6 +237,7 @@ class ConvictionPositionSizer:
         current_price: float | None = None,
         market_leader: Mapping[str, Any] | None = None,
         htf_verdict: Any | None = None,
+        venue_profile: VenueProfile | None = None,
     ) -> SizingResult:
         """Compute risk-scaled ISOLATED margin and leverage guaranteeing SL before liquidation."""
         risk_score, components = self.compute_risk_score(
@@ -273,10 +275,17 @@ class ConvictionPositionSizer:
             else 0.015
         )
         spread_bps = max(0.0, float(snap.get("spread_bps") or 0.0))
-        cost_frac = (spread_bps + self.round_trip_fee_bps) / 10_000.0
+        venue = venue_profile or build_venue_profile("BINGX_VST")
+        symbol = str(getattr(decision, "symbol", ""))
+        spread_bps = max(spread_bps, venue.get_spec(symbol).typical_spread_bps)
+        sl_dist = max(sl_dist, venue.min_sl_distance_bps(symbol, spread_bps,
+                      floor_bps=risk_config.min_sl_floor_bps, spread_mult=risk_config.sl_spread_mult) / 10_000)
+        c_out = 0.5 * spread_bps + venue.taker_fee_bps + (3.0 if venue.is_sandbox else 2.0)
+        c_in = venue.maker_fee_bps if getattr(decision, "order_type", "LIMIT") == "LIMIT" else c_out
+        cost_frac = (c_in + c_out) / 10_000.0
 
-        conviction = max(0.10, min(0.95, 1.0 - risk_score))
-        notional_target = conviction * float(risk_config.max_notional_per_pair_vst)
+        conviction = _clip01(1.0 - risk_score)
+        risk_budget = risk_config.min_risk_per_trade_vst + (risk_config.max_risk_per_trade_vst - risk_config.min_risk_per_trade_vst) * conviction
 
         eff_max_leverage = int(risk_config.max_leverage)
         htf_size_mult = 1.0
@@ -292,20 +301,13 @@ class ConvictionPositionSizer:
             if v_lev is not None and int(v_lev) > 0:
                 eff_max_leverage = min(eff_max_leverage, int(v_lev))
 
-        safe_leverage = max(
-            1,
-            min(
-                eff_max_leverage,
-                int(math.floor(self.sl_liq_buffer_factor / max(sl_dist, 1e-4))),
-            ),
-        )
+        safe_leverage = venue.max_safe_leverage_for_sl(symbol, "LONG" if action == "OPEN_LONG" else "SHORT", sl_dist,
+                          safety_factor=self.sl_liq_buffer_factor, max_leverage_cap=eff_max_leverage)
         notional_liq_cap = float(risk_config.max_margin_vst) * float(safe_leverage)
-        max_loss_at_sl_vst = float(risk_config.max_margin_vst) * (0.10 + 0.40 * conviction)
-        notional_stop_cap = max_loss_at_sl_vst / max(sl_dist + cost_frac, 1e-4)
+        notional_stop_cap = risk_budget / max(sl_dist + cost_frac, 1e-4)
 
         final_notional = (
             min(
-                notional_target,
                 notional_liq_cap,
                 notional_stop_cap,
                 float(risk_config.max_notional_per_pair_vst),
@@ -317,6 +319,11 @@ class ConvictionPositionSizer:
         raw_margin = min(float(risk_config.max_margin_vst), max_margin_by_notional, final_notional / float(final_leverage))
         # Floor to 2 decimals so margin * leverage never rounds above cap
         final_margin_vst = max(1.0, math.floor(raw_margin * 100.0) / 100.0)
+        while safe_leverage > 1 and final_margin_vst * safe_leverage * (sl_dist + cost_frac) > risk_config.max_risk_per_trade_vst * (1 + risk_config.risk_budget_tolerance_pct):
+            safe_leverage -= 1
+        final_leverage = safe_leverage
+        if final_margin_vst * final_leverage * (sl_dist + cost_frac) > risk_config.max_risk_per_trade_vst * (1 + risk_config.risk_budget_tolerance_pct):
+            raise ValueError("Cannot satisfy risk budget at minimum margin and leverage")
         actual_notional = round(final_margin_vst * float(final_leverage), 2)
         est_loss_at_sl = round(actual_notional * (sl_dist + cost_frac), 2)
 

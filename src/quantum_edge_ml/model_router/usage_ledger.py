@@ -10,6 +10,16 @@ from typing import Any
 
 import numpy as np
 
+DIRECT_API_INPUT_USD_PER_M = {
+    "gemini-4-carbon": 4.00, "gemini-4-neon": 3.00, "gemini-4-hydrogen": 1.50,
+    "gpt-6.2-sol": 2.50, "claude-sonnet": 3.00, "qwen3.5-4b-q4_k_m": 0.00,
+}
+
+
+def estimate_direct_api_usd(model_provider_id: str, iecu: float | None) -> float | None:
+    rate = DIRECT_API_INPUT_USD_PER_M.get(model_provider_id)
+    return None if rate is None or iecu is None else rate * iecu / 1_000_000
+
 from quantum_edge_core.contracts.optimization import (
     DecisionAuditV1,
     RequestStatus,
@@ -159,6 +169,17 @@ class UsageLedger:
             )
             self._conn.commit()
 
+    def update_decision_outcome(self, decision_id, *, outcome_pnl_vst, outcome_mfe_bps=None, outcome_mae_bps=None, execution_extra=None) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT execution_json FROM decision_audits WHERE decision_id=?", (decision_id,)).fetchone()
+            if row is None:
+                return False
+            extra = json.loads(row[0] or "{}")
+            extra.update(execution_extra or {})
+            self._conn.execute("UPDATE decision_audits SET outcome_pnl_vst=?, outcome_mfe_bps=?, outcome_mae_bps=?, execution_json=? WHERE decision_id=?", (outcome_pnl_vst, outcome_mfe_bps, outcome_mae_bps, json.dumps(extra), decision_id))
+            self._conn.commit()
+            return True
+
     def record_decision_audit(self, audit: DecisionAuditV1) -> None:
         with self._lock:
             self._conn.execute(
@@ -241,6 +262,7 @@ class UsageLedger:
                 "cloud_requests_count": 0,
                 "local_cache_read_tokens": 0,
                 "cloud_iecu": 0.0,
+                "est_direct_api_usd": 0.0,
             }
 
         local_tag = TransportChannel.LOCAL_LLAMACPP.value
@@ -297,6 +319,7 @@ class UsageLedger:
             "sum_thinking_tokens": sum_think,
             "sum_iecu": round(sum_iecu, 2),
             "cloud_iecu": round(cloud_iecu, 2),
+            "est_direct_api_usd": round(sum(estimate_direct_api_usd(r["model_provider_id"], r["iecu"]) or 0.0 for r in rows), 6),
             "cache_token_fraction": round(cache_token_fraction, 4),
             "cache_request_hit_rate": round(cache_req_hit_rate, 4),
             "retry_amplification": round(retry_amp, 4),

@@ -339,6 +339,8 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"OPEN_ORDERS_LOCKED_MARGIN_VST={summary.get('open_orders_locked_margin_vst', 0.0)}",
         f"EST_TRUE_PNL_VST={net_pnl}",
         f"NET_PNL_VST={net_pnl}",
+        f"SCOPED_REALIZED_PNL_VST={summary.get('scoped_realized_pnl_vst')}",
+        f"ACCOUNT_EQUITY_DELTA_VST={summary.get('account_equity_delta_vst')}",
         f"CYCLES_COMPLETED={summary.get('cycles_count', len(cycles))}",
         f"CYCLE_ERRORS={summary.get('cycle_errors_count', len(errors))}",
         f"TRADES_SUBMITTED={trades_submitted}",
@@ -525,6 +527,7 @@ async def run_persistent_session(
     gdrive_every_n = max(0, int(getattr(args, "gdrive_sync_every_cycles", 6)))
     quota_cooldown_sec = max(0.0, float(getattr(args, "quota_cooldown_sec", 900.0)))
 
+    session_started_utc = datetime.now(timezone.utc).isoformat()
     usage_ledger = UsageLedger(args.ledger_db)
     order_ledger = OrderLedger(args.order_ledger_db)
     risk_cfg = RiskConfig.for_qe_isolated_50x(
@@ -535,6 +538,10 @@ async def run_persistent_session(
         max_notional_per_pair_vst=min(args.max_notional_vst, args.max_margin_vst * args.max_leverage)
         if trading_style == "scalp-hedge" else args.max_notional_vst,
     )
+    if not 0 < args.min_risk_vst <= args.max_risk_vst:
+        raise ValueError("risk budgets must be positive and ordered")
+    risk_cfg.min_risk_per_trade_vst = args.min_risk_vst
+    risk_cfg.max_risk_per_trade_vst = args.max_risk_vst
     risk_guard = LeanRiskGuard(risk_cfg)
 
     thesis_db_path = args.thesis_db
@@ -658,6 +665,7 @@ async def run_persistent_session(
         venue_profile=venue_profile,
         order_fsm=order_fsm,
         thesis_store=thesis_store,
+        order_ledger=order_ledger, usage_ledger=usage_ledger,
         dry_run=dry_run,
         allow_hedge=allow_hedge, scalp_take_profit_vst=scalp_tp_vst,
     )
@@ -708,6 +716,8 @@ async def run_persistent_session(
         rate_limiter=session_rate_limiter,
         stats=session_api_stats,
     )
+    if args.fail_on_foreign_positions and any(p.get("symbol") not in symbols for p in init_status.get("open_positions", [])):
+        raise ValueError("FOREIGN_POSITIONS_PRESENT")
     start_eq_bd = _compute_equity_breakdown(init_status, default_leverage=args.max_leverage)
     start_equity_vst = start_eq_bd["total_vst"]
     cur_eq_bd: dict[str, float | None] = dict(start_eq_bd)
@@ -866,6 +876,8 @@ async def run_persistent_session(
             "model": args.model,
             "reuse_session": reuse_session,
             "symbols": list(symbols),
+            "scoped_realized_pnl_vst": sum(r["realized_net_pnl_vst"] for r in order_ledger.list_closed_trades(symbols=symbols, since_utc=session_started_utc)),
+            "account_equity_delta_vst": cur_eq - start_equity_vst if cur_eq is not None and start_equity_vst is not None else None,
             "start_equity_vst": start_equity_vst,
             "current_equity_vst": cur_eq,
             "end_equity_vst": cur_eq,
@@ -1489,7 +1501,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--protection-idle-interval-sec", type=float, default=25.0, help="PositionProtectionWatcher FLAT idle interval in seconds (default: 25.0)")
     parser.add_argument("--symbols", default=",".join(QUANTUMEDGE_DEFAULT_UNIVERSE), help="Comma-separated symbols (default: BNBUSDT,LINKUSDT,SUIUSDT)")
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
-    parser.add_argument('--trading-style', choices=('standard', 'scalp-hedge'), default='standard')
+    parser.add_argument('--min-risk-vst', type=float, default=25.0)
+    parser.add_argument('--max-risk-vst', type=float, default=40.0)
+    parser.add_argument('--fail-on-foreign-positions', action='store_true')
+    parser.add_argument('--trading-style' , choices=('standard', 'arena_standard', 'scalp-hedge'), default='standard')
     parser.add_argument('--allow-hedge', action='store_true')
     parser.add_argument('--no-llm-loss-close', action='store_true')
     parser.add_argument('--scalp-tp-vst', type=float, default=None)

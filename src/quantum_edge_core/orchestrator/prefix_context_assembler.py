@@ -149,6 +149,12 @@ class ThesisMemoryStore:
             )
             self._conn.commit()
 
+    def get_active_invalidation(self, symbol: str, side: str | None = None) -> float | None:
+        with self._lock:
+            row = self._conn.execute("SELECT invalidation_json FROM theses WHERE symbol=? AND position_state='ACTIVE' " + ("AND direction=? " if side else "") + "ORDER BY opened_at_utc DESC LIMIT 1", (symbol, side) if side else (symbol,)).fetchone()
+        value = json.loads(row[0]).get("invalidation_price") if row else None
+        return float(value) if value is not None and float(value) > 0 else None
+
     def compact_expired(self, now_utc: datetime | None = None) -> int:
         """Expire stale ACTIVE theses during hourly RESYNC without breaking intra-hour append-only."""
         now_iso = (now_utc or datetime.now(timezone.utc)).isoformat()
@@ -582,8 +588,10 @@ class PrefixContextAssembler:
             "=== P2_STAGE2_DEEP_DRILLDOWN ===",
             json.dumps(s2_header, separators=(",", ":"), sort_keys=True),
         ]
+        if self.trading_style == 'arena_standard':
+            p2_parts.append('EXEC_PROFILE_V1|style=ARENA_STANDARD|risk_budget_vst=25..40|no_loss_close=NO|invalidation_exit=REQUIRED|prefer_limit=YES|note=Close or reduce IMMEDIATELY upon invalidation_price breach; never wait passively for exchange STOP_MARKET.')
         if self.trading_style == 'scalp-hedge':
-            p2_parts.append('EXEC_PROFILE_V1|style=SCALP_HEDGE|target_net_tp_vst=30..50|no_loss_close=YES|hedge_on_setup_flip=YES|prefer_limit=YES|note=Harvest 30-50 VST profits quickly; NEVER close underwater legs at a loss; open opposing hedge leg when setup flips.')
+            p2_parts.append('EXEC_PROFILE_V1|style=SCALP_HEDGE|target_net_tp_vst=30..50|no_loss_close=CONDITIONAL|invalidation_escape=YES|hedge_on_setup_flip=YES|prefer_limit=YES|note=Harvest 30-50 VST profits quickly; Close invalidated legs if no positive EV hedge exists; open opposing hedge leg when setup flips.')
         intra_delta = self._intra_hour_thesis_delta()
         if intra_delta:
             p2_parts.append(intra_delta)

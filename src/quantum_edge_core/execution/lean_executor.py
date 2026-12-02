@@ -17,6 +17,7 @@ from quantum_edge_core.execution.order_ledger import (
     OrderThesisState,
 )
 from quantum_edge_core.execution.risk_guard import LeanRiskGuard
+from quantum_edge_core.execution.venue_profile import VenueProfile
 
 
 _ACTION_TO_INTENT = {
@@ -52,6 +53,8 @@ class LeanExecutor:
         max_dca_levels: int = 4,
         capital_budget_vst: float | None = None,
     ) -> None:
+        self.last_executed_decision = None
+        self._pending_v3_context = {}
         self.exchange_client = exchange_client
         self.ledger = ledger
         self.risk_guard = risk_guard or LeanRiskGuard()
@@ -69,6 +72,32 @@ class LeanExecutor:
         self.max_dca_levels = max_dca_levels
         self.capital_budget_vst = capital_budget_vst
 
+    def bind_next_execution_context(self, decision_id: str, **context) -> None:
+        if len(self._pending_v3_context) > 64:
+            self._pending_v3_context.clear()
+        self._pending_v3_context[decision_id] = context
+
+    def _clamp_decision_to_risk_budget(self, decision, *, current_price, venue_profile, live_spread_bps=None):
+        """Defense at the writer boundary, including an explicitly supplied quantity."""
+        if decision.action not in ("OPEN_LONG", "OPEN_SHORT") or not decision.sl_price:
+            return decision
+        cfg = self.risk_guard.config
+        price = decision.entry_price or current_price
+        if not price or price <= 0:
+            return decision
+        sl = abs(price - decision.sl_price) / price
+        side = "LONG" if decision.action == "OPEN_LONG" else "SHORT"
+        lev = min(decision.leverage or 1, venue_profile.max_safe_leverage_for_sl(decision.symbol, side, sl,
+                    safety_factor=cfg.liquidation_safety_factor, max_leverage_cap=cfg.max_leverage))
+        spread = max(float(live_spread_bps or 0), venue_profile.get_spec(decision.symbol).typical_spread_bps)
+        out = .5 * spread + venue_profile.taker_fee_bps + (3 if venue_profile.is_sandbox else 2)
+        cost = (out + (venue_profile.maker_fee_bps if decision.order_type == "LIMIT" else out)) / 10000
+        cap = min(cfg.max_risk_per_trade_vst / max(sl + cost, 1e-4), cfg.max_notional_per_pair_vst)
+        margin = min(decision.margin_vst, cfg.max_margin_vst, cap / lev)
+        margin = math.floor(margin * 100) / 100
+        qty = None if decision.qty is None else min(decision.qty, margin * lev / price)
+        return decision.model_copy(update={"margin_vst":margin, "leverage":lev, "qty":qty})
+
     def execute(
         self,
         decision: TradeDecision,
@@ -81,7 +110,20 @@ class LeanExecutor:
         protective_close: bool = False,
         dca_level_limit: int | None = None,
         immediate_or_cancel: bool = False,
+        thesis_invalidated: bool = False,
+        opposing_hedge_ev_bps: float | None = None,
+        venue_profile: VenueProfile | None = None,
+        live_spread_bps: float | None = None,
     ) -> OrderResult:
+        context = self._pending_v3_context.pop(decision.decision_id, {})
+        thesis_invalidated = context.get("thesis_invalidated", thesis_invalidated)
+        opposing_hedge_ev_bps = context.get("opposing_hedge_ev_bps", opposing_hedge_ev_bps)
+        venue_profile = context.get("venue_profile", venue_profile)
+        live_spread_bps = context.get("live_spread_bps", live_spread_bps)
+        if venue_profile is not None and decision.action in ("OPEN_LONG", "OPEN_SHORT"):
+            clamp = getattr(self.risk_guard, "clamp_decision_to_risk_budget", self._clamp_decision_to_risk_budget)
+            decision = clamp(decision, current_price=current_price, venue_profile=venue_profile, live_spread_bps=live_spread_bps)
+        self.last_executed_decision = decision
         coid = self.ledger.make_client_order_id(
             decision.decision_id, decision.symbol, decision.action
         )
@@ -167,6 +209,8 @@ class LeanExecutor:
                 'same_side_position_exists': bool(matched) if dca else duplicate}
                if self.allow_hedge or self.no_llm_loss_close else {}),
             **dca_validation,
+            **(dict(thesis_invalidated=thesis_invalidated, opposing_hedge_ev_bps=opposing_hedge_ev_bps,
+                    venue_profile=venue_profile, live_spread_bps=live_spread_bps) if venue_profile is not None or thesis_invalidated else {}),
         )
         if not allowed:
             return OrderResult(

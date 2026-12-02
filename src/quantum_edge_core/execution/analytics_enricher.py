@@ -170,7 +170,7 @@ def align_oi_series_to_ohlcv(
         else:
             aligned.append(float("nan"))
 
-    if valid_count < 10:
+    if valid_count < 5:
         return None
     return aligned
 
@@ -186,7 +186,7 @@ def _build_paired_oi_series(
         for row, val in zip(ohlcv_rows, aligned_oi)
         if val is not None and np.isfinite(val) and float(val) > 0
     ]
-    return paired if len(paired) >= 10 else None
+    return paired if len(paired) >= 5 else None
 
 
 def _compute_oi_deltas_from_history(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+import math
 from typing import Literal, Mapping
 
 
@@ -59,6 +60,24 @@ class VenueProfile:
             tier1_mmr=0.010,
             typical_spread_bps=25.0 if self.is_sandbox else 1.0,
         )
+
+    def min_sl_distance_bps(self, symbol: str, observed_spread_bps: float | None = None, *, floor_bps: float = 25.0, spread_mult: float = 1.8) -> float:
+        spread = self.get_spec(symbol).typical_spread_bps if observed_spread_bps is None else float(observed_spread_bps)
+        if not self.allow_signal_spread_override:
+            spread = max(spread, self.get_spec(symbol).typical_spread_bps)
+        return max(float(floor_bps), float(spread_mult) * max(0.0, spread))
+
+    def max_safe_leverage_for_sl(self, symbol: str, side: str, sl_dist_rate: float, *, safety_factor: float = 0.75, max_leverage_cap: int = 50) -> int:
+        if not 0 < safety_factor <= 1 or not math.isfinite(sl_dist_rate) or sl_dist_rate < 0:
+            raise ValueError("invalid stop distance or liquidation safety factor")
+        spec = self.get_spec(symbol)
+        fee_and_mmr = spec.tier1_mmr + self.closing_fee_rate
+        side = side.upper()
+        if side not in ("LONG", "SHORT"):
+            raise ValueError("side must be LONG or SHORT")
+        mult = 1 - fee_and_mmr if side == "LONG" else 1 + fee_and_mmr
+        inv_lev_min = fee_and_mmr + sl_dist_rate / safety_factor * mult
+        return max(1, min(spec.max_leverage, int(max_leverage_cap), math.floor(1.0 / inv_lev_min)))
 
     def calc_isolated_liquidation(
         self,

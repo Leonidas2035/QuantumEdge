@@ -152,11 +152,46 @@ class OrderLedger:
                     )
                     """
                 )
+                conn.execute("""CREATE TABLE IF NOT EXISTS closed_trades (
+                    trade_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
+                    entry_order_id TEXT, exit_order_id TEXT, entry_price REAL, exit_price REAL, qty REAL,
+                    notional_vst REAL, gross_pnl_vst REAL, fees_vst REAL, funding_vst REAL, slippage_bps REAL,
+                    realized_net_pnl_vst REAL NOT NULL, exit_reason TEXT, mfe_bps REAL, mae_bps REAL,
+                    opened_at_utc TEXT, closed_at_utc TEXT NOT NULL)""")
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)")}
                 for name in ("filled_qty", "avg_price"):
                     if name not in cols:
                         conn.execute(f"ALTER TABLE orders ADD COLUMN {name} REAL")
                 conn.commit()
+            finally:
+                if self._memory_conn is None:
+                    conn.close()
+
+    def record_closed_trade(self, rec: Mapping[str, Any]) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                columns = [r[1] for r in conn.execute("PRAGMA table_info(closed_trades)")]
+                conn.execute("INSERT OR IGNORE INTO closed_trades (" + ",".join(columns) + ") VALUES (" + ",".join("?" for _ in columns) + ")", [rec.get(k) for k in columns])
+                conn.commit()
+            finally:
+                if self._memory_conn is None:
+                    conn.close()
+
+    def list_closed_trades(self, symbols: Sequence[str] | None = None, since_utc: str | None = None) -> list[dict[str, Any]]:
+        clauses, params = [], []
+        if symbols is not None:
+            if not symbols:
+                return []
+            clauses.append("symbol IN (" + ",".join("?" for _ in symbols) + ")")
+            params.extend(symbols)
+        if since_utc:
+            clauses.append("closed_at_utc >= ?")
+            params.append(since_utc)
+        with self._lock:
+            conn = self._connect()
+            try:
+                return [dict(r) for r in conn.execute("SELECT * FROM closed_trades" + (" WHERE " + " AND ".join(clauses) if clauses else "") + " ORDER BY closed_at_utc", params)]
             finally:
                 if self._memory_conn is None:
                     conn.close()

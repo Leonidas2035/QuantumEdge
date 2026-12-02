@@ -251,7 +251,8 @@ def test_conviction_position_sizer_scales_by_risk_score_and_respects_liquidation
     assert isinstance(res_low, SizingResult)
     assert res_low.risk_score < 0.30
     assert res_low.leverage == 50
-    assert 25_000.0 <= res_low.notional_vst <= 50_000.0
+    assert 0 < res_low.notional_vst <= 50_000.0
+    assert res_low.est_loss_at_sl_vst <= 42.0
     assert res_low.margin_vst <= 1000.0
     assert (res_low.sl_dist_bps / 10_000.0) <= 0.75 / res_low.leverage
 

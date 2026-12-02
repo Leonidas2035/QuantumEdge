@@ -1489,3 +1489,31 @@ def move_vst_stop_loss(
         "old_cancelled": old_cancelled,
         "cancel_error": cancel_error,
     }
+
+
+def fetch_vst_trade_fills(client, symbol, *, since_ms=None, limit=50) -> list[dict[str, Any]]:
+    """Best-effort sandbox trade history using the canonical limiter."""
+    if not is_vst_sandbox_client(client) or not callable(getattr(client, "fetch_my_trades", None)):
+        return []
+    try:
+        return list(_exec_rest_call(client, client.fetch_my_trades, to_ccxt_swap_symbol(symbol), since_ms, limit) or [])
+    except Exception:
+        return []
+
+
+def fetch_vst_income_history(client, symbol, *, since_ms=None, limit=50) -> list[dict[str, Any]]:
+    """Best-effort read-only funding/income history; never substitute balance delta."""
+    if not is_vst_sandbox_client(client):
+        return []
+    method = getattr(client, "swapV2PrivateGetUserIncome", None)
+    if not callable(method):
+        return []
+    try:
+        params = {"symbol": symbol.replace("USDT", "-USDT"), "limit": limit}
+        if since_ms is not None:
+            params["startTime"] = since_ms
+        result = _exec_rest_call(client, method, params)
+        data = result.get("data", []) if isinstance(result, dict) else result
+        return list(data) if isinstance(data, list) else []
+    except Exception:
+        return []

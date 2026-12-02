@@ -11,10 +11,12 @@ import asyncio
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
 
 from quantum_edge_core.contracts.lean import TradeDecision
 from quantum_edge_core.execution.bingx_vst_adapter import (
+    fetch_vst_trade_fills, fetch_vst_income_history,
     cancel_vst_open_orders,
     cancel_vst_order_by_id,
     fetch_vst_positions_and_orders,
@@ -72,7 +74,13 @@ class PositionProtectionWatcher:
         dry_run: bool = False,
         allow_hedge: bool = False,
         scalp_take_profit_vst: float | None = None,
+        order_ledger=None,
+        usage_ledger=None,
     ) -> None:
+        self.order_ledger = order_ledger
+        self.usage_ledger = usage_ledger
+        self._tracked_legs = {}
+        self._pending_closed = {}
         self.client = exchange_client
         self.bridge = bridge
         self.allowed_symbols: frozenset[str] = frozenset(
@@ -103,6 +111,48 @@ class PositionProtectionWatcher:
         self.last_mode: Literal["ACTIVE", "IDLE"] = "IDLE"
         self.next_sleep_sec: float = self.interval_sec
         self._stop = asyncio.Event()
+
+    async def reconcile_closed_trade_pnl(self, position: Mapping[str, Any], *, decision_id: str, opened_at_utc: str, exit_reason: str = "EXCHANGE_CLOSE") -> dict[str, Any] | None:
+        """Persist verified fills only; absent/incomplete fills remain pending for retry."""
+        if self.order_ledger is None:
+            return None
+        symbol = str(position["symbol"])
+        side = str(position.get("positionSide") or position.get("side")).upper()
+        since = int(datetime.fromisoformat(opened_at_utc).timestamp() * 1000)
+        fills = await asyncio.to_thread(fetch_vst_trade_fills, self.client, symbol, since_ms=since)
+        closing = []
+        for fill in fills:
+            info = fill.get("info") or {}
+            if str(info.get("positionSide") or fill.get("positionSide") or "").upper() != side:
+                continue
+            if str(fill.get("side") or "").lower() != ("sell" if side == "LONG" else "buy"):
+                continue
+            if fill.get("timestamp") is None or int(fill["timestamp"]) < since:
+                continue
+            closing.append(fill)
+        qty = sum(float(f.get("amount") or 0) for f in closing)
+        expected = float(position.get("contracts") or 0)
+        if not closing or expected <= 0 or abs(qty - expected) > max(1e-8, expected * .001):
+            return None
+        income = await asyncio.to_thread(fetch_vst_income_history, self.client, symbol, since_ms=since)
+        entry = float(position.get("entry_price") or position.get("entryPrice") or 0)
+        if entry <= 0:
+            return None
+        exit_price = sum(float(f["price"]) * float(f["amount"]) for f in closing) / qty
+        gross = (exit_price - entry) * qty * (1 if side == "LONG" else -1)
+        leg_fills = [f for f in fills if str((f.get("info") or {}).get("positionSide") or f.get("positionSide") or "").upper() == side
+                     and f.get("timestamp") is not None and since <= int(f["timestamp"]) <= max(int(c["timestamp"]) for c in closing)]
+        fees = sum(abs(float((f.get("fee") or {}).get("cost") or 0)) for f in leg_fills)
+        funding = sum(float(r.get("income") or 0) for r in income if r.get("incomeType") == "FUNDING_FEE" and str(r.get("positionSide") or "").upper() == side)
+        rec = dict(trade_id=decision_id + ":" + side, decision_id=decision_id, symbol=symbol, side=side,
+            entry_price=entry, exit_price=exit_price, qty=qty, notional_vst=entry*qty,
+            gross_pnl_vst=gross, fees_vst=fees, funding_vst=funding, realized_net_pnl_vst=gross-fees+funding,
+            exit_order_id=str(closing[-1].get("order") or ""), exit_reason=exit_reason,
+            opened_at_utc=opened_at_utc, closed_at_utc=datetime.fromtimestamp(max(int(f["timestamp"]) for f in closing)/1000, timezone.utc).isoformat())
+        self.order_ledger.record_closed_trade(rec)
+        if self.usage_ledger is not None:
+            self.usage_ledger.update_decision_outcome(decision_id, outcome_pnl_vst=rec["realized_net_pnl_vst"], execution_extra={"exit_reason": exit_reason, "fees_vst": fees})
+        return rec
 
     def _quantize_price(self, symbol: str, price: float, side: str) -> float:
         return quantize_price_for_symbol(
@@ -180,6 +230,21 @@ class PositionProtectionWatcher:
             for p in positions
             if str(p.get("symbol") or "").strip() and float(p.get("contracts") or 0.0) > 0
         }
+        if self.order_ledger is not None and not self.dry_run:
+            for key in self._tracked_legs.keys() - active_pos_keys:
+                self._pending_closed[key] = self._tracked_legs[key]
+            for key, tracked in list(self._pending_closed.items()):
+                if await self.reconcile_closed_trade_pnl(**tracked) is not None:
+                    del self._pending_closed[key]
+            current = {}
+            for p in positions:
+                key = (str(p.get("symbol")), str(p.get("positionSide") or p.get("side")).upper())
+                old = self._tracked_legs.get(key)
+                record = self.order_fsm.get_record(*key) if self.order_fsm else None
+                if old or record:
+                    current[key] = dict(old) if old else dict(decision_id=record["decision_id"], opened_at_utc=record["opened_at_utc"])
+                    current[key]["position"] = dict(p)
+            self._tracked_legs = current
         self._harvest_pending.intersection_update(active_pos_keys)
         for stale_key in [k for k in self._be_moved_positions if k not in active_pos_keys]:
             del self._be_moved_positions[stale_key]
@@ -236,7 +301,8 @@ class PositionProtectionWatcher:
                                 )
                     else:
                         await asyncio.to_thread(
-                            cancel_vst_open_orders, self.client, sym, entry_only=False
+                            fetch_vst_trade_fills, fetch_vst_income_history,
+    cancel_vst_open_orders, self.client, sym, entry_only=False
                         )
             actions_taken.append(f"CANCELLED_ORPHANS:{len(reduce_only_orphans)}")
 

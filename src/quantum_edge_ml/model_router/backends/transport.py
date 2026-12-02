@@ -294,6 +294,72 @@ def _codex_strict_schema(value: Any) -> Any:
     return result
 
 
+@dataclass(slots=True)
+class _CodexThreadTotals:
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+
+
+def _read_codex_rollout_last_turn_usage(thread_id: str, sessions_root: Path | None = None) -> dict[str, int] | None:
+    """Read token telemetry from the local CLI rollout for a validated thread UUID."""
+    try:
+        thread_id = str(uuid.UUID(thread_id))
+        root = sessions_root or Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "sessions"
+        files = sorted(root.glob(f"*/*/*/rollout-*-{thread_id}.jsonl"), key=lambda p: p.stat().st_mtime_ns)
+        if not files:
+            return None
+        last = None
+        with files[-1].open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                payload = row.get("payload") or {}
+                if payload.get("type") == "token_count":
+                    usage = (payload.get("info") or {}).get("last_token_usage")
+                    if isinstance(usage, dict):
+                        last = usage
+        return last
+    except (ValueError, OSError, TypeError):
+        return None
+
+
+def _compute_codex_turn_delta(*, stream_usage: dict, rollout_last_usage: dict | None,
+                              prev_totals: _CodexThreadTotals, is_resumed_turn: bool) -> tuple[dict, _CodexThreadTotals]:
+    fields = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")
+    stream = {key: stream_usage.get(key) for key in fields}
+    if stream["reasoning_tokens"] is None:
+        stream["reasoning_tokens"] = stream_usage.get("reasoning_output_tokens")
+    previous = [getattr(prev_totals, key) for key in fields]
+    if rollout_last_usage is not None:
+        values = [rollout_last_usage.get("input_tokens"), rollout_last_usage.get("cached_input_tokens"),
+                  rollout_last_usage.get("output_tokens"), rollout_last_usage.get("reasoning_output_tokens")]
+    elif is_resumed_turn and stream_usage.get("usage_scope") != "turn" and stream["input_tokens"] is not None and stream["input_tokens"] >= previous[0]:
+        values = [max(0, stream[key] - previous[i]) if stream[key] is not None else None for i, key in enumerate(fields)]
+    else:
+        values = [stream[key] for key in fields]
+    inp, cached, raw, thinking = values
+    if inp is not None and cached is not None:
+        cached = max(0, min(inp, cached))
+    if raw is not None:
+        thinking = max(0, min(raw, thinking or 0))
+    result = dict(input_tokens=inp, cached_input_tokens=cached,
+                  output_tokens=max(0, raw - thinking) if raw is not None else None,
+                  reasoning_tokens=thinking, raw_output_tokens=raw)
+    next_values = []
+    for i, key in enumerate(fields):
+        current = stream[key]
+        delta = (inp, cached, raw, thinking)[i]
+        if stream_usage.get("usage_scope") == "turn" or current is None:
+            next_values.append(previous[i] + (delta or 0) if is_resumed_turn else (delta or 0))
+        else:
+            next_values.append(current)
+    return result, _CodexThreadTotals(*next_values)
+
+
 class CodexDirectCliTransport(LLMTransport):
     """Codex CLI transport with native JSONL usage and opt-in thread reuse."""
 
@@ -329,6 +395,7 @@ class CodexDirectCliTransport(LLMTransport):
         self._session_turns = 0
         self._system_instruction = ""
         self._p1_slow_prefix = ""
+        self._prev_thread_totals = _CodexThreadTotals()
 
     def _format_prompt(self, req: LLMRequest, thread_id: str | None) -> str:
         if thread_id is None:
@@ -462,21 +529,30 @@ class CodexDirectCliTransport(LLMTransport):
             result = output_path.read_text(encoding="utf-8") if output_path.exists() else fallback
             if not result.strip():
                 raise RuntimeError("Codex returned no final message")
-            in_tok = usage_data.get("input_tokens")
-            raw_out = usage_data.get("output_tokens")
-            thinking = usage_data.get("reasoning_tokens")
-            if thinking is None and raw_out is not None:
-                # Codex's aggregate output count includes reasoning when no breakdown is supplied.
-                thinking = 0
-            out_tok = raw_out - thinking if raw_out is not None and thinking is not None and 0 <= thinking <= raw_out else raw_out
             interaction_id = reported_id or thread_id
+            # Only accept rollout telemetry written during this invocation.
+            rollout = None
+            if self.reuse_session and interaction_id:
+                root = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "sessions"
+                paths = list(root.glob(f"*/*/*/rollout-*-{interaction_id}.jsonl"))
+                if paths and max(p.stat().st_mtime for p in paths) >= time.time() - (time.perf_counter() - start) - 1:
+                    rollout = _read_codex_rollout_last_turn_usage(interaction_id, root)
+            delta, next_totals = _compute_codex_turn_delta(
+                stream_usage=usage_data, rollout_last_usage=rollout,
+                prev_totals=self._prev_thread_totals if self.reuse_session else _CodexThreadTotals(),
+                is_resumed_turn=bool(thread_id),
+            )
+            in_tok = delta["input_tokens"]
+            raw_out = delta["raw_output_tokens"]
             record = UsageRecordV1(**common, request_status=RequestStatus.OK,
-                provider_input_tokens=in_tok, cache_read_tokens=usage_data.get("cached_input_tokens"),
-                output_tokens=out_tok, thinking_tokens=thinking,
+                provider_input_tokens=in_tok, cache_read_tokens=delta["cached_input_tokens"],
+                output_tokens=delta["output_tokens"], thinking_tokens=delta["reasoning_tokens"],
                 total_tokens=in_tok + raw_out if in_tok is not None and raw_out is not None else None,
                 output_chars=len(result), latency_ms=round((time.perf_counter() - start) * 1000, 2),
                 interaction_id=interaction_id)
             self.ledger.record_usage(record)
+            if self.reuse_session:
+                self._prev_thread_totals = next_totals
             if self.reuse_session and interaction_id:
                 self._active_thread_id = interaction_id
                 self._session_turns += 1

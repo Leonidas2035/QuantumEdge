@@ -27,6 +27,7 @@ class TransportChannel(str, Enum):
     GEMINI_OPENAI_COMPAT = "gemini_openai_compat"
     AGY_CLI_PROXY = "agy_cli_proxy"
     CODEX_DIRECT = "codex_direct"
+    CLAUDE_DIRECT = "claude_direct"
     LOCAL_LLAMACPP = "local_llamacpp"
 
 
@@ -141,6 +142,8 @@ class DecisionAuditV1(BaseModel):
     outcome_pnl_vst: float | None = None
     outcome_mfe_bps: float | None = None
     outcome_mae_bps: float | None = None
+    outcome_exit_reason: str | None = None
+    outcome_fees_vst: float | None = None
 
 
 class HoldBlockerCode(str, Enum):
@@ -176,7 +179,7 @@ class ScreeningDecisionV1(BaseModel):
     confidence: float = Field(default=0.80, ge=0.0, le=1.0)
 
     @classmethod
-    def gbnf_json_schema(cls, allowed_symbols: Sequence[str] | None = None) -> dict[str, Any]:
+    def gbnf_json_schema(cls, allowed_symbols: Sequence[str] | None = None, *, open_position_symbols: Sequence[str] | None = None) -> dict[str, Any]:
         """Encode the local action/symbol relationship during constrained decoding."""
         symbol = {"type": "string", "minLength": 4, "maxLength": 20, "pattern": "^[A-Z0-9]+$"}
         if allowed_symbols is not None:
@@ -184,13 +187,18 @@ class ScreeningDecisionV1(BaseModel):
                 _normalize_trading_symbol(value) for value in allowed_symbols
             ))}
         branches = []
-        for action in ("DRILL_DOWN", "HOLD"):
-            drill = action == "DRILL_DOWN"
+        active = list(dict.fromkeys(_normalize_trading_symbol(value) for value in (open_position_symbols or ())))
+        if allowed_symbols is not None:
+            active = [value for value in active if value in symbol["enum"]]
+        for action in ("DRILL_DOWN", "HOLD", "MANAGE_OPEN_POSITION"):
+            if action == "MANAGE_OPEN_POSITION" and not active:
+                continue
+            drill = action != "HOLD"
             if drill and symbol.get("enum") == []:
                 continue  # There is no legal candidate in an empty universe.
             props = {
                 "stage1_action": {"const": action},
-                "candidate_symbol": symbol if drill else {"type": "null"},
+                "candidate_symbol": ({"type": "string", "enum": active} if action == "MANAGE_OPEN_POSITION" else symbol) if drill else {"type": "null"},
                 "hold_blocker_code": {"const": "NONE"} if drill else {
                     "type": "string", "enum": [code.value for code in HoldBlockerCode if code != HoldBlockerCode.NONE]},
                 "market_regime_summary": {"type": "string", "maxLength": 90},

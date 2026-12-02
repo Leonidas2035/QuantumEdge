@@ -126,7 +126,7 @@ def test_scalp_hedge_escalates_ev_4_7bps_and_preserves_p0_p1_prefix_hash(tmp_pat
     from tests.test_phase3_orchestrator import _make_4pair_bundle
     screen = ScreeningDecisionV1(action='HOLD', market_regime_summary='range', candidate_rationale='no clear edge', hold_blocker_code='NEGATIVE_EV_NET', confidence=0.9)
     scenario = {'long_eval': {'best_ev_bps': 4.7}, 'short_eval': {'best_ev_bps': -2}}
-    assert ReasoningEffortRouter().should_escalate_to_cloud(screen=screen, scenarios_by_symbol={'BNBUSDT': scenario}, scalp_hedge_mode=True, min_ev_escalate_bps=1.5)[0]
+    assert not ReasoningEffortRouter().should_escalate_to_cloud(screen=screen, scenarios_by_symbol={'BNBUSDT': scenario}, scalp_hedge_mode=True, min_ev_escalate_bps=1.5)[0]
     bundle = _make_4pair_bundle()
     store = ThesisMemoryStore(tmp_path / 'thesis.sqlite')
     a = PrefixContextAssembler(thesis_store=store)
@@ -184,8 +184,8 @@ def test_scalp_profile_escalates_local_hold_to_cloud_stage2(tmp_path):
         orchestrator = DeterministicTradingOrchestrator(transport=cloud, ledger=ledger, bridge=bridge, assembler=assembler,
             local_transport=local, trading_style='scalp-hedge', min_ev_floor_bps=1.5)
         result = asyncio.run(orchestrator.run_decision_cycle(bundle, dry_run=True))
-        assert cloud.stages == ['stage2_drill']
-        assert result.decision_payload['escalation_reason'] == 'SCALP_EV_ESCALATION'
+        assert cloud.stages == []
+        assert result.validator_reason == 'LOCAL_STAGE1_FAST_HOLD'
         asyncio.run(local.close())
         store.close()
 

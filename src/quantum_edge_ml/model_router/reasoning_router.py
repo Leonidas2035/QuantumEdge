@@ -177,17 +177,15 @@ class ReasoningEffortRouter:
         min_ev_escalate_bps: float = 8.0,
         scalp_hedge_mode: bool = False,
         has_underwater_position: bool = False,
+        invalidation_breached: bool = False,
     ) -> tuple[bool, str]:
         """Deterministically decide whether local Stage-1 escalates to cloud Stage-2."""
+        if invalidation_breached and open_positions_count > 0:
+            return True, "INVALIDATION_BREACH_ESCALATION"
         if force_macro_sync:
             return True, "SCHEDULED_MACRO_SYNC"
 
         act = getattr(screen, "stage1_action", screen.action)
-        if scalp_hedge_mode:
-            if has_underwater_position and float(getattr(screen, "confidence", 0.80)) < 0.85:
-                return True, "UNDERWATER_POSITION_ALERT"
-            if self._extract_max_best_ev_bps(scenarios_by_symbol) >= min_ev_escalate_bps:
-                return True, "SCALP_EV_ESCALATION"
         if act == "DRILL_DOWN":
             return True, "LOCAL_STAGE1_CANDIDATE"
 
@@ -203,7 +201,7 @@ class ReasoningEffortRouter:
 
         max_ev = self._extract_max_best_ev_bps(scenarios_by_symbol)
         conf = float(getattr(screen, "confidence", 0.80))
-        if act == "HOLD" and conf < 0.70 and max_ev >= 8.0:
+        if act == "HOLD" and conf < 0.65 and max_ev >= max(12.0, min_ev_escalate_bps):
             return True, "LOW_CONF_HIGH_EV_ESCALATION"
 
         return False, "LOCAL_STAGE1_SUFFICIENT_HOLD"

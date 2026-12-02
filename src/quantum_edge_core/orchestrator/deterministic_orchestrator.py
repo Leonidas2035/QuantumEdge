@@ -145,6 +145,12 @@ class LocalForecastProvider:
         self.last_used_tf_by_symbol: dict[str, str] = {}
         self.last_hmm_tf_by_symbol: dict[str, str] = {}
 
+    def reset_ram_caches(self) -> None:
+        self._pipelines.clear()
+        self._hmm_1h.clear()
+        self.last_used_tf_by_symbol.clear()
+        self.last_hmm_tf_by_symbol.clear()
+
     @staticmethod
     def _bars_to_ohlcv_df(bars: Sequence[Any]) -> pd.DataFrame:
         rows: list[dict[str, float]] = []
@@ -579,6 +585,10 @@ def serialize_stage2_candidate(
             "c": (micro.get("composite_signal") or {}).get("components"),
         },
     }
+    orderflow = micro.get("orderflow") or {}
+    header_obj["of"] = dict(header_obj["of"])
+    header_obj["of"]["cvd"] = orderflow.get("cvd_or_delta")
+    header_obj["of"]["imbalance_top10"] = orderflow.get("imbalance_top10", header_obj["of"].get("imbalance_top10"))
     sections.append("META:" + json.dumps(header_obj, separators=(",", ":"), sort_keys=True))
 
     if "liqmap" in micro:
@@ -695,6 +705,10 @@ class PreFetchCoordinator:
         self.rate_limiter = rate_limiter
         self.api_stats = api_stats
         self.external_intel_client = external_intel_client
+
+    def reset_ram_caches(self) -> None:
+        with self.ohlcv_cache._lock:
+            self.ohlcv_cache._store.clear()
 
     async def fetch_all(self, *, include_analytics: bool = True) -> PreFetchedBundle:
         t0 = time.perf_counter()
@@ -1115,7 +1129,7 @@ class DeterministicTradingOrchestrator:
         model_id: str = "gemini-4-carbon",
         stage1_timeout_sec: float = 90.0,
         stage2_timeout_sec: float = 150.0,
-        trading_style: Literal['standard', 'scalp-hedge'] = 'standard',
+        trading_style: Literal['standard', 'arena_standard', 'scalp-hedge'] = 'standard',
         allow_hedge: bool = False,
         no_llm_loss_close: bool = False,
         scalp_tp_vst: float | None = None,
@@ -1232,6 +1246,15 @@ class DeterministicTradingOrchestrator:
                             )
             except Exception as exc:
                 logger.warning("Pre-cycle OrderThesisFSMStore reconciliation skipped: %s", exc)
+        open_position_symbols = [p["symbol"] for p in scoped_vst.get("open_positions", [])]
+        invalidated_symbols = set()
+        t_store = getattr(self.assembler, "thesis_store", None)
+        for p in scoped_vst.get("open_positions", []):
+            side = str(p.get("positionSide") or p.get("side") or "").upper()
+            inv = t_store.get_active_invalidation(p["symbol"], side) if t_store and hasattr(t_store, "get_active_invalidation") else None
+            mark = p.get("mark_price") or p.get("markPrice") or ((bundle.contexts_by_symbol.get(p["symbol"]) or {}).get("market_snapshot") or {}).get("last_price")
+            if inv and mark and ((side == "LONG" and float(mark) <= inv) or (side == "SHORT" and float(mark) >= inv)):
+                invalidated_symbols.add((p["symbol"], side))
         scenarios_map: dict[str, SymbolScenariosV1] = dict(
             getattr(bundle, "scenarios_by_symbol", None) or {}
         )
@@ -1251,12 +1274,23 @@ class DeterministicTradingOrchestrator:
                     c_px = float(c_snap.get("last_price") or 0.0)
                     c_atr = float(c_comp.get("atr") or 0.0)
                     c_atr_bps = (c_atr / c_px * 10_000.0) if (c_px > 0 and c_atr > 0) else 40.0
+                    exhaustion_features = {}
+                    for tf in ("1d", "4h", "15m", "5m"):
+                        bars = (c_ctx.get("ohlcv_by_tf") or {}).get(tf) or []
+                        if bars:
+                            profile = self.assembler.serializer.build_structural_profile(tf, bars)
+                            if profile.get("rsi14") is not None:
+                                exhaustion_features["rsi_" + tf] = profile["rsi14"]
+                            if profile.get("di_diff") is not None:
+                                exhaustion_features["di_" + tf] = profile["di_diff"]
                     scenarios_map[s_sym] = self.scenario_engine.evaluate_from_bundle(
                         symbol=s_sym,
                         forecast=s_fc,
                         live_spread_bps=c_spr,
                         funding_8h_bps=abs(c_fund),
                         atr_15m_bps=max(10.0, c_atr_bps),
+                        features={**exhaustion_features, **(c_ctx.get("indicators") or {}), **((c_ctx.get("market_snapshot") or {}).get("indicators") or {}),
+                                  "imbalance_top10": (((c_ctx.get("microstructure_and_liquidity") or {}).get("orderflow") or {}).get("metrics") or {}).get("imbalance_top10", 0)},
                     )
                 except Exception:
                     continue
@@ -1306,7 +1340,7 @@ class DeterministicTradingOrchestrator:
                 if self.trading_style == 'scalp-hedge':
                     local_instruction += ' DRILL_DOWN for EV >= 1.5 bps, or directional HMM >= 0.75 and ADX >= 18, or an underwater position when the setup reverses.'
                 local_req = replace(s1_req, system_instruction=local_instruction,
-                                    max_output_tokens=192, response_schema=ScreeningDecisionV1.gbnf_json_schema(symbols))
+                                    max_output_tokens=192, response_schema=ScreeningDecisionV1.gbnf_json_schema(symbols, open_position_symbols=open_position_symbols))
                 s1_local_resp = await self.local_transport.generate(local_req)
                 usage_ids.append(s1_local_resp.usage.record_id)
                 screen = parse_structured_model_json(s1_local_resp.text, ScreeningDecisionV1)
@@ -1341,6 +1375,7 @@ class DeterministicTradingOrchestrator:
                 scenarios_by_symbol=scoped_bundle.scenarios_by_symbol,
                 open_positions_count=open_pos_cnt,
                 force_macro_sync=force_macro_sync,
+                invalidation_breached=bool(invalidated_symbols),
                 **({'scalp_hedge_mode': True, 'min_ev_escalate_bps': self.min_ev_floor_bps,
                     'has_underwater_position': any(p.get('unrealized_pnl') is not None and float(p['unrealized_pnl']) < 0 for p in scoped_vst.get('open_positions', []))}
                    if self.trading_style == 'scalp-hedge' else {}),
@@ -1691,6 +1726,7 @@ class DeterministicTradingOrchestrator:
                     current_price=ref_price,
                     market_leader=scoped_bundle.market_leader,
                     htf_verdict=htf_verdict,
+                    venue_profile=self.venue_profile,
                 )
                 lean_dict["margin_vst"] = sizing.margin_vst
                 lean_dict["leverage"] = sizing.leverage
@@ -1835,6 +1871,15 @@ class DeterministicTradingOrchestrator:
                 rg_inst = getattr(getattr(self.bridge, "executor", None), "risk_guard", None)
                 if rg_inst is not None and hasattr(rg_inst, "bind_next_htf_verdict"):
                     rg_inst.bind_next_htf_verdict(lean_dec.decision_id, htf_verdict)
+                executor = getattr(self.bridge, "executor", None)
+                if executor is not None and hasattr(executor, "bind_next_execution_context"):
+                    scen = scenarios_map.get(lean_dec.symbol)
+                    opposing_ev = None
+                    if scen:
+                        opposing_ev = (scen.short_eval if lean_dec.action.endswith("LONG") else scen.long_eval).best_ev_bps
+                    executor.bind_next_execution_context(lean_dec.decision_id,
+                        thesis_invalidated=(lean_dec.symbol, "LONG" if lean_dec.action.endswith("LONG") else "SHORT") in invalidated_symbols, opposing_hedge_ev_bps=opposing_ev,
+                        venue_profile=self.venue_profile, live_spread_bps=(target_ctx.get("market_snapshot") or {}).get("spread_bps"))
                 res = self.bridge.submit_decision(
                     lean_dec,
                     current_price=ref_price,
@@ -1845,6 +1890,9 @@ class DeterministicTradingOrchestrator:
                     **({'open_positions': list(scoped_vst.get('open_positions') or []), 'open_orders': list(scoped_vst.get('open_orders') or [])} if self.allow_hedge or self.no_llm_loss_close else {}),
                 )
                 exec_res = res.model_dump(mode="json")
+                actual = getattr(executor, "last_executed_decision", None)
+                if actual is not None and actual.decision_id == lean_dec.decision_id:
+                    exec_res["submitted_decision"] = actual.model_dump(mode="json")
                 if replaced_entry_ids:
                     exec_res["replaced_entry_order_ids"] = replaced_entry_ids
                 if not dry_run and res.status not in ("REJECTED", "UNKNOWN"):

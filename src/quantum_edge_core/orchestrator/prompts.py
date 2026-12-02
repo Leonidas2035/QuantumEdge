@@ -84,6 +84,7 @@ def build_p0_static_prefix(extra_reference_playbook: str = "") -> str:
     )
     parts = [
         SYSTEM_PROMPT_P0_CORE.strip(),
+        'INVALIDATION: CLOSE or REDUCE an invalidated thesis immediately when hedge EV is negative or hedging is disabled. no_loss_close is conditional. For l2_source="HISTORICAL_PROXY", do not invent whale walls or claim observed live L2 liquidity.',
         CANONICAL_FEW_SHOT_EXAMPLES.strip(),
         schema_block,
     ]

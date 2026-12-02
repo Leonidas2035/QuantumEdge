@@ -44,6 +44,7 @@ DRILL_DOWN if any side qualifies: net EV >= 8 bps or favorable triple-barrier pr
 HTF and BTC_LEADER 4h agree with that side, ADX >= 22 and di_diff positive for LONG or negative for SHORT.
 Reject REJECT_HTF_BETA_CONFLICT. Require a passive LIMIT entry or spread <= 6 bps.
 Select the strongest qualifying side's exact input symbol, even when other pairs fail.
+MANAGE_OPEN_POSITION for an open leg approaching or breaching invalidation_price or changing regime.
 HOLD if nothing qualifies, the market is flat without edge, or all slots are occupied with healthy theses.
 Use null symbol and a specific non-NONE blocker for HOLD. Use <=12 words and <=90 characters per text field.
 Examples (symbols illustrative):
@@ -384,6 +385,7 @@ class LocalLlamaCppTransport(LLMTransport):
         response_model: type[TModel],
         max_tokens: int = 512,
         allowed_symbols: Sequence[str] | None = None,
+        open_position_symbols: Sequence[str] | None = None,
     ) -> tuple[TModel, LLMResponse]:
         """Typed structured inference helper using GBNF ``json_schema`` decoding."""
         if isinstance(user_payload, BaseModel):
@@ -402,7 +404,7 @@ class LocalLlamaCppTransport(LLMTransport):
             p2_dynamic_tail=user_str,
             thinking_level=ThinkingLevel.LOW,
             max_output_tokens=min(192, max_tokens) if local_screen else max_tokens,
-            response_schema=(ScreeningDecisionV1.gbnf_json_schema(allowed_symbols) if local_screen
+            response_schema=(ScreeningDecisionV1.gbnf_json_schema(allowed_symbols, open_position_symbols=open_position_symbols) if local_screen
                              else response_model.model_json_schema()),
             timeout_sec=self.timeout_sec,
             snapshot_id=snapshot_id,

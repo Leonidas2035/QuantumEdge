@@ -106,6 +106,7 @@ class ScenarioEngine:
         atr_15m_bps: float = 40.0,
         hold_hours: float = 1.0,
         limit_fill_prob: float = 0.72,
+        features: Mapping[str, Any] | None = None,
     ) -> SymbolScenariosV1:
         """Deterministically derive LONG and SHORT ScenarioEvalV1 from a ForecastBundleV1."""
         fc = (
@@ -135,12 +136,28 @@ class ScenarioEngine:
         tp_bps = max(mfe_75, 1.8 * atr, min_tp)
         sl_bps = max(mae_75, 0.9 * atr, 20.0)
 
+        f = features or {}
+        def adjusted(long):
+            r15, r5 = float(f.get("rsi_15m", 50)), float(f.get("rsi_5m", 50))
+            imb = float(f.get("imbalance_top10") or 0)
+            d1, d4 = float(f.get("di_1d") or 0), float(f.get("di_4h") or 0)
+            exh = min(.20, (.08 if ((r15 > 70 or r5 > 72) if long else (r15 < 30 or r5 < 28)) else 0)
+                + (.06 if (imb < -.10 if long else imb > .10) else 0)
+                + (.06 if (d1 < 0 and d4 < 0 if long else d1 > 0 and d4 > 0) else 0))
+            if not exh:
+                return p_up_tb, p_dn_tb, p_ne
+            up = max(.05, p_up_tb - exh) if long else min(.90, p_up_tb + .5 * exh)
+            down = min(.90, p_dn_tb + .5 * exh) if long else max(.05, p_dn_tb - exh)
+            total = max(1., up + down)
+            return up / total, down / total, max(0., 1 - up / total - down / total)
+        lu, ld, ls = adjusted(True)
+        su, sd, ss = adjusted(False)
         long_eval = self.evaluate(
             symbol=symbol,
             direction="LONG",
-            p_bull=p_up_tb,
-            p_bear=p_dn_tb,
-            p_side=p_ne,
+            p_bull=lu,
+            p_bear=ld,
+            p_side=ls,
             tp_bps=tp_bps,
             sl_bps=sl_bps,
             live_spread_bps=spr,
@@ -151,9 +168,9 @@ class ScenarioEngine:
         short_eval = self.evaluate(
             symbol=symbol,
             direction="SHORT",
-            p_bull=p_up_tb,
-            p_bear=p_dn_tb,
-            p_side=p_ne,
+            p_bull=su,
+            p_bear=sd,
+            p_side=ss,
             tp_bps=tp_bps,
             sl_bps=sl_bps,
             live_spread_bps=spr,
