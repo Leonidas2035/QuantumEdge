@@ -72,6 +72,8 @@ class LocalLlamaCppTransport(LLMTransport):
         *,
         ledger: UsageLedger | None = None,
         vram_reader: Callable[[], int] | None = None,
+        seed: int | None = None,
+        temperature: float = 0.1,
     ) -> None:
         # Support positional ledger call style if first arg is a UsageLedger instance
         if hasattr(base_url, "record_usage") and usage_ledger is None and ledger is None:
@@ -88,6 +90,8 @@ class LocalLlamaCppTransport(LLMTransport):
         self.max_vram_mib = int(max_vram_mib)
         self.enable_thinking = bool(enable_thinking)
         self._vram_reader = vram_reader
+        self.seed = seed
+        self.temperature = float(temperature)
         self._http = httpx.AsyncClient(
             transport=http_transport,
             timeout=httpx.Timeout(self.timeout_sec, connect=min(2.0, self.timeout_sec)),
@@ -106,6 +110,25 @@ class LocalLlamaCppTransport(LLMTransport):
         if self.base_url.endswith("/v1"):
             return f"{self.base_url}/chat/completions"
         return f"{self.base_url}/v1/chat/completions"
+
+    async def erase_kv_slots(self, timeout_sec: float = 3.0) -> tuple[int, Literal["ERASED", "FAILED"]]:
+        erased = 0
+        try:
+            response = await self._http.get(f"{self._root_url}/slots", timeout=timeout_sec)
+            slots = response.json() if response.status_code == 200 else [{"id": 0}]
+            if not isinstance(slots, list) or not slots:
+                return 0, "FAILED"
+            for slot in slots:
+                sid = slot.get("id") if isinstance(slot, dict) else slot
+                if not isinstance(sid, int) or sid < 0:
+                    return erased, "FAILED"
+                result = await self._http.post(f"{self._root_url}/slots/{sid}", params={"action": "erase"}, timeout=timeout_sec)
+                if result.status_code != 200:
+                    return erased, "FAILED"
+                erased += 1
+            return erased, "ERASED"
+        except Exception:
+            return erased, "FAILED"
 
     def check_vram_headroom_mib(self) -> tuple[int, bool]:
         """Query GPU memory used in MiB via ``nvidia-smi``; fail-soft ``(-1, True)`` without GPU."""
@@ -212,13 +235,15 @@ class LocalLlamaCppTransport(LLMTransport):
                 {"role": "system", "content": req.system_instruction},
                 {"role": "user", "content": user_text},
             ],
-            "temperature": 0.1,
+            "temperature": self.temperature,
             "top_p": 0.9,
             "max_tokens": max_tok,
             "stream": False,
             "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
         }
+        if self.seed is not None:
+            payload["seed"] = int(self.seed)
         if req.response_schema is not None:
             raw_title = str(req.response_schema.get("title") or f"{req.stage}_schema")
             safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", raw_title)[:64] or "structured_output"

@@ -375,8 +375,9 @@ class CodexDirectCliTransport(LLMTransport):
     def __init__(self, ledger: UsageLedger, *, codex_bin: str | None = None,
                  sandbox_cwd: Path | None = None, reasoning_effort_override: str | None = None,
                  extra_args: Sequence[str] = (), reuse_session: bool = False,
-                 max_session_turns: int = 30) -> None:
+                 max_session_turns: int = 30, session_salt: str | None = None) -> None:
         super().__init__(ledger)
+        self.session_salt = session_salt
         self.codex_bin = codex_bin or shutil.which("codex") or "codex"
         self.sandbox_cwd = Path(sandbox_cwd or "/dev/shm/quantumedge/codex_exec_cwd")
         if reasoning_effort_override not in (None, "low", "medium", "high"):
@@ -603,10 +604,12 @@ class AgyDirectCliTransport(LLMTransport):
         max_transient_retries: int = 2,
         retry_backoff_sec: tuple[float, ...] = (2.0, 5.0),
         max_resume_turns: int = 4,
+        session_salt: str | None = None,
     ) -> None:
         super().__init__(ledger)
         from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir
 
+        self.session_salt = session_salt
         self.agy_bin = agy_bin
         self.workdir = Path(workdir) if workdir is not None else get_ram_tmp_dir("agy_stateless_ws")
         self.workdir.mkdir(parents=True, exist_ok=True)

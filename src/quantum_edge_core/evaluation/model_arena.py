@@ -385,3 +385,183 @@ class DualVenueExecutionSimulator:
             r_multiple=net/max(order.risk_budget_vst,1e-6),mfe_bps=mfe,mae_bps=mae,
             adverse_selection_5m_bps=adverse,risk_cap_breached=reason=='SL' and -net>self.max_risk_ceiling_vst,
             extreme_gap_bar=extreme_gap)
+
+
+# V3 arena isolation and checkpoint primitives. Real model execution must be
+# explicitly wired by a caller; no provider calls are made by these classes.
+import asyncio
+import os
+import shutil
+import uuid
+from pathlib import Path as _Path
+
+from quantum_edge_core.execution.order_ledger import OrderLedger, OrderThesisFSMStore
+from quantum_edge_core.orchestrator.prefix_context_assembler import ThesisMemoryStore, SnapshotStore
+from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
+
+ArenaArmIdV3 = Literal['arm_0_no_llm_baseline','arm_a_carbon','arm_b_hydrogen','arm_c_codex',
+                       'arm_c0_codex_stateless','arm_d_hybrid_4b_cloud','arm_e_claude_extra','arm_d_hermes_standalone']
+
+
+class ArenaArmConfig(BaseModel):
+    arm_id: ArenaArmIdV3
+    transport_kind: str
+    local_llm_url: str | None = None
+    max_iecu_budget: float = Field(default=2_150_000., gt=0)
+    max_windows: int | None = Field(default=None, ge=1)
+
+
+class IsolationCertificateV3(BaseModel):
+    run_id: str
+    arm_id: str
+    ram_arm_dir: str
+    session_salt: str
+    dataset_sha256: str
+    expected_dataset_sha256: str
+    dataset_hash_match: bool
+    sqlite_initial_rows: dict[str, int]
+    llama_slots_erased: int
+    llama_erase_status: Literal['ERASED','FAILED','NOT_REQUIRED']
+    clean_cache_verified: bool
+
+
+class ArenaIsolationHarness:
+    def __init__(self, run_id: str, expected_dataset_sha256: str, shm_root: _Path = _Path('/dev/shm/quantumedge/arena')):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', run_id):
+            raise ValueError('invalid run_id')
+        root = _Path(shm_root).resolve()
+        if not root.is_relative_to(_Path('/dev/shm').resolve()):
+            raise ValueError('arena isolation requires /dev/shm')
+        self.run_id, self.expected_dataset_sha256, self.shm_root = run_id, expected_dataset_sha256, root
+
+    async def reset_arm_environment(self, arm_cfg: ArenaArmConfig, *, observed_dataset_sha256: str,
+                                    ohlcv_cache=None, forecast_provider=None):
+        if observed_dataset_sha256 != self.expected_dataset_sha256:
+            raise RuntimeError(f'ARENA_ISOLATION_FAILED({arm_cfg.arm_id}): dataset mismatch')
+        base = self.shm_root / self.run_id
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        arm_dir = base / arm_cfg.arm_id
+        if arm_dir.is_symlink():
+            raise RuntimeError(f'ARENA_ISOLATION_FAILED({arm_cfg.arm_id}): symlink')
+        if arm_dir.exists():
+            shutil.rmtree(arm_dir)
+        arm_dir.mkdir(mode=0o700)
+        for sub in ('codex_cwd','agy_ws'):
+            (arm_dir/sub).mkdir(mode=0o700)
+        usage = UsageLedger(arm_dir/'usage_ledger.sqlite3')
+        orders = OrderLedger(arm_dir/'lean_orders.sqlite3')
+        fsm = OrderThesisFSMStore(arm_dir/'lean_orders.sqlite3')
+        thesis = ThesisMemoryStore(arm_dir/'thesis_memory.sqlite3')
+        with usage._lock:
+            counts = {k:usage._conn.execute(f'SELECT COUNT(*) FROM {k}').fetchone()[0] for k in ('usage_records','decision_audits')}
+        with orders._lock:
+            conn = orders._connect()
+            try:
+                counts['orders'] = conn.execute('SELECT COUNT(*) FROM orders').fetchone()[0]
+            finally:
+                conn.close()
+        with fsm._lock:
+            counts['order_thesis_fsm'] = fsm._conn.execute('SELECT COUNT(*) FROM order_thesis_fsm').fetchone()[0]
+        with thesis._lock:
+            counts['theses'] = thesis._conn.execute('SELECT COUNT(*) FROM theses').fetchone()[0]
+        if ohlcv_cache is not None:
+            ohlcv_cache.invalidate()
+        from quantum_edge_core.execution.bingx_vst_adapter import GLOBAL_OI_RAM_BUFFER
+        with GLOBAL_OI_RAM_BUFFER._lock:
+            GLOBAL_OI_RAM_BUFFER._buffers.clear()
+            GLOBAL_OI_RAM_BUFFER._warm_ts.clear()
+        if forecast_provider is not None:
+            forecast_provider.reset_ram_caches()
+        erased, status = 0, 'NOT_REQUIRED'
+        if arm_cfg.transport_kind == 'hybrid-4b-cloud' or arm_cfg.local_llm_url:
+            local = LocalLlamaCppTransport(base_url=arm_cfg.local_llm_url or 'http://127.0.0.1:8081/v1')
+            try:
+                erased, status = await local.erase_kv_slots()
+            finally:
+                await local.close()
+        if any(counts.values()) or status == 'FAILED':
+            usage.close(); fsm.close(); thesis.close()
+            raise RuntimeError(f'ARENA_ISOLATION_FAILED({arm_cfg.arm_id}): nonempty state or KV erase failed')
+        salt = uuid.uuid4().hex
+        cert = IsolationCertificateV3(run_id=self.run_id, arm_id=arm_cfg.arm_id, ram_arm_dir=str(arm_dir),
+            session_salt=salt,dataset_sha256=observed_dataset_sha256,expected_dataset_sha256=self.expected_dataset_sha256,
+            dataset_hash_match=True,sqlite_initial_rows=counts,llama_slots_erased=erased,llama_erase_status=status,clean_cache_verified=True)
+        return dict(usage_ledger=usage,order_ledger=orders,order_fsm=fsm,thesis_store=thesis,
+                    snapshot_store=SnapshotStore(),codex_cwd=arm_dir/'codex_cwd',agy_ws=arm_dir/'agy_ws'), cert
+
+
+class QuotaCircuitBreakerTriggered(RuntimeError):
+    exit_code = 75
+
+
+class ArenaCheckpointStore:
+    def __init__(self, path: _Path | str):
+        self.path = _Path(path)
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+
+    def append(self, record: dict) -> None:
+        import json
+        payload = (json.dumps(record,sort_keys=True,separators=(',',':'),allow_nan=False)+'\n').encode()
+        fd = os.open(self.path,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
+        try:
+            if os.write(fd,payload) != len(payload):
+                raise OSError('incomplete checkpoint write')
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def load_completed_window_ids(self) -> set[str]:
+        import json
+        if not self.path.exists():
+            return set()
+        ids = []
+        with self.path.open() as fh:
+            for line in fh:
+                ids.append(json.loads(line)['window_id'])
+        if len(set(ids)) != len(ids):
+            raise ValueError('duplicate checkpoint window')
+        return set(ids)
+
+    @staticmethod
+    def check_quota(arm_iecu: float, window_5h_iecu: float, arm_cfg: ArenaArmConfig, max_5h_iecu: float = 2_150_000.):
+        if arm_iecu >= arm_cfg.max_iecu_budget or window_5h_iecu >= max_5h_iecu:
+            raise QuotaCircuitBreakerTriggered('arena IECU budget reached')
+
+
+def build_default_arena_arms_v3(*, local_llm_url: str | None = None) -> list[ArenaArmConfig]:
+    return [ArenaArmConfig(arm_id=name, transport_kind=kind,
+                local_llm_url=local_llm_url if kind == 'hybrid-4b-cloud' else None,
+                max_windows=60 if name == 'arm_c0_codex_stateless' else None)
+            for name,kind in [
+                ('arm_0_no_llm_baseline','baseline'),('arm_a_carbon','gemini'),
+                ('arm_b_hydrogen','gemini'),('arm_c_codex','codex'),
+                ('arm_c0_codex_stateless','codex'),('arm_d_hybrid_4b_cloud','hybrid-4b-cloud'),
+                ('arm_e_claude_extra','claude'),('arm_d_hermes_standalone','readonly')]]
+
+
+def evaluate_deterministic_baseline(*, window_id, t0_ms, bundle, forecasts_by_symbol,
+                                    scenarios_by_symbol, venue_profile, risk_config, sizer):
+    from quantum_edge_core.execution.risk_guard import evaluate_htf_alignment_gate
+    from quantum_edge_core.contracts.lean import TradeDecision
+    candidates=[]
+    for sym, scenario in scenarios_by_symbol.items():
+        for side, ev in [('LONG',scenario.long_eval),('SHORT',scenario.short_eval)]:
+            if ev.best_ev_bps < 8 or sym not in bundle.contexts_by_symbol:
+                continue
+            leader=bundle.market_leader or {}
+            verdict=evaluate_htf_alignment_gate(symbol=sym,side=side,btc_4h_regime=leader.get('btc_4h_regime','RANGE'),ev_net_bps=ev.best_ev_bps)
+            if verdict.status != 'REJECT_HTF_BETA_CONFLICT':
+                candidates.append((float(ev.best_ev_bps),sym,side,verdict))
+    if not candidates:
+        return None
+    _,sym,side,verdict=sorted(candidates,key=lambda x:(-x[0],x[1],x[2]))[0]
+    ctx=bundle.contexts_by_symbol[sym]; snap=ctx['market_snapshot']; last=float(snap['last_price'])
+    sign=1 if side=='LONG' else -1
+    entry=venue_profile.quantize_price(sym,last*(1-sign*.0005))
+    distance=max(40.,venue_profile.min_sl_distance_bps(sym,snap.get('spread_bps')))
+    sl=venue_profile.quantize_price(sym,entry*(1-sign*distance/10000),rounding_mode='FLOOR' if sign>0 else 'CEIL')
+    tp=venue_profile.quantize_price(sym,entry*(1+sign*max(2*distance,85.)/10000))
+    decision=TradeDecision(decision_id=window_id,symbol=sym,action='OPEN_'+side,order_type='LIMIT',entry_price=entry,sl_price=sl,tp_price=tp,reason='deterministic arena baseline')
+    sized=sizer.size_order(decision=decision,ctx=ctx,forecast=forecasts_by_symbol.get(sym),risk_config=risk_config,current_price=last,market_leader=bundle.market_leader,htf_verdict=verdict,venue_profile=venue_profile)
+    return SimulatedOrderInputV3(order_id=window_id+'-'+sym,window_id=window_id,symbol=sym,side=side,order_type='LIMIT',limit_price=entry,sl_price=sl,tp_price=tp,margin_vst=sized.margin_vst,leverage=sized.leverage,risk_budget_vst=risk_config.min_risk_per_trade_vst+(risk_config.max_risk_per_trade_vst-risk_config.min_risk_per_trade_vst)*sized.conviction,t0_ms=t0_ms)
