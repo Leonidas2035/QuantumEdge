@@ -61,3 +61,37 @@ def test_checkpoint_quota_and_duplicate_detection(tmp_path):
     ckpt.append({'window_id':'1','iecu':20})
     with pytest.raises(ValueError,match='duplicate'):
         ckpt.load_completed_window_ids()
+
+
+def test_rolling_5h_quota_tracker_isolates_codex_and_agy_pools_and_locks_checkpoint(tmp_path):
+    from quantum_edge_core.evaluation.model_arena import Rolling5hQuotaTracker
+    codex=Rolling5hQuotaTracker(tmp_path,'codex_pool')
+    agy=Rolling5hQuotaTracker(tmp_path,'agy_pool')
+    def record(i):
+        codex.record(ts_epoch=1000,run_id='run',arm_id='arm',window_id=str(i),iecu=1.)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(record, range(100)))
+    agy.record(ts_epoch=1000,run_id='run',arm_id='arm',window_id='other',iecu=5.)
+    assert codex.total(now=1001)==100 and agy.total(now=1001)==5
+    assert codex.total(now=19001)==0
+    ckpt=ArenaCheckpointStore(tmp_path/'locked.jsonl')
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda i:ckpt.append({'window_id':str(i)}),range(100)))
+    assert len(ckpt.load_completed_window_ids())==100
+
+
+def test_dataset_manifest_and_file_integrity_verified(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+    data=b'not market data'
+    (tmp_path/'sample.parquet').write_bytes(data)
+    manifest={'files':{'sample.parquet':{'sha256':hashlib.sha256(data).hexdigest()}},'symbols':['BTCUSDT']}
+    digest=hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    (tmp_path/'manifest.json').write_text(json.dumps({**manifest,'dataset_sha256':digest,'api_stats':{}}))
+    harness=ArenaIsolationHarness('test_'+uuid4().hex,digest)
+    store=SimpleNamespace(dataset_dir=tmp_path,dataset_sha256=digest)
+    assert harness.verify_dataset_store_sha256(store)==digest
+    (tmp_path/'sample.parquet').write_bytes(data+b'!')
+    with pytest.raises(RuntimeError,match='ARENA_ISOLATION_FAILED'):
+        harness.verify_dataset_store_sha256(store)

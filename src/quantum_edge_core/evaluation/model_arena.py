@@ -390,6 +390,10 @@ class DualVenueExecutionSimulator:
 # V3 arena isolation and checkpoint primitives. Real model execution must be
 # explicitly wired by a caller; no provider calls are made by these classes.
 import asyncio
+import fcntl
+import hashlib
+import json
+import time
 import os
 import shutil
 import uuid
@@ -410,6 +414,9 @@ class ArenaArmConfig(BaseModel):
     local_llm_url: str | None = None
     max_iecu_budget: float = Field(default=2_150_000., gt=0)
     max_windows: int | None = Field(default=None, ge=1)
+    thinking_level: Literal['low','medium','high'] = 'high'
+    quota_pool: Literal['none','agy_pool','codex_pool','claude_pool'] = 'none'
+    cloud_model: str | None = None
 
 
 class IsolationCertificateV3(BaseModel):
@@ -435,8 +442,26 @@ class ArenaIsolationHarness:
             raise ValueError('arena isolation requires /dev/shm')
         self.run_id, self.expected_dataset_sha256, self.shm_root = run_id, expected_dataset_sha256, root
 
+    def verify_dataset_store_sha256(self, dataset_store) -> str:
+        path = _Path(dataset_store.dataset_dir)
+        manifest = json.loads((path / 'manifest.json').read_text())
+        expected = manifest.pop('dataset_sha256')
+        manifest.pop('api_stats', None)
+        actual = hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        if actual != expected or actual != self.expected_dataset_sha256:
+            raise RuntimeError('ARENA_ISOLATION_FAILED(dataset): manifest digest mismatch')
+        for name, meta in manifest.get('files', {}).items():
+            file = path / name
+            if file.resolve().parent != path.resolve() or hashlib.sha256(file.read_bytes()).hexdigest() != meta['sha256']:
+                raise RuntimeError('ARENA_ISOLATION_FAILED(dataset): file checksum mismatch')
+        if dataset_store.dataset_sha256 != actual:
+            raise RuntimeError('ARENA_ISOLATION_FAILED(dataset): loaded dataset mismatch')
+        return actual
+
     async def reset_arm_environment(self, arm_cfg: ArenaArmConfig, *, observed_dataset_sha256: str,
-                                    ohlcv_cache=None, forecast_provider=None):
+                                    ohlcv_cache=None, forecast_provider=None, dataset_store=None):
+        if dataset_store is not None:
+            observed_dataset_sha256 = self.verify_dataset_store_sha256(dataset_store)
         if observed_dataset_sha256 != self.expected_dataset_sha256:
             raise RuntimeError(f'ARENA_ISOLATION_FAILED({arm_cfg.arm_id}): dataset mismatch')
         base = self.shm_root / self.run_id
@@ -504,11 +529,13 @@ class ArenaCheckpointStore:
         import json
         payload = (json.dumps(record,sort_keys=True,separators=(',',':'),allow_nan=False)+'\n').encode()
         fd = os.open(self.path,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             if os.write(fd,payload) != len(payload):
                 raise OSError('incomplete checkpoint write')
             os.fsync(fd)
         finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
     def load_completed_window_ids(self) -> set[str]:
@@ -517,6 +544,7 @@ class ArenaCheckpointStore:
             return set()
         ids = []
         with self.path.open() as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
             for line in fh:
                 ids.append(json.loads(line)['window_id'])
         if len(set(ids)) != len(ids):
@@ -565,3 +593,30 @@ def evaluate_deterministic_baseline(*, window_id, t0_ms, bundle, forecasts_by_sy
     decision=TradeDecision(decision_id=window_id,symbol=sym,action='OPEN_'+side,order_type='LIMIT',entry_price=entry,sl_price=sl,tp_price=tp,reason='deterministic arena baseline')
     sized=sizer.size_order(decision=decision,ctx=ctx,forecast=forecasts_by_symbol.get(sym),risk_config=risk_config,current_price=last,market_leader=bundle.market_leader,htf_verdict=verdict,venue_profile=venue_profile)
     return SimulatedOrderInputV3(order_id=window_id+'-'+sym,window_id=window_id,symbol=sym,side=side,order_type='LIMIT',limit_price=entry,sl_price=sl,tp_price=tp,margin_vst=sized.margin_vst,leverage=sized.leverage,risk_budget_vst=risk_config.min_risk_per_trade_vst+(risk_config.max_risk_per_trade_vst-risk_config.min_risk_per_trade_vst)*sized.conviction,t0_ms=t0_ms)
+
+
+class Rolling5hQuotaTracker:
+    """Persistent locked accounting per subscription pool; unknown usage is not zero."""
+    def __init__(self, checkpoint_dir, pool):
+        if pool not in ('agy_pool','codex_pool','claude_pool'):
+            raise ValueError('invalid quota pool')
+        self.path = _Path(checkpoint_dir) / ('rolling_5h_quota_' + pool + '.jsonl')
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+
+    def record(self, *, ts_epoch, run_id, arm_id, window_id, iecu):
+        if not math.isfinite(iecu) or iecu < 0 or not math.isfinite(ts_epoch):
+            raise ValueError('invalid quota usage')
+        data = json.dumps(dict(ts_epoch=ts_epoch,run_id=run_id,arm_id=arm_id,window_id=window_id,iecu=iecu),sort_keys=True,separators=(',',':'))+'\n'
+        with self.path.open('a') as f:
+            fcntl.flock(f.fileno(),fcntl.LOCK_EX)
+            f.write(data); f.flush(); os.fsync(f.fileno())
+            fcntl.flock(f.fileno(),fcntl.LOCK_UN)
+
+    def total(self, *, now=None):
+        now=time.time() if now is None else now
+        if not self.path.exists():
+            return 0.
+        with self.path.open() as f:
+            fcntl.flock(f.fileno(),fcntl.LOCK_SH)
+            rows=[json.loads(line) for line in f]
+        return sum(float(r['iecu']) for r in rows if now-18000 < r['ts_epoch'] <= now)

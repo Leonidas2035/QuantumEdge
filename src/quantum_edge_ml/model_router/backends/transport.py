@@ -391,6 +391,10 @@ class CodexDirectCliTransport(LLMTransport):
         self._session_lock = asyncio.Lock()
         self.reset_session()
 
+    def assert_isolated_cwd(self, expected_dir: Path | str) -> None:
+        if self.sandbox_cwd.resolve() != Path(expected_dir).resolve():
+            raise ValueError('Codex sandbox cwd does not match arena arm')
+
     def reset_session(self) -> None:
         self._active_thread_id: str | None = None
         self._session_turns = 0
