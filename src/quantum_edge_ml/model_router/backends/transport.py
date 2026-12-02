@@ -395,6 +395,18 @@ class CodexDirectCliTransport(LLMTransport):
         if self.sandbox_cwd.resolve() != Path(expected_dir).resolve():
             raise ValueError('Codex sandbox cwd does not match arena arm')
 
+    def bind_arena_session(self, expected_dir: Path | str, session_salt: str) -> None:
+        self.assert_isolated_cwd(expected_dir)
+        self.reset_session()
+        self.session_salt = session_salt
+        self._arena_binding = (str(Path(expected_dir).resolve()), session_salt)
+
+    def _assert_arena_binding(self) -> None:
+        binding = getattr(self, '_arena_binding', None)
+        if binding and (str(self.sandbox_cwd.resolve()), self.session_salt) != binding:
+            self.reset_session()
+            raise RuntimeError('cross-arm transport binding changed')
+
     def reset_session(self) -> None:
         self._active_thread_id: str | None = None
         self._session_turns = 0
@@ -434,6 +446,7 @@ class CodexDirectCliTransport(LLMTransport):
         return out
 
     async def generate(self, req: LLMRequest) -> LLMResponse:
+        self._assert_arena_binding()
         deadline = time.perf_counter() + req.timeout_sec
         if not self.reuse_session:
             return await self._generate_attempt(req, None, f"codex-{uuid.uuid4().hex}", req.retry_of, deadline)
@@ -632,11 +645,27 @@ class AgyDirectCliTransport(LLMTransport):
         self._session_turns_count: int = 0
         self._session_ids_by_decision: dict[str, str] = {}
 
+    def bind_arena_session(self, expected_dir: Path | str, session_salt: str) -> None:
+        self.assert_isolated_cwd(expected_dir)
+        self.reset_session()
+        self.session_salt = session_salt
+        self._arena_binding = (str(Path(expected_dir).resolve()), session_salt)
+
+    def _assert_arena_binding(self) -> None:
+        binding = getattr(self, '_arena_binding', None)
+        if binding and (str(self.workdir.resolve()), self.session_salt) != binding:
+            self.reset_session()
+            raise RuntimeError('cross-arm transport binding changed')
+
     def reset_session(self) -> None:
         """Reset chained --resume session state cleanly (after crash or turn cap)."""
         self._last_session_id = None
         self._session_turns_count = 0
         self._session_ids_by_decision.clear()
+
+    def assert_isolated_cwd(self, expected_dir: Path | str) -> None:
+        if self.workdir.resolve() != Path(expected_dir).resolve():
+            raise ValueError('AGY workdir does not match arena arm')
 
     @staticmethod
     def _is_quota_error(exc: Exception) -> bool:
@@ -761,6 +790,7 @@ class AgyDirectCliTransport(LLMTransport):
         return payload
 
     async def generate(self, req: LLMRequest) -> LLMResponse:
+        self._assert_arena_binding()
         agy_alias = normalize_agy_model_alias(req.model, req.thinking_level)
         effective_level = ThinkingLevel(agy_alias.rsplit("-", 1)[-1])
         prompt_text = self._format_stdin_prompt(req)
@@ -960,3 +990,56 @@ __all__ = [
     "LLMTransport",
     "normalize_agy_model_alias",
 ]
+
+
+class ClaudeDirectCliTransport(LLMTransport):
+    """Stateless Claude CLI adapter; CLI usage remains unknown if not reported."""
+    def __init__(self, ledger, *, workdir, session_salt=None, claude_bin=None):
+        super().__init__(ledger)
+        self.workdir = Path(workdir)
+        self.session_salt = session_salt
+        self.claude_bin = claude_bin or shutil.which('claude')
+        if not self.claude_bin or not Path(self.claude_bin).is_file():
+            raise FileNotFoundError('Claude CLI binary unavailable')
+
+    def reset_session(self):
+        pass
+
+    def assert_isolated_cwd(self, expected_dir):
+        if self.workdir.resolve() != Path(expected_dir).resolve():
+            raise ValueError('Claude workdir mismatch')
+
+    def bind_arena_session(self, expected_dir, session_salt):
+        self.assert_isolated_cwd(expected_dir)
+        self.session_salt = session_salt
+        self._arena_binding = (str(self.workdir.resolve()),session_salt)
+
+    async def count_tokens(self, model, text_parts, images=None):
+        raise NotImplementedError('Claude CLI does not expose token counting')
+
+    async def close(self):
+        pass
+
+    async def generate(self, req):
+        if getattr(self,'_arena_binding',None) != (str(self.workdir.resolve()),self.session_salt):
+            raise RuntimeError('Claude arena binding missing or changed')
+        started = time.perf_counter()
+        proc = await asyncio.create_subprocess_exec(self.claude_bin,'--print','--output-format','json','--model',req.model,
+            stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,cwd=str(self.workdir))
+        try:
+            prompt=req.system_instruction+'\n'+req.combined_user_text+'\nReturn only JSON; do not run commands or inspect files.'
+            if req.response_schema: prompt+='\nJSON_SCHEMA='+json.dumps(req.response_schema)
+            out,err = await asyncio.wait_for(proc.communicate(prompt.encode()),req.timeout_sec)
+        except BaseException:
+            proc.kill(); await proc.wait(); raise
+        if proc.returncode:
+            raise RuntimeError('Claude CLI failure: '+err.decode(errors='replace')[:200])
+        data=json.loads(out)
+        usage=data.get('usage') or {}
+        record=UsageRecordV1(record_id='claude-'+uuid.uuid4().hex,decision_id=req.decision_id,stage=req.stage,
+            transport=TransportChannel.CLAUDE_DIRECT,model_provider_id=req.model,request_status=RequestStatus.OK,
+            provider_input_tokens=(usage['input_tokens']+int(usage.get('cache_read_input_tokens') or 0)+int(usage.get('cache_creation_input_tokens') or 0)) if usage.get('input_tokens') is not None else None,cache_read_tokens=usage.get('cache_read_input_tokens'),
+            output_tokens=usage.get('output_tokens'),thinking_tokens=0 if usage.get('output_tokens') is not None else None,
+            latency_ms=(time.perf_counter()-started)*1000,timeout_ms=req.timeout_sec*1000,interaction_id=self.session_salt)
+        self.ledger.record_usage(record)
+        return LLMResponse(text=str(data.get('result') or ''),usage=record)

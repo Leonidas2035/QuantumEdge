@@ -22,18 +22,32 @@ class SlotsHandler(BaseHTTPRequestHandler):
         pass
 
 
-def test_zero_cross_arm_cache_contamination():
+def test_zero_cross_arm_cache_contamination_with_5_records_and_transport_binding():
     server=ThreadingHTTPServer(('127.0.0.1',0),SlotsHandler)
     worker=threading.Thread(target=server.serve_forever,daemon=True); worker.start()
     async def run():
         harness=ArenaIsolationHarness('test_'+uuid4().hex,'a'*64)
         first,cert1=await harness.reset_arm_environment(ArenaArmConfig(arm_id='arm_a_carbon',transport_kind='mock'),observed_dataset_sha256='a'*64)
         (first['codex_cwd']/'state').write_text('old')
-        first['usage_ledger']._conn.execute("INSERT INTO usage_records (record_id,ts_utc,decision_id,stage,transport,model_provider_id,request_status,latency_ms,timeout_ms) VALUES ('r','t','d','stage1_screen','codex_direct','m','OK',1,1)")
-        first['usage_ledger']._conn.commit()
+        from quantum_edge_core.contracts.optimization import TradeDecisionV2, DecisionAuditV1, ThinkingLevel
+        for i in range(5):
+            first['usage_ledger']._conn.execute("INSERT INTO usage_records (record_id,ts_utc,decision_id,stage,transport,model_provider_id,request_status,latency_ms,timeout_ms) VALUES (?,?,?,'stage1_screen','codex_direct','m','OK',1,1)",(str(i),'t',str(i)))
+            first['usage_ledger']._conn.commit()
+            first['usage_ledger'].record_decision_audit(DecisionAuditV1(decision_id=str(i),snapshot_id='s',context_hash='c',prefix_hash='p',model_provider_id='m',thinking_level=ThinkingLevel.HIGH,decision_payload={},validator_passed=True))
+            first['order_ledger'].reserve(str(i),str(i),'BNBUSDT','OPEN_LONG')
+            first['thesis_store'].upsert_from_decision(decision_id=str(i),snapshot_id='s',decision=TradeDecisionV2(symbol='BNBUSDT',action='OPEN_LONG',regime_read='range market',primary_edge='test edge',counter_thesis='test counter',confidence=.8,margin_vst=10,leverage=10,sl_price=1,tp_price=3))
+        assert first['usage_ledger']._conn.execute('SELECT COUNT(*) FROM usage_records').fetchone()[0]==5
+        assert first['thesis_store']._conn.execute('SELECT COUNT(*) FROM theses').fetchone()[0]==5
         first['usage_ledger'].close();first['order_fsm'].close();first['thesis_store'].close()
         cfg=ArenaArmConfig(arm_id='arm_d_hybrid_4b_cloud',transport_kind='hybrid-4b-cloud',local_llm_url=f'http://127.0.0.1:{server.server_port}/v1')
-        second,cert2=await harness.reset_arm_environment(cfg,observed_dataset_sha256='a'*64)
+        with harness.acquire_llama_slot_lock():
+            second,cert2=await harness.reset_arm_environment(cfg,observed_dataset_sha256='a'*64)
+        from quantum_edge_ml.model_router.backends.transport import CodexDirectCliTransport
+        bound=CodexDirectCliTransport(second['usage_ledger'],sandbox_cwd=second['codex_cwd'])
+        harness.bind_transport_and_certify(cert2,bound,second['codex_cwd'])
+        assert cert2.transport_bound_dir==str(second['codex_cwd'])
+        assert cert2.transport_session_salt==cert2.session_salt
+        assert bound._active_thread_id is None
         assert cert1.session_salt!=cert2.session_salt
         assert not any(cert2.sqlite_initial_rows.values()) and cert2.clean_cache_verified
         assert cert2.llama_slots_erased==2 and cert2.llama_erase_status=='ERASED'
@@ -95,3 +109,118 @@ def test_dataset_manifest_and_file_integrity_verified(tmp_path):
     (tmp_path/'sample.parquet').write_bytes(data+b'!')
     with pytest.raises(RuntimeError,match='ARENA_ISOLATION_FAILED'):
         harness.verify_dataset_store_sha256(store)
+
+
+def test_atomic_5h_quota_blocks_concurrent_overspend(tmp_path):
+    from quantum_edge_core.evaluation import Rolling5hQuotaTracker
+    from concurrent.futures import ThreadPoolExecutor
+    def reserve(i):
+        try:
+            return Rolling5hQuotaTracker(tmp_path,'codex_pool').check_and_reserve(max_5h_iecu=100,estimated_iecu=30,run_id='r',arm_id='a',window_id=str(i))
+        except QuotaCircuitBreakerTriggered:
+            return None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results=list(pool.map(reserve,range(20)))
+    assert sum(r is not None for r in results)==3
+    tracker=Rolling5hQuotaTracker(tmp_path,'codex_pool')
+    assert tracker.total()==90
+    tracker.reconcile_reservation(next(r for r in results if r),10)
+    assert tracker.total()==70
+
+
+def test_six_high_arms_presets_and_split_quota_pools():
+    from quantum_edge_core.evaluation import build_default_arena_arms_v3
+    arms=build_default_arena_arms_v3()
+    high=[a for a in arms if a.arm_id.startswith(('arm_codex_','arm_agy_'))]
+    assert len(high)==6
+    assert all(a.thinking_level=='high' for a in high)
+    assert sum(a.quota_pool=='codex_pool' for a in high)==3
+    assert sum(a.quota_pool=='agy_pool' for a in high)==3
+
+
+def test_arena_checkpoint_resume_20_windows_equivalence_after_exit75(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from dataclasses import replace
+    import quantum_edge_core.market_data.replay_store as replay
+    import quantum_edge_core.orchestrator.deterministic_orchestrator as orch_module
+    from tests.test_phase3_orchestrator import _make_4pair_bundle
+    from quantum_edge_core.evaluation.model_arena import run_arena_v3,_ArenaMockTransport
+    from quantum_edge_core.contracts.optimization import RequestStatus
+    bundle=_make_4pair_bundle()
+    class Store:
+        dataset_sha256='a'*64
+        dataset_dir=tmp_path
+        def select_stratified_event_windows(self):
+            return [SimpleNamespace(window_id=str(i),t0_ms=i*300000,regime_bucket='RANGE') for i in range(1,21)]
+        def build_causal_t0_bundle(self,**kw): return replace(bundle,snapshot_id=kw['window_id'])
+    monkeypatch.setattr(replay,'CausalArenaDatasetStore',lambda *a:Store())
+    monkeypatch.setattr(ArenaIsolationHarness,'verify_dataset_store_sha256',lambda self,store:'a'*64)
+    class Forecast:
+        def reset_ram_caches(self): pass
+        def build_forecasts(self,*a,**k): return {}
+    monkeypatch.setattr(orch_module,'LocalForecastProvider',Forecast)
+    calls=[]
+    class Transport(_ArenaMockTransport):
+        async def generate(self,req):
+            response=await super().generate(req)
+            calls.append(req.snapshot_id)
+            if len(calls)==12:
+                self.ledger._conn.execute("UPDATE usage_records SET request_status=? WHERE record_id=?",(RequestStatus.QUOTA_REACHED.value,response.usage.record_id));self.ledger._conn.commit()
+            return response
+    def factory(cfg,env,cert): return Transport(env['usage_ledger'],env['codex_cwd'],cert.session_salt)
+    cfg=ArenaArmConfig(arm_id='arm_codex_sol_high',transport_kind='codex-direct',quota_pool='codex_pool',cloud_model='gpt-6.2-sol')
+    args=dict(dataset_dir=tmp_path,run_id='test_'+uuid4().hex,arm_configs=[cfg],out_dir=tmp_path/'out',checkpoint_dir=tmp_path/'ckpt',transport_factory=factory)
+    with pytest.raises(QuotaCircuitBreakerTriggered) as exc:
+        asyncio.run(run_arena_v3(**args))
+    assert exc.value.exit_code==75 and len(calls)==12
+    cert_path=args['out_dir']/args['run_id']/'isolation_certificates.json'
+    old_salt=json.loads(cert_path.read_text())[0]['session_salt']
+    result=asyncio.run(run_arena_v3(**args,resume_arena=True))
+    assert json.loads(cert_path.read_text())[0]['session_salt']!=old_salt
+    assert calls==[str(i) for i in range(1,21)] and result['arms'][cfg.arm_id]['windows']==20
+    resumed=[json.loads(x) for x in (args['checkpoint_dir']/args['run_id']/(cfg.arm_id+'.jsonl')).read_text().splitlines()]
+    continuous_id='test_'+uuid4().hex
+    continuous=asyncio.run(run_arena_v3(**{**args,'run_id':continuous_id}))
+    continuous_rows=[json.loads(x) for x in (args['checkpoint_dir']/continuous_id/(cfg.arm_id+'.jsonl')).read_text().splitlines()]
+    canonical=lambda rows:json.dumps([{k:v for k,v in r.items() if k!='reservation_id'} for r in rows],sort_keys=True,separators=(',',':')).encode()
+    assert canonical(continuous_rows)==canonical(resumed)
+    assert continuous['arms']==result['arms']
+    assert len({r['window_id'] for r in resumed})==20
+
+
+def test_transport_binding_and_claude_fail_closed(tmp_path):
+    from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+    from quantum_edge_ml.model_router.backends.transport import CodexDirectCliTransport,AgyDirectCliTransport,ClaudeDirectCliTransport
+    with UsageLedger(tmp_path/'ledger.sqlite') as ledger:
+        for transport in [CodexDirectCliTransport(ledger,sandbox_cwd=tmp_path/'codex'),AgyDirectCliTransport(ledger,workdir=tmp_path/'agy')]:
+            cwd=transport.sandbox_cwd if hasattr(transport,'sandbox_cwd') else transport.workdir
+            transport.bind_arena_session(cwd,'salt-a')
+            transport.session_salt='salt-b'
+            with pytest.raises(RuntimeError,match='binding changed'):
+                transport._assert_arena_binding()
+        with pytest.raises(FileNotFoundError):
+            ClaudeDirectCliTransport(ledger,workdir=tmp_path,claude_bin=str(tmp_path/'missing'))
+
+
+def _process_quota_reserve(root, queue, i):
+    from quantum_edge_core.evaluation import Rolling5hQuotaTracker
+    try:
+        result=Rolling5hQuotaTracker(root,'agy_pool').check_and_reserve(max_5h_iecu=100,estimated_iecu=30,run_id='r',arm_id='a',window_id=str(i))
+    except QuotaCircuitBreakerTriggered:
+        result=None
+    queue.put(result)
+
+
+def test_atomic_quota_across_processes(tmp_path):
+    import multiprocessing
+    from quantum_edge_core.evaluation import Rolling5hQuotaTracker
+    ctx=multiprocessing.get_context('fork');queue=ctx.Queue()
+    processes=[ctx.Process(target=_process_quota_reserve,args=(str(tmp_path),queue,i)) for i in range(6)]
+    for p in processes: p.start()
+    for p in processes:
+        p.join(5)
+        assert p.exitcode==0
+    results=[queue.get(timeout=2) for _ in processes]
+    queue.close();queue.join_thread()
+    assert sum(r is not None for r in results)==3
+    assert Rolling5hQuotaTracker(tmp_path,'agy_pool').total()==90

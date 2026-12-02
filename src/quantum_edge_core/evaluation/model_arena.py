@@ -405,7 +405,8 @@ from quantum_edge_ml.model_router.usage_ledger import UsageLedger
 from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
 
 ArenaArmIdV3 = Literal['arm_0_no_llm_baseline','arm_a_carbon','arm_b_hydrogen','arm_c_codex',
-                       'arm_c0_codex_stateless','arm_d_hybrid_4b_cloud','arm_e_claude_extra','arm_d_hermes_standalone']
+                       'arm_c0_codex_stateless','arm_d_hybrid_4b_cloud','arm_e_claude_extra','arm_d_hermes_standalone',
+                       'arm_codex_terra_high','arm_codex_sol_high','arm_codex_astra_high','arm_agy_hydrogen_high','arm_agy_carbon_high','arm_agy_neon_high']
 
 
 class ArenaArmConfig(BaseModel):
@@ -431,6 +432,9 @@ class IsolationCertificateV3(BaseModel):
     llama_slots_erased: int
     llama_erase_status: Literal['ERASED','FAILED','NOT_REQUIRED']
     clean_cache_verified: bool
+    transport_bound_dir: str | None = None
+    transport_session_salt: str | None = None
+    llama_lock_acquired: bool = False
 
 
 class ArenaIsolationHarness:
@@ -441,6 +445,28 @@ class ArenaIsolationHarness:
         if not root.is_relative_to(_Path('/dev/shm').resolve()):
             raise ValueError('arena isolation requires /dev/shm')
         self.run_id, self.expected_dataset_sha256, self.shm_root = run_id, expected_dataset_sha256, root
+
+    def acquire_llama_slot_lock(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def held():
+            with _arena_file_lock(self.shm_root / 'llama_slots.lock'):
+                self._llama_lock_held=True
+                try:
+                    yield
+                finally:
+                    self._llama_lock_held=False
+        return held()
+
+    def bind_transport_and_certify(self, cert, transport, expected_dir):
+        transport.bind_arena_session(expected_dir, cert.session_salt)
+        transport.assert_isolated_cwd(expected_dir)
+        if transport.session_salt != cert.session_salt:
+            raise RuntimeError('ARENA_ISOLATION_FAILED: transport salt')
+        cert.transport_bound_dir = str(_Path(expected_dir).resolve())
+        cert.transport_session_salt = transport.session_salt
+        cert.clean_cache_verified = not any(cert.sqlite_initial_rows.values()) and cert.llama_erase_status != "FAILED"
+        return cert
 
     def verify_dataset_store_sha256(self, dataset_store) -> str:
         path = _Path(dataset_store.dataset_dir)
@@ -465,6 +491,8 @@ class ArenaIsolationHarness:
         if observed_dataset_sha256 != self.expected_dataset_sha256:
             raise RuntimeError(f'ARENA_ISOLATION_FAILED({arm_cfg.arm_id}): dataset mismatch')
         base = self.shm_root / self.run_id
+        if base.is_symlink():
+            raise RuntimeError('ARENA_ISOLATION_FAILED: run directory symlink')
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         arm_dir = base / arm_cfg.arm_id
         if arm_dir.is_symlink():
@@ -511,7 +539,9 @@ class ArenaIsolationHarness:
         salt = uuid.uuid4().hex
         cert = IsolationCertificateV3(run_id=self.run_id, arm_id=arm_cfg.arm_id, ram_arm_dir=str(arm_dir),
             session_salt=salt,dataset_sha256=observed_dataset_sha256,expected_dataset_sha256=self.expected_dataset_sha256,
-            dataset_hash_match=True,sqlite_initial_rows=counts,llama_slots_erased=erased,llama_erase_status=status,clean_cache_verified=True)
+            dataset_hash_match=True,sqlite_initial_rows=counts,llama_slots_erased=erased,llama_erase_status=status,
+            llama_lock_acquired=bool(getattr(self,"_llama_lock_held",False)),
+            clean_cache_verified=arm_cfg.transport_kind in ("mock","no_llm","baseline"))
         return dict(usage_ledger=usage,order_ledger=orders,order_fsm=fsm,thesis_store=thesis,
                     snapshot_store=SnapshotStore(),codex_cwd=arm_dir/'codex_cwd',agy_ws=arm_dir/'agy_ws'), cert
 
@@ -557,15 +587,23 @@ class ArenaCheckpointStore:
             raise QuotaCircuitBreakerTriggered('arena IECU budget reached')
 
 
-def build_default_arena_arms_v3(*, local_llm_url: str | None = None) -> list[ArenaArmConfig]:
-    return [ArenaArmConfig(arm_id=name, transport_kind=kind,
-                local_llm_url=local_llm_url if kind == 'hybrid-4b-cloud' else None,
-                max_windows=60 if name == 'arm_c0_codex_stateless' else None)
-            for name,kind in [
-                ('arm_0_no_llm_baseline','baseline'),('arm_a_carbon','gemini'),
-                ('arm_b_hydrogen','gemini'),('arm_c_codex','codex'),
-                ('arm_c0_codex_stateless','codex'),('arm_d_hybrid_4b_cloud','hybrid-4b-cloud'),
-                ('arm_e_claude_extra','claude'),('arm_d_hermes_standalone','readonly')]]
+def build_default_arena_arms_v3(*, local_llm_url=None):
+    rows=[('arm_0_no_llm_baseline','no_llm',None,'none'),
+          ('arm_codex_terra_high','codex-direct','gpt-6.1-terra','codex_pool'),
+          ('arm_codex_sol_high','codex-direct','gpt-6.2-sol','codex_pool'),
+          ('arm_codex_astra_high','codex-direct','gpt-6.2-astra','codex_pool'),
+          ('arm_agy_hydrogen_high','agy-direct','gemini-4-hydrogen','agy_pool'),
+          ('arm_agy_carbon_high','agy-direct','gemini-4-carbon','agy_pool'),
+          ('arm_agy_neon_high','agy-direct','gemini-4-neon','agy_pool'),
+          ('arm_c0_codex_stateless','codex-direct','gpt-6.2-sol','codex_pool'),
+          ('arm_d_hybrid_4b_cloud','hybrid-4b-cloud','gpt-6.2-sol','codex_pool'),
+          ('arm_e_claude_extra','claude-direct','claude-sonnet','claude_pool'),
+          ('arm_d_hermes_standalone','readonly',None,'none')]
+    arms=[ArenaArmConfig(arm_id=a,transport_kind=k,cloud_model=m,quota_pool=q,thinking_level='high',
+          local_llm_url=local_llm_url if k=='hybrid-4b-cloud' else None,max_windows=60 if a=='arm_c0_codex_stateless' else None) for a,k,m,q in rows]
+    for alias,canonical in [('arm_c_codex','arm_codex_sol_high'),('arm_a_carbon','arm_agy_carbon_high'),('arm_b_hydrogen','arm_agy_hydrogen_high')]:
+        arms.append(next(a for a in arms if a.arm_id==canonical).model_copy(update={'arm_id':alias}))
+    return arms
 
 
 def evaluate_deterministic_baseline(*, window_id, t0_ms, bundle, forecasts_by_symbol,
@@ -619,4 +657,256 @@ class Rolling5hQuotaTracker:
         with self.path.open() as f:
             fcntl.flock(f.fileno(),fcntl.LOCK_SH)
             rows=[json.loads(line) for line in f]
-        return sum(float(r['iecu']) for r in rows if now-18000 < r['ts_epoch'] <= now)
+        return _quota_state(rows,now)
+
+
+    def check_and_reserve(self, pool=None, *, max_5h_iecu, estimated_iecu, run_id, arm_id, window_id):
+        if pool is not None and self.path.name != 'rolling_5h_quota_'+pool+'.jsonl':
+            raise ValueError('quota pool mismatch')
+        if not math.isfinite(max_5h_iecu) or max_5h_iecu<=0:
+            raise ValueError('quota ceiling must be positive and finite')
+        if not math.isfinite(estimated_iecu) or estimated_iecu<=0:
+            raise ValueError('reservation must be positive and finite')
+        with self.path.open('a+') as f:
+            fcntl.flock(f.fileno(),fcntl.LOCK_EX); f.seek(0)
+            rows=[json.loads(line) for line in f]; now=time.time()
+            if _quota_state(rows,now)+estimated_iecu>max_5h_iecu:
+                raise QuotaCircuitBreakerTriggered('5h reservation exceeds budget')
+            rid=uuid.uuid4().hex
+            record=dict(reservation_id=rid,ts_epoch=now,run_id=run_id,arm_id=arm_id,window_id=window_id,iecu=estimated_iecu,reserved_iecu=estimated_iecu)
+            f.seek(0,2); f.write(json.dumps(record,sort_keys=True)+'\n'); f.flush(); os.fsync(f.fileno())
+            return rid
+
+
+    def reconcile_reservation(self, reservation_id, actual_iecu):
+        if not math.isfinite(actual_iecu) or actual_iecu<0:
+            raise ValueError('actual usage must be known and finite')
+        with self.path.open('a+') as f:
+            fcntl.flock(f.fileno(),fcntl.LOCK_EX); f.seek(0)
+            rows=[json.loads(line) for line in f]
+            row=next((r for r in reversed(rows) if r.get('reservation_id')==reservation_id),None)
+            if row is None:
+                raise ValueError('unknown quota reservation')
+            if row.get('settled'):
+                if row['iecu']!=actual_iecu:
+                    raise ValueError('conflicting quota settlement')
+                return
+            row={**row,'iecu':actual_iecu,'settled':True,'ts_epoch':time.time()}
+            f.seek(0,2); f.write(json.dumps(row,sort_keys=True)+'\n'); f.flush(); os.fsync(f.fileno())
+            if actual_iecu>row['reserved_iecu']:
+                raise QuotaCircuitBreakerTriggered('actual usage exceeded reserved bound')
+
+
+from contextlib import contextmanager, nullcontext
+
+
+@contextmanager
+def _arena_file_lock(path):
+    path = _Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a') as f:
+        fcntl.flock(f.fileno(),fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(),fcntl.LOCK_UN)
+
+
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def _arena_async_file_lock(path):
+    path=_Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    with path.open('a') as f:
+        while True:
+            try:
+                fcntl.flock(f.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(.02)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(),fcntl.LOCK_UN)
+
+
+def _quota_state(rows, now):
+    state={}
+    for r in rows:
+        if 'reservation_id' in r:
+            state[r['reservation_id']]=r
+    return sum(r['iecu'] for r in [*state.values(),*[r for r in rows if 'reservation_id' not in r]] if now-18000<r['ts_epoch']<=now)
+
+
+
+
+
+
+async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_dir,
+                       resume_arena=False, max_5h_iecu=2_150_000., max_windows=None,
+                       dry_mock_arms=False, transport_factory=None):
+    """Sequential, isolated offline execution. Checkpoint durable before quota settlement.
+
+    A crash retains its conservative quota reservation. Resume settles reservations
+    from committed checkpoints before submitting more requests; unfinished requests
+    are never falsely marked complete.
+    """
+    from quantum_edge_core.market_data.replay_store import CausalArenaDatasetStore
+    from quantum_edge_core.orchestrator.deterministic_orchestrator import LocalForecastProvider, DeterministicTradingOrchestrator
+    from quantum_edge_core.orchestrator.prefix_context_assembler import PrefixContextAssembler
+    from quantum_edge_core.execution.position_sizer import ConvictionPositionSizer
+    from quantum_edge_core.execution.risk_guard import RiskConfig, LeanRiskGuard
+    from quantum_edge_core.execution.lean_executor import LeanExecutor
+    from quantum_edge_core.execution.harness_bridge import HarnessBridge, PaperExchangeClient
+    from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
+    from quantum_edge_ml.model_router.backends.transport import CodexDirectCliTransport, AgyDirectCliTransport, ClaudeDirectCliTransport
+    from quantum_edge_core.contracts.optimization import ThinkingLevel, RequestStatus
+    store=CausalArenaDatasetStore(dataset_dir)
+    harness=ArenaIsolationHarness(run_id,store.dataset_sha256)
+    harness.verify_dataset_store_sha256(store)
+    frozen=_Path(dataset_dir)/'frozen_t0_windows.jsonl.gz'
+    windows=store.load_frozen_windows(frozen) if frozen.exists() else store.select_stratified_event_windows()
+    target=_Path(out_dir)/run_id; target.mkdir(parents=True,exist_ok=True)
+    summary={'run_id':run_id,'dataset_sha256':store.dataset_sha256,'status':'COMPLETED','arms':{}}
+    certificates=[]
+    def persist():
+        for name,obj in [('arena_v3_run_summary.json',summary),('isolation_certificates.json',certificates)]:
+            tmp=target/(name+'.tmp');tmp.write_text(json.dumps(obj,sort_keys=True,allow_nan=False));os.replace(tmp,target/name)
+    class Effort:
+        def __init__(self, level): self.level=ThinkingLevel(level)
+        def select_level(self, **kwargs): return 0., self.level
+    for cfg in arm_configs:
+        selected=windows[:min(max_windows or len(windows),cfg.max_windows or len(windows))]
+        ckpt=ArenaCheckpointStore(_Path(checkpoint_dir)/run_id/(cfg.arm_id+'.jsonl'))
+        tracker=Rolling5hQuotaTracker(checkpoint_dir,cfg.quota_pool) if cfg.quota_pool!='none' else None
+        hybrid=cfg.transport_kind=='hybrid-4b-cloud'
+        async with _arena_async_file_lock(harness.shm_root/run_id/(cfg.arm_id+'.lock')):
+          async with _arena_async_file_lock(harness.shm_root/'llama_slots.lock') if hybrid and not dry_mock_arms else nullcontext():
+            forecast=LocalForecastProvider()
+            # Dry mocks never contact the real local model, including slot erasure.
+            isolation_cfg=cfg.model_copy(update={'transport_kind':'mock','local_llm_url':None}) if dry_mock_arms else cfg
+            env,cert=await harness.reset_arm_environment(isolation_cfg,observed_dataset_sha256=store.dataset_sha256,dataset_store=store,forecast_provider=forecast)
+            cert.llama_lock_acquired=hybrid and not dry_mock_arms
+            transport=local=None
+            records=[]
+            try:
+                if cfg.transport_kind not in ('no_llm','baseline'):
+                    if cfg.transport_kind=='readonly':
+                        raise ValueError('read-only Hermes arm requires pre-recorded samples; use existing importer')
+                    if dry_mock_arms:
+                        transport=_ArenaMockTransport(env['usage_ledger'],env['agy_ws'] if cfg.transport_kind in ('agy-direct','claude-direct') else env['codex_cwd'],cert.session_salt)
+                    elif transport_factory:
+                        transport=transport_factory(cfg,env,cert)
+                        if inspect.isawaitable(transport): transport=await transport
+                    elif cfg.transport_kind in ('codex-direct','hybrid-4b-cloud'):
+                        transport=CodexDirectCliTransport(env['usage_ledger'],sandbox_cwd=env['codex_cwd'],session_salt=cert.session_salt,reuse_session=cfg.arm_id!='arm_c0_codex_stateless',max_session_turns=20,reasoning_effort_override=cfg.thinking_level)
+                    elif cfg.transport_kind=='agy-direct':
+                        transport=AgyDirectCliTransport(env['usage_ledger'],workdir=env['agy_ws'],session_salt=cert.session_salt,reuse_session=False)
+                    else:
+                        transport=ClaudeDirectCliTransport(env['usage_ledger'],workdir=env['agy_ws'],session_salt=cert.session_salt)
+                    expected=env['agy_ws'] if cfg.transport_kind in ('agy-direct','claude-direct') else env['codex_cwd']
+                    harness.bind_transport_and_certify(cert,transport,expected)
+                certificates.append(cert.model_dump()); persist()
+                if ckpt.path.exists():
+                    if not resume_arena: raise ValueError('checkpoint exists; require resume_arena')
+                    ckpt.load_completed_window_ids()
+                    records=[json.loads(line) for line in ckpt.path.read_text().splitlines()]
+                config_sha=hashlib.sha256(json.dumps({'arm':cfg.model_dump(),'dry_mock_arms':dry_mock_arms},sort_keys=True).encode()).hexdigest()
+                if any(r.get('dataset_sha256')!=store.dataset_sha256 or r.get('config_sha256')!=config_sha for r in records):
+                    raise ValueError('checkpoint dataset or arm configuration mismatch')
+                completed={r['window_id'] for r in records}
+                if tracker:
+                    for r in records:
+                        if r.get('reservation_id'): tracker.reconcile_reservation(r['reservation_id'],r['iecu'])
+                venue=build_venue_profile('BINGX_MAINNET');risk=RiskConfig();sizer=ConvictionPositionSizer();scenario=ScenarioEngine(venue)
+                bridge=HarnessBridge(LeanExecutor(PaperExchangeClient(),env['order_ledger'],LeanRiskGuard(risk),order_fsm=env['order_fsm']),_Path(cert.ram_arm_dir)/'journal.jsonl')
+                if hybrid and not dry_mock_arms:
+                    local=LocalLlamaCppTransport(base_url=cfg.local_llm_url or 'http://127.0.0.1:8081/v1',ledger=env['usage_ledger'],seed=42,temperature=0.)
+                orchestrator=DeterministicTradingOrchestrator(transport=transport,ledger=env['usage_ledger'],bridge=bridge,
+                    assembler=PrefixContextAssembler(thesis_store=env['thesis_store'],snapshot_store=env['snapshot_store']),
+                    effort_router=Effort(cfg.thinking_level),position_sizer=sizer,order_fsm=env['order_fsm'],venue_profile=venue,
+                    model_id=cfg.cloud_model or 'default',local_transport=local,trading_style='arena_standard') if transport else None
+                def update_summary():
+                    summary['arms'][cfg.arm_id]=dict(windows=len(records),orders_generated=sum(r['action'].startswith('OPEN_') for r in records),
+                        mainnet_filled=sum(bool(r['outcomes_mainnet']) and r['outcomes_mainnet']['status']!='TTL_EXPIRED' for r in records),
+                        vst_filled=sum(bool(r['outcomes_vst']) and r['outcomes_vst']['status']!='TTL_EXPIRED' for r in records),iecu=sum(r['iecu'] for r in records),clean_cache_verified=cert.clean_cache_verified)
+                for w in selected:
+                    if w.window_id in completed: continue
+                    arm_iecu=sum(r['iecu'] for r in records)
+                    if arm_iecu>=cfg.max_iecu_budget: raise QuotaCircuitBreakerTriggered('arm budget exhausted')
+                    rid=None
+                    if tracker:
+                        # Reserve the entire remaining pool allowance: serialize spend
+                        # conservatively until actual CLI usage is known.
+                        remaining=min(max_5h_iecu-tracker.total(),cfg.max_iecu_budget-arm_iecu)
+                        if remaining<=0: raise QuotaCircuitBreakerTriggered('pool exhausted')
+                        rid=tracker.check_and_reserve(max_5h_iecu=max_5h_iecu,estimated_iecu=remaining,run_id=run_id,arm_id=cfg.arm_id,window_id=w.window_id)
+                    bundle=store.build_causal_t0_bundle(window_id=w.window_id,t0_ms=w.t0_ms)
+                    forecasts=forecast.build_forecasts(bundle,now_monotonic=w.t0_ms/1000)
+                    scenarios={sym:scenario.evaluate_from_bundle(symbol=sym,forecast=fc,live_spread_bps=bundle.contexts_by_symbol[sym]['market_snapshot']['spread_bps']) for sym,fc in forecasts.items()}
+                    order=None;iecu=0.;latency=0.;quota=False
+                    if orchestrator:
+                        try:
+                            audit=await orchestrator.run_decision_cycle(bundle,forecasts_by_symbol=forecasts,dry_run=True)
+                        except Exception as exc:
+                            if 'quota' in str(exc).lower(): raise QuotaCircuitBreakerTriggered(str(exc)) from exc
+                            raise
+                        rows=env['usage_ledger'].fetch_usage_rows()
+                        usage=[r for r in rows if r['decision_id']==audit.decision_id]
+                        if any(r['iecu'] is None for r in usage): raise QuotaCircuitBreakerTriggered('unknown usage; reservation retained')
+                        iecu=sum(r['iecu'] for r in usage);latency=sum(r['latency_ms'] for r in usage)
+                        quota=any(r['request_status']==RequestStatus.QUOTA_REACHED.value for r in usage)
+                        d=audit.decision_payload
+                        if audit.validator_passed and d.get('action') in ('OPEN_LONG','OPEN_SHORT'):
+                            z=d.get('sizing') or d
+                            order=SimulatedOrderInputV3(order_id=w.window_id,window_id=w.window_id,symbol=d['symbol'],side='LONG' if d['action']=='OPEN_LONG' else 'SHORT',order_type=d.get('order_type','LIMIT'),limit_price=d.get('entry_price') or bundle.contexts_by_symbol[d['symbol']]['market_snapshot']['last_price'],sl_price=d['sl_price'],tp_price=d['tp_price'],margin_vst=z['margin_vst'],leverage=z['leverage'],risk_budget_vst=40,t0_ms=w.t0_ms)
+                    else:
+                        order=evaluate_deterministic_baseline(window_id=w.window_id,t0_ms=w.t0_ms,bundle=bundle,forecasts_by_symbol=forecasts,scenarios_by_symbol=scenarios,venue_profile=venue,risk_config=risk,sizer=sizer)
+                    validator_reason='NO_ORDER'
+                    if order:
+                        from quantum_edge_core.contracts.lean import TradeDecision
+                        lean=TradeDecision(decision_id=w.window_id,symbol=order.symbol,action='OPEN_'+order.side,order_type=order.order_type,entry_price=order.limit_price,sl_price=order.sl_price,tp_price=order.tp_price,margin_vst=order.margin_vst,leverage=order.leverage,reason='arena canonical risk validation')
+                        allowed,validator_reason=bridge.executor.risk_guard.validate(lean,0,order.limit_price,venue_profile=venue,live_spread_bps=bundle.contexts_by_symbol[order.symbol]['market_snapshot']['spread_bps'])
+                        if not allowed: order=None
+                    outcomes=DualVenueExecutionSimulator().simulate_dual_venue(order,store.slice_future_1m_bars(order.symbol,w.t0_ms),store.slice_funding_events(order.symbol,w.t0_ms,w.t0_ms+480*60000)) if order else {}
+                    record=dict(window_id=w.window_id,t0_ms=w.t0_ms,regime_bucket=w.regime_bucket,action='OPEN_'+order.side if order else 'HOLD',symbol=order.symbol if order else None,
+                        outcomes_mainnet=outcomes['BINGX_MAINNET'].model_dump() if outcomes else None,outcomes_vst=outcomes['BINGX_VST'].model_dump() if outcomes else None,
+                        iecu=iecu,latency_ms=latency,invalidation_breached=False,timely_llm_close=False,reservation_id=rid,
+                        dataset_sha256=store.dataset_sha256,config_sha256=config_sha,validator_reason=validator_reason)
+                    ckpt.append(record);records.append(record)
+                    if tracker: tracker.reconcile_reservation(rid,iecu)
+                    update_summary();persist()
+                    if quota: raise QuotaCircuitBreakerTriggered('transport quota reached after completed window')
+                update_summary();persist()
+            except QuotaCircuitBreakerTriggered as exc:
+                update_summary()
+                summary['status']='PAUSED_QUOTA_75'; persist();exc.summary=summary;raise
+            finally:
+                if local: await local.close()
+                if transport: await transport.close()
+                env['usage_ledger'].close();env['order_fsm'].close();env['thesis_store'].close()
+    persist();return summary
+
+
+import inspect
+from quantum_edge_ml.model_router.backends.transport import LLMTransport, LLMResponse
+from quantum_edge_core.contracts.optimization import UsageRecordV1, RequestStatus, TransportChannel
+
+
+class _ArenaMockTransport(LLMTransport):
+    def __init__(self, ledger, workdir, session_salt):
+        super().__init__(ledger);self.workdir=workdir;self.session_salt=session_salt
+    def assert_isolated_cwd(self, expected_dir):
+        if self.workdir.resolve()!=_Path(expected_dir).resolve(): raise ValueError('mock cwd mismatch')
+    def bind_arena_session(self, expected_dir, session_salt):
+        self.assert_isolated_cwd(expected_dir);self.session_salt=session_salt
+    async def generate(self, req):
+        rec=UsageRecordV1(record_id=uuid.uuid4().hex,decision_id=req.decision_id,stage=req.stage,transport=TransportChannel.CODEX_DIRECT,
+            model_provider_id=req.model,request_status=RequestStatus.OK,provider_input_tokens=10,cache_read_tokens=0,output_tokens=1,thinking_tokens=0,latency_ms=1,timeout_ms=1000)
+        self.ledger.record_usage(rec)
+        text=json.dumps(dict(action='HOLD',candidate_symbol=None,hold_blocker_code='NEGATIVE_EV_NET',market_regime_summary='Deterministic mock range',candidate_rationale='No mock edge',confidence=.9))
+        return LLMResponse(text=text,usage=rec)
+    async def count_tokens(self, model, text_parts, images=None):
+        return {"total_tokens":sum(len(t)//4 for t in text_parts)}
+    async def close(self): pass

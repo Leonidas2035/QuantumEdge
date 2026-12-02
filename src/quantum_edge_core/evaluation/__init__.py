@@ -21,7 +21,7 @@ from .model_arena import (
     BlindModelArena,
     SimulatedOrderInputV3, SimulatedTradeOutcomeV3, DualVenueExecutionSimulator,
     ArenaArmConfig, ArenaIsolationHarness, IsolationCertificateV3, ArenaCheckpointStore,
-    Rolling5hQuotaTracker, QuotaCircuitBreakerTriggered, evaluate_deterministic_baseline, build_default_arena_arms_v3,
+    run_arena_v3, ArenaArmIdV3, Rolling5hQuotaTracker, QuotaCircuitBreakerTriggered, evaluate_deterministic_baseline, build_default_arena_arms_v3,
     load_hermes_standalone_readonly,
 )
 
@@ -32,6 +32,6 @@ __all__ = [
     "moving_block_bootstrap_noninferiority", "ArenaArmId", "ArenaDecisionSample",
     "SimulatedOrderInputV3", "SimulatedTradeOutcomeV3", "DualVenueExecutionSimulator",
     "ArenaArmConfig", "ArenaIsolationHarness", "IsolationCertificateV3", "ArenaCheckpointStore",
-    "Rolling5hQuotaTracker", "QuotaCircuitBreakerTriggered", "evaluate_deterministic_baseline", "build_default_arena_arms_v3",
+    "run_arena_v3", "ArenaArmIdV3", "Rolling5hQuotaTracker", "QuotaCircuitBreakerTriggered", "evaluate_deterministic_baseline", "build_default_arena_arms_v3",
     "ArenaReportV1", "BlindModelArena", "load_hermes_standalone_readonly",
 ]
