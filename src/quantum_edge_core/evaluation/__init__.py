@@ -19,6 +19,7 @@ from .model_arena import (
     ArenaDecisionSample,
     ArenaReportV1,
     BlindModelArena,
+    SimulatedOrderInputV3, SimulatedTradeOutcomeV3, DualVenueExecutionSimulator,
     load_hermes_standalone_readonly,
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "evaluate_14_gate_acceptance_matrix", "AlphaAttributionEngine", "AttributionSummaryV1",
     "DriftSignal", "HoldDecisionInput", "StandardizedPageHinkley", "TradeRecordInput",
     "moving_block_bootstrap_noninferiority", "ArenaArmId", "ArenaDecisionSample",
+    "SimulatedOrderInputV3", "SimulatedTradeOutcomeV3", "DualVenueExecutionSimulator",
     "ArenaReportV1", "BlindModelArena", "load_hermes_standalone_readonly",
 ]

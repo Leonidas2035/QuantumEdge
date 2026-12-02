@@ -167,3 +167,221 @@ class BlindModelArena:
                             noninferiority_hybrid_vs_carbon=tests.get(HYBRID),
                             noninferiority_hydrogen_vs_carbon=tests.get(HYDROGEN),
                             recommended_24_7_arm=recommended)
+
+
+# Execution simulation deliberately has no exchange client or model transport.
+import math
+from collections.abc import Mapping, Sequence
+
+from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
+
+
+class SimulatedOrderInputV3(BaseModel):
+    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    order_id: str
+    window_id: str
+    symbol: str
+    side: Literal['LONG', 'SHORT']
+    order_type: Literal['LIMIT', 'MARKET']
+    limit_price: float = Field(gt=0)
+    sl_price: float = Field(gt=0)
+    tp_price: float = Field(gt=0)
+    invalidation_price: float | None = Field(default=None, gt=0)
+    margin_vst: float = Field(gt=0)
+    leverage: int = Field(ge=1, le=50)
+    risk_budget_vst: float = Field(ge=1)
+    t0_ms: int
+    ttl_minutes: int = Field(default=20, ge=1, le=120)
+
+
+class SimulatedTradeOutcomeV3(BaseModel):
+    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    order_id: str
+    window_id: str
+    venue_id: Literal['BINGX_MAINNET', 'BINGX_VST']
+    symbol: str
+    side: Literal['LONG', 'SHORT']
+    status: Literal['FILLED_CLOSED', 'TTL_EXPIRED', 'OPEN_AT_HORIZON']
+    exit_reason: Literal['TP', 'SL', 'LIQUIDATION', 'LLM_CLOSE', 'TTL_EXPIRED', 'HORIZON_CLOSE']
+    fill_price: float | None = None
+    fill_ts_ms: int | None = None
+    exit_price: float | None = None
+    exit_ts_ms: int | None = None
+    qty: float = 0.
+    notional_vst: float = 0.
+    gross_pnl_vst: float = 0.
+    fees_vst: float = 0.
+    funding_vst: float = 0.
+    slippage_bps: float = 0.
+    realized_net_pnl_vst: float = 0.
+    net_pnl_bps: float = 0.
+    r_multiple: float = 0.
+    mfe_bps: float = 0.
+    mae_bps: float = 0.
+    adverse_selection_5m_bps: float = 0.
+    risk_cap_breached: bool = False
+    extreme_gap_bar: bool = False
+
+
+class DualVenueExecutionSimulator:
+    """Conservative deterministic 1m fills, mark-price liquidation and cash costs.
+
+    OHLC data cannot establish intrabar sequencing; LIQ > SL > manual > TP
+    is an explicit pessimistic convention. No PnL is clipped to the risk ceiling.
+    A horizon close values the residual position, retaining OPEN_AT_HORIZON status.
+    """
+    def __init__(self, mainnet_profile: VenueProfile | None = None,
+                 vst_profile: VenueProfile | None = None, *,
+                 volume_participation_cap: float = .05, max_risk_ceiling_vst: float = 42.):
+        if not math.isfinite(volume_participation_cap) or not 0 < volume_participation_cap <= 1:
+            raise ValueError('volume_participation_cap must be in (0,1]')
+        if not math.isfinite(max_risk_ceiling_vst) or max_risk_ceiling_vst <= 0:
+            raise ValueError('max_risk_ceiling_vst must be positive and finite')
+        mainnet = mainnet_profile or build_venue_profile('BINGX_MAINNET')
+        vst = vst_profile or build_venue_profile('BINGX_VST')
+        if mainnet.venue_id != 'BINGX_MAINNET' or vst.venue_id != 'BINGX_VST':
+            raise ValueError('profile IDs must match their venue slots')
+        self.profiles = {mainnet.venue_id: mainnet, vst.venue_id: vst}
+        self.volume_participation_cap = volume_participation_cap
+        self.max_risk_ceiling_vst = max_risk_ceiling_vst
+
+    @staticmethod
+    def _bars(records, t0_ms):
+        rows = records.to_dict('records') if hasattr(records, 'to_dict') else list(records)
+        result, previous = [], None
+        for raw in rows:
+            row = {k:float(raw[k]) for k in ('open','high','low','close','volume')}
+            row['ts'] = int(raw['ts'])
+            if row['ts'] < t0_ms or (previous is not None and row['ts'] <= previous):
+                raise ValueError('future bars must be strictly ordered at or after t0')
+            if not all(math.isfinite(row[k]) for k in ('open','high','low','close','volume')):
+                raise ValueError('nonfinite OHLCV bar')
+            if min(row[k] for k in ('open','high','low','close')) <= 0 or row['volume'] < 0:
+                raise ValueError('invalid OHLCV prices or volume')
+            if row['low'] > min(row['open'], row['close']) or row['high'] < max(row['open'], row['close']):
+                raise ValueError('inconsistent OHLC range')
+            # Missing marks (including NaN from a left join) fall back explicitly
+            # to traded low/high, matching the phase-2 optional-mark schema.
+            for key, fallback in (('mark_low','low'),('mark_high','high')):
+                value = raw.get(key)
+                row[key] = float(value) if value is not None and math.isfinite(float(value)) else row[fallback]
+                if row[key] <= 0:
+                    raise ValueError('invalid mark price')
+            if row['mark_low'] > row['mark_high']:
+                raise ValueError('inverted mark range')
+            result.append(row)
+            previous = row['ts']
+        return result
+
+    def simulate_dual_venue(self, order: SimulatedOrderInputV3 | Mapping,
+                            future_1m_bars, funding_events=(), *, manual_close_ts_ms=None):
+        # Materialize once so generators supply the identical path to both arms.
+        rows = future_1m_bars.to_dict('records') if hasattr(future_1m_bars, 'to_dict') else list(future_1m_bars)
+        funding = list(funding_events)
+        return {venue: self.simulate_single_venue(order, rows, funding, venue_id=venue,
+                    manual_close_ts_ms=manual_close_ts_ms) for venue in self.profiles}
+
+    def simulate_single_venue(self, order: SimulatedOrderInputV3 | Mapping,
+                              future_1m_bars, funding_events=(), *,
+                              venue_id='BINGX_MAINNET', manual_close_ts_ms=None):
+        order = SimulatedOrderInputV3.model_validate(order)
+        venue = self.profiles[venue_id]
+        spec = venue.get_spec(order.symbol)
+        bars = self._bars(future_1m_bars, order.t0_ms)
+        funding = [(int(ts),float(rate)) for ts,rate in funding_events]
+        if not all(math.isfinite(rate) for _,rate in funding):
+            raise ValueError('nonfinite funding rate')
+        common = dict(order_id=order.order_id,window_id=order.window_id,venue_id=venue_id,
+                      symbol=order.symbol,side=order.side)
+        qty = venue.quantize_qty(order.symbol,order.margin_vst*order.leverage/order.limit_price)
+        if qty <= 0 or not bars:
+            return SimulatedTradeOutcomeV3(**common,status='TTL_EXPIRED',exit_reason='TTL_EXPIRED')
+        sign = 1. if order.side == 'LONG' else -1.
+        k_vol = .18 if venue.is_sandbox else .10
+        spread = float(spec.typical_spread_bps)
+        def vol_bps(bar):
+            return (bar['high']-bar['low'])/max(bar['close'],1e-12)*10000
+        entry_slip = 0.
+        if order.order_type == 'MARKET':
+            fill_idx = 0
+            entry_slip = .5*spread+k_vol*vol_bps(bars[0])
+            fill = bars[0]['open']*(1+sign*entry_slip/10000)
+        else:
+            fill_idx = None
+            tick = float(spec.tick_size)
+            for i,bar in enumerate(bars):
+                if bar['ts'] >= order.t0_ms+order.ttl_minutes*60_000:
+                    break
+                if sign > 0:
+                    passed = bar['low'] <= order.limit_price-tick
+                    touched = bar['low'] <= order.limit_price
+                else:
+                    passed = bar['high'] >= order.limit_price+tick
+                    touched = bar['high'] >= order.limit_price
+                if passed or (touched and self.volume_participation_cap*bar['volume'] >= qty):
+                    fill_idx = i
+                    break
+            if fill_idx is None:
+                return SimulatedTradeOutcomeV3(**common,status='TTL_EXPIRED',exit_reason='TTL_EXPIRED')
+            fill = order.limit_price
+        if fill <= 0:
+            raise ValueError('slippage produced a nonpositive fill price')
+        fill_ts = bars[fill_idx]['ts']
+        notional = qty*fill
+        adverse = sign*(bars[min(len(bars)-1,fill_idx+5)]['close']-fill)/fill*10000
+        liq,_,_ = venue.calc_isolated_liquidation(order.symbol,order.side,fill,order.leverage,
+                         isolated_margin_vst=order.margin_vst,qty=qty)
+        mfe = mae = 0.
+        reason, status, exit_slip = 'HORIZON_CLOSE','OPEN_AT_HORIZON',.5*spread
+        exit_idx = len(bars)-1
+        exit_price = bars[-1]['close']*(1-sign*exit_slip/10000)
+        extreme_gap = False
+        for idx in range(fill_idx,len(bars)):
+            bar = bars[idx]
+            lo,hi,m_lo,m_hi = (bar[k] for k in ('low','high','mark_low','mark_high'))
+            favorable = hi if sign > 0 else lo
+            unfavorable = lo if sign > 0 else hi
+            mfe = max(mfe,sign*(favorable-fill)/fill*10000)
+            mae = max(mae,-sign*(unfavorable-fill)/fill*10000)
+            liquidated = m_lo <= liq if sign > 0 else m_hi >= liq
+            stop = lo <= order.sl_price or m_lo <= order.sl_price if sign > 0 else hi >= order.sl_price or m_hi >= order.sl_price
+            if liquidated:
+                reason,exit_price,exit_slip = 'LIQUIDATION',liq,0.
+            elif stop:
+                reason = 'SL'
+                exit_slip = .5*spread+k_vol*vol_bps(bar)
+                exit_price = order.sl_price*(1-sign*exit_slip/10000)
+                # Gap diagnostic uses only previous bars' ATR; unavailable on
+                # the first supplied bar. It does not reduce or clip the loss.
+                history = bars[max(0,idx-14):idx]
+                ranges = [max(b['high']-b['low'], abs(b['high']-bars[j-1]['close']), abs(b['low']-bars[j-1]['close']))
+                          if j else b['high']-b['low']
+                          for j,b in enumerate(bars[max(0,idx-14):idx],start=max(0,idx-14))]
+                if history and ranges:
+                    atr = sum(ranges)/len(ranges)
+                    extreme_gap = abs(bar['open']-bars[idx-1]['close']) > 3*atr
+            elif manual_close_ts_ms is not None and bar['ts'] >= manual_close_ts_ms:
+                reason = 'LLM_CLOSE'
+                exit_slip = .5*spread+.5*k_vol*vol_bps(bar)
+                exit_price = bar['close']*(1-sign*exit_slip/10000)
+            elif (idx>fill_idx or order.order_type=='MARKET') and (hi>=order.tp_price if sign>0 else lo<=order.tp_price):
+                reason,exit_slip = 'TP',.5*spread
+                exit_price = order.tp_price*(1-sign*exit_slip/10000)
+            else:
+                continue
+            exit_idx,status = idx,'FILLED_CLOSED'
+            break
+        if exit_price <= 0:
+            raise ValueError('slippage produced a nonpositive exit price')
+        exit_ts = bars[exit_idx]['ts']
+        fees = notional*(venue.maker_fee_bps if order.order_type=='LIMIT' else venue.taker_fee_bps)/10000 + qty*exit_price*venue.taker_fee_bps/10000
+        funding_cost = sum(sign*notional*rate for ts,rate in funding if fill_ts<=ts<=exit_ts)
+        gross = sign*qty*(exit_price-fill)
+        net = -order.margin_vst if reason=='LIQUIDATION' else gross-fees-funding_cost
+        return SimulatedTradeOutcomeV3(**common,status=status,exit_reason=reason,
+            fill_price=fill,fill_ts_ms=fill_ts,exit_price=exit_price,exit_ts_ms=exit_ts,
+            qty=qty,notional_vst=notional,gross_pnl_vst=gross,fees_vst=fees,funding_vst=funding_cost,
+            slippage_bps=entry_slip+exit_slip,realized_net_pnl_vst=net,net_pnl_bps=net/max(notional,1e-9)*10000,
+            r_multiple=net/max(order.risk_budget_vst,1e-6),mfe_bps=mfe,mae_bps=mae,
+            adverse_selection_5m_bps=adverse,risk_cap_breached=reason=='SL' and -net>self.max_risk_ceiling_vst,
+            extreme_gap_bar=extreme_gap)
