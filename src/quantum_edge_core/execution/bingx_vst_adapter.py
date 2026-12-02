@@ -1517,3 +1517,10 @@ def fetch_vst_income_history(client, symbol, *, since_ms=None, limit=50) -> list
         return list(data) if isinstance(data, list) else []
     except Exception:
         return []
+
+
+def create_public_bingx_mainnet_client() -> ccxt.bingx:
+    """Unauthenticated public swap-data client; never loads credentials or enables VST writes."""
+    client = ccxt.bingx({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+    client.load_markets()
+    return client

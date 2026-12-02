@@ -72,3 +72,6 @@ hub.log*
 !.env.template
 models/*.gguf
 *.sqlite3
+
+# Frozen arena market archives
+*.parquet
