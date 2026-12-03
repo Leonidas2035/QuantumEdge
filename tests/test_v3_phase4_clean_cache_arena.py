@@ -224,3 +224,71 @@ def test_atomic_quota_across_processes(tmp_path):
     queue.close();queue.join_thread()
     assert sum(r is not None for r in results)==3
     assert Rolling5hQuotaTracker(tmp_path,'agy_pool').total()==90
+
+
+@pytest.fixture
+def cli_dataset():
+    import tempfile, hashlib
+    import pandas as pd
+    import numpy as np
+    from quantum_edge_core.market_data.replay_store import ARENA_TIMEFRAMES,CausalArenaDatasetStore,ArenaWindowSpecV3,arena_bundle_sha256
+    root=Path('/dev/shm/quantumedge/p4_cli_tests');root.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        folder=Path(temp); ds=folder/'dataset';ds.mkdir()
+        t0=1800000000000//86400000*86400000
+        symbols=['BNBUSDT','LINKUSDT','SUIUSDT','BTCUSDT']; files={}
+        for sym in symbols:
+            for tf,(step,_) in ARENA_TIMEFRAMES.items():
+                ts=np.arange(t0-30*step,t0+step*40,step,dtype=np.int64)
+                df=pd.DataFrame({'ts':ts,'open':100.,'high':100.1,'low':99.9,'close':100.,'volume':100.})
+                df.to_parquet(ds/f'{sym}_ohlcv_{tf}.parquet',index=False)
+                if tf=='1m': df.to_parquet(ds/f'{sym}_mark_1m.parquet',index=False)
+            pd.DataFrame({'ts':pd.Series([],dtype='int64'),'funding_rate':pd.Series([],dtype='float64')}).to_parquet(ds/f'{sym}_funding.parquet',index=False)
+            pd.DataFrame({'ts':pd.Series([],dtype='int64'),'oi':pd.Series([],dtype='float64')}).to_parquet(ds/f'{sym}_oi_15m.parquet',index=False)
+        for f in ds.glob('*.parquet'): files[f.name]={'sha256':hashlib.sha256(f.read_bytes()).hexdigest()}
+        manifest=dict(symbols=symbols,eval_start_ms=t0,eval_end_ms=t0+6*300000,files=files)
+        manifest['dataset_sha256']=hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        (ds/'manifest.json').write_text(json.dumps(manifest))
+        store=CausalArenaDatasetStore(ds)
+        specs=[]
+        for i in range(6):
+            ts=t0+i*300000;wid=str(i)
+            bundle=store.build_causal_t0_bundle(window_id=wid,t0_ms=ts)
+            specs.append(ArenaWindowSpecV3(wid,ts,'RANGE',0.,(),arena_bundle_sha256(bundle)))
+        store.save_frozen_windows(specs,ds/'frozen_t0_windows.jsonl.gz')
+        yield folder,ds
+
+
+def _run_cli(args):
+    import subprocess,sys,os
+    return subprocess.run([sys.executable,str(Path('tools/run_model_arena.py').resolve()),*map(str,args)],
+        cwd=Path.cwd(),env={**os.environ,'PYTHONPATH':'src:.'},capture_output=True,text=True,timeout=35)
+
+
+def test_cli_run_model_arena_dry_mock_end_to_end(cli_dataset):
+    root,ds=cli_dataset
+    result=_run_cli(['--dataset-dir',ds,'--run-id','cli_dry_e2e','--arms','arm_0_no_llm_baseline,arm_codex_sol_high,arm_agy_carbon_high',
+        '--model-override','arm_codex_sol_high=custom-sol-slug','--dry-mock-arms','--max-windows','6','--out-dir',root/'out','--checkpoint-dir',root/'ckpt'])
+    assert result.returncode==0,result.stderr
+    summary=json.loads(result.stdout)
+    assert summary['status']=='COMPLETED'
+    assert all(a['windows']==6 for a in summary['arms'].values())
+    assert all(a['thinking_level']=='high' for a in summary['arm_configs'])
+    assert next(a for a in summary['arm_configs'] if a['arm_id']=='arm_codex_sol_high')['cloud_model']=='custom-sol-slug'
+    certs=json.loads((root/'out/cli_dry_e2e/isolation_certificates.json').read_text())
+    assert all(c['clean_cache_verified'] and c['dataset_hash_match'] for c in certs)
+    assert all(c['transport_bound_dir'] for c in certs if c['arm_id']!='arm_0_no_llm_baseline')
+    assert json.loads((root/'out/cli_dry_e2e/arena_v3_run_summary.json').read_text())==summary
+    json.dumps(summary,allow_nan=False)
+
+
+def test_cli_run_model_arena_exits_75_on_quota_breaker(cli_dataset):
+    root,ds=cli_dataset
+    result=_run_cli(['--dataset-dir',ds,'--run-id','cli_quota','--arms','arm_codex_sol_high','--dry-mock-arms',
+        '--max-5h-iecu','15','--max-windows','6','--out-dir',root/'out','--checkpoint-dir',root/'ckpt'])
+    assert result.returncode==75,result.stderr
+    summary=json.loads(result.stdout)
+    assert summary['status']=='PAUSED_QUOTA_75' and summary['arm_id']=='arm_codex_sol_high'
+    rows=[json.loads(x) for x in (root/'ckpt/cli_quota/arm_codex_sol_high.jsonl').read_text().splitlines()]
+    assert len(rows)==1 and rows[0]['iecu']==15
+    assert json.loads((root/'out/cli_quota/arena_v3_run_summary.json').read_text())==summary

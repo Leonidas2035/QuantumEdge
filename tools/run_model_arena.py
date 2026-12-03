@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import math
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,7 +20,7 @@ from quantum_edge_core.evaluation.acceptance_matrix import (
 )
 from quantum_edge_core.evaluation.model_arena import (
     CARBON, HERMES, HYBRID, HYDROGEN, ArenaDecisionSample, BlindModelArena,
-    load_hermes_standalone_readonly,
+    load_hermes_standalone_readonly, run_arena_v3, build_default_arena_arms_v3, QuotaCircuitBreakerTriggered,
 )
 
 
@@ -53,13 +56,68 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--synthetic", action="store_true")
+    source.add_argument("--dataset-dir", type=Path)
     source.add_argument("--samples-jsonl", type=Path, help="Recorded decisions with blinded arm IDs")
     parser.add_argument("--hermes-log", type=Path, help="Arm D export to include with recorded decisions")
     parser.add_argument("--verify-acceptance-matrix", action="store_true", help="Run the synthetic GO/NO_GO demonstration")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--out-md", type=Path)
     parser.add_argument("--decisions-per-week", type=int, default=2016, help="Default assumes a five-minute decision interval")
+    parser.add_argument('--run-id', default=None)
+    parser.add_argument('--arms', default='arm_0_no_llm_baseline,arm_codex_sol_high,arm_agy_carbon_high')
+    parser.add_argument('--model-override', action='append', default=[])
+    parser.add_argument('--thinking-level', choices=('low','medium','high'), default='high')
+    parser.add_argument('--local-llm-url', default='http://127.0.0.1:8081/v1')
+    parser.add_argument('--resume-arena', action='store_true')
+    parser.add_argument('--max-5h-iecu', type=float, default=2150000.)
+    parser.add_argument('--max-windows', type=int)
+    parser.add_argument('--dry-mock-arms', action='store_true')
+    parser.add_argument('--out-dir', type=Path, default=Path('/dev/shm/quantumedge/arena_out'))
+    parser.add_argument('--checkpoint-dir', type=Path, default=Path('runtime/arena_checkpoints'))
     args = parser.parse_args(argv)
+    if args.dataset_dir:
+        if args.hermes_log or args.verify_acceptance_matrix:
+            parser.error('--hermes-log and --verify-acceptance-matrix apply to legacy input modes')
+        if not math.isfinite(args.max_5h_iecu) or args.max_5h_iecu <= 0:
+            parser.error('--max-5h-iecu must be positive and finite')
+        if args.max_windows is not None and args.max_windows <= 0:
+            parser.error('--max-windows must be positive')
+        if args.resume_arena and not args.run_id:
+            parser.error('--resume-arena requires --run-id')
+        run_id = args.run_id or datetime.now(timezone.utc).strftime('arena_v3_%Y%m%dT%H%M%S_%fZ')
+        presets = {cfg.arm_id:cfg for cfg in build_default_arena_arms_v3(local_llm_url=args.local_llm_url)}
+        names = [s.strip() for s in args.arms.split(',') if s.strip()]
+        if not names or len(set(names)) != len(names) or any(n not in presets for n in names):
+            parser.error('--arms must contain distinct known arm IDs')
+        overrides = {}
+        for spec in args.model_override:
+            arm,sep,model = spec.partition('=')
+            if not sep or arm not in names or not model.strip() or arm in overrides:
+                parser.error('--model-override requires a selected arm_id=nonempty_model once per arm')
+            overrides[arm] = model.strip()
+        configs = [presets[n].model_copy(update={'thinking_level':args.thinking_level, 'cloud_model':overrides.get(n,presets[n].cloud_model)}) for n in names]
+        try:
+            result = asyncio.run(run_arena_v3(dataset_dir=args.dataset_dir,run_id=run_id,arm_configs=configs,
+                out_dir=args.out_dir,checkpoint_dir=args.checkpoint_dir,resume_arena=args.resume_arena,
+                max_5h_iecu=args.max_5h_iecu,max_windows=args.max_windows,dry_mock_arms=args.dry_mock_arms))
+            exit_code = 0
+        except QuotaCircuitBreakerTriggered as exc:
+            result = dict(getattr(exc,'summary',{}))
+            cert_path = args.out_dir/run_id/'isolation_certificates.json'
+            certs = json.loads(cert_path.read_text()) if cert_path.exists() else []
+            result.update(status='PAUSED_QUOTA_75',run_id=run_id,arm_id=certs[-1]['arm_id'] if certs else names[0],checkpoint_dir=str(args.checkpoint_dir))
+            exit_code = 75
+        result['arm_configs'] = [cfg.model_dump() for cfg in configs]
+        target = args.out_dir/run_id
+        target.mkdir(parents=True,exist_ok=True)
+        temporary=target/'arena_v3_run_summary.json.tmp'
+        temporary.write_text(json.dumps(result,sort_keys=True,allow_nan=False)+'\n')
+        temporary.replace(target/'arena_v3_run_summary.json')
+        if args.out_md:
+            args.out_md.parent.mkdir(parents=True,exist_ok=True)
+            args.out_md.write_text('# Arena V3 run\n\n```json\n'+json.dumps(result,indent=2,allow_nan=False)+'\n```\n')
+        print(json.dumps(result,sort_keys=True,separators=(',',':'),allow_nan=False))
+        return exit_code
     if args.synthetic and args.hermes_log:
         parser.error("--hermes-log requires --samples-jsonl")
     try:
