@@ -406,14 +406,14 @@ from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTr
 
 ArenaArmIdV3 = Literal['arm_0_no_llm_baseline','arm_a_carbon','arm_b_hydrogen','arm_c_codex',
                        'arm_c0_codex_stateless','arm_d_hybrid_4b_cloud','arm_e_claude_extra','arm_d_hermes_standalone',
-                       'arm_codex_terra_high','arm_codex_sol_high','arm_codex_astra_high','arm_agy_hydrogen_high','arm_agy_carbon_high','arm_agy_neon_high']
+                       'arm_codex_terra_high','arm_codex_sol_high','arm_codex_astra_high','arm_agy_hydrogen_high','arm_agy_carbon_high','arm_agy_neon_high','arm_local_4b_solo']
 
 
 class ArenaArmConfig(BaseModel):
     arm_id: ArenaArmIdV3
     transport_kind: str
     local_llm_url: str | None = None
-    max_iecu_budget: float = Field(default=2_150_000., gt=0)
+    max_iecu_budget: float = Field(default=2_150_000., ge=0)
     max_windows: int | None = Field(default=None, ge=1)
     thinking_level: Literal['low','medium','high'] = 'high'
     quota_pool: Literal['none','agy_pool','codex_pool','claude_pool'] = 'none'
@@ -588,7 +588,8 @@ class ArenaCheckpointStore:
 
 
 def build_default_arena_arms_v3(*, local_llm_url=None):
-    rows=[('arm_0_no_llm_baseline','no_llm',None,'none'),
+    rows=[('arm_local_4b_solo','local-llamacpp','qwen3.5-4b-q4_k_m','none'),
+          ('arm_0_no_llm_baseline','no_llm',None,'none'),
           ('arm_codex_terra_high','codex-direct','gpt-6.1-terra','codex_pool'),
           ('arm_codex_sol_high','codex-direct','gpt-6.2-sol','codex_pool'),
           ('arm_codex_astra_high','codex-direct','gpt-6.2-astra','codex_pool'),
@@ -600,7 +601,8 @@ def build_default_arena_arms_v3(*, local_llm_url=None):
           ('arm_e_claude_extra','claude-direct','claude-sonnet','claude_pool'),
           ('arm_d_hermes_standalone','readonly',None,'none')]
     arms=[ArenaArmConfig(arm_id=a,transport_kind=k,cloud_model=m,quota_pool=q,thinking_level='high',
-          local_llm_url=local_llm_url if k=='hybrid-4b-cloud' else None,max_windows=60 if a=='arm_c0_codex_stateless' else None) for a,k,m,q in rows]
+          max_iecu_budget=0.0 if k=='local-llamacpp' else 2_150_000.0,
+          local_llm_url=(local_llm_url or 'http://127.0.0.1:8081/v1') if k in ('hybrid-4b-cloud','local-llamacpp') else None,max_windows=60 if a=='arm_c0_codex_stateless' else None) for a,k,m,q in rows]
     for alias,canonical in [('arm_c_codex','arm_codex_sol_high'),('arm_a_carbon','arm_agy_carbon_high'),('arm_b_hydrogen','arm_agy_hydrogen_high')]:
         arms.append(next(a for a in arms if a.arm_id==canonical).model_copy(update={'arm_id':alias}))
     return arms
@@ -736,16 +738,29 @@ def _quota_state(rows, now):
     for r in rows:
         if 'reservation_id' in r:
             state[r['reservation_id']]=r
-    return sum(r['iecu'] for r in [*state.values(),*[r for r in rows if 'reservation_id' not in r]] if now-18000<r['ts_epoch']<=now)
+    return sum(r['iecu'] for r in [*state.values(),*[r for r in rows if 'reservation_id' not in r]] if now-18000<r['ts_epoch']<=now
+               and not (r.get('reservation_id') and r.get('settled') is not True and now-r['ts_epoch']>900))
 
 
 
 
+
+
+def _reset_independent_window_fsm(fsm):
+    """Finish replay-only legs before starting the next independent T0."""
+    with fsm._lock:
+        legs = list(fsm._conn.execute(
+            "SELECT symbol, direction, state FROM order_thesis_fsm WHERE state != 'FLAT'"
+        ))
+    for symbol, side, state in legs:
+        if state != 'RECONCILING':
+            fsm.transition(symbol, 'RECONCILING', side=side, reason='ARENA_WINDOW_RESET')
+        fsm.transition(symbol, 'FLAT', side=side, reason='ARENA_WINDOW_RESET')
 
 
 async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_dir,
                        resume_arena=False, max_5h_iecu=2_150_000., max_windows=None,
-                       dry_mock_arms=False, transport_factory=None):
+                       dry_mock_arms=False, transport_factory=None, stratified_sample=None):
     """Sequential, isolated offline execution. Checkpoint durable before quota settlement.
 
     A crash retains its conservative quota reservation. Resume settles reservations
@@ -767,6 +782,13 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
     harness.verify_dataset_store_sha256(store)
     frozen=_Path(dataset_dir)/'frozen_t0_windows.jsonl.gz'
     windows=store.load_frozen_windows(frozen) if frozen.exists() else store.select_stratified_event_windows()
+    if stratified_sample is not None:
+        if stratified_sample < 1:
+            raise ValueError('stratified_sample must be positive')
+        groups = [[w for w in windows if w.regime_bucket == regime] for regime in ('BULL','BEAR','RANGE','HIGH_VOL')]
+        if any(len(group) < stratified_sample for group in groups):
+            raise ValueError('insufficient windows for balanced stratified sample')
+        windows = sorted([w for group in groups for w in group[:stratified_sample]], key=lambda w: w.t0_ms)
     target=_Path(out_dir)/run_id; target.mkdir(parents=True,exist_ok=True)
     summary={'run_id':run_id,'dataset_sha256':store.dataset_sha256,'status':'COMPLETED','arms':{}}
     certificates=[]
@@ -780,7 +802,7 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
         selected=windows[:min(max_windows or len(windows),cfg.max_windows or len(windows))]
         ckpt=ArenaCheckpointStore(_Path(checkpoint_dir)/run_id/(cfg.arm_id+'.jsonl'))
         tracker=Rolling5hQuotaTracker(checkpoint_dir,cfg.quota_pool) if cfg.quota_pool!='none' else None
-        hybrid=cfg.transport_kind=='hybrid-4b-cloud'
+        hybrid=cfg.transport_kind in ('hybrid-4b-cloud','local-llamacpp')
         async with _arena_async_file_lock(harness.shm_root/run_id/(cfg.arm_id+'.lock')):
           async with _arena_async_file_lock(harness.shm_root/'llama_slots.lock') if hybrid and not dry_mock_arms else nullcontext():
             forecast=LocalForecastProvider()
@@ -799,6 +821,8 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                     elif transport_factory:
                         transport=transport_factory(cfg,env,cert)
                         if inspect.isawaitable(transport): transport=await transport
+                    elif cfg.transport_kind == 'local-llamacpp':
+                        transport=LocalLlamaCppTransport(base_url=cfg.local_llm_url,ledger=env['usage_ledger'],seed=42,temperature=0.,timeout_sec=90.)
                     elif cfg.transport_kind in ('codex-direct','hybrid-4b-cloud'):
                         transport=CodexDirectCliTransport(env['usage_ledger'],sandbox_cwd=env['codex_cwd'],session_salt=cert.session_salt,reuse_session=cfg.arm_id!='arm_c0_codex_stateless',max_session_turns=20,reasoning_effort_override=cfg.thinking_level)
                     elif cfg.transport_kind=='agy-direct':
@@ -821,7 +845,9 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                         if r.get('reservation_id'): tracker.reconcile_reservation(r['reservation_id'],r['iecu'])
                 venue=build_venue_profile('BINGX_MAINNET');risk=RiskConfig();sizer=ConvictionPositionSizer();scenario=ScenarioEngine(venue)
                 bridge=HarnessBridge(LeanExecutor(PaperExchangeClient(),env['order_ledger'],LeanRiskGuard(risk),order_fsm=env['order_fsm']),_Path(cert.ram_arm_dir)/'journal.jsonl')
-                if hybrid and not dry_mock_arms:
+                if cfg.transport_kind == 'local-llamacpp':
+                    local=transport
+                elif hybrid and not dry_mock_arms:
                     local=LocalLlamaCppTransport(base_url=cfg.local_llm_url or 'http://127.0.0.1:8081/v1',ledger=env['usage_ledger'],seed=42,temperature=0.)
                 teacher_requests = {}
                 if transport:
@@ -841,14 +867,15 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                 for w in selected:
                     if w.window_id in completed: continue
                     arm_iecu=sum(r['iecu'] for r in records)
-                    if arm_iecu>=cfg.max_iecu_budget: raise QuotaCircuitBreakerTriggered('arm budget exhausted')
+                    if tracker and arm_iecu>=cfg.max_iecu_budget: raise QuotaCircuitBreakerTriggered('arm budget exhausted')
                     rid=None
                     if tracker:
-                        # Reserve the entire remaining pool allowance: serialize spend
-                        # conservatively until actual CLI usage is known.
-                        remaining=min(max_5h_iecu-tracker.total(),cfg.max_iecu_budget-arm_iecu)
-                        if remaining<=0: raise QuotaCircuitBreakerTriggered('pool exhausted')
-                        rid=tracker.check_and_reserve(max_5h_iecu=max_5h_iecu,estimated_iecu=remaining,run_id=run_id,arm_id=cfg.arm_id,window_id=w.window_id)
+                        per_window_reserve_iecu = 80_000.0
+                        if arm_iecu + per_window_reserve_iecu > cfg.max_iecu_budget:
+                            raise QuotaCircuitBreakerTriggered('arm reservation exceeds budget')
+                        rid=tracker.check_and_reserve(max_5h_iecu=max_5h_iecu,estimated_iecu=per_window_reserve_iecu,run_id=run_id,arm_id=cfg.arm_id,window_id=w.window_id)
+                    # Each replay window starts flat, independently of previous simulations.
+                    _reset_independent_window_fsm(env['order_fsm'])
                     bundle=store.build_causal_t0_bundle(window_id=w.window_id,t0_ms=w.t0_ms)
                     forecasts=forecast.build_forecasts(bundle,now_monotonic=w.t0_ms/1000)
                     scenarios={sym:scenario.evaluate_from_bundle(symbol=sym,forecast=fc,live_spread_bps=bundle.contexts_by_symbol[sym]['market_snapshot']['spread_bps']) for sym,fc in forecasts.items()}
@@ -903,7 +930,7 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                 update_summary()
                 summary['status']='PAUSED_QUOTA_75'; persist();exc.summary=summary;raise
             finally:
-                if local: await local.close()
+                if local and local is not transport: await local.close()
                 if transport: await transport.close()
                 env['usage_ledger'].close();env['order_fsm'].close();env['thesis_store'].close()
     persist();return summary

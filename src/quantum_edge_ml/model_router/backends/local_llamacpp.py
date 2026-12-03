@@ -99,6 +99,16 @@ class LocalLlamaCppTransport(LLMTransport):
         self.last_had_think_tags: bool = False
         self.think_tag_leaks_count: int = 0
 
+    def bind_arena_session(self, expected_dir, session_salt):
+        from pathlib import Path
+        self.workdir = Path(expected_dir).resolve()
+        self.session_salt = session_salt
+
+    def assert_isolated_cwd(self, expected_dir):
+        from pathlib import Path
+        if getattr(self, "workdir", None) != Path(expected_dir).resolve():
+            raise RuntimeError("ARENA_ISOLATION_FAILED: local transport directory")
+
     @property
     def _root_url(self) -> str:
         if self.base_url.endswith("/v1"):
@@ -228,11 +238,19 @@ class LocalLlamaCppTransport(LLMTransport):
             )
             raise RuntimeError(err_code)
 
-        max_tok = min(max(64, int(req.max_output_tokens or 512)), 2048)
+        max_tok = min(max(512 if req.stage == "stage2_drill" else 64, int(req.max_output_tokens or 512)), 2048)
+        system_instruction = req.system_instruction
+        if req.stage == "stage2_drill":
+            system_instruction += (
+                "\nCheck order geometry before emitting JSON. OPEN_LONG requires "
+                "sl_price < entry_price < tp_price. OPEN_SHORT requires "
+                "tp_price < entry_price < sl_price. For HOLD provide a non-NONE "
+                "hold_blocker_code. Use the input prices and explicit numeric levels."
+            )
         payload: dict[str, Any] = {
             "model": effective_model,
             "messages": [
-                {"role": "system", "content": req.system_instruction},
+                {"role": "system", "content": system_instruction},
                 {"role": "user", "content": user_text},
             ],
             "temperature": self.temperature,

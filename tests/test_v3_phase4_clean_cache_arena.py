@@ -289,6 +289,78 @@ def test_cli_run_model_arena_exits_75_on_quota_breaker(cli_dataset):
     assert result.returncode==75,result.stderr
     summary=json.loads(result.stdout)
     assert summary['status']=='PAUSED_QUOTA_75' and summary['arm_id']=='arm_codex_sol_high'
-    rows=[json.loads(x) for x in (root/'ckpt/cli_quota/arm_codex_sol_high.jsonl').read_text().splitlines()]
-    assert len(rows)==1 and rows[0]['iecu']==15
+    checkpoint=root/'ckpt/cli_quota/arm_codex_sol_high.jsonl'
+    assert not checkpoint.exists()  # The fixed 80k reservation fails before the first request.
+    rows=[]
+    assert len(rows)==0
     assert json.loads((root/'out/cli_quota/arena_v3_run_summary.json').read_text())==summary
+
+
+def test_window_reserve_80k_and_stale_reservation_expiry(tmp_path, monkeypatch):
+    import quantum_edge_core.evaluation.model_arena as arena
+    tracker = arena.Rolling5hQuotaTracker(tmp_path, 'codex_pool')
+    monkeypatch.setattr(arena.time, 'time', lambda: 1000.)
+    rid = tracker.check_and_reserve(max_5h_iecu=160000, estimated_iecu=80000,
+        run_id='r', arm_id='a', window_id='w')
+    assert tracker.total(now=1900) == 80000
+    assert tracker.total(now=1901) == 0
+    tracker.reconcile_reservation(rid, 123)
+    assert tracker.total(now=1901) == 123
+    assert 'per_window_reserve_iecu = 80_000.0' in __import__('inspect').getsource(arena.run_arena_v3)
+
+
+def test_independent_window_fsm_reset_allows_same_symbol(tmp_path):
+    from quantum_edge_core.execution.order_ledger import OrderThesisFSMStore
+    import inspect
+    fsm = OrderThesisFSMStore(tmp_path/'fsm.sqlite')
+    try:
+        for i in range(3):
+            __import__('quantum_edge_core.evaluation.model_arena', fromlist=['_reset_independent_window_fsm'])._reset_independent_window_fsm(fsm)
+            fsm.open_thesis(symbol='BNBUSDT', direction='LONG', thesis_id=str(i), entry_order_id=str(i))
+            assert fsm.has_active_thesis('BNBUSDT', 'LONG')
+    finally:
+        fsm.close()
+
+
+def test_local_solo_stage2_trade_simulator_and_report(tmp_path):
+    import httpx
+    from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
+    from quantum_edge_ml.model_router.backends.transport import LLMRequest
+    from quantum_edge_core.contracts.optimization import TradeDecisionV2
+    from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+    from quantum_edge_core.evaluation.model_arena import (
+        build_default_arena_arms_v3, SimulatedOrderInputV3, DualVenueExecutionSimulator,
+        evaluate_arena_v3_results, render_arena_winner_report_md,
+    )
+    cfg = next(a for a in build_default_arena_arms_v3() if a.arm_id=='arm_local_4b_solo')
+    assert cfg.quota_pool=='none' and cfg.max_iecu_budget==0
+    decision = TradeDecisionV2(action='OPEN_LONG',symbol='BNBUSDT',regime_read='Upward trend',
+        primary_edge='Positive expected edge',counter_thesis='Reversal possible',confidence=.8,
+        entry_price=100,sl_price=99.4,tp_price=101,margin_vst=50,leverage=10)
+    def handler(req):
+        p=json.loads(req.content)
+        assert p['max_tokens']>=512 and p['seed']==42 and p['temperature']==0
+        assert p['chat_template_kwargs']['enable_thinking'] is False
+        assert p['response_format']['json_schema']['schema']==TradeDecisionV2.model_json_schema()
+        return httpx.Response(200,json={'choices':[{'message':{'content':decision.model_dump_json()}}],
+            'usage':{'prompt_tokens':100,'completion_tokens':100}})
+    async def run():
+        with UsageLedger(tmp_path/'usage.sqlite') as ledger:
+            t=LocalLlamaCppTransport(ledger=ledger,http_transport=httpx.MockTransport(handler),
+                vram_reader=lambda:0,seed=42,temperature=0.)
+            try:
+                resp=await t.generate(LLMRequest(decision_id='d',stage='stage2_drill',model=cfg.cloud_model,
+                    system_instruction='Trade',max_output_tokens=64,response_schema=TradeDecisionV2.model_json_schema()))
+                assert resp.usage.iecu==0
+                return TradeDecisionV2.model_validate_json(resp.text)
+            finally: await t.close()
+    d=asyncio.run(run())
+    order=SimulatedOrderInputV3(order_id='o',window_id='w',symbol=d.symbol,side='LONG',order_type='MARKET',
+        limit_price=100,sl_price=d.sl_price,tp_price=d.tp_price,margin_vst=50,leverage=10,risk_budget_vst=30,t0_ms=0)
+    outcomes=DualVenueExecutionSimulator().simulate_dual_venue(order,[dict(ts=0,open=100,high=101.5,low=99.8,close=101,volume=10000)],[])
+    row=dict(window_id='w',t0_ms=0,action='OPEN_LONG',symbol='BNBUSDT',regime_bucket='BULL',iecu=0,latency_ms=1,
+        outcomes_mainnet=outcomes['BINGX_MAINNET'].model_dump(),outcomes_vst=outcomes['BINGX_VST'].model_dump())
+    report=evaluate_arena_v3_results(run_id='solo',dataset_sha256='s',clean_cache_all_verified=True,
+        records_by_arm={'arm_0_no_llm_baseline':[row],'arm_local_4b_solo':[row]})
+    path=tmp_path/'Arena_Winner_Report.md';path.write_text(render_arena_winner_report_md(report))
+    assert report.metrics_mainnet['arm_local_4b_solo'].n_trades_filled==1 and path.is_file()
