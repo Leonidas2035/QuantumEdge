@@ -266,6 +266,12 @@ class LeanRiskGuard:
         if decision.symbol not in self.config.allowed_symbols:
             return False, f"SYMBOL_NOT_ALLOWED: {decision.symbol}"
 
+        if decision.order_type == "LIMIT" and current_price > 0 and decision.entry_price is not None:
+            if decision.action == "OPEN_LONG" and decision.entry_price > current_price * 1.0015:
+                return False, "LIMIT_BUY_ABOVE_MARKET"
+            if decision.action == "OPEN_SHORT" and decision.entry_price < current_price * 0.9985:
+                return False, "LIMIT_SELL_BELOW_MARKET"
+
         # 2. Margin, leverage, and max notional per pair bounds
         if decision.margin_vst <= 0 or decision.margin_vst > self.config.max_margin_vst:
             return (

@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -385,6 +386,44 @@ def format_btc_leader_line(market_leader: Mapping[str, Any] | None) -> str:
     )
 
 
+def compute_btc_liqmap(bars_1h: Sequence[Any], *, now_ms: float, current_price: float) -> dict[str, Any]:
+    """Nearest estimated BTC liquidation zones from fully closed hourly bars."""
+    from tools.liqmap.model import build_heatmap as compute_liq_map
+    closed = []
+    for bar in bars_1h:
+        if isinstance(bar, Mapping):
+            row = [bar.get('ts', bar.get('timestamp')), *[bar.get(k) for k in ('open','high','low','close','volume')]]
+        else:
+            row = list(bar[:6])
+        if len(row) == 6 and row[0] is not None and float(row[0]) + 3_600_000 <= now_ms:
+            if all(v is not None and math.isfinite(float(v)) for v in row) and min(float(v) for v in row[1:5]) > 0:
+                closed.append([float(v) for v in row])
+    result = {'source': 'OHLCV_MODEL', 'up': None, 'dn': None}
+    if len(closed) < 2 or current_price <= 0:
+        return result
+    closed.sort(key=lambda row: row[0])
+    zones = compute_liq_map(closed)['zones']
+    for key, side, above in [('up','SHORT_LIQ',True), ('dn','LONG_LIQ',False)]:
+        candidates = [z for z in zones if z['side'] == side and (z['price'] > current_price if above else z['price'] < current_price)]
+        if candidates:
+            zone = min(candidates, key=lambda z: abs(z['price'] - current_price))
+            # tools.liqmap.model reports dist_pct in percent. Recompute in bps.
+            result[key] = {**zone, 'dist_bps': round((zone['price']/current_price-1)*10000, 2)}
+    return result
+
+
+def format_btc_liqmap_line(market_leader: Mapping[str, Any] | None) -> str:
+    if not isinstance(market_leader, Mapping) or not isinstance(market_leader.get('liqmap'), Mapping):
+        return ''
+    liqmap = market_leader['liqmap']
+    def zone_text(key):
+        zone = liqmap.get(key)
+        if not zone:
+            return 'NA'
+        return f"{zone['price']}({zone['dist_bps']:+.2f}bps,i={zone['intensity']})"
+    return f"BTC_LIQMAP|px={market_leader.get('px')}|up={zone_text('up')}|dn={zone_text('dn')}|src=OHLCV_MODEL"
+
+
 def _fetch_btc_leader_pulse(
     client: Any,
     *,
@@ -401,12 +440,21 @@ def _fetch_btc_leader_pulse(
 
         ccxt_sym = to_ccxt_swap_symbol("BTCUSDT")
 
+        btc_bars = {}
+        now_ms = time.time() * 1000
+
+        def _closed_closes(tf, bars):
+            step_ms = {'15m': 900_000, '1h': 3_600_000}[tf]
+            closed = [b for b in bars if float(b['ts']) + step_ms <= now_ms]
+            btc_bars[tf] = closed
+            return [float(b['close']) for b in closed]
+
         def _get_tf_closes(tf: str, limit: int) -> list[float]:
             if ohlcv_cache is not None:
                 cached = ohlcv_cache.get("BTCUSDT", tf, limit)
                 if cached is not None:
                     target_stats.inc_cache_hit(1)
-                    return [float(b["close"]) for b in cached]
+                    return _closed_closes(tf, cached)
             raw = (
                 _exec_rest_call(
                     client,
@@ -432,7 +480,7 @@ def _fetch_btc_leader_pulse(
             ]
             if ohlcv_cache is not None and parsed:
                 ohlcv_cache.put("BTCUSDT", tf, limit, parsed)
-            return [b["close"] for b in parsed]
+            return _closed_closes(tf, parsed)
 
         closes_15m_list = _get_tf_closes("15m", 120)
         if len(closes_15m_list) < 2:
@@ -519,6 +567,7 @@ def _fetch_btc_leader_pulse(
             "btc_4h_p_down": btc_4h_p_down,
             "btc_4h_p_up": btc_4h_p_up,
             "_closes_15m": closes_15m_list,
+            "liqmap": compute_btc_liqmap(btc_bars.get('1h', []), now_ms=now_ms, current_price=px),
         }
     except Exception:
         return None
@@ -933,6 +982,9 @@ class StatelessStagePromptAssembler:
         btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
         if btc_line:
             p2_parts.append(btc_line)
+        btc_liqmap_line = format_btc_liqmap_line(getattr(bundle, "market_leader", None))
+        if btc_liqmap_line:
+            p2_parts.append(btc_liqmap_line)
         ext_line = format_external_advisory_line(getattr(bundle, "external_advisory", None))
         if ext_line:
             p2_parts.append(ext_line)
@@ -1023,6 +1075,9 @@ class StatelessStagePromptAssembler:
         btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
         if btc_line:
             p2_parts.append(btc_line)
+        btc_liqmap_line = format_btc_liqmap_line(getattr(bundle, "market_leader", None))
+        if btc_liqmap_line:
+            p2_parts.append(btc_liqmap_line)
         ext_line = format_external_advisory_line(getattr(bundle, "external_advisory", None))
         if ext_line:
             p2_parts.append(ext_line)

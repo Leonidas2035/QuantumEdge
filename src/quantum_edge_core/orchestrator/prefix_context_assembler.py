@@ -26,6 +26,7 @@ from quantum_edge_core.execution.storage_policy import (
 from quantum_edge_core.orchestrator.deterministic_orchestrator import (
     extract_account_risk_limits,
     format_btc_leader_line,
+    format_btc_liqmap_line,
     format_external_advisory_line,
     format_forecast_for_prompt,
     format_market_feature_line,
@@ -497,6 +498,9 @@ class PrefixContextAssembler:
         btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
         if btc_line:
             p2_parts.append(btc_line)
+        btc_liqmap_line = format_btc_liqmap_line(getattr(bundle, "market_leader", None))
+        if btc_liqmap_line:
+            p2_parts.append(btc_liqmap_line)
         ext_line = format_external_advisory_line(getattr(bundle, "external_advisory", None))
         if ext_line:
             p2_parts.append(ext_line)
@@ -598,6 +602,9 @@ class PrefixContextAssembler:
         btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
         if btc_line:
             p2_parts.append(btc_line)
+        btc_liqmap_line = format_btc_liqmap_line(getattr(bundle, "market_leader", None))
+        if btc_liqmap_line:
+            p2_parts.append(btc_liqmap_line)
         ext_line = format_external_advisory_line(getattr(bundle, "external_advisory", None))
         if ext_line:
             p2_parts.append(ext_line)
