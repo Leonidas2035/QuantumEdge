@@ -12,9 +12,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import zmq
 import zmq.asyncio
@@ -223,6 +224,39 @@ class HubSnapshotBridge:
         out["feed_venue_id"] = venue
         out["spread_override_allowed"] = self.spread_override_allowed and venue == self.feed_venue_id
         return out
+
+    def get_live_feed_health(
+        self,
+        *,
+        symbols: Sequence[str] | None = None,
+        max_age_sec: float = 15.0,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Report subscriber freshness from applied in-memory snapshots."""
+        ref_now = time.time() if now_ts is None else float(now_ts)
+        if not math.isfinite(ref_now) or not math.isfinite(max_age_sec) or max_age_sec < 0:
+            raise ValueError("now_ts must be finite and max_age_sec must be finite and nonnegative")
+        requested = None if symbols is None else {
+            normalize_compact_symbol(symbol) or symbol.strip().upper() for symbol in symbols
+        }
+        with self._lock:
+            updates = self.messages_ingested
+            tracked = sorted(self._latest)
+            scope = set(tracked) if requested is None else requested
+            ages = {
+                symbol: max(0.0, ref_now - self._latest[symbol]["updated_at"])
+                for symbol in scope if symbol in self._latest
+            }
+        fresh = {symbol for symbol, age in ages.items() if age <= max_age_sec}
+        stale = scope - fresh
+        return {
+            "ws_updates_applied": updates,
+            "symbols_tracked": tracked,
+            "symbols_fresh": sorted(fresh),
+            "symbols_stale": sorted(stale),
+            "max_snapshot_age_sec": max(ages.values(), default=None),
+            "live_ws_active": updates > 0 and bool(fresh) and (requested is None or not stale),
+        }
 
     def get_ring_history(self, symbol: str) -> list[dict[str, Any]]:
         sym = normalize_compact_symbol(symbol) or str(symbol).strip().upper()

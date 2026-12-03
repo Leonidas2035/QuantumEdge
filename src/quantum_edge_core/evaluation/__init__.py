@@ -3,6 +3,7 @@ from .acceptance_matrix import (
     AcceptanceMatrixInputV1,
     AcceptanceMatrixReportV1,
     GateEvaluationV1,
+    SimToLiveCalibrationV3,
     evaluate_14_gate_acceptance_matrix,
 )
 from .alpha_attribution import (
@@ -26,7 +27,7 @@ from .model_arena import (
 )
 
 __all__ = [
-    "AcceptanceMatrixInputV1", "AcceptanceMatrixReportV1", "GateEvaluationV1",
+    "AcceptanceMatrixInputV1", "AcceptanceMatrixReportV1", "GateEvaluationV1", "SimToLiveCalibrationV3",
     "evaluate_14_gate_acceptance_matrix", "AlphaAttributionEngine", "AttributionSummaryV1",
     "DriftSignal", "HoldDecisionInput", "StandardizedPageHinkley", "TradeRecordInput",
     "moving_block_bootstrap_noninferiority", "ArenaArmId", "ArenaDecisionSample",

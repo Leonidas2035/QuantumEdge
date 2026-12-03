@@ -1,5 +1,5 @@
 [Unit]
-Description=QuantumEdge Independent position protection check (offline paper profile)
+Description=QuantumEdge Independent position protection check (BingX VST paper profile)
 
 [Service]
 Type=notify

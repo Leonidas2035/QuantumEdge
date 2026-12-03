@@ -16,7 +16,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from quantum_edge_core.evaluation.acceptance_matrix import (
-    evaluate_14_gate_acceptance_matrix, synthetic_healthy_profile,
+    SimToLiveCalibrationV3, evaluate_14_gate_acceptance_matrix, synthetic_healthy_profile,
 )
 from quantum_edge_core.evaluation.model_arena import (
     CARBON, HERMES, HYBRID, HYDROGEN, ArenaDecisionSample, BlindModelArena,
@@ -60,6 +60,7 @@ def main(argv=None) -> int:
     source.add_argument("--samples-jsonl", type=Path, help="Recorded decisions with blinded arm IDs")
     parser.add_argument("--hermes-log", type=Path, help="Arm D export to include with recorded decisions")
     parser.add_argument("--verify-acceptance-matrix", action="store_true", help="Run the synthetic GO/NO_GO demonstration")
+    parser.add_argument("--sim2live-json", type=Path, help="Evaluate calibration evidence alongside the matrix demo")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--out-md", type=Path)
     parser.add_argument("--decisions-per-week", type=int, default=2016, help="Default assumes a five-minute decision interval")
@@ -76,6 +77,8 @@ def main(argv=None) -> int:
     parser.add_argument('--out-dir', type=Path, default=Path('/dev/shm/quantumedge/arena_out'))
     parser.add_argument('--checkpoint-dir', type=Path, default=Path('runtime/arena_checkpoints'))
     args = parser.parse_args(argv)
+    if args.sim2live_json and not args.verify_acceptance_matrix:
+        parser.error("--sim2live-json requires --verify-acceptance-matrix")
     if args.dataset_dir:
         if args.hermes_log or args.verify_acceptance_matrix:
             parser.error('--hermes-log and --verify-acceptance-matrix apply to legacy input modes')
@@ -157,13 +160,40 @@ def main(argv=None) -> int:
         md = md.replace("# Blind model arena", "# Blind model arena (synthetic)", 1)
     result = {"synthetic": args.synthetic, **report.model_dump()}
     if args.verify_acceptance_matrix:
-        healthy = synthetic_healthy_profile()
+        calibration = SimToLiveCalibrationV3(
+            sim_fill_rate=.60, live_fill_rate=.55, sim_slippage_bps=4, live_slippage_bps=6,
+            sim_expectancy_bps=10, live_expectancy_bps=7, live_closed_trades=20,
+            foreign_account_positions_seen=0, ws_updates_applied=100,
+        )
+        demo_calibration = calibration.evaluate()
+        result["synthetic_sim_to_live"] = demo_calibration
+        healthy = synthetic_healthy_profile().model_copy(update={
+            "max_sl_loss_vst": 40.0,
+            "real_oi_active": True,
+            "cvd_present": True,
+            "ws_updates_applied": calibration.ws_updates_applied,
+            "invalidation_discipline": .90,
+            "hansen_spa_p": .01,
+            "holm_p": .02,
+            "sim_to_live_passed": demo_calibration["passed"],
+        })
         unhealthy = healthy.model_copy(update={"orphan_orders": 1})
         reports = [evaluate_14_gate_acceptance_matrix(profile) for profile in (healthy, unhealthy)]
         result["synthetic_acceptance_matrix"] = dict(zip(("healthy", "orphan_order"), (r.model_dump() for r in reports)))
         md += "\n## Synthetic acceptance matrix\n\n"
         for label, evaluation in zip(("Healthy fixture", "One orphan order"), reports):
             md += f"- {label}: {evaluation.verdict} ({evaluation.passed_count}/{evaluation.total_gates}).\n"
+        md += f"- Synthetic Sim-to-Live fixture: {'PASS' if demo_calibration['passed'] else 'FAIL'}.\n"
+        if args.sim2live_json:
+            try:
+                evidence = SimToLiveCalibrationV3.model_validate_json(args.sim2live_json.read_bytes())
+            except (OSError, ValueError) as exc:
+                parser.error(str(exc))
+            measured = evidence.evaluate()
+            result["sim_to_live"] = measured
+            md += "\n## Measured Sim-to-Live calibration\n\n"
+            for check, passed in measured["checks"].items():
+                md += f"- {check}: {'PASS' if passed else 'FAIL'}.\n"
         if [r.verdict for r in reports] != ["GO_FOR_QE13_REAL", "NO_GO"]:
             raise RuntimeError("Synthetic acceptance matrix counterexample did not separate the two profiles")
     if args.out_md:

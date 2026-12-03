@@ -8,6 +8,8 @@ WorkingDirectory=/home/layman/QuantumEdge
 Environment=PYTHONPATH=/home/layman/QuantumEdge/src:/home/layman/QuantumEdge
 Environment=REAL_TRADING=false
 Environment=QE_VENUE_ID=BINGX_VST
+Environment="MARKET_DATA_SYMBOLS=BNBUSDT,LINKUSDT,SUIUSDT,BTCUSDT"
+Environment="MARKET_DATA_ORDERBOOK_SYMBOLS=BNBUSDT,LINKUSDT,SUIUSDT"
 ExecStart=/home/layman/QuantumEdge/.venv/bin/python -m quantum_edge_core.market_data.hub run
 Restart=on-failure
 RestartSec=5s
