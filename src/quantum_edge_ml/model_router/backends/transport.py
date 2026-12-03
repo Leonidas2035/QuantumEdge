@@ -670,16 +670,17 @@ class AgyDirectCliTransport(LLMTransport):
     @staticmethod
     def _is_quota_error(exc: Exception) -> bool:
         msg = str(exc).lower()
-        return any(
-            marker in msg
-            for marker in (
-                "quota",
-                "exhausted",
-                "usage limit",
-                "resource_exhausted",
-                "quota_reached",
-            )
-        )
+        return bool(re.search(
+            r"quota[_ ](?:reached|exhausted|exceeded)|"
+            r"(?:quota|usage limit|daily limit|weekly limit).{0,40}(?:exhausted|reached|exceeded)|"
+            r"limit exhausted", msg,
+        ))
+
+    @staticmethod
+    def _is_burst_error(exc: Exception) -> bool:
+        if AgyDirectCliTransport._is_quota_error(exc):
+            return False
+        return bool(re.search(r"429|rate[ _-]?limit|resource_exhausted|burst|too many requests", str(exc).lower()))
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
@@ -922,9 +923,8 @@ class AgyDirectCliTransport(LLMTransport):
                     )
                 self.reset_session()
                 if attempt < max_attempts:
-                    backoff = self.retry_backoff_sec[
-                        min(attempt - 1, len(self.retry_backoff_sec) - 1)
-                    ]
+                    backoff = ((15.0, 30.0)[min(attempt - 1, 1)] if self._is_burst_error(exc)
+                               else self.retry_backoff_sec[min(attempt - 1, len(self.retry_backoff_sec) - 1)])
                     if backoff > 0:
                         await asyncio.sleep(backoff)
                     continue
@@ -956,9 +956,8 @@ class AgyDirectCliTransport(LLMTransport):
                     )
                 self.reset_session()
                 if not is_quota and self._is_transient_error(exc) and attempt < max_attempts:
-                    backoff = self.retry_backoff_sec[
-                        min(attempt - 1, len(self.retry_backoff_sec) - 1)
-                    ]
+                    backoff = ((15.0, 30.0)[min(attempt - 1, 1)] if self._is_burst_error(exc)
+                               else self.retry_backoff_sec[min(attempt - 1, len(self.retry_backoff_sec) - 1)])
                     if backoff > 0:
                         await asyncio.sleep(backoff)
                     continue

@@ -169,7 +169,7 @@ def test_arena_checkpoint_resume_20_windows_equivalence_after_exit75(tmp_path,mo
             return response
     def factory(cfg,env,cert): return Transport(env['usage_ledger'],env['codex_cwd'],cert.session_salt)
     cfg=ArenaArmConfig(arm_id='arm_codex_sol_high',transport_kind='codex-direct',quota_pool='codex_pool',cloud_model='gpt-6.2-sol')
-    args=dict(dataset_dir=tmp_path,run_id='test_'+uuid4().hex,arm_configs=[cfg],out_dir=tmp_path/'out',checkpoint_dir=tmp_path/'ckpt',transport_factory=factory)
+    args=dict(dataset_dir=tmp_path,run_id='test_'+uuid4().hex,arm_configs=[cfg],out_dir=tmp_path/'out',checkpoint_dir=tmp_path/'ckpt',transport_factory=factory,inter_window_sleep_sec=0)
     with pytest.raises(QuotaCircuitBreakerTriggered) as exc:
         asyncio.run(run_arena_v3(**args))
     assert exc.value.exit_code==75 and len(calls)==12
@@ -364,3 +364,94 @@ def test_local_solo_stage2_trade_simulator_and_report(tmp_path):
         records_by_arm={'arm_0_no_llm_baseline':[row],'arm_local_4b_solo':[row]})
     path=tmp_path/'Arena_Winner_Report.md';path.write_text(render_arena_winner_report_md(report))
     assert report.metrics_mainnet['arm_local_4b_solo'].n_trades_filled==1 and path.is_file()
+
+
+def test_hold_blocker_normalization_keeps_open_geometry_strict():
+    from quantum_edge_core.contracts.optimization import TradeDecisionV2
+    fields=dict(symbol='BNBUSDT',regime_read='Range market',primary_edge='No positive edge',counter_thesis='Trend possible',confidence=.8)
+    for blocker in ({}, {'hold_blocker_code':'NONE'}):
+        value={'action':'HOLD',**fields,**blocker}
+        result=TradeDecisionV2.model_validate(value)
+        assert result.hold_blocker_code.value=='NEGATIVE_EV_NET'
+        assert value.get('hold_blocker_code') in (None,'NONE')
+    with pytest.raises(ValueError):
+        TradeDecisionV2(**fields,action='OPEN_LONG',entry_price=100,sl_price=101,tp_price=99)
+
+
+def test_timeout_retry_skip_and_cloud_pacing(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from dataclasses import replace
+    import quantum_edge_core.market_data.replay_store as replay
+    import quantum_edge_core.orchestrator.deterministic_orchestrator as orch_module
+    from tests.test_phase3_orchestrator import _make_4pair_bundle
+    from quantum_edge_core.evaluation.model_arena import run_arena_v3,_ArenaMockTransport
+    bundle=_make_4pair_bundle()
+    class Store:
+        dataset_sha256='a'*64
+        dataset_dir=tmp_path
+        def select_stratified_event_windows(self):
+            return [SimpleNamespace(window_id=str(i),t0_ms=i*300000,regime_bucket='RANGE') for i in range(3)]
+        def build_causal_t0_bundle(self,**kw): return replace(bundle,snapshot_id=kw['window_id'])
+    monkeypatch.setattr(replay,'CausalArenaDatasetStore',lambda *a:Store())
+    monkeypatch.setattr(ArenaIsolationHarness,'verify_dataset_store_sha256',lambda self,store:'a'*64)
+    class Forecast:
+        def reset_ram_caches(self): pass
+        def build_forecasts(self,*a,**k): return {}
+    monkeypatch.setattr(orch_module,'LocalForecastProvider',Forecast)
+    sleeps=[]
+    async def sleep(seconds): sleeps.append(seconds)
+    monkeypatch.setattr(asyncio,'sleep',sleep)
+    calls=[]
+    class Transport(_ArenaMockTransport):
+        async def generate(self,req):
+            calls.append(req)
+            assert req.timeout_sec==300
+            if req.snapshot_id=='0': raise TimeoutError('injected timeout')
+            return await super().generate(req)
+    cfg=ArenaArmConfig(arm_id='arm_codex_sol_high',transport_kind='codex-direct',quota_pool='codex_pool')
+    result=asyncio.run(run_arena_v3(dataset_dir=tmp_path,run_id='timeout_'+uuid4().hex,arm_configs=[cfg],
+        out_dir=tmp_path/'out',checkpoint_dir=tmp_path/'ckpt',
+        transport_factory=lambda cfg,env,cert:Transport(env['usage_ledger'],env['codex_cwd'],cert.session_salt)))
+    assert result['arms'][cfg.arm_id]['windows']==3
+    assert result['arms'][cfg.arm_id]['timeout_count']==2 and len(calls)==4
+    rows=[json.loads(x) for x in next((tmp_path/'ckpt').glob('*/arm_codex_sol_high.jsonl')).read_text().splitlines()]
+    assert rows[0]['action']=='HOLD' and rows[0]['error']=='TIMEOUT_SKIPPED'
+    assert rows[0]['usage_incomplete'] is True
+    assert sleeps==[5.,6.,6.]
+
+
+def test_cli_timeout_pacing_options_and_agy_burst_backoff(cli_dataset,monkeypatch):
+    import httpx
+    from quantum_edge_ml.model_router.backends.transport import AgyDirectCliTransport,LLMRequest
+    from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+    from tools.run_model_arena import main
+    root,ds=cli_dataset
+    # Exercise parser propagation through the real CLI entry point without providers.
+    import tools.run_model_arena as cli
+    captured={}
+    async def runner(**kwargs):
+        captured.update(kwargs)
+        raise cli.QuotaCircuitBreakerTriggered('test stop before inference')
+    monkeypatch.setattr(cli,'run_arena_v3',runner)
+    assert main(['--dataset-dir',str(ds),'--run-id','options','--arms','arm_codex_sol_high',
+        '--request-timeout-sec','345','--inter-window-sleep-sec','7',
+        '--out-dir',str(root/'out'),'--checkpoint-dir',str(root/'ckpt')])==75
+    assert captured['request_timeout_sec']==345 and captured['inter_window_sleep_sec']==7
+    sleeps=[]
+    async def sleep(seconds): sleeps.append(seconds)
+    monkeypatch.setattr(asyncio,'sleep',sleep)
+    calls=[]
+    def provider(**kwargs):
+        calls.append(1)
+        if len(calls)<3: raise RuntimeError('HTTP 429 resource_exhausted rate limit')
+        return {'status':'SUCCESS','response':'{}','usage':{'input_tokens':10,'output_tokens':2,'thinking_tokens':0}}
+    async def run():
+        with UsageLedger(root/'ledger.sqlite') as ledger:
+            t=AgyDirectCliTransport(ledger,runner_override=provider)
+            try:
+                await t.generate(LLMRequest(decision_id='d',model='gemini-4-neon',stage='stage2_drill',system_instruction='JSON'))
+            finally: await t.close()
+    asyncio.run(run())
+    assert sleeps==[15.,30.] and len(calls)==3
+    assert AgyDirectCliTransport._is_quota_error(RuntimeError('quota exhausted'))
+    assert not AgyDirectCliTransport._is_quota_error(RuntimeError('429 resource_exhausted'))

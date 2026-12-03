@@ -73,6 +73,8 @@ def main(argv=None) -> int:
     parser.add_argument('--resume-arena', action='store_true')
     parser.add_argument('--max-5h-iecu', type=float, default=2150000.)
     parser.add_argument('--max-windows', type=int)
+    parser.add_argument('--request-timeout-sec', type=float, default=None, help='Request timeout (default 300s for high, 150s otherwise)')
+    parser.add_argument('--inter-window-sleep-sec', type=float, default=None, help='Cloud pacing (default 6s, local/mock 0s)')
     parser.add_argument('--stratified-sample', type=int, help='Select N windows per regime')
     parser.add_argument('--dry-mock-arms', action='store_true')
     parser.add_argument('--out-dir', type=Path, default=Path('/dev/shm/quantumedge/arena_out'))
@@ -105,7 +107,8 @@ def main(argv=None) -> int:
             result = asyncio.run(run_arena_v3(dataset_dir=args.dataset_dir,run_id=run_id,arm_configs=configs,
                 out_dir=args.out_dir,checkpoint_dir=args.checkpoint_dir,resume_arena=args.resume_arena,
                 max_5h_iecu=args.max_5h_iecu,max_windows=args.max_windows,dry_mock_arms=args.dry_mock_arms,
-                stratified_sample=args.stratified_sample))
+                stratified_sample=args.stratified_sample, request_timeout_sec=args.request_timeout_sec,
+                inter_window_sleep_sec=args.inter_window_sleep_sec))
             exit_code = 0
         except QuotaCircuitBreakerTriggered as exc:
             result = dict(getattr(exc,'summary',{}))

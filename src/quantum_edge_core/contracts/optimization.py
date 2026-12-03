@@ -262,6 +262,14 @@ class TradeDecisionV2(BaseModel):
     counter_thesis: str = Field(..., min_length=4, max_length=400)
     invalidation_price: float | None = Field(default=None, gt=0)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_hold_blocker(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("action") == "HOLD":
+            if value.get("hold_blocker_code", "NONE") == "NONE":
+                return {**value, "hold_blocker_code": "NEGATIVE_EV_NET"}
+        return value
+
     @field_validator("regime_read", "primary_edge", "counter_thesis", mode="before")
     @classmethod
     def _truncate_reasoning_fields(cls, value: Any) -> Any:

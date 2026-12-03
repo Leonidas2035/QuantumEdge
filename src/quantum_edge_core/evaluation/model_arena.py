@@ -760,7 +760,8 @@ def _reset_independent_window_fsm(fsm):
 
 async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_dir,
                        resume_arena=False, max_5h_iecu=2_150_000., max_windows=None,
-                       dry_mock_arms=False, transport_factory=None, stratified_sample=None):
+                       dry_mock_arms=False, transport_factory=None, stratified_sample=None,
+                       request_timeout_sec=None, inter_window_sleep_sec=None):
     """Sequential, isolated offline execution. Checkpoint durable before quota settlement.
 
     A crash retains its conservative quota reservation. Resume settles reservations
@@ -777,6 +778,10 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
     from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
     from quantum_edge_ml.model_router.backends.transport import CodexDirectCliTransport, AgyDirectCliTransport, ClaudeDirectCliTransport
     from quantum_edge_core.contracts.optimization import ThinkingLevel, RequestStatus
+    if request_timeout_sec is not None and (not math.isfinite(request_timeout_sec) or request_timeout_sec <= 0):
+        raise ValueError('request_timeout_sec must be positive and finite')
+    if inter_window_sleep_sec is not None and (not math.isfinite(inter_window_sleep_sec) or inter_window_sleep_sec < 0):
+        raise ValueError('inter_window_sleep_sec must be nonnegative and finite')
     store=CausalArenaDatasetStore(dataset_dir)
     harness=ArenaIsolationHarness(run_id,store.dataset_sha256)
     harness.verify_dataset_store_sha256(store)
@@ -842,7 +847,7 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                 completed={r['window_id'] for r in records}
                 if tracker:
                     for r in records:
-                        if r.get('reservation_id'): tracker.reconcile_reservation(r['reservation_id'],r['iecu'])
+                        if r.get('reservation_id') and not r.get('usage_incomplete'): tracker.reconcile_reservation(r['reservation_id'],r['iecu'])
                 venue=build_venue_profile('BINGX_MAINNET');risk=RiskConfig();sizer=ConvictionPositionSizer();scenario=ScenarioEngine(venue)
                 bridge=HarnessBridge(LeanExecutor(PaperExchangeClient(),env['order_ledger'],LeanRiskGuard(risk),order_fsm=env['order_fsm']),_Path(cert.ram_arm_dir)/'journal.jsonl')
                 if cfg.transport_kind == 'local-llamacpp':
@@ -859,13 +864,22 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                 orchestrator=DeterministicTradingOrchestrator(transport=transport,ledger=env['usage_ledger'],bridge=bridge,
                     assembler=PrefixContextAssembler(thesis_store=env['thesis_store'],snapshot_store=env['snapshot_store']),
                     effort_router=Effort(cfg.thinking_level),position_sizer=sizer,order_fsm=env['order_fsm'],venue_profile=venue,
+                    stage1_timeout_sec=request_timeout_sec or (300.0 if cfg.thinking_level == 'high' else 150.0),
+                    stage2_timeout_sec=request_timeout_sec or (300.0 if cfg.thinking_level == 'high' else 150.0),
                     model_id=cfg.cloud_model or 'default',local_transport=local,trading_style='arena_standard') if transport else None
                 def update_summary():
                     summary['arms'][cfg.arm_id]=dict(windows=len(records),orders_generated=sum(r['action'].startswith('OPEN_') for r in records),
                         mainnet_filled=sum(bool(r['outcomes_mainnet']) and r['outcomes_mainnet']['status']!='TTL_EXPIRED' for r in records),
-                        vst_filled=sum(bool(r['outcomes_vst']) and r['outcomes_vst']['status']!='TTL_EXPIRED' for r in records),iecu=sum(r['iecu'] for r in records),clean_cache_verified=cert.clean_cache_verified)
+                        vst_filled=sum(bool(r['outcomes_vst']) and r['outcomes_vst']['status']!='TTL_EXPIRED' for r in records),iecu=sum(r['iecu'] for r in records),clean_cache_verified=cert.clean_cache_verified,
+                        timeout_count=sum(r.get('timeout_count',0) for r in records),
+                        usage_incomplete_windows=sum(bool(r.get('usage_incomplete')) for r in records))
+                pacing = 0.0 if dry_mock_arms or cfg.transport_kind in ('no_llm','baseline','local-llamacpp') else (6.0 if inter_window_sleep_sec is None else inter_window_sleep_sec)
+                processed_windows = 0
                 for w in selected:
                     if w.window_id in completed: continue
+                    if processed_windows and pacing:
+                        await asyncio.sleep(pacing)
+                    processed_windows += 1
                     arm_iecu=sum(r['iecu'] for r in records)
                     if tracker and arm_iecu>=cfg.max_iecu_budget: raise QuotaCircuitBreakerTriggered('arm budget exhausted')
                     rid=None
@@ -882,19 +896,31 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                     order=None;iecu=0.;latency=0.;quota=False
                     teacher_requests.clear()
                     audit=None
+                    timeouts=0
+                    usage_incomplete=False
                     if orchestrator:
-                        try:
-                            audit=await orchestrator.run_decision_cycle(bundle,forecasts_by_symbol=forecasts,dry_run=True)
-                        except Exception as exc:
-                            if 'quota' in str(exc).lower(): raise QuotaCircuitBreakerTriggered(str(exc)) from exc
-                            raise
-                        rows=env['usage_ledger'].fetch_usage_rows()
-                        usage=[r for r in rows if r['decision_id']==audit.decision_id]
-                        if any(r['iecu'] is None for r in usage): raise QuotaCircuitBreakerTriggered('unknown usage; reservation retained')
-                        iecu=sum(r['iecu'] for r in usage);latency=sum(r['latency_ms'] for r in usage)
+                        prior_ids = {r['record_id'] for r in env['usage_ledger'].fetch_usage_rows()}
+                        for attempt in range(2):
+                            try:
+                                audit=await orchestrator.run_decision_cycle(bundle,forecasts_by_symbol=forecasts,dry_run=True)
+                                break
+                            except TimeoutError:
+                                timeouts += 1
+                                if hasattr(transport, 'reset_session'):
+                                    transport.reset_session()
+                                if attempt == 0:
+                                    await asyncio.sleep(5.0)
+                            except Exception as exc:
+                                if AgyDirectCliTransport._is_quota_error(exc):
+                                    raise QuotaCircuitBreakerTriggered(str(exc)) from exc
+                                raise
+                        usage=[r for r in env['usage_ledger'].fetch_usage_rows() if r['record_id'] not in prior_ids]
+                        usage_incomplete = timeouts > 0 or any(r['iecu'] is None for r in usage)
+                        iecu=sum(r['iecu'] for r in usage if r['iecu'] is not None)
+                        latency=sum(r['latency_ms'] for r in usage)
                         quota=any(r['request_status']==RequestStatus.QUOTA_REACHED.value for r in usage)
-                        d=audit.decision_payload
-                        if audit.validator_passed and d.get('action') in ('OPEN_LONG','OPEN_SHORT'):
+                        d=audit.decision_payload if audit else {}
+                        if audit and audit.validator_passed and d.get('action') in ('OPEN_LONG','OPEN_SHORT'):
                             z=d.get('sizing') or d
                             order=SimulatedOrderInputV3(order_id=w.window_id,window_id=w.window_id,symbol=d['symbol'],side='LONG' if d['action']=='OPEN_LONG' else 'SHORT',order_type=d.get('order_type','LIMIT'),limit_price=d.get('entry_price') or bundle.contexts_by_symbol[d['symbol']]['market_snapshot']['last_price'],sl_price=d['sl_price'],tp_price=d['tp_price'],margin_vst=z['margin_vst'],leverage=z['leverage'],risk_budget_vst=40,t0_ms=w.t0_ms)
                     else:
@@ -910,6 +936,12 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                         outcomes_mainnet=outcomes['BINGX_MAINNET'].model_dump() if outcomes else None,outcomes_vst=outcomes['BINGX_VST'].model_dump() if outcomes else None,
                         iecu=iecu,latency_ms=latency,invalidation_breached=False,timely_llm_close=False,reservation_id=rid,
                         dataset_sha256=store.dataset_sha256,config_sha256=config_sha,validator_reason=validator_reason)
+                    if timeouts:
+                        record['timeout_count'] = timeouts
+                    if timeouts == 2 and audit is None:
+                        record['error'] = 'TIMEOUT_SKIPPED'
+                    if usage_incomplete:
+                        record['usage_incomplete'] = True
                     teacher_req=teacher_requests.get('last')
                     trace=dict(arm_id=cfg.arm_id,teacher_model=cfg.cloud_model,
                         order_type=order.order_type if order else None,
@@ -922,7 +954,7 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                         dest=traces/(hashlib.sha256(w.window_id.encode()).hexdigest()+'.json')
                         temp=dest.with_suffix('.tmp');temp.write_text(json.dumps(trace,sort_keys=True,allow_nan=False));os.replace(temp,dest)
                     ckpt.append(record);records.append(record)
-                    if tracker: tracker.reconcile_reservation(rid,iecu)
+                    if tracker and not usage_incomplete: tracker.reconcile_reservation(rid,iecu)
                     update_summary();persist()
                     if quota: raise QuotaCircuitBreakerTriggered('transport quota reached after completed window')
                 update_summary();persist()
