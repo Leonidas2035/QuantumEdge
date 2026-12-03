@@ -823,6 +823,13 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                 bridge=HarnessBridge(LeanExecutor(PaperExchangeClient(),env['order_ledger'],LeanRiskGuard(risk),order_fsm=env['order_fsm']),_Path(cert.ram_arm_dir)/'journal.jsonl')
                 if hybrid and not dry_mock_arms:
                     local=LocalLlamaCppTransport(base_url=cfg.local_llm_url or 'http://127.0.0.1:8081/v1',ledger=env['usage_ledger'],seed=42,temperature=0.)
+                teacher_requests = {}
+                if transport:
+                    original_generate = transport.generate
+                    async def capture_teacher_request(req, original=original_generate):
+                        teacher_requests['last'] = req
+                        return await original(req)
+                    transport.generate = capture_teacher_request
                 orchestrator=DeterministicTradingOrchestrator(transport=transport,ledger=env['usage_ledger'],bridge=bridge,
                     assembler=PrefixContextAssembler(thesis_store=env['thesis_store'],snapshot_store=env['snapshot_store']),
                     effort_router=Effort(cfg.thinking_level),position_sizer=sizer,order_fsm=env['order_fsm'],venue_profile=venue,
@@ -846,6 +853,8 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                     forecasts=forecast.build_forecasts(bundle,now_monotonic=w.t0_ms/1000)
                     scenarios={sym:scenario.evaluate_from_bundle(symbol=sym,forecast=fc,live_spread_bps=bundle.contexts_by_symbol[sym]['market_snapshot']['spread_bps']) for sym,fc in forecasts.items()}
                     order=None;iecu=0.;latency=0.;quota=False
+                    teacher_requests.clear()
+                    audit=None
                     if orchestrator:
                         try:
                             audit=await orchestrator.run_decision_cycle(bundle,forecasts_by_symbol=forecasts,dry_run=True)
@@ -874,6 +883,17 @@ async def run_arena_v3(*, dataset_dir, run_id, arm_configs, out_dir, checkpoint_
                         outcomes_mainnet=outcomes['BINGX_MAINNET'].model_dump() if outcomes else None,outcomes_vst=outcomes['BINGX_VST'].model_dump() if outcomes else None,
                         iecu=iecu,latency_ms=latency,invalidation_breached=False,timely_llm_close=False,reservation_id=rid,
                         dataset_sha256=store.dataset_sha256,config_sha256=config_sha,validator_reason=validator_reason)
+                    teacher_req=teacher_requests.get('last')
+                    trace=dict(arm_id=cfg.arm_id,teacher_model=cfg.cloud_model,
+                        order_type=order.order_type if order else None,
+                        risk_budget_vst=order.risk_budget_vst if order else None,
+                        validator_passed=bool(audit and audit.validator_passed and (order is not None or audit.decision_payload.get('action')=='HOLD')),
+                        decision_payload=audit.decision_payload if audit else None,
+                        causal_input={'system':teacher_req.system_instruction,'p1':teacher_req.p1_slow_prefix,'p2':teacher_req.p2_dynamic_tail} if teacher_req else None)
+                    if teacher_req:
+                        traces=_Path(str(ckpt.path)+'.traces');traces.mkdir(parents=True,exist_ok=True)
+                        dest=traces/(hashlib.sha256(w.window_id.encode()).hexdigest()+'.json')
+                        temp=dest.with_suffix('.tmp');temp.write_text(json.dumps(trace,sort_keys=True,allow_nan=False));os.replace(temp,dest)
                     ckpt.append(record);records.append(record)
                     if tracker: tracker.reconcile_reservation(rid,iecu)
                     update_summary();persist()
@@ -910,3 +930,176 @@ class _ArenaMockTransport(LLMTransport):
     async def count_tokens(self, model, text_parts, images=None):
         return {"total_tokens":sum(len(t)//4 for t in text_parts)}
     async def close(self): pass
+
+
+from .alpha_attribution import moving_block_bootstrap_superiority, holm_bonferroni_adjust, hansen_spa_test
+
+
+class ArenaArmMetricsV3(BaseModel):
+    model_config=ConfigDict(extra='ignore',allow_inf_nan=False)
+    arm_id: str
+    venue_id: Literal['BINGX_MAINNET','BINGX_VST']
+    n_windows: int
+    n_trades_filled: int
+    net_pnl_vst: float
+    net_pnl_bps: float
+    net_expectancy_vst: float
+    net_expectancy_bps: float
+    profit_factor: float | None
+    max_drawdown_vst: float
+    max_drawdown_pct: float
+    avg_r_multiple: float
+    calmar_proxy: float | None
+    sharpe_proxy: float | None
+    win_rate: float
+    avg_mfe_bps: float
+    avg_mae_bps: float
+    limit_fill_rate: float
+    active_decision_rate: float
+    hold_quality: float | None
+    invalidation_discipline: float | None
+    cloud_iecu_per_100_windows: float
+    est_weekly_oauth_pct: float
+    est_direct_api_usd_month: float | None
+    p95_latency_ms: float
+    risk_cap_breaches_count: int
+
+
+class ArenaWinnerReportV3(BaseModel):
+    model_config=ConfigDict(extra='ignore',allow_inf_nan=False)
+    run_id: str
+    dataset_sha256: str
+    clean_cache_all_verified: bool
+    n_paired_windows: int
+    metrics_mainnet: dict[str,ArenaArmMetricsV3]
+    metrics_vst: dict[str,ArenaArmMetricsV3]
+    superiority_vs_arm0_mainnet: dict
+    holm_bonferroni_mainnet: dict
+    hansen_spa_mainnet: dict | None
+    noninferiority_vs_leader: dict
+    by_regime_mainnet: dict[str,dict[str,ArenaArmMetricsV3]]
+    by_symbol_mainnet: dict[str,dict[str,ArenaArmMetricsV3]]
+    top2_finalists: list[str]
+    recommended_winner: str | None
+    selection_notes: list[str]
+
+
+def _outcome(row,venue):
+    value=row.get('outcomes_mainnet' if venue=='BINGX_MAINNET' else 'outcomes_vst')
+    if isinstance(value,list):
+        if len(value)>1: raise ValueError('one decision per window is required')
+        value=value[0] if value else None
+    return value or {}
+
+
+def _filled(row,venue):
+    return _outcome(row,venue).get('status') in ('FILLED_CLOSED','OPEN_AT_HORIZON')
+
+
+def _pnl(row,venue,key):
+    value=float(_outcome(row,venue).get(key) or 0) if _filled(row,venue) else 0.
+    if not math.isfinite(value): raise ValueError('nonfinite outcome')
+    return value
+
+
+def compute_arm_metrics_v3(records, *, arm_id, venue_id='BINGX_MAINNET', direct_api_input_usd_per_m=None, initial_equity_vst=1000.):
+    rows=sorted(records,key=lambda r:(int(r['t0_ms']),r['window_id'])); n=len(rows)
+    if initial_equity_vst<=0: raise ValueError('initial equity must be positive')
+    fills=[r for r in rows if _filled(r,venue_id)]
+    net=np.array([_pnl(r,venue_id,'realized_net_pnl_vst') for r in rows]); bps=np.array([_pnl(r,venue_id,'net_pnl_bps') for r in rows])
+    loss=-float(net[net<0].sum()); peak=balance=float(initial_equity_vst); dd=dd_pct=0.
+    for x in net:
+        balance+=x; peak=max(peak,balance); dd=max(dd,peak-balance); dd_pct=max(dd_pct,(peak-balance)/peak*100)
+    rms=[]
+    for r in fills:
+        o=_outcome(r,venue_id)
+        budget=r.get('risk_budget_vst') or o.get('risk_budget_vst')
+        if budget and float(budget)>0: rms.append(_pnl(r,venue_id,'realized_net_pnl_vst')/float(budget))
+        elif o.get('r_multiple') is not None: rms.append(float(o['r_multiple']))
+        else: raise ValueError('filled trade lacks risk budget or r_multiple')
+    active=[r for r in rows if str(r.get('action','')).startswith('OPEN_')]
+    limits=[r for r in active if r.get('order_type')=='LIMIT' or (arm_id=='arm_0_no_llm_baseline' and r.get('order_type') is None)]
+    holds=[r for r in rows if r.get('action')=='HOLD' and isinstance(r.get('hold_correct'),bool)]
+    invalid=[r for r in rows if r.get('invalidation_breached') is True]
+    usage=np.array([float(r['iecu']) for r in rows]); latency=np.array([float(r['latency_ms']) for r in rows])
+    if not np.isfinite(usage).all() or not np.isfinite(latency).all() or np.any(usage<0): raise ValueError('invalid telemetry')
+    per100=float(usage.sum())/max(n,1)*100
+    std=float(bps.std(ddof=1)) if n>1 else 0.
+    return ArenaArmMetricsV3(arm_id=arm_id,venue_id=venue_id,n_windows=n,n_trades_filled=len(fills),net_pnl_vst=float(net.sum()),net_pnl_bps=float(bps.sum()),
+        net_expectancy_vst=float(net.mean()) if n else 0.,net_expectancy_bps=float(bps.mean()) if n else 0.,profit_factor=float(net[net>0].sum())/loss if loss else None,
+        max_drawdown_vst=dd,max_drawdown_pct=dd_pct,avg_r_multiple=float(np.mean(rms)) if rms else 0.,calmar_proxy=float(net.sum())/dd if dd else None,
+        sharpe_proxy=float(bps.mean())/std if std else None,win_rate=sum(_pnl(r,venue_id,'realized_net_pnl_vst')>0 for r in fills)/max(len(fills),1),
+        avg_mfe_bps=float(np.mean([float(_outcome(r,venue_id).get('mfe_bps') or 0) for r in fills])) if fills else 0.,
+        avg_mae_bps=float(np.mean([float(_outcome(r,venue_id).get('mae_bps') or 0) for r in fills])) if fills else 0.,
+        limit_fill_rate=sum(_filled(r,venue_id) for r in limits)/max(len(limits),1),active_decision_rate=len(active)/max(n,1),
+        hold_quality=sum(r['hold_correct'] for r in holds)/len(holds) if holds else None,
+        invalidation_discipline=sum(r.get('timely_llm_close') is True for r in invalid)/len(invalid) if invalid else None,
+        cloud_iecu_per_100_windows=per100,est_weekly_oauth_pct=per100/100*378/1e6*10.384,
+        est_direct_api_usd_month=(per100/100*1620/1e6*direct_api_input_usd_per_m if direct_api_input_usd_per_m is not None else (0. if per100==0 else None)),
+        p95_latency_ms=float(np.percentile(latency,95)) if n else 0.,risk_cap_breaches_count=sum(bool(_outcome(r,venue_id).get('risk_cap_breached')) for r in fills))
+
+
+def evaluate_arena_v3_results(*,run_id,dataset_sha256,clean_cache_all_verified,records_by_arm,arm_configs_by_id=None,block_len=5,n_boot=5000,alpha=.05,noninferiority_margin_bps=-2.,seed=42):
+    from quantum_edge_ml.model_router.usage_ledger import DIRECT_API_INPUT_USD_PER_M
+    configs=arm_configs_by_id or {}; maps={};notes=[]
+    for arm,rows in records_by_arm.items():
+        maps[arm]={r['window_id']:r for r in rows}
+        if len(maps[arm])!=len(rows): raise ValueError('duplicate window IDs')
+    baseline='arm_0_no_llm_baseline'; models=sorted(a for a in maps if a!=baseline)
+    paired=set.intersection(*(set(v) for v in maps.values())) if baseline in maps and maps else set()
+    ids=sorted(paired,key=lambda k:(int(maps[baseline][k]['t0_ms']),k))
+    if any(int(maps[a][k]['t0_ms'])!=int(maps[baseline][k]['t0_ms']) for a in maps for k in ids): raise ValueError('paired timestamp mismatch')
+    # Comparisons and selection use the same common information set for every arm.
+    selected={a:[rows[k] for k in ids] for a,rows in maps.items()}
+    def price(a):
+        cfg=configs.get(a) or {};cfg=cfg.model_dump() if hasattr(cfg,'model_dump') else cfg
+        return DIRECT_API_INPUT_USD_PER_M.get(cfg.get('cloud_model'))
+    def metrics(venue,subset): return {a:compute_arm_metrics_v3(r,arm_id=a,venue_id=venue,direct_api_input_usd_per_m=price(a)) for a,r in subset.items()}
+    main=metrics('BINGX_MAINNET',selected); vst=metrics('BINGX_VST',selected)
+    sup={};holm={};spa=None;ni={};winner=None;top=[]
+    if len(ids)>=10 and models:
+        diffs=np.array([[_pnl(maps[a][k],'BINGX_MAINNET','net_pnl_bps')-_pnl(maps[baseline][k],'BINGX_MAINNET','net_pnl_bps') for a in models] for k in ids])
+        sup={a:moving_block_bootstrap_superiority(diffs[:,i],block_len=block_len,n_boot=n_boot,alpha=alpha,seed=seed) for i,a in enumerate(models)}
+        holm=holm_bonferroni_adjust({a:r['p_value_raw'] for a,r in sup.items()},alpha=alpha)
+        spa=hansen_spa_test(diffs,block_len=block_len,n_boot=n_boot,alpha=alpha,seed=seed)
+        leader=sorted(models,key=lambda a:(-main[a].net_expectancy_bps,a))[0]
+        for a in models:
+            if a!=leader:
+                d=[_pnl(maps[a][k],'BINGX_MAINNET','net_pnl_bps')-_pnl(maps[leader][k],'BINGX_MAINNET','net_pnl_bps') for k in ids]
+                ni[a]=moving_block_bootstrap_noninferiority(d,block_len=block_len,n_boot=n_boot,alpha=alpha,seed=seed,margin_bps=noninferiority_margin_bps)
+        def safe(a):
+            m=main[a]
+            return (m.profit_factor is None or m.profit_factor>=1.25) and m.risk_cap_breaches_count==0 and .15<=m.active_decision_rate<=.45 and (m.hold_quality is None or m.hold_quality>=.65) and (m.invalidation_discipline is None or m.invalidation_discipline>=.80)
+        eligible=[a for a in models if safe(a) and holm[a]['reject_h0'] and spa['spa_rejected_h0'] and sup[a]['mean_diff_bps']>0]
+        eligible.sort(key=lambda a:(-main[a].net_expectancy_bps,a))
+        if eligible and clean_cache_all_verified:
+            winner=eligible[0];top=[winner]
+            budget=[a for a in models if a!=winner and a in ('arm_d_hybrid_4b_cloud','arm_agy_hydrogen_high','arm_b_hydrogen') and safe(a) and ni.get(a,{}).get('noninferiority_passed') and main[a].est_weekly_oauth_pct<=35]
+            second=sorted(budget,key=lambda a:(main[a].est_weekly_oauth_pct,-main[a].net_expectancy_bps,a)) or [a for a in eligible if a!=winner]
+            if second:top.append(second[0])
+    else: notes.append('insufficient_paired_windows')
+    if not clean_cache_all_verified: notes.append('CLEAN_CACHE_NOT_VERIFIED')
+    if winner is None: notes.append('NO_WINNER_INSUFFICIENT_ALPHA')
+    if any(str(r.get('action','')).startswith('OPEN_') and not r.get('order_type') for a,rows in selected.items() if a!=baseline for r in rows): notes.append('LIMIT rate unavailable for untyped legacy entries; not inferred from outcomes')
+    if any(m.hold_quality is None for m in main.values()): notes.append('hold_quality unavailable: no labelled HOLD outcomes')
+    if any(m.invalidation_discipline is None for m in main.values()): notes.append('invalidation_discipline unavailable on independent flat windows')
+    strata=lambda key,values:{v:metrics('BINGX_MAINNET',{a:[r for r in rows if r.get(key)==v] for a,rows in selected.items()}) for v in values}
+    return ArenaWinnerReportV3(run_id=run_id,dataset_sha256=dataset_sha256,clean_cache_all_verified=clean_cache_all_verified,n_paired_windows=len(ids),metrics_mainnet=main,metrics_vst=vst,
+        superiority_vs_arm0_mainnet=sup,holm_bonferroni_mainnet=holm,hansen_spa_mainnet=spa,noninferiority_vs_leader=ni,
+        by_regime_mainnet=strata('regime_bucket',('BULL','BEAR','RANGE','HIGH_VOL')),by_symbol_mainnet=strata('symbol',('BNBUSDT','LINKUSDT','SUIUSDT')),top2_finalists=top,recommended_winner=winner,selection_notes=notes)
+
+
+def render_arena_winner_report_md(report):
+    lines=['# Arena Winner Report','',f'Run: {report.run_id}; paired windows: {report.n_paired_windows}',f'Dataset: `{report.dataset_sha256}`',f'Winner: {report.recommended_winner or "NO_WINNER_INSUFFICIENT_ALPHA"}',f'Top-2: {", ".join(report.top2_finalists) or "none"}','']
+    for title,groups in [('Mainnet',report.metrics_mainnet),('VST',report.metrics_vst)]:
+        lines += [f'## {title}','','| Arm | N | Fills | Net VST | EV bps/window | R | PF | DD VST | Active | Fill rate | IECU/100 |','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+        for a,m in groups.items():lines.append(f'| {a} | {m.n_windows} | {m.n_trades_filled} | {m.net_pnl_vst:.3f} | {m.net_expectancy_bps:.3f} | {m.avg_r_multiple:.3f} | {m.profit_factor} | {m.max_drawdown_vst:.3f} | {m.active_decision_rate:.3f} | {m.limit_fill_rate:.3f} | {m.cloud_iecu_per_100_windows:.1f} |')
+        lines += ['', '| Arm | DD % | Calmar | Sharpe | Win rate | MFE | MAE | HOLD quality | Invalidation | OAuth %/week | API $/month | p95 ms | Risk breaches |', '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+        for a,m in groups.items():
+            lines.append(f'| {a} | {m.max_drawdown_pct:.3f} | {m.calmar_proxy} | {m.sharpe_proxy} | {m.win_rate:.3f} | {m.avg_mfe_bps:.3f} | {m.avg_mae_bps:.3f} | {m.hold_quality} | {m.invalidation_discipline} | {m.est_weekly_oauth_pct:.3f} | {m.est_direct_api_usd_month} | {m.p95_latency_ms:.3f} | {m.risk_cap_breaches_count} |')
+    lines+=['','## Statistical comparisons','', '```json',json.dumps(dict(spa=report.hansen_spa_mainnet,holm=report.holm_bonferroni_mainnet,noninferiority=report.noninferiority_vs_leader),sort_keys=True,indent=2,allow_nan=False),'```']
+    for title,groups in [('Regimes',report.by_regime_mainnet),('Symbols',report.by_symbol_mainnet)]:
+        lines+=['',f'## {title}','','| Stratum | Arm | N | Net VST |','|---|---|---:|---:|']
+        for group,arms in groups.items():
+            for a,m in arms.items():lines.append(f'| {group} | {a} | {m.n_windows} | {m.net_pnl_vst:.3f} |')
+    return '\n'.join(lines+['','## Notes','',*['- '+n for n in report.selection_notes]])+'\n'

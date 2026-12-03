@@ -35,3 +35,7 @@ __all__ = [
     "run_arena_v3", "ArenaArmIdV3", "Rolling5hQuotaTracker", "QuotaCircuitBreakerTriggered", "evaluate_deterministic_baseline", "build_default_arena_arms_v3",
     "ArenaReportV1", "BlindModelArena", "load_hermes_standalone_readonly",
 ]
+
+from .alpha_attribution import moving_block_bootstrap_superiority, holm_bonferroni_adjust, hansen_spa_test
+from .model_arena import ArenaArmMetricsV3, ArenaWinnerReportV3, compute_arm_metrics_v3, evaluate_arena_v3_results, render_arena_winner_report_md
+__all__ += ['moving_block_bootstrap_superiority','holm_bonferroni_adjust','hansen_spa_test','ArenaArmMetricsV3','ArenaWinnerReportV3','compute_arm_metrics_v3','evaluate_arena_v3_results','render_arena_winner_report_md']

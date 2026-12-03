@@ -63,6 +63,7 @@ def main(argv=None) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--out-md", type=Path)
     parser.add_argument("--decisions-per-week", type=int, default=2016, help="Default assumes a five-minute decision interval")
+    parser.add_argument('--export-qlora-dir', type=Path)
     parser.add_argument('--run-id', default=None)
     parser.add_argument('--arms', default='arm_0_no_llm_baseline,arm_codex_sol_high,arm_agy_carbon_high')
     parser.add_argument('--model-override', action='append', default=[])
@@ -113,6 +114,26 @@ def main(argv=None) -> int:
         temporary=target/'arena_v3_run_summary.json.tmp'
         temporary.write_text(json.dumps(result,sort_keys=True,allow_nan=False)+'\n')
         temporary.replace(target/'arena_v3_run_summary.json')
+        if exit_code == 0:
+            from quantum_edge_core.evaluation import evaluate_arena_v3_results, render_arena_winner_report_md
+            from quantum_edge_ml.distillation.qlora_pipeline import export_arena_winner_distillation_jsonl
+            certs=json.loads((target/'isolation_certificates.json').read_text())
+            records={cfg.arm_id:[json.loads(line) for line in (args.checkpoint_dir/run_id/(cfg.arm_id+'.jsonl')).read_text().splitlines()] for cfg in configs}
+            import hashlib
+            for arm,rows in records.items():
+                for i,row in enumerate(rows):
+                    trace=args.checkpoint_dir/run_id/(arm+'.jsonl.traces')/(hashlib.sha256(row['window_id'].encode()).hexdigest()+'.json')
+                    if trace.is_file(): rows[i]={**json.loads(trace.read_text()),**row}
+            winner_report=evaluate_arena_v3_results(run_id=run_id,dataset_sha256=result['dataset_sha256'],clean_cache_all_verified=all(c['clean_cache_verified'] for c in certs),records_by_arm=records,arm_configs_by_id={cfg.arm_id:cfg for cfg in configs})
+            (target/'Arena_Winner_Report.md').write_text(render_arena_winner_report_md(winner_report))
+            (target/'arena_winner_report.json').write_text(winner_report.model_dump_json(indent=2)+'\n')
+            if args.export_qlora_dir:
+                winner=winner_report.recommended_winner or next(iter(winner_report.top2_finalists),None)
+                args.export_qlora_dir.mkdir(parents=True,exist_ok=True)
+                if winner:
+                    export_arena_winner_distillation_jsonl(args.checkpoint_dir/run_id/(winner+'.jsonl'),args.export_qlora_dir/(run_id+'_'+winner+'_sft.jsonl'),winner_arm_id=winner)
+                else:
+                    (args.export_qlora_dir/(run_id+'_NO_WINNER_sft.jsonl')).write_text('')
         if args.out_md:
             args.out_md.parent.mkdir(parents=True,exist_ok=True)
             args.out_md.write_text('# Arena V3 run\n\n```json\n'+json.dumps(result,indent=2,allow_nan=False)+'\n```\n')

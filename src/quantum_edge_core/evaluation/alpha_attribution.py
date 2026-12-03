@@ -259,3 +259,60 @@ class AlphaAttributionEngine:
             except (ValidationError, ValueError, TypeError):
                 continue
         return trades, holds
+
+
+def _validated_bootstrap(values, block_len, n_boot, alpha):
+    values = np.asarray(values, dtype=float)
+    if values.ndim not in (1,2) or len(values)<10 or not np.isfinite(values).all():
+        raise ValueError('bootstrap requires at least 10 finite paired observations')
+    if not 0<alpha<1 or block_len<1 or n_boot<1:
+        raise ValueError('invalid bootstrap parameters')
+    return values, min(int(block_len),len(values))
+
+
+def _mbb_means(values, width, n_boot, seed):
+    n=len(values); rng=np.random.default_rng(seed)
+    means=np.empty((n_boot,)+values.shape[1:])
+    offsets=np.arange(width)
+    for start in range(0,n_boot,128):
+        count=min(128,n_boot-start)
+        starts=rng.integers(n-width+1,size=(count,math.ceil(n/width)))
+        idx=(starts[:,:,None]+offsets).reshape(count,-1)[:,:n]
+        means[start:start+count]=values[idx].mean(axis=1)
+    return means
+
+
+def moving_block_bootstrap_superiority(diff_bps, *, block_len=5,n_boot=5000,alpha=.05,seed=42):
+    values,width=_validated_bootstrap(diff_bps,block_len,n_boot,alpha)
+    if values.ndim!=1: raise ValueError('superiority requires a vector')
+    mean=float(values.mean()); raw=_mbb_means(values,width,n_boot,seed)
+    p=(1+int(np.sum(raw-mean>=mean)))/(n_boot+1)
+    return dict(n_pairs=len(values),mean_diff_bps=mean,ci_lower_95_bps=float(np.quantile(raw,alpha)),
+        ci_upper_95_bps=float(np.quantile(raw,1-alpha)),p_value_raw=p,superiority_raw_passed=bool(p<alpha and mean>0))
+
+
+def holm_bonferroni_adjust(raw_pvalues, *, alpha=.05):
+    if not 0<alpha<1 or any(not np.isfinite(p) or not 0<=p<=1 for p in raw_pvalues.values()):
+        raise ValueError('invalid p-values or alpha')
+    result={}; running=0.; active=True; m=len(raw_pvalues)
+    for i,(arm,p) in enumerate(sorted(raw_pvalues.items(),key=lambda x:(x[1],x[0]))):
+        adjusted=min(1.,max(running,float(p)*(m-i))); running=adjusted
+        reject=bool(active and p<=alpha/(m-i)); active=reject
+        result[arm]=dict(p_value_raw=float(p),p_value_holm=adjusted,threshold=alpha/(m-i),reject_h0=reject)
+    return result
+
+
+def hansen_spa_test(diff_matrix_bps, *, block_len=5,n_boot=5000,alpha=.05,seed=42):
+    d,width=_validated_bootstrap(diff_matrix_bps,block_len,n_boot,alpha)
+    if d.ndim!=2 or d.shape[1]<1: raise ValueError('SPA requires a nonempty model matrix')
+    n,k=d.shape; avg=d.mean(axis=0); centered=d-avg
+    variance=np.mean(centered**2,axis=0)
+    for lag in range(1,min(block_len,n-1)+1):
+        variance+=2*(1-lag/(block_len+1))*np.sum(centered[lag:]*centered[:-lag],axis=0)/n
+    omega=np.sqrt(np.maximum(variance,1e-12)); t=np.sqrt(n)*avg/omega
+    observed=max(0.,float(t.max()))
+    cut=-np.sqrt(2*np.log(max(np.log(max(n,3)),1.0001)))
+    mu=np.where(t<=cut,avg,0.)
+    boot=np.maximum(0.,(_mbb_means(centered+mu,width,n_boot,seed)*np.sqrt(n)/omega).max(axis=1))
+    p=(1+int(np.sum(boot>=observed)))/(n_boot+1)
+    return dict(n_windows=n,n_models=k,t_spa=observed,p_spa_consistent=p,spa_rejected_h0=bool(p<alpha),best_model_index=int(np.argmax(t)))

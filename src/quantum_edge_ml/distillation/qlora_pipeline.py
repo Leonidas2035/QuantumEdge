@@ -89,6 +89,8 @@ def export_distillation_jsonl(
     *,
     min_samples: int = 250,
     journal_path: Path | None = None,
+    winner_model_filter: str | None = None,
+    require_positive_or_disciplined_outcome: bool = False,
 ) -> dict[str, Any]:
     """Export verified teacher ``decision_audits`` from ``UsageLedger`` into ChatML JSONL."""
     db_file = Path(ledger_db)
@@ -120,6 +122,9 @@ def export_distillation_jsonl(
         ).fetchall()
 
         for r in rows:
+            if winner_model_filter is not None and r["model_provider_id"] != winner_model_filter:
+                continue
+            exec_obj = {}
             dec_id = str(r["decision_id"])
             if dec_id in rejected_ids:
                 continue
@@ -155,7 +160,10 @@ def export_distillation_jsonl(
             pnl_val = r["outcome_pnl_vst"]
             if pnl_val is None and dec_id in journal_pnl:
                 pnl_val = journal_pnl[dec_id]
-            if pnl_val is not None and float(pnl_val) < 0.0:
+            if require_positive_or_disciplined_outcome:
+                if not _positive_or_disciplined(dec_payload,exec_obj,pnl_val):
+                    continue
+            elif pnl_val is not None and float(pnl_val) < 0.0:
                 continue
 
             user_ctx = {
@@ -215,6 +223,38 @@ def export_distillation_jsonl(
         "written": written,
         "out_path": str(target_file),
     }
+
+
+def _positive_or_disciplined(decision, execution, pnl):
+    import math
+    profitable=pnl is not None and math.isfinite(float(pnl)) and float(pnl)>0
+    held=decision.get('action')=='HOLD' and (execution.get('hold_correct') is True or decision.get('hold_correct') is True)
+    disciplined=(execution.get('exit_reason')=='LLM_CLOSE' and
+        (execution.get('invalidation_breached') is True or decision.get('thesis_status')=='INVALIDATED'))
+    return profitable or held or disciplined
+
+
+def export_arena_winner_distillation_jsonl(checkpoint_jsonl: Path, out_jsonl: Path, *, winner_arm_id: str, venue_id='BINGX_MAINNET'):
+    if venue_id not in ('BINGX_MAINNET','BINGX_VST'):
+        raise ValueError('unknown venue')
+    lines=[]; skipped=0
+    for line in Path(checkpoint_jsonl).read_text().splitlines():
+        row=json.loads(line)
+        import hashlib
+        trace_path=Path(str(checkpoint_jsonl)+'.traces')/(hashlib.sha256(row['window_id'].encode()).hexdigest()+'.json')
+        if trace_path.is_file(): row={**json.loads(trace_path.read_text()),**row}
+        outcome=row.get('outcomes_mainnet' if venue_id=='BINGX_MAINNET' else 'outcomes_vst') or {}
+        decision=row.get('decision_payload') or row.get('decision')
+        context=row.get('causal_input') or row.get('user_context')
+        verified=row.get('validator_passed') in (True,1)
+        owned=row.get('arm_id')==winner_arm_id
+        if not verified or not owned or not isinstance(decision,dict) or context is None or any(status in ('REJECTED','ERROR','UNKNOWN') for status in (row.get('execution_status'),row.get('status'),outcome.get('status'))) or not _positive_or_disciplined(decision,{**outcome,**{k:row[k] for k in ('hold_correct','invalidation_breached') if k in row}},outcome.get('realized_net_pnl_vst')):
+            skipped+=1;continue
+        record=dict(window_id=row['window_id'],arm_id=winner_arm_id,messages=[{'role':'system','content':DISTILLATION_SYSTEM_PROMPT},{'role':'user','content':json.dumps(context,sort_keys=True,allow_nan=False)},{'role':'assistant','content':json.dumps(decision,sort_keys=True,allow_nan=False)}])
+        lines.append(json.dumps(record,sort_keys=True,allow_nan=False))
+    target=Path(out_jsonl);target.parent.mkdir(parents=True,exist_ok=True)
+    target.write_text('\n'.join(lines)+('\n' if lines else ''))
+    return dict(exported_count=len(lines),skipped_count=skipped,written=True,out_path=str(target))
 
 
 def check_live_local_llm_paused(
@@ -336,5 +376,6 @@ __all__ = [
     "QLoRAConfig",
     "check_live_local_llm_paused",
     "export_distillation_jsonl",
+    "export_arena_winner_distillation_jsonl",
     "run_offline_qlora_and_export_gguf",
 ]
