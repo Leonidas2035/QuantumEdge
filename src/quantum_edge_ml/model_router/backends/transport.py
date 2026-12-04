@@ -730,7 +730,7 @@ class AgyDirectCliTransport(LLMTransport):
         return raw_out_tok, think_tok
 
     @staticmethod
-    def _format_stdin_prompt(req: LLMRequest) -> str:
+    def _format_print_prompt(req: LLMRequest) -> str:
         user_text = req.combined_user_text
         if req.response_schema is not None:
             user_text += "\n\nReturn exactly one JSON object matching the requested schema. Use only the supplied context and do not call tools."
@@ -743,13 +743,13 @@ class AgyDirectCliTransport(LLMTransport):
         *,
         agy_alias: str,
         timeout_sec: float,
+        prompt_text: str,
         resume_session_id: str | None = None,
         response_schema: dict[str, Any] | None = None,
     ) -> list[str]:
         timeout_arg = f"{max(int(timeout_sec), 10)}s"
         cmd: list[str] = [
             self.agy_bin,
-            "--print",
             "--model",
             agy_alias,
             "--sandbox",
@@ -765,19 +765,21 @@ class AgyDirectCliTransport(LLMTransport):
             cmd.extend([AGY_SESSION_RESUME_FLAG, resume_session_id])
         if self.pass_json_schema and response_schema is not None:
             cmd.append(f"--json-schema={json.dumps(response_schema, separators=(',', ':'))}")
+        # Bind the required print value inline so no other flag can be consumed as the prompt.
+        cmd.append(f"--print={prompt_text}")
         return cmd
 
-    async def _invoke_subprocess(self, cmd: list[str], prompt_text: str, timeout_sec: float) -> dict[str, Any]:
+    async def _invoke_subprocess(self, cmd: list[str], timeout_sec: float) -> dict[str, Any]:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            stdin=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(self.workdir),
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(input=prompt_text.encode("utf-8")),
+                proc.communicate(),
                 timeout=float(timeout_sec) + 10.0,
             )
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
@@ -819,7 +821,7 @@ class AgyDirectCliTransport(LLMTransport):
         if not self.preserve_explicit_model_alias:
             model_key = agy_alias.rsplit("-", 1)[0].lower()
         effective_level = ThinkingLevel(agy_alias.rsplit("-", 1)[-1])
-        prompt_text = self._format_stdin_prompt(req)
+        prompt_text = self._format_print_prompt(req)
         input_chars = len(prompt_text)
 
         async def _call_once(target_cmd: list[str]) -> dict[str, Any]:
@@ -836,7 +838,7 @@ class AgyDirectCliTransport(LLMTransport):
                     err_detail = out.get("error") if isinstance(out, dict) else out
                     raise RuntimeError(f"agy returned non-SUCCESS status: {err_detail}")
                 return out
-            return await self._invoke_subprocess(target_cmd, prompt_text, req.timeout_sec)
+            return await self._invoke_subprocess(target_cmd, req.timeout_sec)
 
         first_record_id: str | None = None
         parent_retry_of = req.retry_of
@@ -860,6 +862,7 @@ class AgyDirectCliTransport(LLMTransport):
             cmd = self.build_command(
                 agy_alias=agy_alias,
                 timeout_sec=req.timeout_sec,
+                prompt_text=prompt_text,
                 resume_session_id=resume_id,
                 response_schema=req.response_schema,
             )

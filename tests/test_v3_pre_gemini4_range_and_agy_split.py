@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from quantum_edge_core.contracts.optimization import ScreeningDecisionV1, TradeDecisionV2
+from quantum_edge_core.contracts.optimization import ScreeningDecisionV1, ThinkingLevel, TradeDecisionV2
 from quantum_edge_core.execution.position_sizer import ConvictionPositionSizer
 from quantum_edge_core.execution.risk_guard import RiskConfig, evaluate_htf_alignment_gate
 from quantum_edge_core.execution.venue_profile import build_venue_profile
@@ -16,7 +16,7 @@ from quantum_edge_core.orchestrator.deterministic_orchestrator import (
 )
 from quantum_edge_core.orchestrator.prefix_context_assembler import PrefixContextAssembler, ThesisMemoryStore
 from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
-from quantum_edge_ml.model_router.backends.transport import AgyDirectCliTransport
+from quantum_edge_ml.model_router.backends.transport import AgyDirectCliTransport, LLMRequest
 from quantum_edge_ml.model_router.usage_ledger import UsageLedger
 from tests import test_v3_pre_live_btc_liqmap_and_guards as pre_live
 from tests.test_phase3_orchestrator import _make_4pair_bundle
@@ -118,8 +118,7 @@ def test_agy_direct_stage1_stage2_model_split_and_exact_neon_high_slug(tmp_path,
             self.reply = reply
             self.returncode = 1 if reply is None else 0
 
-        async def communicate(self, input):
-            calls[-1][1].append(input.decode())
+        async def communicate(self):
             if self.reply is None:
                 return b"", b"HTTP 429 Too Many Requests"
             decision, conversation_id = self.reply
@@ -132,7 +131,7 @@ def test_agy_direct_stage1_stage2_model_split_and_exact_neon_high_slug(tmp_path,
             }).encode(), b""
 
     async def subprocess(*cmd, **_kwargs):
-        calls.append((cmd, []))
+        calls.append(cmd)
         return Process(payloads.pop(0))
 
     async def sleep(seconds):
@@ -188,17 +187,18 @@ def test_agy_direct_stage1_stage2_model_split_and_exact_neon_high_slug(tmp_path,
                 assert audit.decision_payload["action"] == "HOLD"
 
         asyncio.run(run())
-        command_list = [cmd for cmd, _ in calls]
+        command_list = calls
         models = [cmd[cmd.index("--model") + 1] for cmd in command_list]
         assert models == ["gemini-4-hydrogen-medium", "gemini-4-neon-high", "gemini-4-neon-high",
                           "gemini-4-hydrogen-medium", "gemini-4-neon-high"]
         assert all("--resume" not in cmd for cmd in command_list[:3])
-        assert command_list[3][-2] == "hydrogen-1"
-        assert command_list[4][-2] == "neon-1"
-        for cmd, stdin in calls:
-            assert "--print" in cmd and "--sandbox" in cmd and "--disable-slash-commands" in cmd
+        assert command_list[3][command_list[3].index("--resume") + 1] == "hydrogen-1"
+        assert command_list[4][command_list[4].index("--resume") + 1] == "neon-1"
+        for cmd in calls:
+            assert "--sandbox" in cmd and "--disable-slash-commands" in cmd
             assert any(arg.startswith("--json-schema=") for arg in cmd)
-            assert "REGIME_HINT=RANGE_EDGE_LIMIT:LONG" in stdin[0]
+            assert cmd[-1].startswith("--print=")
+            assert "REGIME_HINT=RANGE_EDGE_LIMIT:LONG" in cmd[-1]
         assert sleeps == [15.0]
         token_fields = ("provider_input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens", "total_tokens")
         rows = ledger.fetch_usage_rows()
@@ -208,3 +208,42 @@ def test_agy_direct_stage1_stage2_model_split_and_exact_neon_high_slug(tmp_path,
         assert tuple(rows[2][k] for k in token_fields) == (100, 60, 60, 20, 180)
     finally:
         ledger.close()
+
+
+def test_agy_direct_cmd_never_passes_flag_as_print_value(tmp_path, monkeypatch):
+    prompt = 'Reply with valid JSON: {"ok": true}\n' + "x" * (25 * 1024)
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return b'{"status":"SUCCESS","structured_output":{"ok":true}}', b""
+
+    async def subprocess(*cmd, **kwargs):
+        assert "--print" not in cmd
+        assert cmd[-1].startswith("--print=" + prompt)
+        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
+        assert len(cmd[-1].encode()) < 32 * 4096
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", subprocess)
+    with UsageLedger(tmp_path / "usage.sqlite") as ledger:
+        transport = AgyDirectCliTransport(
+            ledger, workdir=tmp_path, pass_json_schema=True, max_transient_retries=0,
+        )
+        resumed = transport.build_command(
+            agy_alias="gemini-4-hydrogen-medium", timeout_sec=30,
+            prompt_text=prompt,
+            resume_session_id="previous", response_schema=schema,
+        )
+        assert "--print" not in resumed
+        assert resumed[-1] == "--print=" + prompt
+        assert resumed[resumed.index("--resume") + 1] == "previous"
+        reply = asyncio.run(transport.generate(LLMRequest(
+            decision_id="agy-print-inline", stage="stage1_screen",
+            model="gemini-4-hydrogen-medium", system_instruction="",
+            p2_dynamic_tail=prompt, thinking_level=ThinkingLevel.MEDIUM,
+            timeout_sec=30, response_schema=schema,
+        )))
+        assert json.loads(reply.text) == {"ok": True}
