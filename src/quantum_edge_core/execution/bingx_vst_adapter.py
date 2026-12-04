@@ -12,7 +12,7 @@ import os
 import random
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 import ccxt
@@ -541,6 +541,35 @@ def _is_harmless_setup_error(exc: Exception) -> bool:
     return any(frag in msg for frag in _HARMLESS_MARGIN_LEV_FRAGMENTS)
 
 
+_margin_mode_lock = threading.Lock()
+
+
+def ensure_vst_margin_mode(client: Any, symbol: str, margin_mode: Literal["ISOLATED", "CROSS"] = "ISOLATED") -> dict[str, Any]:
+    if margin_mode not in ("CROSS", "ISOLATED"):
+        raise ValueError("Unsupported margin mode")
+    if os.getenv("REAL_TRADING", "false").lower() not in ("false", "0", "no", "off"):
+        raise RuntimeError("Demo margin setup requires REAL_TRADING=false")
+    if isinstance(client, ccxt.Exchange) and not is_vst_sandbox_client(client):
+        raise RuntimeError("Margin setup requires BingX VST")
+    symbol = to_ccxt_swap_symbol(symbol)
+    with _margin_mode_lock:
+        cache = getattr(client, "_qe_margin_modes", {})
+        status = "cached"
+        if cache.get(symbol) != margin_mode:
+            try:
+                client.set_margin_mode("CROSSED" if margin_mode == "CROSS" else "ISOLATED", symbol)
+                status = "applied"
+            except Exception as exc:
+                message = str(exc).lower()
+                already = "already crossed" if margin_mode == "CROSS" else "already isolated"
+                if not any(term in message for term in ("margin type not modified", "no need to change", already)):
+                    raise
+                status = "already_set"
+            cache[symbol] = margin_mode
+            client._qe_margin_modes = cache
+        return {"margin_mode": margin_mode, "status": status}
+
+
 def ensure_isolated_margin_and_leverage(
     client: Any,
     *,
@@ -548,6 +577,7 @@ def ensure_isolated_margin_and_leverage(
     leverage: int,
     position_side: str,
     require_isolated: bool = True,
+    margin_mode: Literal["ISOLATED", "CROSS"] = "ISOLATED",
 ) -> dict[str, Any]:
     """Ensure ISOLATED margin mode and target leverage on BingX VST before opening a trade.
 
@@ -579,15 +609,8 @@ def ensure_isolated_margin_and_leverage(
     mm_status = "skipped"
     lev_status = "skipped"
 
-    if require_isolated and callable(set_mm):
-        try:
-            set_mm("ISOLATED", ccxt_sym)
-            mm_status = "applied"
-        except Exception as exc:
-            if _is_harmless_setup_error(exc):
-                mm_status = "already_isolated"
-            else:
-                raise RuntimeError(f"set_margin_mode('ISOLATED', {ccxt_sym}) failed: {exc}") from exc
+    if margin_mode == "CROSS" or (require_isolated and callable(set_mm)):
+        mm_status = ensure_vst_margin_mode(client, symbol, margin_mode)["status"]
 
     if callable(set_lev):
         try:
@@ -968,6 +991,11 @@ def fetch_vst_status(
     free_vst = _opt_float(vst_bucket.get("free"))
     total_vst = _opt_float(vst_bucket.get("total"))
     used_vst = _opt_float(vst_bucket.get("used"))
+    balance_rows = (balance_raw.get("info") or {}).get("data") if isinstance(balance_raw, dict) else None
+    equity_vst = None
+    if isinstance(balance_rows, list):
+        equity_vst = next((_opt_float(row["equity"]) for row in balance_rows if isinstance(row, dict)
+                           and row.get("asset") in ("VST", "USDT") and row.get("equity") is not None), None)
 
     po = _fetch_raw_positions_and_orders(
         client,
@@ -980,6 +1008,7 @@ def fetch_vst_status(
         "balance_vst": {
             "free": free_vst,
             "total": total_vst,
+            **({"equity": equity_vst} if equity_vst is not None else {}),
             "used": used_vst,
         },
         "open_positions_count": po["open_positions_count"],

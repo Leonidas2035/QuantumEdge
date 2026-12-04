@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 import logging
 import math
 
@@ -52,16 +52,23 @@ class LeanExecutor:
         allow_same_side_dca: bool = False,
         max_dca_levels: int = 4,
         capital_budget_vst: float | None = None,
+        margin_mode: Literal["ISOLATED", "CROSS"] = "ISOLATED",
     ) -> None:
+        self.margin_mode = margin_mode
         self.last_executed_decision = None
         self._pending_v3_context = {}
         self.exchange_client = exchange_client
         self.ledger = ledger
         self.risk_guard = risk_guard or LeanRiskGuard()
+        cfg = getattr(self.risk_guard, "config", None)
+        if getattr(cfg, "trading_style", None) == "shark-cross-hedge" and (
+            not cfg.shark_demo or margin_mode != "CROSS" or not allow_hedge or order_fsm is None
+        ):
+            raise ValueError("Shark requires demo CROSS execution with a side-aware FSM")
         self.order_fsm = order_fsm
         self.limit_order_ttl_sec = float(limit_order_ttl_sec)
         self.allow_hedge = allow_hedge
-        self.no_llm_loss_close = no_llm_loss_close
+        self.no_llm_loss_close = no_llm_loss_close or getattr(cfg, "shark_demo", False)
         if allow_same_side_dca and (
             not allow_hedge or order_fsm is None or capital_budget_vst is None
             or not math.isfinite(capital_budget_vst) or capital_budget_vst <= 0
@@ -120,7 +127,7 @@ class LeanExecutor:
         opposing_hedge_ev_bps = context.get("opposing_hedge_ev_bps", opposing_hedge_ev_bps)
         venue_profile = context.get("venue_profile", venue_profile)
         live_spread_bps = context.get("live_spread_bps", live_spread_bps)
-        if venue_profile is not None and decision.action in ("OPEN_LONG", "OPEN_SHORT"):
+        if venue_profile is not None and not self.risk_guard.config.shark_demo and decision.action in ("OPEN_LONG", "OPEN_SHORT"):
             clamp = getattr(self.risk_guard, "clamp_decision_to_risk_budget", self._clamp_decision_to_risk_budget)
             decision = clamp(decision, current_price=current_price, venue_profile=venue_profile, live_spread_bps=live_spread_bps)
         self.last_executed_decision = decision
@@ -198,6 +205,12 @@ class LeanExecutor:
                 capital_budget_vst=self.capital_budget_vst,
                 projected_total_margin_vst=sum(position_margins.values()) + open_entry_margin + entry_margin)
             open_positions_count = max(open_positions_count, len(position_margins))
+        if is_open and getattr(getattr(self.risk_guard, "config", None), "shark_demo", False):
+            observed_legs = {(p.get("symbol"), leg(p)) for p in open_positions or []}
+            observed_legs.update((o.get("symbol"), leg(o)) for o in open_orders or [] if not o.get("reduceOnly"))
+            open_positions_count = max(open_positions_count, len(observed_legs))
+            if decision.qty and decision.qty * current_price > self.risk_guard.config.max_notional_per_pair_vst:
+                return reject("MAX_NOTIONAL_EXCEEDED")
         # 2. 4-rule Risk Guard validation
         allowed, reason = self.risk_guard.validate(
             decision=decision.model_copy(update={"margin_vst": entry_margin}) if dca else decision,
@@ -243,6 +256,8 @@ class LeanExecutor:
                     direction=side, initial_state=OrderThesisState.PENDING_LIMIT,
                     decision_id=decision.decision_id, client_order_id=coid,
                     ttl_sec=self.limit_order_ttl_sec, allow_hedge=True,
+                    **(dict(max_open_legs=self.risk_guard.config.max_open_positions, observed_legs=observed_legs)
+                       if self.risk_guard.config.shark_demo else {}),
                     **(dict(allow_same_side_dca=True, max_dca_levels=limit, capital_budget_vst=self.capital_budget_vst,
                             entry_margin_vst=entry_margin, leverage=decision.leverage,
                             position_margins=position_margins, open_entry_margin=open_entry_margin) if dca else {}))
@@ -263,6 +278,7 @@ class LeanExecutor:
                     leverage=lev,
                     position_side=mapped["positionSide"],
                     require_isolated=self.risk_guard.config.require_isolated_margin,
+                    margin_mode=self.margin_mode,
                 )
             except Exception as exc:
                 err_msg = f"ISOLATED_LEVERAGE_SETUP_FAILED: {exc}"
@@ -316,6 +332,8 @@ class LeanExecutor:
 
         ccxt_symbol = _to_ccxt_swap_symbol(decision.symbol)
 
+        logging.getLogger(__name__).info("Order %s %s positionSide=%s margin_mode=%s reduceOnly=%s",
+                                         coid, decision.symbol, mapped["positionSide"], self.margin_mode, mapped["reduceOnly"])
         # 5. Submit to exchange without blind retries on timeout/exception
         try:
             order = self.exchange_client.create_order(
@@ -400,7 +418,10 @@ class LeanExecutor:
                     pass  # Filled or pending state is already recorded with the reservation.
                 elif decision.action in ("OPEN_LONG", "OPEN_SHORT"):
                     direction = "LONG" if decision.action == "OPEN_LONG" else "SHORT"
-                    if order_type == "limit" and final_status != "FILLED":
+                    if self.risk_guard.config.shark_demo:
+                        # Keep the reservation until the exchange position snapshot confirms the fill.
+                        init_st = OrderThesisState.PENDING_LIMIT
+                    elif order_type == "limit" and final_status != "FILLED":
                         init_st = OrderThesisState.PENDING_LIMIT
                     elif decision.sl_price is not None and decision.sl_price > 0:
                         init_st = OrderThesisState.OPEN_PROTECTED

@@ -285,6 +285,13 @@ class ConvictionPositionSizer:
         cost_frac = (c_in + c_out) / 10_000.0
 
         conviction = _clip01(1.0 - risk_score)
+        if risk_config.shark_demo:
+            leverage = min(risk_config.max_leverage, venue.get_spec(symbol).max_leverage)
+            margin = min(risk_config.shark_margin_vst, risk_config.max_margin_vst,
+                         risk_config.max_notional_per_pair_vst / leverage)
+            notional = margin * leverage
+            return SizingResult(risk_score, conviction, components, notional, margin, leverage,
+                                sl_dist * 10000, notional * (sl_dist + cost_frac))
         risk_budget = risk_config.min_risk_per_trade_vst + (risk_config.max_risk_per_trade_vst - risk_config.min_risk_per_trade_vst) * conviction
 
         eff_max_leverage = int(risk_config.max_leverage)

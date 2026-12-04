@@ -509,8 +509,8 @@ async def run_persistent_session(
     symbols = tuple(s.strip().upper() for s in str(args.symbols).split(",") if s.strip())
     runner_mode = getattr(args, "mode", "polling")
     trading_style = getattr(args, 'trading_style', 'standard')
-    allow_hedge = bool(getattr(args, 'allow_hedge', False) or trading_style == 'scalp-hedge')
-    no_llm_loss_close = bool(getattr(args, 'no_llm_loss_close', False) or trading_style == 'scalp-hedge')
+    allow_hedge = bool(getattr(args, 'allow_hedge', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge'))
+    no_llm_loss_close = bool(getattr(args, 'no_llm_loss_close', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge'))
     scalp_tp_vst = _resolve_scalp_tp_vst(getattr(args, "scalp_tp_vst", None), trading_style)
     min_ev_floor_bps = getattr(args, 'min_ev_floor_bps', None)
     if min_ev_floor_bps is None:
@@ -540,6 +540,19 @@ async def run_persistent_session(
     )
     if not 0 < args.min_risk_vst <= args.max_risk_vst:
         raise ValueError("risk budgets must be positive and ordered")
+    shark = trading_style == "shark-cross-hedge"
+    margin_mode = getattr(args, "margin_mode", "ISOLATED")
+    if shark:
+        if margin_mode != "CROSS" or not set(symbols) <= set(QUANTUMEDGE_DEFAULT_UNIVERSE):
+            raise ValueError("Shark requires CROSS and the configured VST altcoin universe")
+        if not (0 < args.shark_margin_vst <= args.max_margin_vst and args.shark_tp_vst > 0
+                and args.auto_hedge_loss_vst >= 0 and 1 <= args.max_open_legs <= 6):
+            raise ValueError("Invalid Shark sizing or protection settings")
+        risk_cfg.trading_style = trading_style
+        if not risk_cfg.shark_demo:
+            raise ValueError("Shark requires REAL_TRADING=false")
+        risk_cfg.shark_margin_vst = args.shark_margin_vst
+        risk_cfg.max_open_positions = args.max_open_legs
     risk_cfg.min_risk_per_trade_vst = args.min_risk_vst
     risk_cfg.max_risk_per_trade_vst = args.max_risk_vst
     risk_guard = LeanRiskGuard(risk_cfg)
@@ -607,7 +620,7 @@ async def run_persistent_session(
         order_fsm=order_fsm,
         limit_order_ttl_sec=limit_ttl_sec,
         allow_hedge=allow_hedge,
-        no_llm_loss_close=no_llm_loss_close,
+        no_llm_loss_close=no_llm_loss_close, margin_mode=margin_mode,
     )
     bridge_type = _ScalpSessionBridge if trading_style == "scalp-hedge" else HarnessBridge
     bridge = bridge_type(executor, journal_path=args.journal_path)
@@ -670,7 +683,9 @@ async def run_persistent_session(
         thesis_store=thesis_store,
         order_ledger=order_ledger, usage_ledger=usage_ledger,
         dry_run=dry_run,
-        allow_hedge=allow_hedge, scalp_take_profit_vst=scalp_tp_vst,
+        allow_hedge=allow_hedge, scalp_take_profit_vst=args.shark_tp_vst if shark else scalp_tp_vst,
+        trading_style=trading_style, margin_mode=margin_mode,
+        auto_hedge_loss_vst=args.auto_hedge_loss_vst if shark else 0,
     )
     watcher_runs = 0
     watcher_actions: list[str] = []
@@ -874,7 +889,7 @@ async def run_persistent_session(
             "duration_sec": duration_sec,
             "dry_run": dry_run,
             "transport": args.transport,
-            "trading_style": trading_style,
+            "trading_style": trading_style, "margin_mode": margin_mode,
             "scalp_tp_vst": scalp_tp_vst,
             "model": args.model,
             "reuse_session": reuse_session,
@@ -1348,6 +1363,7 @@ async def run_persistent_session(
                 fetch_vst_status, ex_client, fallback_symbols=symbols
             )
             scoped = scope_vst_status_to_symbols(raw_status, symbols)
+            unresolved_exits = set()
             for pos in scoped.get("open_positions") or []:
                 sym = str(pos.get("symbol") or "").upper()
                 side_raw = str(pos.get("positionSide") or pos.get("side") or "").upper()
@@ -1365,17 +1381,22 @@ async def run_persistent_session(
                             "reason": "Persistent session close_on_exit cleanup",
                         }
                     )
-                    await asyncio.to_thread(
+                    close_result = await asyncio.to_thread(
                         bridge.submit_decision,
                         dec,
                         current_price=mark,
                         open_positions_count=int(scoped.get("open_positions_count") or 0),
                         position_qty=qty,
+                        **(dict(open_positions=scoped["open_positions"], open_orders=scoped.get("open_orders", []),
+                                protective_close=True) if shark else {}),
                     )
+                    if shark and close_result.status != "FILLED":
+                        unresolved_exits.add(sym)
+                        continue
                     exit_cleanup["closed_symbols"].append(sym)
             for sym in symbols:
                 c_res = await asyncio.to_thread(
-                    cancel_vst_open_orders, ex_client, sym, entry_only=False
+                    cancel_vst_open_orders, ex_client, sym, entry_only=sym in unresolved_exits
                 )
                 exit_cleanup["cancelled_orders"][sym] = c_res.get("cancelled_count", 0)
 
@@ -1465,8 +1486,19 @@ async def run_persistent_session(
     return summary
 
 
+class _SessionParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        values = super().parse_args(args, namespace)
+        shark = values.trading_style == "shark-cross-hedge"
+        if values.margin_mode is None:
+            values.margin_mode = "CROSS" if shark else "ISOLATED"
+        if values.limit_order_ttl_min is None:
+            values.limit_order_ttl_min = 6.0 if shark else 20.0
+        return values
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _SessionParser(
         prog="run_vst_session",
         description="Persistent RAM-First single-process BingX VST Session Runner",
     )
@@ -1497,7 +1529,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--min-risk-vst', type=float, default=25.0)
     parser.add_argument('--max-risk-vst', type=float, default=40.0)
     parser.add_argument('--fail-on-foreign-positions', action='store_true')
-    parser.add_argument('--trading-style' , choices=('standard', 'arena_standard', 'scalp-hedge'), default='standard')
+    parser.add_argument('--trading-style' , choices=('standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge'), default='standard')
     parser.add_argument('--allow-hedge', action='store_true')
     parser.add_argument('--no-llm-loss-close', action='store_true')
     parser.add_argument('--scalp-tp-vst', type=float, default=None)
@@ -1521,7 +1553,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage2-timeout", type=float, default=150.0)
     parser.add_argument("--be-trigger-pct", type=float, default=0.50, help="Breakeven SL trigger move pct (default: 0.50)")
     parser.add_argument("--be-offset-pct", type=float, default=0.20, help="Breakeven SL lock offset pct (default: 0.20)")
-    parser.add_argument("--limit-order-ttl-min", type=float, default=20.0, help="Cancel unfilled entry LIMIT orders older than N minutes (default: 20.0, 0=disabled)")
+    parser.add_argument("--margin-mode", choices=("ISOLATED", "CROSS"))
+    parser.add_argument("--max-open-legs", type=int, default=6)
+    parser.add_argument("--shark-margin-vst", type=float, default=500.0)
+    parser.add_argument("--shark-tp-vst", type=float, default=30.0)
+    parser.add_argument("--auto-hedge-loss-vst", type=float, default=45.0)
+    parser.add_argument("--limit-order-ttl-min", type=float, default=None, help="Cancel unfilled entry LIMIT orders older than N minutes (default: 20.0, 0=disabled)")
     parser.add_argument("--no-breakeven-sl", dest="enable_breakeven_sl", action="store_false", default=True, help="Disable deterministic breakeven SL move in watcher")
     parser.add_argument("--no-btc-leader", dest="include_btc_leader", action="store_false", default=True, help="Disable read-only BTC_LEADER pulse in PreFetchCoordinator")
     cg_grp = parser.add_mutually_exclusive_group()

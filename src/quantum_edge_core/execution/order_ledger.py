@@ -412,6 +412,8 @@ class OrderThesisFSMStore:
         ttl_sec: float = 1200.0,
         now_utc: datetime | None = None,
         replace_pending_limit: bool = False,
+        max_open_legs: int | None = None,
+        observed_legs: set[tuple[str, str]] | None = None,
         allow_hedge: bool = False,
         allow_same_side_dca: bool = False,
         max_dca_levels: int = 4,
@@ -463,6 +465,13 @@ class OrderThesisFSMStore:
                             f"SINGLE_ACTIVE_THESIS_VIOLATION: {sym} already in state {cur_state.value} "
                             f"(thesis_id={row['thesis_id']})"
                         )
+            if max_open_legs is not None:
+                occupied = set(observed_legs or ())
+                occupied.update((r[0], r[1]) for r in self._conn.execute(
+                    "SELECT symbol, direction FROM order_thesis_fsm WHERE state != 'FLAT'"
+                ))
+                if len(occupied) >= max_open_legs:
+                    raise ValueError("MAX_OPEN_POSITIONS_REACHED")
             if capital_budget_vst is not None and allow_same_side_dca:
                 if not client_order_id or entry_margin_vst <= 0:
                     raise ValueError("DCA_RESERVATION_DATA_MISSING")

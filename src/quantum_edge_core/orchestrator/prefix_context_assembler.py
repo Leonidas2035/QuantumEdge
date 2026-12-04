@@ -31,10 +31,11 @@ from quantum_edge_core.orchestrator.deterministic_orchestrator import (
     format_forecast_for_prompt,
     format_market_feature_line,
     format_scenario_line,
+    leg_availability,
     format_tactical_indicators_line,
     serialize_stage2_candidate,
 )
-from quantum_edge_core.orchestrator.prompts import build_p0_static_prefix
+from quantum_edge_core.orchestrator.prompts import SHARK_CROSS_HEDGE_ADDENDUM, build_p0_static_prefix
 from quantum_edge_ml.model_router.backends.transport import ImageAttachment
 from quantum_edge_ml.model_router.router.cache import ImplicitCacheEvictionMonitor
 
@@ -385,6 +386,17 @@ class PrefixContextAssembler:
             extra_reference_playbook=extra_reference_playbook
         )
 
+        if trading_style == "shark-cross-hedge":
+            self.p0_static += "\n" + SHARK_CROSS_HEDGE_ADDENDUM
+
+    @staticmethod
+    def _leg_status_line(bundle: Any) -> str:
+        legs = leg_availability(bundle)
+        return "LEGS_AVAIL|" + "|".join(
+            f"{sym}:LONG={legs[sym, 'LONG']},SHORT={legs[sym, 'SHORT']}"
+            for sym in sorted(bundle.contexts_by_symbol)
+        )
+
     def _build_p1_slow(self, contexts_by_symbol: dict[str, dict[str, Any]]) -> str:
         parts: list[str] = ["=== P1_HOURLY_MACRO_LAYER ==="]
         for sym in sorted(contexts_by_symbol.keys()):
@@ -492,6 +504,8 @@ class PrefixContextAssembler:
                 sort_keys=True,
             ),
         ]
+        if self.trading_style == "shark-cross-hedge":
+            p2_parts.append(self._leg_status_line(bundle))
         intra_delta = self._intra_hour_thesis_delta()
         if intra_delta:
             p2_parts.append(intra_delta)
@@ -596,6 +610,8 @@ class PrefixContextAssembler:
             p2_parts.append('EXEC_PROFILE_V1|style=ARENA_STANDARD|risk_budget_vst=25..40|no_loss_close=NO|invalidation_exit=REQUIRED|prefer_limit=YES|note=Close or reduce IMMEDIATELY upon invalidation_price breach; never wait passively for exchange STOP_MARKET.')
         if self.trading_style == 'scalp-hedge':
             p2_parts.append('EXEC_PROFILE_V1|style=SCALP_HEDGE|target_net_tp_vst=30..50|no_loss_close=CONDITIONAL|invalidation_escape=YES|hedge_on_setup_flip=YES|prefer_limit=YES|note=Harvest 30-50 VST profits quickly; Close invalidated legs if no positive EV hedge exists; open opposing hedge leg when setup flips.')
+        if self.trading_style == "shark-cross-hedge":
+            p2_parts.append(self._leg_status_line(bundle))
         intra_delta = self._intra_hour_thesis_delta()
         if intra_delta:
             p2_parts.append(intra_delta)

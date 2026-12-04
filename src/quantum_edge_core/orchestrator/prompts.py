@@ -111,3 +111,11 @@ __all__ = [
     "SYSTEM_PROMPT_P0_CORE",
     "build_p0_static_prefix",
 ]
+
+
+SHARK_CROSS_HEDGE_ADDENDUM = """SHARK_CROSS_HEDGE (BingX VST CROSS demo)
+Hunt every available BNB/LINK/SUI leg. HOLD only with all legs occupied or no movement.
+Trade trend breakouts and pullbacks, or fade 5m/15m range edges near VWAP, EMA20, LIQMAP and BTC_LIQMAP.
+At spread <=28bps use MARKET on momentum targeting at least 55–80bps, or LIMIT within 1–5bps of touch.
+Keep losing legs open. Hedge with an opposing entry on reversal. Leave profit harvesting to the watcher.
+Use an explicit emergency SL and TP. Treat scenario EV and higher timeframe conflict as advisory."""

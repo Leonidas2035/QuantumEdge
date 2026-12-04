@@ -359,6 +359,20 @@ def format_market_feature_line(feat: MarketFeatureSetV1 | Mapping[str, Any] | No
     return ""
 
 
+def leg_availability(bundle):
+    legs = {(symbol, side): "FREE" for symbol in sorted(bundle.contexts_by_symbol)
+            for side in ("LONG", "SHORT")}
+    for order in bundle.vst_status.get("open_orders") or []:
+        key = (order.get("symbol"), str(order.get("positionSide") or "").upper())
+        if key in legs and not order.get("reduceOnly"):
+            legs[key] = "PENDING"
+    for pos in bundle.vst_status.get("open_positions") or []:
+        key = (pos.get("symbol"), str(pos.get("positionSide") or pos.get("side")).upper())
+        if key in legs:
+            legs[key] = f"OPEN(uPnL={pos.get('unrealized_pnl')})"
+    return legs
+
+
 def format_scenario_line(scen: SymbolScenariosV1 | Mapping[str, Any] | None) -> str:
     """Render compact SCEN_V1 line for Stage-1/Stage-2 P2 when ScenarioEngine eval is present."""
     if scen is None:
@@ -1230,7 +1244,7 @@ class DeterministicTradingOrchestrator:
         stage1_model_id: str | None = None,
         stage1_timeout_sec: float = 90.0,
         stage2_timeout_sec: float = 150.0,
-        trading_style: Literal['standard', 'arena_standard', 'scalp-hedge'] = 'standard',
+        trading_style: Literal['standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge'] = 'standard',
         allow_hedge: bool = False,
         no_llm_loss_close: bool = False,
         scalp_tp_vst: float | None = None,
@@ -1475,6 +1489,10 @@ class DeterministicTradingOrchestrator:
         stage1_usage = s1_local_resp.usage if local_stage1_used else s1_resp.usage
 
         escalation_reason: str | None = None
+        shark = self.trading_style == "shark-cross-hedge"
+        legs = leg_availability(scoped_bundle) if shark else {}
+        free_symbols = [symbol for (symbol, side), state in legs.items() if state == "FREE"]
+        shark_drill = bool(free_symbols) and sum(state != "FREE" for state in legs.values()) < risk_cfg.max_open_positions
         if local_stage1_used:
             esc_router = (
                 self.effort_router
@@ -1495,7 +1513,7 @@ class DeterministicTradingOrchestrator:
                     'has_underwater_position': any(p.get('unrealized_pnl') is not None and float(p['unrealized_pnl']) < 0 for p in scoped_vst.get('open_positions', []))}
                    if self.trading_style == 'scalp-hedge' else {}),
             )
-            if not should_escalate:
+            if not should_escalate and not shark_drill:
                 fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
                 primary_sym = screen.candidate_symbol or fallback_sym
                 reg_str = (
@@ -1542,7 +1560,7 @@ class DeterministicTradingOrchestrator:
                 )
                 self.ledger.record_decision_audit(audit)
                 return audit
-        elif screen.action == "HOLD":
+        elif screen.action == "HOLD" and not shark_drill:
             fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
             primary_sym = screen.candidate_symbol or fallback_sym
             reg_str = (
@@ -1586,6 +1604,8 @@ class DeterministicTradingOrchestrator:
 
         # === STAGE 2: Candidate Deep Drill-Down ===
         cand_sym = str(screen.candidate_symbol or "").strip().upper()
+        if shark_drill and (screen.action == "HOLD" or cand_sym not in free_symbols):
+            cand_sym = max(free_symbols, key=lambda sym: scenarios_map[sym].best_direction().best_ev_bps if sym in scenarios_map else 0)
         if not cand_sym and local_stage1_used:
             # Resolve target symbol when a local HOLD was escalated (e.g. LOW_CONF_HIGH_EV_ESCALATION)
             for pos_obj in scoped_bundle.vst_status.get("open_positions") or []:
@@ -1635,7 +1655,7 @@ class DeterministicTradingOrchestrator:
         underwater_cand = any(p.get('unrealized_pnl') is not None and float(p['unrealized_pnl']) < 0
                               for p in self._find_open_positions(scoped_bundle.vst_status, cand_sym))
         if (
-            self.enable_scenario_ev_pre_filter
+            self.enable_scenario_ev_pre_filter and not shark
             and (not underwater_cand if self.trading_style == 'scalp-hedge' else active_cand_pos is None)
             and cand_scen is not None
             and not (cand_scen.long_eval.is_range_edge_limit or cand_scen.short_eval.is_range_edge_limit)
@@ -1739,7 +1759,16 @@ class DeterministicTradingOrchestrator:
             ok_val, val_reason = False, f"SYMBOL_OUT_OF_SCOPE:{decision_v2.symbol}"
         else:
             target_ctx = scoped_bundle.contexts_by_symbol[decision_v2.symbol]
-            ok_val, val_reason = self._post_validate_trade(decision_v2, target_ctx)
+            ok_val, val_reason = self._post_validate_trade(decision_v2, target_ctx, shark=shark)
+        if shark and decision_v2.action in ("CLOSE_LONG", "CLOSE_SHORT", "REDUCE"):
+            positions = self._find_open_positions(scoped_bundle.vst_status, decision_v2.symbol)
+            if decision_v2.action == "REDUCE" and len(positions) != 1:
+                ok_val, val_reason = False, "SHARK_REDUCE_REQUIRES_SINGLE_LEG"
+            for pos in positions:
+                side = str(pos.get("positionSide") or pos.get("side") or "").upper()
+                if decision_v2.action in ("REDUCE", f"CLOSE_{side}") and float(pos.get("unrealized_pnl") or 0) < 0:
+                    ok_val, val_reason = False, "BLOCKED_NO_LOSS_CLOSE_SHARK"
+                    break
         exec_res: dict[str, Any] | None = None
         decision_payload = decision_v2.model_dump(mode="json")
         if self.local_transport is not None:
@@ -1829,8 +1858,10 @@ class DeterministicTradingOrchestrator:
                     "require_limit_order": htf_verdict.require_limit_order,
                     "reason": htf_verdict.reason,
                 }
+                if shark:
+                    htf_verdict = None
                 if (
-                    htf_verdict.require_limit_order
+                    htf_verdict is not None and htf_verdict.require_limit_order
                     and htf_verdict.status in ("ALIGNED", "COUNTER_TREND_SCALED")
                 ):
                     lean_dict["order_type"] = "LIMIT"
@@ -1854,6 +1885,9 @@ class DeterministicTradingOrchestrator:
                     htf_verdict=htf_verdict,
                     venue_profile=self.venue_profile,
                 )
+                if shark:
+                    lean_dict["qty"] = None
+                    pos_qty = None
                 lean_dict["margin_vst"] = sizing.margin_vst
                 lean_dict["leverage"] = sizing.leverage
                 decision_payload["sizing"] = sizing.to_audit_dict()
@@ -2069,7 +2103,7 @@ class DeterministicTradingOrchestrator:
 
     @staticmethod
     def _post_validate_trade(
-        dec: TradeDecisionV2, cand_ctx: dict[str, Any]
+        dec: TradeDecisionV2, cand_ctx: dict[str, Any], *, shark: bool = False
     ) -> tuple[bool, str]:
         if dec.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT", "REDUCE"):
             return True, "OK"
@@ -2087,7 +2121,7 @@ class DeterministicTradingOrchestrator:
         if (
             dec.order_type == "MARKET"
             and spread_bps >= 15.0
-            and tp_bps < max(70.0, 2.5 * spread_bps)
+            and tp_bps < (55.0 if shark and spread_bps <= 28 else max(70.0, 2.5 * spread_bps))
         ):
             return (
                 False,

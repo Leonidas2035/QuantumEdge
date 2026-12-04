@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import math
+import os
 from typing import Any, Literal
 
 from quantum_edge_core.contracts.lean import TradeDecision
@@ -179,6 +180,13 @@ class RiskConfig:
     sl_spread_mult: float = 1.8
     enforce_risk_budget_cap: bool = True
     entry_enabled: bool = True
+    trading_style: str = "standard"
+    shark_margin_vst: float = 500.0
+
+    @property
+    def shark_demo(self) -> bool:
+        return self.trading_style == "shark-cross-hedge" and os.getenv("REAL_TRADING", "false").lower() in ("false", "0")
+
 
     @classmethod
     def for_qe_isolated_50x(
@@ -248,6 +256,8 @@ class LeanRiskGuard:
         eff_htf = htf_verdict or self._pending_htf_verdicts.pop(
             str(decision.decision_id), None
         )
+        if self.config.shark_demo and no_llm_loss_close and decision.action.startswith("CLOSE_") and (open_position_unrealized_pnl_vst or 0) < 0:
+            return False, "BLOCKED_NO_LOSS_CLOSE_SHARK"
         if (no_llm_loss_close and decision.action in ("CLOSE_LONG", "CLOSE_SHORT")
                 and open_position_unrealized_pnl_vst is not None
                 and open_position_unrealized_pnl_vst < 0
@@ -269,7 +279,7 @@ class LeanRiskGuard:
             return False, "CAPITAL_BUDGET_EXCEEDED"
 
         # 0. Soft HTF Alignment Gate (QE-06B)
-        if eff_htf is not None and eff_htf.status == "REJECT_HTF_BETA_CONFLICT":
+        if not self.config.shark_demo and eff_htf is not None and eff_htf.status == "REJECT_HTF_BETA_CONFLICT":
             reason_str = eff_htf.reason
             if not reason_str.startswith("REJECT_HTF_BETA_CONFLICT"):
                 reason_str = f"REJECT_HTF_BETA_CONFLICT: {reason_str}"
@@ -282,9 +292,9 @@ class LeanRiskGuard:
             return False, f"SYMBOL_NOT_ALLOWED: {decision.symbol}"
 
         if decision.order_type == "LIMIT" and current_price > 0 and decision.entry_price is not None:
-            if decision.action == "OPEN_LONG" and decision.entry_price > current_price * 1.0015:
+            if decision.action == "OPEN_LONG" and decision.entry_price > current_price * (1.0035 if self.config.shark_demo else 1.0015):
                 return False, "LIMIT_BUY_ABOVE_MARKET"
-            if decision.action == "OPEN_SHORT" and decision.entry_price < current_price * 0.9985:
+            if decision.action == "OPEN_SHORT" and decision.entry_price < current_price * (0.9965 if self.config.shark_demo else 0.9985):
                 return False, "LIMIT_SELL_BELOW_MARKET"
 
         # 2. Margin, leverage, and max notional per pair bounds
@@ -337,7 +347,7 @@ class LeanRiskGuard:
                 )
 
         if (
-            self.config.enforce_sl_before_liquidation
+            not self.config.shark_demo and self.config.enforce_sl_before_liquidation
             and decision.leverage >= 10
             and ref_price > 0
             and decision.sl_price is not None
@@ -350,7 +360,7 @@ class LeanRiskGuard:
                     f"SL_BEYOND_LIQUIDATION_BUFFER: sl_dist={sl_distance_pct * 100.0:.2f}% > max_safe={max_sl_distance_pct * 100.0:.2f}% at {decision.leverage}x",
                 )
 
-        if venue_profile is not None and decision.sl_price is not None and ref_price > 0:
+        if not self.config.shark_demo and venue_profile is not None and decision.sl_price is not None and ref_price > 0:
             sl_rate = abs(ref_price - decision.sl_price) / ref_price
             side = "LONG" if decision.action == "OPEN_LONG" else "SHORT"
             _, liq_dist_pct, _ = venue_profile.calc_isolated_liquidation(decision.symbol, side, ref_price, decision.leverage)

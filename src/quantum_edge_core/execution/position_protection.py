@@ -75,6 +75,9 @@ class PositionProtectionWatcher:
         dry_run: bool = False,
         allow_hedge: bool = False,
         scalp_take_profit_vst: float | None = None,
+        margin_mode: Literal["ISOLATED", "CROSS"] = "ISOLATED",
+        trading_style: str = "standard",
+        auto_hedge_loss_vst: float = 45.0,
         order_ledger=None,
         usage_ledger=None,
     ) -> None:
@@ -120,7 +123,13 @@ class PositionProtectionWatcher:
         self.thesis_store = thesis_store
         self.dry_run = dry_run
         self.allow_hedge = allow_hedge
-        self.scalp_take_profit_vst = scalp_take_profit_vst
+        self.margin_mode = margin_mode
+        self.shark = trading_style == "shark-cross-hedge"
+        if self.shark and (margin_mode != "CROSS" or not allow_hedge or not self.venue_profile.is_sandbox):
+            raise ValueError("Shark watcher requires VST CROSS hedge mode")
+        self.auto_hedge_loss_vst = auto_hedge_loss_vst
+        self.peak_equity = 0.0
+        self.scalp_take_profit_vst = 30 if self.shark and scalp_take_profit_vst is None else scalp_take_profit_vst
         self._harvest_pending: set[tuple[str, str]] = set()
         self._last_feed_ts = time.time()
         self._be_moved_positions: dict[tuple[str, str], float] = {}
@@ -232,6 +241,8 @@ class PositionProtectionWatcher:
         if status is None:
             if fetch_vst_status is not _ORIG_FETCH_VST_STATUS:
                 status = await asyncio.to_thread(fetch_vst_status, self.client)
+            elif self.margin_mode == "CROSS":
+                status = await asyncio.to_thread(fetch_vst_status, self.client, fallback_symbols=tuple(sorted(self.allowed_symbols)))
             else:
                 status = await asyncio.to_thread(
                     fetch_vst_positions_and_orders,
@@ -239,6 +250,13 @@ class PositionProtectionWatcher:
                     fallback_symbols=tuple(sorted(self.allowed_symbols)),
                     cache_ttl_sec=self._effective_status_ttl_sec(),
                 )
+        drawdown = float(status.get("account_drawdown_pct") or 0)
+        balance = status.get("balance_vst") or {}
+        equity = balance.get("equity", balance.get("total"))
+        if self.margin_mode == "CROSS" and equity is not None:
+            self.peak_equity = max(self.peak_equity, float(equity))
+            if self.peak_equity > 0:
+                drawdown = max(drawdown, (self.peak_equity - float(equity)) * 100 / self.peak_equity)
         all_positions = status.get("open_positions") or []
         all_orders = status.get("open_orders") or []
         actions_taken: list[str] = []
@@ -307,7 +325,12 @@ class PositionProtectionWatcher:
         reduce_only_orphans = [
             o
             for o in managed_orders
-            if str(o.get("symbol") or "").upper() not in active_pos_symbols
+            if (str(o.get("symbol") or "").upper() not in active_pos_symbols
+                or (self.shark and o.get("positionSide") in ("LONG", "SHORT")
+                    and (o.get("symbol"), o["positionSide"]) not in active_pos_keys
+                    and not any(entry.get("symbol") == o.get("symbol") and entry.get("positionSide") == o["positionSide"]
+                                and not entry.get("reduceOnly") and entry.get("type", "").upper() == "LIMIT"
+                                for entry in scoped_orders)))
             and (
                 o.get("reduceOnly") is True
                 or str(o.get("rawType") or o.get("type") or "").upper()
@@ -329,7 +352,7 @@ class PositionProtectionWatcher:
                         and not self._is_managed_order(o)
                         for o in scoped_orders
                     )
-                    if has_foreign_on_sym:
+                    if has_foreign_on_sym or self.allow_hedge:
                         if not is_vst_sandbox_client(self.client):
                             raise RuntimeError(
                                 "Refusing to cancel orders: client is not verified in BingX VST sandbox mode or REAL_TRADING is enabled."
@@ -456,7 +479,7 @@ class PositionProtectionWatcher:
             est_liq_p: float | None = None
             adaptive_guard_pct = self.max_liq_distance_pct
             if (
-                pos_side in ("LONG", "SHORT")
+                self.margin_mode == "ISOLATED" and pos_side in ("LONG", "SHORT")
                 and entry_px > 0
                 and lev_val is not None
                 and lev_val > 0
@@ -497,7 +520,12 @@ class PositionProtectionWatcher:
                 )
             )
 
-            if near_liq or (not has_sl and feed_stale and not in_sl_grace):
+            if self.margin_mode == "CROSS":
+                near_liq = crossed_liq or bool(eff_liq_p and mark > 0 and abs(mark - eff_liq_p) / mark < 0.015)
+                emergency = near_liq or drawdown >= 35
+            else:
+                emergency = near_liq or (not has_sl and feed_stale and not in_sl_grace)
+            if emergency:
                 close_action = "CLOSE_LONG" if "LONG" in side else "CLOSE_SHORT"
                 dec = TradeDecision.model_validate(
                     {
@@ -528,12 +556,37 @@ class PositionProtectionWatcher:
             pnl = pos.get('unrealized_pnl')
             pending_close = any(o.get('reduceOnly') is True and str(o.get('positionSide') or '').upper() == pos_side
                                 and str(o.get('rawType') or o.get('type') or '').upper() in ('MARKET', 'LIMIT') for o in sym_orders)
+            if self.shark and qty > 0 and mark > 0 and pos_side and pnl is not None:
+                spread = float(pos.get("spread_bps") or self.venue_profile.get_spec(sym).typical_spread_bps)
+                costs = qty * mark * (self.venue_profile.taker_fee_bps + spread / 2) / 10000
+                opposite = "SHORT" if pos_side == "LONG" else "LONG"
+                pending_entry = any(o.get("symbol") == sym and not o.get("reduceOnly")
+                                    and str(o.get("positionSide") or "").upper() in (opposite, "", "BOTH")
+                                    for o in scoped_orders)
+                if (self.auto_hedge_loss_vst > 0 and float(pnl) <= -self.auto_hedge_loss_vst
+                        and (sym, opposite) not in active_pos_keys and not pending_entry
+                        and lev_val and not (self.order_fsm and self.order_fsm.has_active_thesis(sym, opposite))):
+                    sign = 1 if opposite == "LONG" else -1
+                    hedge = TradeDecision(decision_id=f"prot-hedge-{uuid.uuid4().hex[:12]}", symbol=sym,
+                        action=f"OPEN_{opposite}", order_type="MARKET", qty=qty, leverage=int(lev_val),
+                        margin_vst=qty * mark / lev_val, sl_price=mark * (1 - sign * 0.08),
+                        tp_price=mark * (1 + sign * 0.01), reason="SHARK_AUTO_HEDGE")
+                    if self.dry_run:
+                        actions_taken.append(f"DRY_AUTO_HEDGE:{sym}:{opposite}")
+                    else:
+                        result = await asyncio.to_thread(self.bridge.submit_decision, hedge,
+                            current_price=mark, open_positions_count=len(positions),
+                            open_positions=positions, open_orders=scoped_orders)
+                        tag = "AUTO_HEDGE_OPENED" if result.status in ("SUBMITTED", "FILLED") else f"AUTO_HEDGE_{result.status}"
+                        actions_taken.append(f"{tag}:{sym}:{opposite}")
+                        invalidate_vst_status_cache(self.client)
+                pnl = float(pnl) - costs
             if (self.scalp_take_profit_vst is not None and pnl is not None and pos_side in ('LONG', 'SHORT')
                     and qty > 0 and float(pnl) >= self.scalp_take_profit_vst and (sym, pos_side) not in self._harvest_pending and not pending_close):
                 close_action = f'CLOSE_{pos_side}'
                 dec = TradeDecision.model_validate({'decision_id': f'prot-scalp-{sym.lower()}-{uuid.uuid4().hex[:12]}',
                     'symbol': sym, 'action': close_action, 'order_type': 'MARKET', 'qty': qty,
-                    'reason': f'SCALP_TP_HARVEST_{pos_side}'})
+                    'reason': f'SHARK_TP_HARVEST:{sym}:{pos_side}' if self.shark else f'SCALP_TP_HARVEST_{pos_side}'})
                 if not self.dry_run:
                     result = await asyncio.to_thread(self.bridge.submit_decision, dec, current_price=mark,
                         open_positions_count=len(positions), position_qty=qty, open_positions=positions,
@@ -544,7 +597,11 @@ class PositionProtectionWatcher:
                         actions_taken.append(f'SCALP_TP_REJECTED_{pos_side}:{sym}:{result.status}')
                         continue
                     invalidate_vst_status_cache(self.client)
-                actions_taken.append(f'SCALP_TP_HARVEST_{pos_side}:{sym}')
+                if self.shark:
+                    tag = "DRY_SHARK_TP_HARVEST" if self.dry_run else ("SHARK_TP_UNCONFIRMED" if result.status == "UNKNOWN" else "SHARK_TP_HARVEST")
+                    actions_taken.append(f"{tag}:{sym}:{pos_side}")
+                else:
+                    actions_taken.append(f'SCALP_TP_HARVEST_{pos_side}:{sym}')
                 continue
 
             if not (self.enable_breakeven_sl and qty > 0 and mark > 0):
