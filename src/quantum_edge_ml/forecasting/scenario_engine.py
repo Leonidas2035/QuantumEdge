@@ -42,6 +42,8 @@ class ScenarioEngine:
         hold_hours: float = 1.0,
         side_drift_bps: float = 0.0,
         limit_fill_prob: float = 0.72,
+        range_mode: bool = False,
+        range_edge_bps: float = 0.0,
     ) -> ScenarioEvalV1:
         sym = str(symbol or "").strip().upper()
         dir_u: Literal["LONG", "SHORT"] = "LONG" if str(direction).upper() == "LONG" else "SHORT"
@@ -67,12 +69,13 @@ class ScenarioEngine:
         funding_cost = max(0.0, float(funding_8h_bps)) * (max(0.0, float(hold_hours)) / 8.0)
 
         ev_mkt = ev_gross_bps - rt_cost_market - funding_cost
-        ev_lmt_filled = ev_gross_bps - rt_cost_limit - funding_cost
+        range_drift = min(range_edge_bps, tp * 0.65) if range_mode and side_drift_bps == 0 and range_edge_bps > 0 else 0.0
+        ev_lmt_filled = ev_gross_bps + p_sd * range_drift - rt_cost_limit - funding_cost
         p_fill = max(0.0, min(1.0, float(limit_fill_prob)))
         ev_lmt_uncond = p_fill * ev_lmt_filled
 
         prefer_limit = bool(self.venue.should_prefer_limit(sym, observed_spread_bps=spr))
-        if prefer_limit or (ev_lmt_uncond > ev_mkt + 3.0):
+        if range_drift > 0 or prefer_limit or (ev_lmt_uncond > ev_mkt + 3.0):
             rec_type: Literal["MARKET", "LIMIT"] = "LIMIT"
             best_ev = ev_lmt_uncond
         else:
@@ -94,6 +97,8 @@ class ScenarioEngine:
             rt_cost_market_bps=round(rt_cost_market, 2),
             rt_cost_limit_bps=round(rt_cost_limit, 2),
             passes_ev_floor=bool(best_ev >= self.min_ev_floor_bps),
+            range_reversion_drift_bps=range_drift,
+            limit_fill_prob=p_fill if range_drift > 0 else None,
         )
 
     def evaluate_from_bundle(
@@ -107,6 +112,8 @@ class ScenarioEngine:
         hold_hours: float = 1.0,
         limit_fill_prob: float = 0.72,
         features: Mapping[str, Any] | None = None,
+        range_long_edge_bps: float = 0.0,
+        range_short_edge_bps: float = 0.0,
     ) -> SymbolScenariosV1:
         """Deterministically derive LONG and SHORT ScenarioEvalV1 from a ForecastBundleV1."""
         fc = (
@@ -164,6 +171,8 @@ class ScenarioEngine:
             funding_8h_bps=funding_8h_bps,
             hold_hours=hold_hours,
             limit_fill_prob=limit_fill_prob,
+            range_mode=range_long_edge_bps > 0,
+            range_edge_bps=range_long_edge_bps,
         )
         short_eval = self.evaluate(
             symbol=symbol,
@@ -177,6 +186,8 @@ class ScenarioEngine:
             funding_8h_bps=funding_8h_bps,
             hold_hours=hold_hours,
             limit_fill_prob=limit_fill_prob,
+            range_mode=range_short_edge_bps > 0,
+            range_edge_bps=range_short_edge_bps,
         )
         return SymbolScenariosV1(
             symbol=str(symbol or "").strip().upper(),

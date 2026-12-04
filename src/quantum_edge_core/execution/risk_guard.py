@@ -58,6 +58,9 @@ def evaluate_htf_alignment_gate(
     ev_net_bps: float = 0.0,
     htf_1h_di_aligned: bool = False,
     is_hedge_entry: bool = False,
+    range_mode: bool = False,
+    live_spread_bps: float = 0.0,
+    session_max_leverage: int | None = None,
 ) -> HTFAlignmentVerdict:
     """Evaluate soft HTF alignment gate without reducing max_leverage=50 on trend-aligned setups."""
     sym = str(symbol or "").strip().upper()
@@ -66,6 +69,8 @@ def evaluate_htf_alignment_gate(
     reg = str(btc_4h_regime or "RANGE").strip().upper()
     if reg not in ("UP", "RANGE", "DOWN"):
         reg = "RANGE"
+    session_cap = max(1, min(50, session_max_leverage if session_max_leverage is not None else 50))
+    range_requires_limit = (range_mode or reg == "RANGE") and live_spread_bps >= 12.0
 
     if is_hedge_entry:
         aligned = sym == "BTCUSDT" or reg == "RANGE" or (side_u == "LONG" and reg == "UP") or (side_u == "SHORT" and reg == "DOWN")
@@ -77,8 +82,8 @@ def evaluate_htf_alignment_gate(
         return HTFAlignmentVerdict(
             status="ALIGNED",
             size_multiplier=1.0,
-            max_leverage_cap=50,
-            require_limit_order=False,
+            max_leverage_cap=session_cap,
+            require_limit_order=range_requires_limit,
             reason=f"ALIGNED_OR_RANGE({sym},{reg})",
         )
 
@@ -86,8 +91,8 @@ def evaluate_htf_alignment_gate(
         return HTFAlignmentVerdict(
             status="ALIGNED",
             size_multiplier=1.0,
-            max_leverage_cap=50,
-            require_limit_order=False,
+            max_leverage_cap=session_cap,
+            require_limit_order=range_requires_limit,
             reason=f"TREND_ALIGNED_BTC_4H_{reg}",
         )
 
@@ -101,7 +106,7 @@ def evaluate_htf_alignment_gate(
         and beta >= 0.85
         and corr >= 0.55
         and not alpha_ok
-        and not bool(htf_1h_di_aligned)
+        and (session_max_leverage is not None or not htf_1h_di_aligned)
     ):
         return HTFAlignmentVerdict(
             status="REJECT_HTF_BETA_CONFLICT",
@@ -114,11 +119,21 @@ def evaluate_htf_alignment_gate(
             ),
         )
 
+    if range_mode:
+        return HTFAlignmentVerdict(
+            status="ALIGNED",
+            size_multiplier=1.0,
+            max_leverage_cap=session_cap,
+            require_limit_order=range_requires_limit,
+            reason="CONFIRMED_ASSET_RANGE",
+        )
+
     if alpha_ok or float(ev_net_bps) >= 25.0 or bool(htf_1h_di_aligned):
+        # The explicit session profile opts into v3 sizing.
         return HTFAlignmentVerdict(
             status="COUNTER_TREND_SCALED",
-            size_multiplier=0.35,
-            max_leverage_cap=10,
+            size_multiplier=0.65 if session_max_leverage is not None else 0.35,
+            max_leverage_cap=min(session_cap, 25 if session_max_leverage is not None else 10),
             require_limit_order=True,
             reason=(
                 f"COUNTER_TREND_SCALED: {sym} {side_u} vs BTC_4H_{reg} "

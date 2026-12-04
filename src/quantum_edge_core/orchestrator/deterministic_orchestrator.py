@@ -16,6 +16,7 @@ import math
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, Literal, Mapping, Protocol, Sequence, TypeVar
 
 import numpy as np
@@ -55,6 +56,7 @@ from quantum_edge_core.execution.market_context_serializer import (
     MarketContextSerializer,
     _compute_macd,
     _compute_rsi_wilder,
+    _normalize_bars,
     resolve_tf_hierarchy,
 )
 from quantum_edge_core.execution.position_sizer import ConvictionPositionSizer
@@ -369,6 +371,49 @@ def format_scenario_line(scen: SymbolScenariosV1 | Mapping[str, Any] | None) -> 
         except Exception:
             return ""
     return ""
+
+
+def _range_edge_bps(
+    context: Mapping[str, Any],
+    forecast: ForecastBundleV1 | Mapping[str, Any],
+    btc_regime: str,
+    serializer: MarketContextSerializer,
+) -> tuple[float, float]:
+    """Estimate the available move toward the midpoint of a closed-bar range."""
+    snapshot = context.get("market_snapshot") or {}
+    price = float(snapshot.get("last_price") or 0.0)
+    asof = snapshot.get("ts_utc")
+    if price <= 0 or not asof or snapshot.get("is_stale"):
+        return 0.0, 0.0
+    asof_ms = datetime.fromisoformat(str(asof)).timestamp() * 1000
+    fc = forecast.model_dump() if isinstance(forecast, ForecastBundleV1) else forecast
+    p_side = (fc.get("barrier_probs") or {}).get(
+        "neither", (fc.get("regime_probs") or {}).get("RANGE", 0.0)
+    )
+    bars = context.get("ohlcv_by_tf") or {}
+    for tf, step_ms in (("15m", 900_000), ("1h", 3_600_000)):
+        closed = [
+            bar for bar in _normalize_bars(bars.get(tf) or [])
+            if 0 < bar["ts"] <= asof_ms - step_ms
+        ]
+        if len(closed) < 8:
+            continue
+        if float(p_side or 0.0) < 0.45 and btc_regime != "RANGE":
+            adx = serializer.build_structural_profile(tf, closed).get("adx14")
+            if adx is None or adx >= 22.0:
+                continue
+        low = min(bar["low"] for bar in closed[-16:])
+        high = max(bar["high"] for bar in closed[-16:])
+        if not low <= price <= high or high <= low:
+            continue
+        range_fraction = (price - low) / (high - low)
+        drift_bps = abs((high + low) / 2.0 - price) / price * 10_000
+        if range_fraction <= 0.25:
+            return drift_bps, 0.0
+        if range_fraction >= 0.75:
+            return 0.0, drift_bps
+        return 0.0, 0.0
+    return 0.0, 0.0
 
 
 def format_btc_leader_line(market_leader: Mapping[str, Any] | None) -> str:
@@ -1182,6 +1227,7 @@ class DeterministicTradingOrchestrator:
         enable_local_stage1: bool = True,
         enable_adversarial_critic: bool = False,
         model_id: str = "gemini-4-carbon",
+        stage1_model_id: str | None = None,
         stage1_timeout_sec: float = 90.0,
         stage2_timeout_sec: float = 150.0,
         trading_style: Literal['standard', 'arena_standard', 'scalp-hedge'] = 'standard',
@@ -1210,6 +1256,7 @@ class DeterministicTradingOrchestrator:
         self.enable_local_stage1 = bool(enable_local_stage1)
         self.enable_adversarial_critic = bool(enable_adversarial_critic)
         self.model_id = model_id
+        self.stage1_model_id = stage1_model_id or model_id
         self.stage1_timeout_sec = float(stage1_timeout_sec)
         self.stage2_timeout_sec = float(stage2_timeout_sec)
 
@@ -1218,6 +1265,46 @@ class DeterministicTradingOrchestrator:
         guard = getattr(executor, "risk_guard", None)
         cfg = getattr(guard, "config", None)
         return cfg if isinstance(cfg, RiskConfig) else RiskConfig()
+
+    def evaluate_symbol_scenario(
+        self,
+        bundle: PreFetchedBundle,
+        symbol: str,
+        forecast: ForecastBundleV1 | Mapping[str, Any],
+    ) -> SymbolScenariosV1:
+        context = bundle.contexts_by_symbol[symbol]
+        snapshot = context.get("market_snapshot") or {}
+        spread = float(snapshot.get("spread_bps") or self.venue_profile.get_spec(symbol).typical_spread_bps)
+        funding = abs(float((context.get("derivatives") or {}).get("funding_rate", 0.0001) or 0.0)) * 10_000
+        micro = context.get("microstructure_and_liquidity") or {}
+        components = (micro.get("composite_signal") or {}).get("components") or {}
+        price = float(snapshot.get("last_price") or 0.0)
+        atr = float(components.get("atr") or 0.0)
+        atr_bps = atr / price * 10_000 if price > 0 and atr > 0 else 40.0
+        btc_regime = (bundle.market_leader or {}).get("btc_4h_regime", "")
+        range_long, range_short = _range_edge_bps(context, forecast, btc_regime, self.assembler.serializer)
+        features = {}
+        for tf in ("1d", "4h", "15m", "5m"):
+            bars = (context.get("ohlcv_by_tf") or {}).get(tf) or []
+            if bars:
+                profile = self.assembler.serializer.build_structural_profile(tf, bars)
+                if profile.get("rsi14") is not None:
+                    features["rsi_" + tf] = profile["rsi14"]
+                if profile.get("di_diff") is not None:
+                    features["di_" + tf] = profile["di_diff"]
+        features.update(context.get("indicators") or {})
+        features.update(snapshot.get("indicators") or {})
+        features["imbalance_top10"] = ((micro.get("orderflow") or {}).get("metrics") or {}).get("imbalance_top10", 0)
+        return self.scenario_engine.evaluate_from_bundle(
+            symbol=symbol,
+            forecast=forecast,
+            live_spread_bps=spread,
+            funding_8h_bps=funding,
+            atr_15m_bps=max(10.0, atr_bps),
+            features=features,
+            range_long_edge_bps=range_long,
+            range_short_edge_bps=range_short,
+        )
 
     def _notify_cache_result(
         self,
@@ -1318,35 +1405,7 @@ class DeterministicTradingOrchestrator:
                 if s_sym in scenarios_map or s_sym not in bundle.contexts_by_symbol:
                     continue
                 try:
-                    c_ctx = bundle.contexts_by_symbol[s_sym]
-                    c_snap = c_ctx.get("market_snapshot") or {}
-                    c_spr = float(
-                        c_snap.get("spread_bps")
-                        or self.venue_profile.get_spec(s_sym).typical_spread_bps
-                    )
-                    c_fund = float((c_ctx.get("derivatives") or {}).get("funding_rate") or 0.0001) * 10_000.0
-                    c_comp = ((c_ctx.get("microstructure_and_liquidity") or {}).get("composite_signal") or {}).get("components") or {}
-                    c_px = float(c_snap.get("last_price") or 0.0)
-                    c_atr = float(c_comp.get("atr") or 0.0)
-                    c_atr_bps = (c_atr / c_px * 10_000.0) if (c_px > 0 and c_atr > 0) else 40.0
-                    exhaustion_features = {}
-                    for tf in ("1d", "4h", "15m", "5m"):
-                        bars = (c_ctx.get("ohlcv_by_tf") or {}).get(tf) or []
-                        if bars:
-                            profile = self.assembler.serializer.build_structural_profile(tf, bars)
-                            if profile.get("rsi14") is not None:
-                                exhaustion_features["rsi_" + tf] = profile["rsi14"]
-                            if profile.get("di_diff") is not None:
-                                exhaustion_features["di_" + tf] = profile["di_diff"]
-                    scenarios_map[s_sym] = self.scenario_engine.evaluate_from_bundle(
-                        symbol=s_sym,
-                        forecast=s_fc,
-                        live_spread_bps=c_spr,
-                        funding_8h_bps=abs(c_fund),
-                        atr_15m_bps=max(10.0, c_atr_bps),
-                        features={**exhaustion_features, **(c_ctx.get("indicators") or {}), **((c_ctx.get("market_snapshot") or {}).get("indicators") or {}),
-                                  "imbalance_top10": (((c_ctx.get("microstructure_and_liquidity") or {}).get("orderflow") or {}).get("metrics") or {}).get("imbalance_top10", 0)},
-                    )
+                    scenarios_map[s_sym] = self.evaluate_symbol_scenario(bundle, s_sym, s_fc)
                 except Exception:
                     continue
 
@@ -1372,7 +1431,7 @@ class DeterministicTradingOrchestrator:
         s1_req = LLMRequest(
             decision_id=decision_id,
             stage="stage1_screen",
-            model=self.model_id,
+            model=self.stage1_model_id,
             system_instruction=s1_prompt.p0_static,
             p1_slow_prefix=s1_prompt.p1_slow,
             p2_dynamic_tail=s1_prompt.p2_dynamic,
@@ -1413,6 +1472,7 @@ class DeterministicTradingOrchestrator:
             s1_resp = await self.transport.generate(s1_req)
             usage_ids.append(s1_resp.usage.record_id)
             screen = parse_structured_model_json(s1_resp.text, ScreeningDecisionV1)
+        stage1_usage = s1_local_resp.usage if local_stage1_used else s1_resp.usage
 
         escalation_reason: str | None = None
         if local_stage1_used:
@@ -1513,8 +1573,8 @@ class DeterministicTradingOrchestrator:
                 snapshot_id=scoped_bundle.snapshot_id,
                 context_hash=s1_prompt.context_hash,
                 prefix_hash=s1_prompt.prefix_hash,
-                model_provider_id=self.model_id,
-                thinking_level=ThinkingLevel.LOW,
+                model_provider_id=stage1_usage.model_provider_id,
+                thinking_level=stage1_usage.thinking_level or s1_req.thinking_level,
                 usage_record_ids=usage_ids,
                 decision_payload=hold_payload,
                 validator_passed=True,
@@ -1550,8 +1610,8 @@ class DeterministicTradingOrchestrator:
                 snapshot_id=scoped_bundle.snapshot_id,
                 context_hash=s1_prompt.context_hash,
                 prefix_hash=s1_prompt.prefix_hash,
-                model_provider_id=self.model_id,
-                thinking_level=ThinkingLevel.LOW,
+                model_provider_id=stage1_usage.model_provider_id,
+                thinking_level=stage1_usage.thinking_level or s1_req.thinking_level,
                 usage_record_ids=usage_ids,
                 decision_payload=screen.model_dump(mode="json"),
                 validator_passed=False,
@@ -1578,6 +1638,7 @@ class DeterministicTradingOrchestrator:
             self.enable_scenario_ev_pre_filter
             and (not underwater_cand if self.trading_style == 'scalp-hedge' else active_cand_pos is None)
             and cand_scen is not None
+            and not (cand_scen.long_eval.is_range_edge_limit or cand_scen.short_eval.is_range_edge_limit)
             and cand_scen.long_eval.best_ev_bps < (-5.0 if self.trading_style == 'scalp-hedge' else 0.0)
             and cand_scen.short_eval.best_ev_bps < (-5.0 if self.trading_style == 'scalp-hedge' else 0.0)
         ):
@@ -1603,8 +1664,8 @@ class DeterministicTradingOrchestrator:
                 snapshot_id=scoped_bundle.snapshot_id,
                 context_hash=s1_prompt.context_hash,
                 prefix_hash=s1_prompt.prefix_hash,
-                model_provider_id=self.model_id,
-                thinking_level=ThinkingLevel.LOW,
+                model_provider_id=stage1_usage.model_provider_id,
+                thinking_level=stage1_usage.thinking_level or s1_req.thinking_level,
                 usage_record_ids=usage_ids,
                 decision_payload=neg_payload,
                 validator_passed=True,
@@ -1720,9 +1781,10 @@ class DeterministicTradingOrchestrator:
                     else float(ml_hdr.get("btc_4h_p_up") or 0.0)
                 )
                 ev_net_bps = 0.0
+                scen_dir: ScenarioEvalV1 | None = None
                 scen_pair_sym = scoped_bundle.scenarios_by_symbol.get(decision_v2.symbol)
                 if scen_pair_sym is not None:
-                    scen_dir: ScenarioEvalV1 = (
+                    scen_dir = (
                         scen_pair_sym.long_eval
                         if side_dir == "LONG"
                         else scen_pair_sym.short_eval
@@ -1755,6 +1817,9 @@ class DeterministicTradingOrchestrator:
                     beta_metrics=feat_sym,
                     ev_net_bps=ev_net_bps,
                     htf_1h_di_aligned=di_1h_aligned,
+                    range_mode=scen_dir is not None and scen_dir.is_range_edge_limit,
+                    live_spread_bps=float((target_ctx.get("market_snapshot") or {}).get("spread_bps") or 0.0),
+                    session_max_leverage=risk_cfg.max_leverage,
                     is_hedge_entry=self.allow_hedge and any(str(p.get('positionSide') or p.get('side') or '').upper() == ('SHORT' if side_dir == 'LONG' else 'LONG') for p in self._find_open_positions(scoped_bundle.vst_status, decision_v2.symbol)),
                 )
                 decision_payload["htf_alignment"] = {
@@ -1769,12 +1834,18 @@ class DeterministicTradingOrchestrator:
                     and htf_verdict.status in ("ALIGNED", "COUNTER_TREND_SCALED")
                 ):
                     lean_dict["order_type"] = "LIMIT"
-                    if lean_dict.get("entry_price") is None and ref_price > 0:
+                    if decision_v2.order_type == "MARKET":
+                        touch = "bid" if side_dir == "LONG" else "ask"
+                        lean_dict["entry_price"] = (target_ctx.get("market_snapshot") or {}).get(touch) or ref_price
+                    elif lean_dict.get("entry_price") is None:
                         lean_dict["entry_price"] = ref_price
 
             if self.position_sizer is not None and decision_v2.action in ("OPEN_LONG", "OPEN_SHORT"):
                 sizing = self.position_sizer.size_order(
-                    decision=decision_v2,
+                    decision=decision_v2.model_copy(update={
+                        "order_type": lean_dict["order_type"],
+                        "entry_price": lean_dict.get("entry_price"),
+                    }),
                     ctx=target_ctx,
                     forecast=cand_fc,
                     risk_config=risk_cfg,
@@ -1965,7 +2036,7 @@ class DeterministicTradingOrchestrator:
             context_hash=s2_prompt.context_hash,
             prefix_hash=s2_prompt.prefix_hash,
             model_provider_id=self.model_id,
-            thinking_level=s2_level,
+            thinking_level=s2_resp.usage.thinking_level or s2_level,
             complexity_score=complexity_score,
             usage_record_ids=usage_ids,
             decision_payload=decision_payload,

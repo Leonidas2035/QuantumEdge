@@ -618,6 +618,7 @@ class AgyDirectCliTransport(LLMTransport):
         reuse_session: bool = False,
         record_to_ledger: bool = True,
         pass_json_schema: bool = False,
+        preserve_explicit_model_alias: bool = False,
         max_transient_retries: int = 2,
         retry_backoff_sec: tuple[float, ...] = (2.0, 5.0),
         max_resume_turns: int = 4,
@@ -634,6 +635,7 @@ class AgyDirectCliTransport(LLMTransport):
         self.reuse_session = bool(reuse_session)
         self.record_to_ledger = bool(record_to_ledger)
         self.pass_json_schema = bool(pass_json_schema)
+        self.preserve_explicit_model_alias = bool(preserve_explicit_model_alias)
         self.max_transient_retries = max(0, int(max_transient_retries))
         self.retry_backoff_sec = (
             tuple(float(x) for x in retry_backoff_sec)
@@ -641,9 +643,10 @@ class AgyDirectCliTransport(LLMTransport):
             else (2.0, 5.0)
         )
         self.max_resume_turns = max(1, int(max_resume_turns))
-        self._last_session_id: str | None = None
-        self._session_turns_count: int = 0
+        self._last_session_by_model: dict[str, str] = {}
+        self._session_turns_by_model: dict[str, int] = {}
         self._session_ids_by_decision: dict[str, str] = {}
+        self._session_model_by_decision: dict[str, str] = {}
 
     def bind_arena_session(self, expected_dir: Path | str, session_salt: str) -> None:
         self.assert_isolated_cwd(expected_dir)
@@ -657,11 +660,20 @@ class AgyDirectCliTransport(LLMTransport):
             self.reset_session()
             raise RuntimeError('cross-arm transport binding changed')
 
-    def reset_session(self) -> None:
+    def reset_session(self, *, model: str | None = None) -> None:
         """Reset chained --resume session state cleanly (after crash or turn cap)."""
-        self._last_session_id = None
-        self._session_turns_count = 0
-        self._session_ids_by_decision.clear()
+        if model is None:
+            self._last_session_by_model.clear()
+            self._session_turns_by_model.clear()
+            self._session_ids_by_decision.clear()
+            self._session_model_by_decision.clear()
+            return
+        self._last_session_by_model.pop(model, None)
+        self._session_turns_by_model.pop(model, None)
+        for decision_id, owner in tuple(self._session_model_by_decision.items()):
+            if owner == model:
+                del self._session_model_by_decision[decision_id]
+                self._session_ids_by_decision.pop(decision_id, None)
 
     def assert_isolated_cwd(self, expected_dir: Path | str) -> None:
         if self.workdir.resolve() != Path(expected_dir).resolve():
@@ -720,6 +732,8 @@ class AgyDirectCliTransport(LLMTransport):
     @staticmethod
     def _format_stdin_prompt(req: LLMRequest) -> str:
         user_text = req.combined_user_text
+        if req.response_schema is not None:
+            user_text += "\n\nReturn exactly one JSON object matching the requested schema. Use only the supplied context and do not call tools."
         if req.system_instruction.strip():
             return f"[SYSTEM]\n{req.system_instruction}\n\n[USER]\n{user_text}"
         return user_text
@@ -735,6 +749,7 @@ class AgyDirectCliTransport(LLMTransport):
         timeout_arg = f"{max(int(timeout_sec), 10)}s"
         cmd: list[str] = [
             self.agy_bin,
+            "--print",
             "--model",
             agy_alias,
             "--sandbox",
@@ -765,12 +780,14 @@ class AgyDirectCliTransport(LLMTransport):
                 proc.communicate(input=prompt_text.encode("utf-8")),
                 timeout=float(timeout_sec) + 10.0,
             )
-        except asyncio.TimeoutError as exc:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             try:
                 proc.kill()
             except ProcessLookupError:
                 pass
             await proc.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise TimeoutError(f"agy CLI timed out after {timeout_sec}s") from exc
 
         stdout_str = stdout_b.decode("utf-8", errors="replace")
@@ -785,14 +802,22 @@ class AgyDirectCliTransport(LLMTransport):
             raise RuntimeError(
                 f"Failed to decode agy JSON output: {exc}; stdout={stdout_str[:300]!r}"
             ) from exc
-        if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+        if proc.returncode != 0 or not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
             err_detail = payload.get("error") if isinstance(payload, dict) else payload
-            raise RuntimeError(f"agy returned non-SUCCESS status: {err_detail}")
+            raise RuntimeError(f"agy returned non-SUCCESS status: {err_detail}; {stderr_str.strip()[:400]}")
         return payload
 
     async def generate(self, req: LLMRequest) -> LLMResponse:
         self._assert_arena_binding()
-        agy_alias = normalize_agy_model_alias(req.model, req.thinking_level)
+        model_key = req.model.strip().lower()
+        explicit_level = model_key.rsplit("-", 1)[-1]
+        agy_alias = (
+            req.model.strip()
+            if self.preserve_explicit_model_alias and explicit_level in ("low", "medium", "high")
+            else normalize_agy_model_alias(req.model, req.thinking_level)
+        )
+        if not self.preserve_explicit_model_alias:
+            model_key = agy_alias.rsplit("-", 1)[0].lower()
         effective_level = ThinkingLevel(agy_alias.rsplit("-", 1)[-1])
         prompt_text = self._format_stdin_prompt(req)
         input_chars = len(prompt_text)
@@ -826,12 +851,11 @@ class AgyDirectCliTransport(LLMTransport):
             if not self.reuse_session or attempt > 1:
                 resume_id = None
             else:
-                if self._session_turns_count >= self.max_resume_turns:
-                    self.reset_session()
-                resume_id = (
-                    self._session_ids_by_decision.get(req.decision_id)
-                    or self._last_session_id
-                )
+                if self._session_turns_by_model.get(model_key, 0) >= self.max_resume_turns:
+                    self.reset_session(model=model_key)
+                resume_id = self._last_session_by_model.get(model_key)
+                if self._session_model_by_decision.get(req.decision_id) == model_key:
+                    resume_id = self._session_ids_by_decision.get(req.decision_id) or resume_id
 
             cmd = self.build_command(
                 agy_alias=agy_alias,
@@ -843,7 +867,12 @@ class AgyDirectCliTransport(LLMTransport):
 
             try:
                 payload = await _call_once(cmd)
-                text = str(payload.get("response") or "")
+                answer = payload.get("structured_output") if self.pass_json_schema else None
+                if answer is None:
+                    answer = payload.get("response")
+                text = json.dumps(answer) if isinstance(answer, dict) else str(answer or "")
+                if self.pass_json_schema and req.response_schema is not None and not isinstance(json.loads(text), dict):
+                    raise ValueError("agy schema response must be a JSON object")
                 u = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
                 in_tok = int(u["input_tokens"]) if u.get("input_tokens") is not None else None
                 raw_out_tok = int(u["output_tokens"]) if u.get("output_tokens") is not None else None
@@ -861,9 +890,10 @@ class AgyDirectCliTransport(LLMTransport):
                 conv_id = payload.get("conversation_id") or payload.get("session_id")
                 if self.reuse_session and isinstance(conv_id, str) and conv_id.strip():
                     cid = conv_id.strip()
-                    self._last_session_id = cid
+                    self._last_session_by_model[model_key] = cid
                     self._session_ids_by_decision[req.decision_id] = cid
-                    self._session_turns_count += 1
+                    self._session_model_by_decision[req.decision_id] = model_key
+                    self._session_turns_by_model[model_key] = self._session_turns_by_model.get(model_key, 0) + 1
 
                 usage = UsageRecordV1(
                     record_id=rec_id,
@@ -921,7 +951,7 @@ class AgyDirectCliTransport(LLMTransport):
                             snapshot_id=req.snapshot_id,
                         )
                     )
-                self.reset_session()
+                self.reset_session(model=model_key)
                 if attempt < max_attempts:
                     backoff = ((15.0, 30.0)[min(attempt - 1, 1)] if self._is_burst_error(exc)
                                else self.retry_backoff_sec[min(attempt - 1, len(self.retry_backoff_sec) - 1)])
@@ -954,7 +984,7 @@ class AgyDirectCliTransport(LLMTransport):
                             snapshot_id=req.snapshot_id,
                         )
                     )
-                self.reset_session()
+                self.reset_session(model=model_key)
                 if not is_quota and self._is_transient_error(exc) and attempt < max_attempts:
                     backoff = ((15.0, 30.0)[min(attempt - 1, 1)] if self._is_burst_error(exc)
                                else self.retry_backoff_sec[min(attempt - 1, len(self.retry_backoff_sec) - 1)])

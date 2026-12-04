@@ -589,6 +589,8 @@ async def run_persistent_session(
             usage_ledger,
             reuse_session=reuse_session,
             record_to_ledger=True,
+            pass_json_schema=True,
+            preserve_explicit_model_alias=True,
         )
 
     limit_ttl_sec = max(0.0, float(getattr(args, "limit_order_ttl_min", 20.0)) * 60.0)
@@ -644,9 +646,10 @@ async def run_persistent_session(
         order_fsm=order_fsm,
         venue_profile=venue_profile,
         local_transport=local_transport,
-        enable_local_stage1=bool(local_transport is not None),
+        enable_local_stage1=local_transport is not None and not getattr(args, "stage1_model", None),
         enable_adversarial_critic=bool(enable_local_critic and local_transport is not None),
         model_id=args.model,
+        stage1_model_id=getattr(args, "stage1_model", None),
         stage1_timeout_sec=args.stage1_timeout,
         stage2_timeout_sec=args.stage2_timeout,
         trading_style=trading_style, allow_hedge=allow_hedge, no_llm_loss_close=no_llm_loss_close,
@@ -949,21 +952,8 @@ async def run_persistent_session(
                 watcher.touch_feed_heartbeat()
 
                 forecasts = forecast_provider.build_forecasts(bundle)
-                if forecasts:
-                    for s_sym, s_fc in forecasts.items():
-                        c_ctx = bundle.contexts_by_symbol.get(s_sym) or {}
-                        c_snap = c_ctx.get("market_snapshot") or {}
-                        c_spr = float(
-                            c_snap.get("spread_bps")
-                            or venue_profile.get_spec(s_sym).typical_spread_bps
-                        )
-                        c_fund = float((c_ctx.get("derivatives") or {}).get("funding_rate") or 0.0001) * 10_000.0
-                        bundle.scenarios_by_symbol[s_sym] = orchestrator.scenario_engine.evaluate_from_bundle(
-                            symbol=s_sym,
-                            forecast=s_fc,
-                            live_spread_bps=c_spr,
-                            funding_8h_bps=abs(c_fund),
-                        )
+                for symbol, forecast in forecasts.items():
+                    bundle.scenarios_by_symbol[symbol] = orchestrator.evaluate_symbol_scenario(bundle, symbol, forecast)
                 regime_sig = _derive_regime_signature(
                     forecasts, bundle.contexts_by_symbol, serializer
                 )
@@ -1204,7 +1194,9 @@ async def run_persistent_session(
                 )
             except Exception as cycle_exc:
                 cycle_errors_count += 1
-                is_quota = AgyDirectCliTransport._is_quota_error(cycle_exc)
+                is_quota = AgyDirectCliTransport._is_quota_error(cycle_exc) or (
+                    isinstance(transport, AgyDirectCliTransport) and transport._is_burst_error(cycle_exc)
+                )
                 err_tb = traceback.format_exc()
                 err_ts = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
                 print(
@@ -1501,6 +1493,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--protection-idle-interval-sec", type=float, default=25.0, help="PositionProtectionWatcher FLAT idle interval in seconds (default: 25.0)")
     parser.add_argument("--symbols", default=",".join(QUANTUMEDGE_DEFAULT_UNIVERSE), help="Comma-separated symbols (default: BNBUSDT,LINKUSDT,SUIUSDT)")
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
+    parser.add_argument("--stage1-model", default=None, help="Optional separate screening model (defaults to --model)")
     parser.add_argument('--min-risk-vst', type=float, default=25.0)
     parser.add_argument('--max-risk-vst', type=float, default=40.0)
     parser.add_argument('--fail-on-foreign-positions', action='store_true')

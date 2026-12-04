@@ -266,7 +266,9 @@ class TradeDecisionV2(BaseModel):
     @classmethod
     def _normalize_hold_blocker(cls, value: Any) -> Any:
         if isinstance(value, dict) and value.get("action") == "HOLD":
-            if value.get("hold_blocker_code", "NONE") == "NONE":
+            # Repair raw provider codes while keeping typed callers subject to validation.
+            blocker = value.get("hold_blocker_code", "NONE")
+            if type(blocker) is str and blocker == "NONE":
                 return {**value, "hold_blocker_code": "NEGATIVE_EV_NET"}
         return value
 
@@ -541,6 +543,26 @@ class ScenarioEvalV1(BaseModel):
     rt_cost_market_bps: float
     rt_cost_limit_bps: float
     passes_ev_floor: bool
+    range_reversion_drift_bps: float = 0.0
+    limit_fill_prob: float | None = None
+
+    @property
+    def is_range_edge_limit(self) -> bool:
+        return (
+            self.range_reversion_drift_bps > 0
+            and self.ev_net_limit_filled_bps > 0
+            and self.payoff_ratio >= 1.3
+            and bool(self.limit_fill_prob)
+        )
+
+    def range_prompt_hint(self) -> str:
+        if not self.is_range_edge_limit:
+            return ""
+        return (
+            f"|REGIME_HINT=RANGE_EDGE_LIMIT:{self.direction}"
+            f"/drift={self.range_reversion_drift_bps:.1f}bps"
+            f"/fill_p={self.limit_fill_prob:.2f}/rt_cost={self.rt_cost_limit_bps:.1f}bps"
+        )
 
     def to_compact_prompt_line(self) -> str:
         """Render ~28-35 token SCEN_DIR line."""
@@ -552,6 +574,7 @@ class ScenarioEvalV1(BaseModel):
             f"|lmt={self.ev_net_limit_filled_bps:+.1f}"
             f"|pr={self.payoff_ratio:.2f}"
             f"|pass={'Y' if self.passes_ev_floor else 'N'}"
+            f"{self.range_prompt_hint()}"
         )
 
 
@@ -579,6 +602,7 @@ class SymbolScenariosV1(BaseModel):
             f"SCEN_V1|{self.symbol.upper()}"
             f"|L:ev={le.best_ev_bps:+.1f}/rec={le.recommended_order_type}/pass={'Y' if le.passes_ev_floor else 'N'}"
             f"|S:ev={se.best_ev_bps:+.1f}/rec={se.recommended_order_type}/pass={'Y' if se.passes_ev_floor else 'N'}"
+            f"{le.range_prompt_hint()}{se.range_prompt_hint()}"
         )
 
 
