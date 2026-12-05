@@ -83,3 +83,5 @@ from .order_ledger import LockAccountingSnapshot, LockLedgerV1
 
 from .analytics_enricher import WeightedWelfordVWAP, compute_causal_vbp_poc_swings, classify_pava_liqmap_distance
 from .risk_guard import compute_adaptive_hedge_trigger_bps, evaluate_anti_knife_entry_gate
+
+from quantum_edge_core.lock_bot.ddn import LockDDNConfig, LockDDNController, LockPolicyValidator, LockOrderPlanV4

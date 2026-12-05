@@ -56,3 +56,38 @@ class DDNConfig:
             ),
         }
         return DDNConfig(profiles=profiles)
+
+
+@dataclass(frozen=True, slots=True)
+class LockDDNConfig:
+    band_enter: float = .12
+    band_exit: float = .06
+    kp_delta: float = .65
+    min_step_frac: float = .10
+    max_step_frac: float = .25
+    step_cooldown_ms: int = 60000
+    trim_cooldown_ms: int = 180000
+    panic_cooldown_ms: int = 300000
+    working_limit_ttl_ms: int = 240000
+    reprice_min_interval_ms: int = 60000
+    reprice_drift_atr_mult: float = .35
+    max_reprices_per_order: int = 3
+    max_working_orders: int = 2
+    max_steps_per_minute: int = 2
+    min_reentry_gap_vst_bps: float = 35.
+    min_reentry_gap_stress_bps: float = 45.
+    min_reentry_gap_mainnet_bps: float = 15.
+    min_bank_vst: float = 25.
+    min_bank_mainnet: float = 10.
+    alloc_alpha: float = .70
+    max_trim_frac: float = .25
+    exit_profit_target_vst: float = 0.
+
+    def __post_init__(self):
+        if not (0 <= self.band_exit < self.band_enter and 0 < self.kp_delta <= 1
+                and 0 < self.min_step_frac <= self.max_step_frac <= .25):
+            raise ValueError("Invalid P-controller bounds")
+        if (self.step_cooldown_ms < 60000 or self.trim_cooldown_ms < 180000
+                or self.panic_cooldown_ms < 300000 or not 1 <= self.max_working_orders <= 2
+                or not 1 <= self.max_steps_per_minute <= 2):
+            raise ValueError("Safety cooldowns and rate limits cannot be weakened")

@@ -12,6 +12,8 @@ import logging
 import time
 import uuid
 import json
+import math
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
 
@@ -30,6 +32,7 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
     to_ccxt_swap_symbol,
 )
 from quantum_edge_core.execution.harness_bridge import HarnessBridge
+from quantum_edge_core.lock_bot.ddn import LockDDNConfig, LockDDNController, LockOrderPlanV4
 from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderThesisFSMStore, OrderThesisState
 from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
 
@@ -82,6 +85,8 @@ class PositionProtectionWatcher:
         usage_ledger=None,
         lock_ledger: LockLedgerV1 | None = None,
         reconciliation_since_ms: int | None = None,
+        lock_ddn_controller: LockDDNController | None = None,
+        lock_ddn_config: LockDDNConfig | None = None,
     ) -> None:
         self.lock_ledger = lock_ledger
         self.reconciliation_since_ms = reconciliation_since_ms
@@ -135,6 +140,27 @@ class PositionProtectionWatcher:
         self.auto_hedge_loss_vst = auto_hedge_loss_vst
         self.peak_equity = 0.0
         self.scalp_take_profit_vst = 30 if self.shark and scalp_take_profit_vst is None else scalp_take_profit_vst
+        self.lock_ddn_controller = lock_ddn_controller
+        if trading_style == "shark-lock-ddn" and self.lock_ddn_controller is None:
+            self.lock_ddn_controller = LockDDNController(lock_ddn_config or LockDDNConfig(), self.venue_profile)
+        if self.lock_ddn_controller is not None:
+            if self.margin_mode != "CROSS" or not self.allow_hedge or not self.venue_profile.is_sandbox:
+                raise ValueError("Lock DDN requires VST CROSS hedge mode")
+            if self.lock_ledger is None:
+                ledger = order_ledger or getattr(getattr(bridge,"executor",None),"ledger",None)
+                if ledger is None:
+                    raise ValueError("Lock DDN requires a canonical OrderLedger")
+                self.lock_ledger = LockLedgerV1(ledger)
+                self.order_ledger = ledger
+            with self.lock_ledger.transaction() as conn:
+                conn.execute("""CREATE TABLE IF NOT EXISTS lock_working_orders (
+                    decision_id TEXT PRIMARY KEY, symbol TEXT, order_id TEXT, plan_json TEXT,
+                    created_ms INTEGER, last_reprice_ms INTEGER, reprice_count INTEGER DEFAULT 0,
+                    status TEXT, filled_qty REAL DEFAULT 0)""")
+                conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS lock_working_leg
+                    ON lock_working_orders(symbol,json_extract(plan_json,'$.action'))
+                    WHERE status IN ('PENDING','SUBMITTED','UNKNOWN')""")
+            self.scalp_take_profit_vst = None
         self._harvest_pending: set[tuple[str, str]] = set()
         self._last_feed_ts = time.time()
         self._be_moved_positions: dict[tuple[str, str], float] = {}
@@ -142,6 +168,204 @@ class PositionProtectionWatcher:
         self.last_mode: Literal["ACTIVE", "IDLE"] = "IDLE"
         self.next_sleep_sec: float = self.interval_sec
         self._stop = asyncio.Event()
+
+    def _ddn_working(self, symbol):
+        with self.lock_ledger.transaction() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM lock_working_orders WHERE symbol=? AND status IN ('PENDING','SUBMITTED','UNKNOWN')",
+                (symbol,))]
+
+    async def _submit_lock_plan(self, plan, *, mark, positions, orders, now_ms, created_ms=None, reprice_count=0):
+        if self.dry_run:
+            return f"DRY_{plan.reason}:{plan.symbol}:{plan.action}"
+        ledger = self.lock_ledger
+        with ledger.transaction() as conn:
+            if conn.execute("""SELECT 1 FROM lock_working_orders WHERE symbol=? AND status IN
+                ('PENDING','SUBMITTED','UNKNOWN') AND json_extract(plan_json,'$.action')=?""",
+                (plan.symbol,plan.action)).fetchone():
+                return f"LOCK_WORKING_RESERVED:{plan.symbol}:{plan.action}"
+        if plan.bank_reserve_vst and not ledger.reserve_bank(plan.symbol,plan.bank_reserve_vst):
+            return f"LOCK_BANK_RESERVATION_REJECTED:{plan.symbol}"
+        decision_id = "lock-" + uuid.uuid4().hex[:24]
+        try:
+            with ledger.transaction() as conn:
+                conn.execute("INSERT INTO lock_working_orders VALUES (?,?,?,?,?,?,?,? ,0)",
+                    (decision_id,plan.symbol,None,json.dumps(asdict(plan)),created_ms if created_ms is not None else now_ms,
+                     now_ms,reprice_count,"PENDING"))
+        except Exception:
+            if plan.bank_reserve_vst:
+                ledger.release_bank(plan.symbol,plan.bank_reserve_vst)
+            raise
+        side = plan.action.split("_")[-1]
+        qty_pos = next((float(p.get("contracts") or 0) for p in positions
+                       if p.get("symbol")==plan.symbol and (p.get("positionSide") or p.get("side"))==side),None)
+        leverage = min(50, next((int(float(p.get("leverage") or 1)) for p in positions
+                                if p.get("symbol")==plan.symbol),1))
+        sign = 1 if side=="LONG" else -1
+        ref = plan.limit_price or mark
+        decision = TradeDecision(decision_id=decision_id,symbol=plan.symbol,action=plan.action,
+            qty=plan.qty,order_type=plan.order_type,entry_price=plan.limit_price,leverage=leverage,
+            margin_vst=plan.qty*ref/leverage,sl_price=ref*(1-sign*.08),
+            tp_price=ref*(1+sign*.01),reason=plan.reason)
+        executor = self.bridge.executor
+        # Existing HarnessBridge lacks a post_only argument. Use its canonical executor and journal.
+        try:
+            result = await asyncio.to_thread(executor.execute,decision,current_price=mark,
+                open_positions_count=len(positions),position_qty=qty_pos,open_positions=positions,
+                open_orders=orders,post_only=plan.post_only,
+                protective_close=plan.reason in ("FORCE_EXIT","CLEAN_PROFIT_EXIT","PROFIT_FUNDED_TRIM"))
+        except Exception as exc:
+            # Provider outcome may be unknown. Retain bank and leg reservation for reconciliation.
+            with ledger.transaction() as conn:
+                conn.execute("UPDATE lock_working_orders SET status='UNKNOWN' WHERE decision_id=?",(decision_id,))
+            return f"LOCK_SUBMISSION_UNKNOWN:{plan.symbol}:{type(exc).__name__}"
+        with ledger.transaction() as conn:
+            state = "REJECTED" if result.status in ("REJECTED","SKIPPED_HOLD") else "SUBMITTED" if result.status=="FILLED" else result.status
+            conn.execute("UPDATE lock_working_orders SET status=?,order_id=? WHERE decision_id=?",
+                         (state,result.exchange_order_id,decision_id))
+        if state=="REJECTED" and plan.bank_reserve_vst:
+            ledger.release_bank(plan.symbol,plan.bank_reserve_vst)
+        self.bridge._append_journal(decision,result)
+        if state=="REJECTED":
+            return f"LOCK_ORDER_REJECTED:{plan.symbol}:{result.error}"
+        current_group = ledger.get_lock_group(plan.symbol)
+        next_state = ("PANIC_LOCK" if plan.reason=="PANIC_LOCK" else
+                      "LOCK_RANGE_SCALP" if plan.reason=="ADAPTIVE_HEDGE_STEP1" else current_group["state"])
+        ledger.set_lock_state(plan.symbol,next_state,last_step_ts_ms=now_ms)
+        invalidate_vst_status_cache(self.client)
+        tag = {"ALLOW_STEP":"LOCK_DDN_STEP","PROFIT_FUNDED_TRIM":"LOCK_PROFIT_TRIM",
+               "PANIC_LOCK":"LOCK_PANIC_LOCK","CLEAN_PROFIT_EXIT":"LOCK_CLEAN_EXIT",
+               "FORCE_EXIT":"LOCK_FORCE_EXIT"}.get(plan.reason,plan.reason)
+        return f"{tag}:{plan.symbol}:{side}:{result.status}"
+
+    async def _check_lock_ddn(self,status,positions,orders):
+        now_ms=int(time.time()*1000)
+        controller=self.lock_ddn_controller
+        ledger=self.lock_ledger
+        actions=[]
+        equity=(status.get("balance_vst") or {}).get("equity",(status.get("balance_vst") or {}).get("total"))
+        if equity is None or not math.isfinite(float(equity)) or float(equity)<=0:
+            return {"actions":["LOCK_ACCOUNT_DATA_UNAVAILABLE"],"watcher_mode":"ACTIVE","open_positions":len(positions)}
+        exposure={}
+        for pos in status.get("open_positions") or []:
+            sym=pos["symbol"]
+            side=str(pos.get("positionSide") or pos.get("side") or "").upper()
+            mark=float(pos.get("mark_price") or pos.get("markPrice") or 0)
+            if side not in ("LONG","SHORT") or mark<=0:
+                continue
+            record=exposure.setdefault(sym,dict(long_qty=0.,short_qty=0.,mark_price=mark))
+            record[side.lower()+"_qty"]+=float(pos.get("contracts") or 0)
+        with ledger.transaction() as conn:
+            funding_paid = conn.execute("""SELECT COALESCE(SUM(-MIN(0,funding_signed_vst)),0)
+                FROM lock_cashflow_events WHERE event_kind='FUNDING_FEE' AND ts_ms>=?""",(now_ms-86400000,)).fetchone()[0]
+        funding_burn=max(float(status.get("funding_burn_24h_pct_eq") or 0),funding_paid/float(equity)*100)
+        cross_risk=ledger.compute_cross_risk_pct(exposure,float(equity),
+                         {sym:self.venue_profile.get_spec(sym).tier1_mmr for sym in exposure})
+        for symbol in sorted({p["symbol"] for p in positions}):
+            legs=[p for p in positions if p["symbol"]==symbol and float(p.get("contracts") or 0)>0]
+            if not legs:
+                continue
+            market=(status.get("market_data") or {}).get(symbol) or {}
+            mark=float(market.get("mark_price") or legs[0].get("mark_price") or legs[0].get("markPrice") or 0)
+            if mark<=0:
+                actions.append(f"LOCK_MARK_UNAVAILABLE:{symbol}")
+                continue
+            quantities={side:sum(float(p["contracts"]) for p in legs if (p.get("positionSide") or p.get("side"))==side)
+                        for side in ("LONG","SHORT")}
+            def avg(side):
+                qty=quantities[side]
+                return sum(float(p.get("entry_price") or p.get("entryPrice") or 0)*float(p["contracts"])
+                           for p in legs if (p.get("positionSide") or p.get("side"))==side)/qty if qty else 0.
+            group=ledger.get_lock_group(symbol) or ledger.ensure_lock_group(symbol,
+                "LONG" if quantities["LONG"] else "SHORT",sum(quantities.values())*mark,now_ms)
+            if group["initial_primary_notional_vst"]<=0:
+                primary="LONG" if quantities["LONG"]>=quantities["SHORT"] else "SHORT"
+                with ledger.transaction() as conn:
+                    conn.execute("""UPDATE lock_groups SET initial_primary_notional_vst=?,primary_side=?
+                                    WHERE symbol=? AND initial_primary_notional_vst<=0""",
+                                 (quantities[primary]*avg(primary),primary,symbol))
+                group=ledger.get_lock_group(symbol)
+            spread=float(market.get("spread_bps") or self.venue_profile.get_spec(symbol).typical_spread_bps)
+            snap=ledger.compute_snapshot(symbol,mark,quantities["LONG"],avg("LONG"),quantities["SHORT"],avg("SHORT"),spread)
+            bid=float(market.get("best_bid") or 0)
+            ask=float(market.get("best_ask") or 0)
+            atr=market.get("atr_15m_bps")
+            # Kill switches remain available on a missing book. Normal steps require actual BBO and ATR.
+            book_ok = 0<bid<ask and atr is not None and math.isfinite(float(atr))
+            working=self._ddn_working(symbol)
+            pending=0.
+            for row in working:
+                plan=LockOrderPlanV4(**json.loads(row["plan_json"]))
+                with ledger.transaction() as conn:
+                    filled=conn.execute("SELECT COALESCE(SUM(qty),0) FROM lock_cashflow_events WHERE symbol=? AND order_id=? AND event_kind IN ('FILL_OPEN','FILL_CLOSE')",
+                                        (symbol,row["order_id"])).fetchone()[0] if row["order_id"] else 0.
+                if filled>=plan.qty:
+                    with ledger.transaction() as conn:
+                        conn.execute("UPDATE lock_working_orders SET status='FILLED' WHERE decision_id=?",(row["decision_id"],))
+                    if plan.bank_reserve_vst:
+                        ledger.release_bank(symbol,plan.bank_reserve_vst)
+                    continue
+                remaining=max(0.,plan.qty-filled)
+                if book_ok and plan.order_type=="LIMIT" and row["order_id"]:
+                    verdict,price=controller.evaluate_working_order_reprice(symbol=symbol,action=plan.action,
+                        current_limit_px=plan.limit_price,best_bid=bid,best_ask=ask,atr_15m_bps=float(atr),
+                        created_ts_ms=row["created_ms"],last_reprice_ts_ms=row["last_reprice_ms"],
+                        reprice_count=row["reprice_count"],now_ms=now_ms)
+                    if verdict!="KEEP" and not self.dry_run:
+                        cancelled=await asyncio.to_thread(cancel_vst_order_by_id,self.client,symbol,row["order_id"])
+                        if cancelled.get("cancelled"):
+                            terminal = None
+                            if callable(getattr(self.client,"fetch_order",None)):
+                                terminal = await asyncio.to_thread(self.client.fetch_order,row["order_id"],to_ccxt_swap_symbol(symbol))
+                            if (not terminal or terminal.get("status") not in ("canceled","cancelled","closed")
+                                    or terminal.get("filled") is None or float(terminal["filled"])>filled):
+                                actions.append(f"LOCK_CANCEL_AWAITING_RECONCILIATION:{symbol}:{row['order_id']}")
+                            else:
+                                with ledger.transaction() as conn:
+                                    conn.execute("UPDATE lock_working_orders SET status='CANCELLED' WHERE decision_id=?",(row["decision_id"],))
+                                if plan.bank_reserve_vst:
+                                    ledger.release_bank(symbol,plan.bank_reserve_vst)
+                                actions.append(f"LOCK_{verdict}:{symbol}:{row['order_id']}")
+                                if verdict=="REPRICE":
+                                    replacement=replace(plan,qty=remaining,limit_price=price,
+                                        bank_reserve_vst=plan.bank_reserve_vst*remaining/plan.qty)
+                                    actions.append(await self._submit_lock_plan(replacement,mark=mark,positions=positions,
+                                        orders=orders,now_ms=now_ms,created_ms=row["created_ms"],
+                                        reprice_count=row["reprice_count"]+1))
+                                continue
+                sign=1 if plan.action in ("OPEN_LONG","CLOSE_SHORT") else -1
+                pending+=sign*remaining*mark/max(snap.initial_primary_notional_vst,1e-9)
+            working=self._ddn_working(symbol)
+            if group.get("last_step_ts_ms") is not None:
+                controller.last_step[symbol]=max(controller.last_step.get(symbol,0),group["last_step_ts_ms"])
+            if group.get("last_trim_ts_ms") is not None:
+                controller.last_trim[symbol]=max(controller.last_trim.get(symbol,0),group["last_trim_ts_ms"])
+            if group["state"]=="PANIC_LOCK":
+                controller.last_panic[symbol]=group.get("last_step_ts_ms") or now_ms
+            liq_distances=[abs(mark-float(p.get("liquidation_price") or p.get("liquidationPrice")))/mark*100
+                           for p in legs if p.get("liquidation_price") or p.get("liquidationPrice")]
+            try:
+                policy=json.loads(group["policy_json"]) if group.get("policy_json") else None
+            except (ValueError,TypeError):
+                policy={"mode":"INVALID"}
+            lag=float(market.get("market_lag_ms",now_ms-int(market.get("ts_ms") or self._last_feed_ts*1000)))
+            plans=controller.evaluate_symbol_tick(snap,mark_price=mark,best_bid=bid,best_ask=ask,
+                now_ms=now_ms,spread_bps=spread,pending_working_delta_0=pending,working_orders=len(working),
+                group=group,policy=policy,cross_risk_pct=cross_risk,
+                min_liq_distance_pct=min(liq_distances) if liq_distances else None,
+                market_lag_ms=lag,funding_burn_24h_pct_eq=funding_burn,
+                lock_age_hours=(now_ms-group["lock_opened_ts_ms"])/3600000,normal_enabled=book_ok)
+            if book_ok and controller.last_reason=="SINGLE_LEG":
+                plans=controller.evaluate_single_leg_adaptive_hedge(snap,mark_price=mark,best_bid=bid,
+                    best_ask=ask,atr_15m_bps=float(atr),spread_bps=spread,now_ms=now_ms,
+                    working_orders=len(working),group=group)
+            for plan in plans:
+                actions.append(await self._submit_lock_plan(plan,mark=mark,positions=positions,orders=orders,
+                                                           now_ms=now_ms))
+        self.last_mode="ACTIVE" if positions else "IDLE"
+        self.next_sleep_sec=self.interval_sec if positions else self.idle_interval_sec
+        return {"actions":actions,"watcher_mode":self.last_mode,"open_positions":len(positions),
+                "open_orders":len(orders),"cross_risk_pct":cross_risk}
 
     async def reconcile_all_pending_fills(self, *, symbols=None, since_ms=None):
         if self.dry_run or self.lock_ledger is None:
@@ -154,6 +378,11 @@ class PositionProtectionWatcher:
                 group = self.lock_ledger.get_lock_group(symbol)
                 since = group["lock_opened_ts_ms"] if group else int(time.time()*1000)
             fills = await asyncio.to_thread(fetch_vst_trade_fills, self.client, symbol, since_ms=since, limit=200)
+            if self.lock_ddn_controller is not None:
+                with self.lock_ledger.transaction() as conn:
+                    trim_ids = {str(row["order_id"]) for row in conn.execute(
+                        "SELECT order_id FROM lock_working_orders WHERE json_extract(plan_json,'$.is_losing_leg_trim')=1")}
+                fills = [dict(fill,is_losing_leg_trim=True) if str(fill.get("order")) in trim_ids else fill for fill in fills]
             income = await asyncio.to_thread(fetch_vst_income_history, self.client, symbol, since_ms=since, limit=200)
             results[symbol] = reconcile_fills_by_cursor(self.lock_ledger,self.order_ledger,symbol,fills,income,
                                                        self._entry_by_symbol.get(symbol, {}))
@@ -303,6 +532,8 @@ class PositionProtectionWatcher:
                 self._entry_by_symbol.setdefault(position["symbol"], {})[side] = float(entry)
         if self.lock_ledger is not None and not self.dry_run:
             await self.reconcile_all_pending_fills()
+        if self.lock_ddn_controller is not None:
+            return await self._check_lock_ddn(status, positions, all_orders)
         # Prune closed positions from RAM BE-SL tracker so new future entries get BE protection
         active_pos_keys = {
             (
