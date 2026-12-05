@@ -39,4 +39,19 @@ __all__ = [
 
 from .alpha_attribution import moving_block_bootstrap_superiority, holm_bonferroni_adjust, hansen_spa_test
 from .model_arena import ArenaArmMetricsV3, ArenaWinnerReportV3, compute_arm_metrics_v3, evaluate_arena_v3_results, render_arena_winner_report_md
-__all__ += ['moving_block_bootstrap_superiority','holm_bonferroni_adjust','hansen_spa_test','ArenaArmMetricsV3','ArenaWinnerReportV3','compute_arm_metrics_v3','evaluate_arena_v3_results','render_arena_winner_report_md']
+from .model_arena import (
+    HonestMakerQueueSimulator,
+    LockAblationArmSpec,
+    LockStressScenarioResult,
+    MakerQueueConfig,
+    MakerQueueFillResult,
+    run_5arm_lock_ablation_on_dataset,
+    run_lock_stress_suite_v4,
+)
+__all__ += [
+    'moving_block_bootstrap_superiority', 'holm_bonferroni_adjust', 'hansen_spa_test',
+    'ArenaArmMetricsV3', 'ArenaWinnerReportV3', 'compute_arm_metrics_v3', 'evaluate_arena_v3_results', 'render_arena_winner_report_md',
+    'MakerQueueConfig', 'MakerQueueFillResult', 'HonestMakerQueueSimulator',
+    'LockStressScenarioResult', 'run_lock_stress_suite_v4',
+    'LockAblationArmSpec', 'run_5arm_lock_ablation_on_dataset',
+]
