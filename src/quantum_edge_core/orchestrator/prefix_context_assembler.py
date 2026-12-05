@@ -62,6 +62,90 @@ CREATE INDEX IF NOT EXISTS idx_theses_state ON theses(position_state, opened_at_
 """
 
 
+_LOCK_STATE_CODES: dict[str, str] = {
+    "SINGLE_LEG": "SL",
+    "SL": "SL",
+    "LOCK_RANGE_SCALP": "RS",
+    "RS": "RS",
+    "LOCK_TREND_UNLOCK": "TU",
+    "TU": "TU",
+    "PANIC_LOCK": "PL",
+    "PL": "PL",
+    "EXITING": "EX",
+    "CLOSE_LOCK_PROFIT": "EX",
+    "EX": "EX",
+    "RECONCILING": "RC",
+    "RC": "RC",
+    "FLAT": "FL",
+    "FL": "FL",
+}
+
+
+def _fmt_compact(val: Any, decimals: int = 2, *, strip_leading_zero: bool = True) -> str:
+    if val is None:
+        return "na"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "na"
+    if num == 0.0:
+        return "0"
+    if abs(num) >= 100:
+        return f"{num:.0f}"
+    if abs(num) >= 10:
+        s = f"{num:.1f}".rstrip("0").rstrip(".")
+        return s
+    s = f"{num:.{decimals}f}".rstrip("0").rstrip(".")
+    if strip_leading_zero:
+        if s.startswith("0."):
+            s = s[1:]
+        elif s.startswith("-0."):
+            s = "-" + s[2:]
+    return s
+
+
+def format_lock_state_wire(
+    snap: Any,
+    *,
+    vwap_d: float | None = None,
+    vwap_z: float | None = None,
+    avwap_lock: float | None = None,
+    funding_8h_bps: float | None = None,
+) -> str:
+    """Render compact LOCK_STATE wire line (<= 300 ASCII chars, <= 80 SP tokens)."""
+    get = (lambda k, d=None: snap.get(k, d)) if isinstance(snap, Mapping) else (lambda k, d=None: getattr(snap, k, d))
+    sym = str(get("symbol", "UNKNOWN")).upper()
+    raw_st = str(get("state", "FL")).upper()
+    st = _LOCK_STATE_CODES.get(raw_st, "FL")
+    lq = _fmt_compact(get("long_qty", 0.0), 2)
+    lp = _fmt_compact(get("long_avg", get("long_avg_px", 0.0)), 4)
+    lu = _fmt_compact(get("long_upnl", 0.0), 1)
+    sq = _fmt_compact(get("short_qty", 0.0), 2)
+    sp = _fmt_compact(get("short_avg", get("short_avg_px", 0.0)), 4)
+    su = _fmt_compact(get("short_upnl", 0.0), 1)
+    d0 = _fmt_compact(get("delta_0", 0.0), 2)
+    dg = _fmt_compact(get("delta_g", 0.0), 2)
+    pliq = _fmt_compact(get("p_liq_vst", 0.0), 1)
+    bank = _fmt_compact(get("realized_bank_avail_vst", 0.0), 1)
+    vw = _fmt_compact(vwap_d if vwap_d is not None else get("vwap_d", 0.0), 4)
+    vz = _fmt_compact(vwap_z if vwap_z is not None else get("vwap_z", 0.0), 2)
+    avw = _fmt_compact(avwap_lock if avwap_lock is not None else get("avwap_lock", 0.0), 4)
+    f8h = _fmt_compact(funding_8h_bps if funding_8h_bps is not None else get("funding_8h_bps", 0.0), 1)
+    return f"LOCK_STATE|{sym}|{st}|{lq},{lp},{lu}|{sq},{sp},{su}|{d0},{dg}|{pliq},{bank}|{vw},{vz},{avw}|{f8h}"
+
+
+def format_acc_risk_wire(account_risk_ctx: Mapping[str, Any]) -> str:
+    """Render compact ACC_RISK wire line (<= 65 SP tokens)."""
+    eq = _fmt_compact(account_risk_ctx.get("equity_vst", account_risk_ctx.get("eq", 0.0)), 1)
+    av = _fmt_compact(account_risk_ctx.get("avail_vst", account_risk_ctx.get("avail", 0.0)), 1)
+    cr = _fmt_compact(account_risk_ctx.get("cross_risk_pct", account_risk_ctx.get("cr", 0.0)), 1)
+    liq = _fmt_compact(account_risk_ctx.get("min_liq_distance_pct", account_risk_ctx.get("liqMin")), 1)
+    dd = _fmt_compact(account_risk_ctx.get("drawdown_pct", account_risk_ctx.get("dd", 0.0)), 1)
+    f24 = _fmt_compact(account_risk_ctx.get("funding_24h_vst", account_risk_ctx.get("f24h", 0.0)), 1)
+    locks = int(account_risk_ctx.get("active_locks", account_risk_ctx.get("locks", 0)) or 0)
+    return f"ACC_RISK|eq={eq}|avail={av}|cr={cr}%|liqMin={liq}|dd={dd}%|f24h={f24}|locks={locks}"
+
+
 class ResyncMode(str, Enum):
     """Stateful checkpoint/delta synchronization mode."""
 
@@ -485,6 +569,8 @@ class PrefixContextAssembler:
         current_seq: int = 0,
         regime_signature: str = "DEFAULT",
         now_ts: float | None = None,
+        lock_snapshots: Mapping[str, Any] | None = None,
+        account_risk_ctx: Mapping[str, Any] | None = None,
     ) -> AssembledPrompt:
         p1_slow, resync_mode = self._ensure_p1(
             bundle,
@@ -511,8 +597,17 @@ class PrefixContextAssembler:
                 sort_keys=True,
             ),
         ]
-        if self.trading_style == "shark-cross-hedge":
+        if self.trading_style in ("shark-cross-hedge", "shark-lock-ddn"):
             p2_parts.append(self._leg_status_line(bundle))
+        acc_risk = account_risk_ctx if account_risk_ctx is not None else getattr(bundle, "account_risk_ctx", None)
+        if isinstance(acc_risk, Mapping) and acc_risk:
+            p2_parts.append(format_acc_risk_wire(acc_risk))
+        locks_map = lock_snapshots if lock_snapshots is not None else getattr(bundle, "lock_snapshots", None)
+        if isinstance(locks_map, Mapping):
+            for l_sym in sorted(locks_map.keys()):
+                l_snap = locks_map[l_sym]
+                if l_snap is not None:
+                    p2_parts.append(format_lock_state_wire(l_snap))
         if self.persona == "hermes":
             hour = datetime.fromtimestamp(time.time() if now_ts is None else now_ts, timezone.utc).hour
             session = "ASIA" if hour < 7 else "EU" if hour < 13 else "US" if hour < 21 else "OFF"
@@ -585,6 +680,8 @@ class PrefixContextAssembler:
         candidate_symbol: str,
         stage1_summary: dict[str, Any],
         forecast: dict[str, Any] | ForecastBundleV1 | None = None,
+        lock_snapshots: Mapping[str, Any] | None = None,
+        account_risk_ctx: Mapping[str, Any] | None = None,
     ) -> AssembledPrompt:
         p1_slow = (
             self.snapshot_store.current.p1_text
@@ -622,8 +719,17 @@ class PrefixContextAssembler:
             p2_parts.append('EXEC_PROFILE_V1|style=ARENA_STANDARD|risk_budget_vst=25..40|no_loss_close=NO|invalidation_exit=REQUIRED|prefer_limit=YES|note=Close or reduce IMMEDIATELY upon invalidation_price breach; never wait passively for exchange STOP_MARKET.')
         if self.trading_style == 'scalp-hedge':
             p2_parts.append('EXEC_PROFILE_V1|style=SCALP_HEDGE|target_net_tp_vst=30..50|no_loss_close=CONDITIONAL|invalidation_escape=YES|hedge_on_setup_flip=YES|prefer_limit=YES|note=Harvest 30-50 VST profits quickly; Close invalidated legs if no positive EV hedge exists; open opposing hedge leg when setup flips.')
-        if self.trading_style == "shark-cross-hedge":
+        if self.trading_style in ("shark-cross-hedge", "shark-lock-ddn"):
             p2_parts.append(self._leg_status_line(bundle))
+        acc_risk = account_risk_ctx if account_risk_ctx is not None else getattr(bundle, "account_risk_ctx", None)
+        if isinstance(acc_risk, Mapping) and acc_risk:
+            p2_parts.append(format_acc_risk_wire(acc_risk))
+        locks_map = lock_snapshots if lock_snapshots is not None else getattr(bundle, "lock_snapshots", None)
+        if isinstance(locks_map, Mapping):
+            for l_sym in sorted(locks_map.keys()):
+                l_snap = locks_map[l_sym]
+                if l_snap is not None:
+                    p2_parts.append(format_lock_state_wire(l_snap))
         if self.persona == "hermes" and self._session_tag:
             p2_parts.append(self._session_tag)
         intra_delta = self._intra_hour_thesis_delta()
@@ -739,4 +845,6 @@ __all__ = [
     "SnapshotStore",
     "THESIS_SCHEMA_SQL",
     "ThesisMemoryStore",
+    "format_acc_risk_wire",
+    "format_lock_state_wire",
 ]

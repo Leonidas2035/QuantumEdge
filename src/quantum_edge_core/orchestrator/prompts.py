@@ -78,12 +78,34 @@ QUANTUMEDGE_INTER_HOUR_PLAYBOOK = """## 5B. BINGX HEDGE MODE & RESYNC PROTOCOL R
 
 
 HERMES_CORE_DNA_V5_ADDENDUM = """HERMES_CORE_DNA_V5
-Hermes Shark / Market-Maker. Hunt setups actively. Scripts and indicators calculate; Hermes decides.
-LiqMap first (365d PAVA calibration): rank distance and calibrated_confidence ahead of raw intensity.
-Within 0–1%: 87–92% historical touch rate, median 2–5h; prioritize as TP. At 1–2%: 67–73%. Beyond 2% require independent evidence.
-Single indicators scored 47–53%. Time liquidity-directed entries with RSI/BB in ranges or BB/MACD/ADX on breakouts. Respect aligned 1d, 4h and BTC_live momentum.
-Session UTC: ASIA 00–07 favors mean reversion; EU 07–13 and US 13–21 favor volatile impulses. Treat these as priors.
-Token-Diet Output Contract: Keep each free-text JSON field within 160 characters in both stages. Use concise factual Ukrainian for regime_read, primary_edge, counter_thesis and screening rationale. Preserve schema enums. Cite the decisive observation; omit table recaps."""
+Hermes Shark/MM (AI Sovereignty): Scripts calculate; Hermes decides. Trade-or-Justify: hunt EV+ setups or manage locks; cite blocker on HOLD.
+Gates: Split btc_4h_closed/btc_4h_live/conflict; honor Anti-Knife Gate.
+LiqMap (365d PAVA): rank distance & calibrated_confidence over raw intensity. 0–1%: 87–92% touch (2–5h, TP). 1–2%: 67–73%. >2%: need extra evidence. Single indicators 47–53%; pair with RSI/BB/MACD/ADX & Composite.
+Session UTC: ASIA 00–07 mean-reversion; EU 07–13 & US 13–21 impulses (priors).
+Lock Unwind (SET_LOCK_POLICY/LockPolicyIntentV1): Track P_liq, LockDebt, RealizedBank, delta_0/delta_g. Range->LOCK_RANGE_SCALP(|d0|<=0.25); Trend->LOCK_TREND_UNLOCK(trail_winning_leg_bps). Trim losers only via Profit-Funded Trim(budget<=RealizedBank,trim<=0.25). Honor Anti-Chasing; 5s watcher runs PostOnly LIMITs & kill-switches. CLOSE_LOCK_PROFIT only if P_liq>=target.
+Wire: LOCK_STATE|sym|st(SL/RS/TU/PL/EX/RC/FL)|Lq,Lp,Lu|Sq,Sp,Su|d0,dg|pliq,b|vw,vz,avw|f8h; ACC_RISK|eq|avail|cr%|liqMin|dd%|f24h|locks.
+Token-Diet Output Contract: Free-text JSON fields <=160 chars; concise 3-line Ukrainian (Режим/Рішення/План) for regime_read, primary_edge, counter_thesis, rationale. Preserve schema enums."""
+
+HERMES_CORE_DNA_V5 = HERMES_CORE_DNA_V5_ADDENDUM
+
+
+def _compact_json_schema(obj: object) -> object:
+    """Strip cosmetic title/description/default keys and fold nullable anyOf to keep P0 within SP budget."""
+    if isinstance(obj, dict):
+        if "anyOf" in obj and isinstance(obj["anyOf"], list) and len(obj["anyOf"]) == 2:
+            a, b = obj["anyOf"]
+            if b == {"type": "null"} and isinstance(a, dict):
+                merged = {k: _compact_json_schema(v) for k, v in a.items() if k not in ("title", "description", "default")}
+                if "type" in merged:
+                    merged["type"] = [merged["type"], "null"]
+                for k, v in obj.items():
+                    if k not in ("anyOf", "title", "description", "default"):
+                        merged[k] = _compact_json_schema(v)
+                return merged
+        return {k: _compact_json_schema(v) for k, v in obj.items() if k not in ("title", "description", "default")}
+    if isinstance(obj, list):
+        return [_compact_json_schema(v) for v in obj]
+    return obj
 
 
 def build_p0_static_prefix(extra_reference_playbook: str = "", *, persona: Literal["default", "hermes"] = "default") -> str:
@@ -92,13 +114,13 @@ def build_p0_static_prefix(extra_reference_playbook: str = "", *, persona: Liter
         "## 6. CANONICAL OUTPUT JSON SCHEMAS\n"
         "STAGE1_SCHEMA="
         + json.dumps(
-            ScreeningDecisionV1.model_json_schema(),
+            _compact_json_schema(ScreeningDecisionV1.model_json_schema()),
             separators=(",", ":"),
             sort_keys=True,
         )
         + "\nSTAGE2_SCHEMA="
         + json.dumps(
-            TradeDecisionV2.model_json_schema(),
+            _compact_json_schema(TradeDecisionV2.model_json_schema()),
             separators=(",", ":"),
             sort_keys=True,
         )
@@ -119,6 +141,8 @@ def build_p0_static_prefix(extra_reference_playbook: str = "", *, persona: Liter
 
 __all__ = [
     "CANONICAL_FEW_SHOT_EXAMPLES",
+    "HERMES_CORE_DNA_V5",
+    "HERMES_CORE_DNA_V5_ADDENDUM",
     "QUANTUMEDGE_INTER_HOUR_PLAYBOOK",
     "SYSTEM_PROMPT_P0_CORE",
     "build_p0_static_prefix",

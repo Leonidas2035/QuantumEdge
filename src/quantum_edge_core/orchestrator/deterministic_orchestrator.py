@@ -842,6 +842,8 @@ class PreFetchedBundle:
     external_advisory: ExternalAdvisoryV1 | None = None
     features_by_symbol: dict[str, MarketFeatureSetV1] = field(default_factory=dict)
     scenarios_by_symbol: dict[str, SymbolScenariosV1] = field(default_factory=dict)
+    lock_snapshots: dict[str, Any] = field(default_factory=dict)
+    account_risk_ctx: dict[str, Any] | None = None
 
 
 class PreFetchCoordinator:
@@ -1289,6 +1291,52 @@ def parse_structured_model_json(raw_text: str, model_cls: type[ModelT]) -> Model
     return model_cls.model_validate_json(stripped)
 
 
+def select_stage2_lock_escalation(
+    lock_snapshots: Mapping[str, Any] | None,
+    *,
+    now_ms: int | None = None,
+    min_trim_bank_vst: float = 25.0,
+    lock_audit_debt_trigger_vst: float = 100.0,
+    btc_impulse_conflict: bool = False,
+) -> tuple[str | None, str | None]:
+    """Independent Stage-2 lock trigger (breaks 6/6 legs paralysis regardless of LEGS_AVAIL)."""
+    if not lock_snapshots:
+        return None, None
+    ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    triggered: list[tuple[tuple[int, int, float, float], str, str]] = []
+    for sym, snap in sorted(lock_snapshots.items()):
+        if snap is None:
+            continue
+        get = (lambda k, d=None: snap.get(k, d)) if isinstance(snap, Mapping) else (lambda k, d=None: getattr(snap, k, d))
+        state = str(get("state", "FLAT") or "FLAT").upper()
+        if state in ("FLAT", "FL"):
+            continue
+        exp_ms = get("policy_expires_at_ms", 0) or 0
+        bank_avail = float(get("realized_bank_avail_vst", 0.0) or 0.0)
+        debt_vst = float(get("lock_debt_vst", 0.0) or 0.0)
+        policy_expired = int(exp_ms) <= ts_ms
+        bank_ready = bank_avail >= float(min_trim_bank_vst)
+        debt_high = debt_vst >= float(lock_audit_debt_trigger_vst)
+        if policy_expired or bank_ready or debt_high or bool(btc_impulse_conflict):
+            reasons = []
+            if debt_high:
+                reasons.append("DEBT_HIGH")
+            if bank_ready:
+                reasons.append("BANK_READY")
+            if policy_expired:
+                reasons.append("POLICY_EXPIRED")
+            if btc_impulse_conflict:
+                reasons.append("BTC_CONFLICT")
+            triggered.append(
+                ((int(debt_high), int(bank_ready), debt_vst, bank_avail), str(sym).upper(), "STAGE2_LOCK_" + "+".join(reasons))
+            )
+    if not triggered:
+        return None, None
+    triggered.sort(key=lambda item: item[0], reverse=True)
+    _, best_sym, best_reason = triggered[0]
+    return best_sym, best_reason
+
+
 class DeterministicTradingOrchestrator:
     """2-Stage Progressive Disclosure orchestrator coupled to HarnessBridge."""
 
@@ -1316,11 +1364,17 @@ class DeterministicTradingOrchestrator:
         hermes_token_diet: bool = False,
         stage1_timeout_sec: float = 90.0,
         stage2_timeout_sec: float = 150.0,
-        trading_style: Literal['standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge'] = 'standard',
+        trading_style: Literal['standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge', 'shark-lock-ddn'] = 'standard',
         allow_hedge: bool = False,
         no_llm_loss_close: bool = False,
         scalp_tp_vst: float | None = None,
         min_ev_floor_bps: float = 8.0,
+        lock_ledger: Any | None = None,
+        lock_ddn_controller: Any | None = None,
+        tier2_escalation_model_id: str | None = None,
+        deep_lock_escalation_vst: float = 150.0,
+        min_trim_bank_vst: float = 25.0,
+        lock_audit_debt_trigger_vst: float = 100.0,
     ) -> None:
         self.transport = transport
         self.ledger = ledger
@@ -1348,6 +1402,12 @@ class DeterministicTradingOrchestrator:
         self.hermes_token_diet = hermes_token_diet
         self.stage1_timeout_sec = float(stage1_timeout_sec)
         self.stage2_timeout_sec = float(stage2_timeout_sec)
+        self.lock_ledger = lock_ledger
+        self.lock_ddn_controller = lock_ddn_controller
+        self.tier2_escalation_model_id = tier2_escalation_model_id or "gemini-4-neon"
+        self.deep_lock_escalation_vst = float(deep_lock_escalation_vst)
+        self.min_trim_bank_vst = float(min_trim_bank_vst)
+        self.lock_audit_debt_trigger_vst = float(lock_audit_debt_trigger_vst)
 
     def _get_risk_config(self) -> RiskConfig:
         executor = getattr(self.bridge, "executor", None)
@@ -1509,6 +1569,8 @@ class DeterministicTradingOrchestrator:
             external_advisory=bundle.external_advisory,
             features_by_symbol=dict(getattr(bundle, "features_by_symbol", None) or {}),
             scenarios_by_symbol=scenarios_map,
+            lock_snapshots=dict(getattr(bundle, "lock_snapshots", None) or {}),
+            account_risk_ctx=getattr(bundle, "account_risk_ctx", None),
         )
 
         # === STAGE 1: Cross-Asset Screening (Local-First with fail-soft Cloud fallback) ===
@@ -1570,9 +1632,45 @@ class DeterministicTradingOrchestrator:
 
         escalation_reason: str | None = None
         shark = self.trading_style == "shark-cross-hedge"
-        legs = leg_availability(scoped_bundle) if shark else {}
+        lock_ddn_mode = self.trading_style == "shark-lock-ddn"
+        legs = leg_availability(scoped_bundle) if (shark or lock_ddn_mode) else {}
         free_symbols = [symbol for (symbol, side), state in legs.items() if state == "FREE"]
         shark_drill = bool(free_symbols) and sum(state != "FREE" for state in legs.values()) < risk_cfg.max_open_positions
+        lock_snapshots_map = getattr(scoped_bundle, "lock_snapshots", None)
+        if lock_snapshots_map is None and self.lock_ledger is not None:
+            computed_locks: dict[str, Any] = {}
+            for l_sym in sorted(scoped_bundle.contexts_by_symbol.keys()):
+                grp = self.lock_ledger.get_lock_group(l_sym)
+                if grp is not None and str(grp.get("state") or "FLAT").upper() != "FLAT":
+                    l_legs = self._find_open_positions(scoped_bundle.vst_status, l_sym)
+                    l_q = sum(float(p.get("contracts") or 0.0) for p in l_legs if str(p.get("positionSide") or p.get("side") or "").upper() == "LONG")
+                    s_q = sum(float(p.get("contracts") or 0.0) for p in l_legs if str(p.get("positionSide") or p.get("side") or "").upper() == "SHORT")
+                    l_avg = next((float(p.get("entry_price") or p.get("entryPrice") or 0.0) for p in l_legs if str(p.get("positionSide") or p.get("side") or "").upper() == "LONG"), 0.0)
+                    s_avg = next((float(p.get("entry_price") or p.get("entryPrice") or 0.0) for p in l_legs if str(p.get("positionSide") or p.get("side") or "").upper() == "SHORT"), 0.0)
+                    l_snap_ctx = (scoped_bundle.contexts_by_symbol[l_sym].get("market_snapshot") or {})
+                    l_mark = float(l_snap_ctx.get("last_price") or 0.0)
+                    l_spr = float(l_snap_ctx.get("spread_bps") or self.venue_profile.get_spec(l_sym).typical_spread_bps)
+                    if l_mark > 0:
+                        computed_locks[l_sym] = self.lock_ledger.compute_snapshot(l_sym, l_mark, l_q, l_avg, s_q, s_avg, l_spr)
+            lock_snapshots_map = computed_locks or None
+        btc_impulse_conflict = bool((scoped_bundle.market_leader or {}).get("btc_impulse_conflict", False))
+        now_ms_cycle = int(time.time() * 1000)
+        lock_esc_sym: str | None = None
+        lock_esc_reason: str | None = None
+        if lock_ddn_mode or screen.action == "MANAGE_LOCK":
+            lock_esc_sym, lock_esc_reason = select_stage2_lock_escalation(
+                lock_snapshots_map,
+                now_ms=now_ms_cycle,
+                min_trim_bank_vst=self.min_trim_bank_vst,
+                lock_audit_debt_trigger_vst=self.lock_audit_debt_trigger_vst,
+                btc_impulse_conflict=btc_impulse_conflict,
+            )
+            if lock_esc_sym is None and screen.action == "MANAGE_LOCK" and screen.candidate_symbol:
+                lock_esc_sym = screen.candidate_symbol
+                lock_esc_reason = "STAGE1_MANAGE_LOCK"
+        lock_stage2_forced = bool(lock_esc_sym is not None)
+        if lock_stage2_forced:
+            escalation_reason = lock_esc_reason
         if local_stage1_used:
             esc_router = (
                 self.effort_router
@@ -1593,7 +1691,7 @@ class DeterministicTradingOrchestrator:
                     'has_underwater_position': any(p.get('unrealized_pnl') is not None and float(p['unrealized_pnl']) < 0 for p in scoped_vst.get('open_positions', []))}
                    if self.trading_style == 'scalp-hedge' else {}),
             )
-            if not should_escalate and not shark_drill:
+            if not should_escalate and not shark_drill and not lock_stage2_forced:
                 fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
                 primary_sym = screen.candidate_symbol or fallback_sym
                 reg_str = (
@@ -1640,7 +1738,7 @@ class DeterministicTradingOrchestrator:
                 )
                 self.ledger.record_decision_audit(audit)
                 return audit
-        elif screen.action == "HOLD" and not shark_drill:
+        elif screen.action == "HOLD" and not shark_drill and not lock_stage2_forced:
             fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
             primary_sym = screen.candidate_symbol or fallback_sym
             reg_str = (
@@ -1684,7 +1782,10 @@ class DeterministicTradingOrchestrator:
 
         # === STAGE 2: Candidate Deep Drill-Down ===
         cand_sym = str(screen.candidate_symbol or "").strip().upper()
-        if shark_drill and (screen.action == "HOLD" or cand_sym not in free_symbols):
+        if lock_stage2_forced and lock_esc_sym:
+            if screen.action != "MANAGE_LOCK" or cand_sym not in scoped_bundle.contexts_by_symbol:
+                cand_sym = lock_esc_sym
+        elif shark_drill and (screen.action == "HOLD" or cand_sym not in free_symbols):
             cand_sym = max(free_symbols, key=lambda sym: scenarios_map[sym].best_direction().best_ev_bps if sym in scenarios_map else 0)
         if not cand_sym and local_stage1_used:
             # Resolve target symbol when a local HOLD was escalated (e.g. LOW_CONF_HIGH_EV_ESCALATION)
@@ -1735,7 +1836,7 @@ class DeterministicTradingOrchestrator:
         underwater_cand = any(p.get('unrealized_pnl') is not None and float(p['unrealized_pnl']) < 0
                               for p in self._find_open_positions(scoped_bundle.vst_status, cand_sym))
         if (
-            self.enable_scenario_ev_pre_filter and not shark
+            self.enable_scenario_ev_pre_filter and not shark and not lock_stage2_forced
             and (not underwater_cand if self.trading_style == 'scalp-hedge' else active_cand_pos is None)
             and cand_scen is not None
             and not (cand_scen.long_eval.is_range_edge_limit or cand_scen.short_eval.is_range_edge_limit)
@@ -1793,6 +1894,8 @@ class DeterministicTradingOrchestrator:
             except Exception:
                 pass
 
+        s2_model_id = self.model_id
+        tier2_route_reason: str | None = None
         if self.effort_router is not None:
             complexity_score, s2_level = self.effort_router.select_level(
                 symbol=cand_sym,
@@ -1803,6 +1906,31 @@ class DeterministicTradingOrchestrator:
             )
         else:
             complexity_score, s2_level = None, ThinkingLevel.MEDIUM
+
+        if lock_ddn_mode or lock_stage2_forced:
+            cand_lock_snap = (lock_snapshots_map or {}).get(cand_sym) if isinstance(lock_snapshots_map, Mapping) else None
+            cand_debt = (
+                float(cand_lock_snap.get("lock_debt_vst", 0.0))
+                if isinstance(cand_lock_snap, Mapping)
+                else float(getattr(cand_lock_snap, "lock_debt_vst", 0.0) or 0.0)
+            ) if cand_lock_snap is not None else 0.0
+            acc_r = getattr(scoped_bundle, "account_risk_ctx", None) or {}
+            cr_pct = float(acc_r.get("cross_risk_pct", scoped_bundle.vst_status.get("cross_risk_pct", 0.0)) or 0.0)
+            t2_router = (
+                self.effort_router
+                if (self.effort_router is not None and hasattr(self.effort_router, "select_tier2_model_and_effort"))
+                else ReasoningEffortRouter(model_id=self.model_id)
+            )
+            s2_model_id, s2_level, tier2_route_reason = t2_router.select_tier2_model_and_effort(  # type: ignore[attr-defined]
+                lock_debt_vst=cand_debt,
+                cross_risk_pct=cr_pct,
+                is_lock_management=bool(lock_stage2_forced or cand_lock_snap is not None),
+                btc_impulse_conflict=btc_impulse_conflict,
+                complexity_score=float(complexity_score or 0.0),
+                deep_lock_threshold_vst=self.deep_lock_escalation_vst,
+                default_model_id=self.model_id,
+                escalation_model_id=self.tier2_escalation_model_id,
+            )
 
         s2_level = self.stage2_thinking_override or s2_level
         s2_prompt = self.assembler.assemble_stage2(
@@ -1815,7 +1943,7 @@ class DeterministicTradingOrchestrator:
             LLMRequest(
                 decision_id=decision_id,
                 stage="stage2_drill",
-                model=self.model_id,
+                model=s2_model_id,
                 system_instruction=s2_prompt.p0_static,
                 p1_slow_prefix=s2_prompt.p1_slow,
                 p2_dynamic_tail=s2_prompt.p2_dynamic,
@@ -1852,12 +1980,65 @@ class DeterministicTradingOrchestrator:
                     break
         exec_res: dict[str, Any] | None = None
         decision_payload = decision_v2.model_dump(mode="json")
+        if tier2_route_reason is not None:
+            decision_payload["tier2_routing"] = {
+                "model": s2_model_id,
+                "thinking_level": s2_level.value,
+                "reason": tier2_route_reason,
+            }
         if self.local_transport is not None:
             decision_payload["stage1_backend"] = stage1_backend
         if escalation_reason is not None:
             decision_payload["escalation_reason"] = escalation_reason
 
-        if ok_val and decision_v2.action != "HOLD":
+        if ok_val and (decision_v2.action == "SET_LOCK_POLICY" or decision_v2.lock_policy is not None):
+            policy_obj = decision_v2.lock_policy
+            if policy_obj is None:
+                ok_val, val_reason = False, "MISSING_LOCK_POLICY"
+                exec_res = {"status": "REJECTED", "reason": val_reason}
+            else:
+                from quantum_edge_core.lock_bot.ddn import LockPolicyValidator
+
+                policy_dict = policy_obj.model_dump(mode="json")
+                pol_sym = policy_obj.symbol
+                cand_lock_snap = (lock_snapshots_map or {}).get(pol_sym) if isinstance(lock_snapshots_map, Mapping) else None
+                if cand_lock_snap is not None:
+                    ok_pol, pol_reason = LockPolicyValidator.validate_policy(
+                        policy_dict,
+                        cand_lock_snap,
+                        now_ms=now_ms_cycle,
+                    )
+                else:
+                    ok_pol, pol_reason = True, "OK"
+                if not ok_pol:
+                    ok_val, val_reason = False, pol_reason
+                    exec_res = {"status": "REJECTED", "reason": pol_reason}
+                else:
+                    if self.lock_ledger is not None:
+                        grp = self.lock_ledger.get_lock_group(pol_sym)
+                        cur_state = grp["state"] if grp else "LOCK_RANGE_SCALP"
+                        next_state = (
+                            policy_dict["mode"]
+                            if policy_dict["mode"] in ("LOCK_RANGE_SCALP", "LOCK_TREND_UNLOCK", "PANIC_LOCK")
+                            else cur_state
+                        )
+                        self.lock_ledger.set_lock_state(
+                            pol_sym,
+                            next_state,
+                            policy_json=json.dumps(policy_dict, separators=(",", ":"), sort_keys=True),
+                            policy_seq=int(policy_dict["sequence"]),
+                        )
+                    if self.lock_ddn_controller is not None:
+                        if not hasattr(self.lock_ddn_controller, "active_policies"):
+                            self.lock_ddn_controller.active_policies = {}
+                        self.lock_ddn_controller.active_policies[pol_sym] = policy_dict
+                    exec_res = {
+                        "status": "LOCK_POLICY_APPLIED",
+                        "symbol": pol_sym,
+                        "mode": policy_dict["mode"],
+                        "sequence": int(policy_dict["sequence"]),
+                    }
+        elif ok_val and decision_v2.action != "HOLD":
             target_ctx = scoped_bundle.contexts_by_symbol[decision_v2.symbol]
             active_side, pos_qty = self._find_open_position(
                 scoped_bundle.vst_status, decision_v2.symbol,
@@ -2209,7 +2390,7 @@ class DeterministicTradingOrchestrator:
     def _post_validate_trade(
         dec: TradeDecisionV2, cand_ctx: dict[str, Any], *, shark: bool = False
     ) -> tuple[bool, str]:
-        if dec.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT", "REDUCE"):
+        if dec.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT", "REDUCE", "SET_LOCK_POLICY"):
             return True, "OK"
         snap = cand_ctx.get("market_snapshot") or {}
         ref_price = float(dec.entry_price or snap.get("last_price") or 0.0)

@@ -515,8 +515,8 @@ async def run_persistent_session(
     symbols = tuple(s.strip().upper() for s in str(args.symbols).split(",") if s.strip())
     runner_mode = getattr(args, "mode", "polling")
     trading_style = getattr(args, 'trading_style', 'standard')
-    allow_hedge = bool(getattr(args, 'allow_hedge', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge'))
-    no_llm_loss_close = bool(getattr(args, 'no_llm_loss_close', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge'))
+    allow_hedge = bool(getattr(args, 'allow_hedge', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge', 'shark-lock-ddn'))
+    no_llm_loss_close = bool(getattr(args, 'no_llm_loss_close', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge', 'shark-lock-ddn'))
     scalp_tp_vst = _resolve_scalp_tp_vst(getattr(args, "scalp_tp_vst", None), trading_style)
     min_ev_floor_bps = getattr(args, 'min_ev_floor_bps', None)
     if min_ev_floor_bps is None:
@@ -546,7 +546,7 @@ async def run_persistent_session(
     )
     if not 0 < args.min_risk_vst <= args.max_risk_vst:
         raise ValueError("risk budgets must be positive and ordered")
-    shark = trading_style == "shark-cross-hedge"
+    shark = trading_style in ("shark-cross-hedge", "shark-lock-ddn")
     margin_mode = getattr(args, "margin_mode", "ISOLATED")
     if shark:
         if margin_mode != "CROSS" or not set(symbols) <= set(QUANTUMEDGE_DEFAULT_UNIVERSE):
@@ -661,28 +661,10 @@ async def run_persistent_session(
         if local_llm_url
         else None
     )
-    orchestrator = DeterministicTradingOrchestrator(
-        transport=transport,
-        ledger=usage_ledger,
-        assembler=assembler,
-        bridge=bridge,
-        effort_router=effort_router,
-        position_sizer=position_sizer,
-        order_fsm=order_fsm,
-        venue_profile=venue_profile,
-        local_transport=local_transport,
-        enable_local_stage1=local_transport is not None and not getattr(args, "stage1_model", None),
-        enable_adversarial_critic=bool(enable_local_critic and local_transport is not None),
-        model_id=args.model,
-        stage1_model_id=getattr(args, "stage1_model", None),
-        stage1_thinking_override=ThinkingLevel(effort1) if effort1 else None,
-        stage2_thinking_override=ThinkingLevel(effort2) if effort2 else None,
-        hermes_token_diet=getattr(args, "hermes_token_diet", False),
-        stage1_timeout_sec=args.stage1_timeout,
-        stage2_timeout_sec=args.stage2_timeout,
-        trading_style=trading_style, allow_hedge=allow_hedge, no_llm_loss_close=no_llm_loss_close,
-        scalp_tp_vst=scalp_tp_vst, min_ev_floor_bps=min_ev_floor_bps,
-    )
+    lock_ledger = LockLedgerV1(order_ledger)
+    tier2_model = getattr(args, "tier2_model", None) or args.model
+    tier2_escalation_model = getattr(args, "tier2_escalation_model", "gemini-4-neon")
+    deep_lock_escalation_vst = float(getattr(args, "deep_lock_escalation_vst", 150.0))
     watcher = PositionProtectionWatcher(
         ex_client,
         bridge,
@@ -697,12 +679,38 @@ async def run_persistent_session(
         order_fsm=order_fsm,
         thesis_store=thesis_store,
         order_ledger=order_ledger, usage_ledger=usage_ledger,
-        lock_ledger=LockLedgerV1(order_ledger),
+        lock_ledger=lock_ledger,
         reconciliation_since_ms=int(datetime.fromisoformat(session_started_utc).timestamp()*1000),
         dry_run=dry_run,
         allow_hedge=allow_hedge, scalp_take_profit_vst=args.shark_tp_vst if shark else scalp_tp_vst,
         trading_style=trading_style, margin_mode=margin_mode,
         auto_hedge_loss_vst=args.auto_hedge_loss_vst if shark else 0,
+    )
+    orchestrator = DeterministicTradingOrchestrator(
+        transport=transport,
+        ledger=usage_ledger,
+        assembler=assembler,
+        bridge=bridge,
+        effort_router=effort_router,
+        position_sizer=position_sizer,
+        order_fsm=order_fsm,
+        venue_profile=venue_profile,
+        local_transport=local_transport,
+        enable_local_stage1=local_transport is not None and not getattr(args, "stage1_model", None),
+        enable_adversarial_critic=bool(enable_local_critic and local_transport is not None),
+        model_id=tier2_model,
+        stage1_model_id=getattr(args, "stage1_model", None),
+        stage1_thinking_override=ThinkingLevel(effort1) if effort1 else None,
+        stage2_thinking_override=ThinkingLevel(effort2) if effort2 else None,
+        hermes_token_diet=getattr(args, "hermes_token_diet", False),
+        stage1_timeout_sec=args.stage1_timeout,
+        stage2_timeout_sec=args.stage2_timeout,
+        trading_style=trading_style, allow_hedge=allow_hedge, no_llm_loss_close=no_llm_loss_close,
+        scalp_tp_vst=scalp_tp_vst, min_ev_floor_bps=min_ev_floor_bps,
+        lock_ledger=lock_ledger,
+        lock_ddn_controller=watcher.lock_ddn_controller,
+        tier2_escalation_model_id=tier2_escalation_model,
+        deep_lock_escalation_vst=deep_lock_escalation_vst,
     )
     watcher_runs = 0
     watcher_actions: list[str] = []
@@ -1524,7 +1532,7 @@ class _SessionParser(argparse.ArgumentParser):
         if diet_codex:
             values.codex_stage1_effort = values.codex_stage1_effort or values.codex_reasoning_effort or "low"
             values.codex_stage2_effort = values.codex_stage2_effort or values.codex_reasoning_effort or "medium"
-        shark = values.trading_style == "shark-cross-hedge"
+        shark = values.trading_style in ("shark-cross-hedge", "shark-lock-ddn")
         if values.margin_mode is None:
             values.margin_mode = "CROSS" if shark else "ISOLATED"
         if values.limit_order_ttl_min is None:
@@ -1561,10 +1569,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--symbols", default=",".join(QUANTUMEDGE_DEFAULT_UNIVERSE), help="Comma-separated symbols (default: BNBUSDT,LINKUSDT,SUIUSDT)")
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
     parser.add_argument("--stage1-model", default=None, help="Optional separate screening model (defaults to --model)")
+    parser.add_argument("--tier2-model", default=None, help="Optional Tier-2 default model (defaults to --model / gemini-4-carbon)")
+    parser.add_argument("--tier2-escalation-model", default="gemini-4-neon", help="Tier-2 escalation model for deep locks/conflicts (default: gemini-4-neon)")
+    parser.add_argument("--deep-lock-escalation-vst", type=float, default=150.0, help="LockDebt VST threshold for Tier-2 Neon High escalation (default: 150.0)")
     parser.add_argument('--min-risk-vst', type=float, default=25.0)
     parser.add_argument('--max-risk-vst', type=float, default=40.0)
     parser.add_argument('--fail-on-foreign-positions', action='store_true')
-    parser.add_argument('--trading-style' , choices=('standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge'), default='standard')
+    parser.add_argument('--trading-style' , choices=('standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge', 'shark-lock-ddn'), default='standard')
     parser.add_argument('--allow-hedge', action='store_true')
     parser.add_argument('--no-llm-loss-close', action='store_true')
     parser.add_argument('--scalp-tp-vst', type=float, default=None)
