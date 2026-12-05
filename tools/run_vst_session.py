@@ -61,7 +61,7 @@ from quantum_edge_core.execution.harness_bridge import (
 from quantum_edge_core.execution.lean_executor import LeanExecutor
 from quantum_edge_core.contracts.optimization import ThinkingLevel
 from quantum_edge_core.execution.market_context_serializer import MarketContextSerializer
-from quantum_edge_core.execution.order_ledger import OrderLedger, OrderThesisFSMStore
+from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderLedger, OrderThesisFSMStore
 from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
 from quantum_edge_core.execution.position_sizer import ConvictionPositionSizer
 from quantum_edge_core.execution.venue_profile import build_venue_profile
@@ -697,6 +697,8 @@ async def run_persistent_session(
         order_fsm=order_fsm,
         thesis_store=thesis_store,
         order_ledger=order_ledger, usage_ledger=usage_ledger,
+        lock_ledger=LockLedgerV1(order_ledger),
+        reconciliation_since_ms=int(datetime.fromisoformat(session_started_utc).timestamp()*1000),
         dry_run=dry_run,
         allow_hedge=allow_hedge, scalp_take_profit_vst=args.shark_tp_vst if shark else scalp_tp_vst,
         trading_style=trading_style, margin_mode=margin_mode,
@@ -1420,6 +1422,11 @@ async def run_persistent_session(
                 )
                 exit_cleanup["cancelled_orders"][sym] = c_res.get("cancelled_count", 0)
 
+        if not dry_run:
+            try:
+                await watcher.reconcile_all_pending_fills()
+            except Exception as exc:
+                errors_log.append({"error": f"FINAL_RECONCILE_FAILED: {exc}"})
         end_status = await asyncio.to_thread(
             fetch_vst_status,
             ex_client,

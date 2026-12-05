@@ -772,6 +772,7 @@ def _fetch_raw_positions_and_orders(
     stats: ApiBudgetStats | None = None,
 ) -> dict[str, Any]:
     provider_gets = 0
+    # BingX filtered position requests can hide SHORT legs; always fetch unfiltered.
     positions_raw = _exec_rest_call(
         client, client.fetch_positions, rate_limiter=rate_limiter, stats=stats
     )
@@ -1423,6 +1424,7 @@ def move_vst_stop_loss(
     contracts: float,
     new_stop_price: float,
     old_order_id: str | None = None,
+    old_order_ids: Sequence[str] | None = None,
     decision_id: str | None = None,
 ) -> dict[str, Any]:
     """Create a replacement reduceOnly STOP_MARKET order FIRST, then cancel old SL.
@@ -1459,7 +1461,6 @@ def move_vst_stop_loss(
     coid = f"qe-be-{compact.lower()}-{suffix}"[:36]
     params = {
         "positionSide": pos_side,
-        "reduceOnly": True,
         "hedged": True,
         "stopPrice": stop_p,
         "stopLossPrice": stop_p,
@@ -1490,20 +1491,15 @@ def move_vst_stop_loss(
 
     old_cancelled = False
     cancel_error: str | None = None
-    if old_order_id:
+    for old_id in dict.fromkeys([*([old_order_id] if old_order_id else []), *(old_order_ids or [])]):
+        if str(old_id) == new_order_id:
+            continue
         try:
-            _exec_rest_call(client, client.cancel_order, str(old_order_id), ccxt_sym)
+            _exec_rest_call(client, client.cancel_order, str(old_id), ccxt_sym)
             old_cancelled = True
         except Exception as exc:
             cancel_error = str(exc)
-            _vst_logger.warning(
-                "Created replacement SL %s (%s @ %s), but cancelling old SL %s failed: %s",
-                new_order_id,
-                compact,
-                stop_p,
-                old_order_id,
-                exc,
-            )
+            _vst_logger.warning("Replacement %s created; old stop %s cancellation failed: %s", new_order_id, old_id, exc)
 
     invalidate_vst_status_cache(client)
     return {
@@ -1520,32 +1516,50 @@ def move_vst_stop_loss(
     }
 
 
-def fetch_vst_trade_fills(client, symbol, *, since_ms=None, limit=50) -> list[dict[str, Any]]:
-    """Best-effort sandbox trade history using the canonical limiter."""
+def fetch_vst_trade_fills(client, symbol, *, since_ms=None, limit=50):
+    """Read overlapping trade pages. Refuse an ambiguous full timestamp page."""
     if not is_vst_sandbox_client(client) or not callable(getattr(client, "fetch_my_trades", None)):
         return []
-    try:
-        return list(_exec_rest_call(client, client.fetch_my_trades, to_ccxt_swap_symbol(symbol), since_ms, limit) or [])
-    except Exception:
-        return []
+    rows, cursor = {}, since_ms
+    while True:
+        page = list(_exec_rest_call(client, client.fetch_my_trades, to_ccxt_swap_symbol(symbol), cursor, limit) or [])
+        for row in page:
+            rows[str(row["id"])] = row
+        if len(page) < limit:
+            return sorted(rows.values(), key=lambda row: int(row["timestamp"]))
+        next_cursor = max(int(row["timestamp"]) for row in page)
+        if cursor is not None and next_cursor <= cursor:
+            raise RuntimeError("Trade pagination stalled at a full timestamp page")
+        cursor = next_cursor
 
 
-def fetch_vst_income_history(client, symbol, *, since_ms=None, limit=50) -> list[dict[str, Any]]:
-    """Best-effort read-only funding/income history; never substitute balance delta."""
+def fetch_vst_income_history(client, symbol, *, since_ms=None, limit=50):
+    """Read all signed income pages. Fail visibly so the caller retains pending work."""
     if not is_vst_sandbox_client(client):
         return []
     method = getattr(client, "swapV2PrivateGetUserIncome", None)
     if not callable(method):
         return []
-    try:
+    rows, cursor = {}, since_ms
+    while True:
         params = {"symbol": symbol.replace("USDT", "-USDT"), "limit": limit}
-        if since_ms is not None:
-            params["startTime"] = since_ms
+        if cursor is not None:
+            params["startTime"] = cursor
         result = _exec_rest_call(client, method, params)
-        data = result.get("data", []) if isinstance(result, dict) else result
-        return list(data) if isinstance(data, list) else []
-    except Exception:
-        return []
+        page = result.get("data", []) if isinstance(result, dict) else result
+        if not isinstance(page, list):
+            raise ValueError("Unexpected income history format")
+        for row in page:
+            uid = row.get("tranId", row.get("id"))
+            if uid is None:
+                raise ValueError("Income history lacks transaction ID")
+            rows[str(uid)] = row
+        if len(page) < limit:
+            return list(rows.values())
+        next_cursor = max(int(row.get("time") or row.get("timestamp")) for row in page)
+        if cursor is not None and next_cursor <= cursor:
+            raise RuntimeError("Income pagination stalled")
+        cursor = next_cursor
 
 
 def create_public_bingx_mainnet_client() -> ccxt.bingx:

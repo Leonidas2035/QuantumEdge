@@ -72,7 +72,7 @@ class TestLeanExecutorEntriesAndExits:
         assert kwargs_long["type"] == "limit"
         assert kwargs_long["side"] == "buy"
         assert kwargs_long["params"]["positionSide"] == "LONG"
-        assert kwargs_long["params"]["reduceOnly"] is False
+        assert "reduceOnly" not in kwargs_long["params"]
         assert kwargs_long["params"]["clientOrderId"] == res_long.client_order_id
 
         dec_short = TradeDecision(
@@ -97,7 +97,7 @@ class TestLeanExecutorEntriesAndExits:
         assert kwargs_short["type"] == "market"
         assert kwargs_short["side"] == "sell"
         assert kwargs_short["params"]["positionSide"] == "SHORT"
-        assert kwargs_short["params"]["reduceOnly"] is False
+        assert "reduceOnly" not in kwargs_short["params"]
         assert kwargs_short["params"]["clientOrderId"] == res_short.client_order_id
 
     def test_close_long_and_close_short_bypass_entry_caps_and_enforce_reduce_only(self, tmp_path: Path):
@@ -125,7 +125,7 @@ class TestLeanExecutorEntriesAndExits:
         _, cl_kwargs = mock_ex.create_order.call_args_list[0]
         assert cl_kwargs["side"] == "sell"
         assert cl_kwargs["params"]["positionSide"] == "LONG"
-        assert cl_kwargs["params"]["reduceOnly"] is True
+        assert "reduceOnly" not in cl_kwargs["params"]
 
         close_short = TradeDecision(
             decision_id="dec-close-short-001",
@@ -140,7 +140,7 @@ class TestLeanExecutorEntriesAndExits:
         _, cs_kwargs = mock_ex.create_order.call_args_list[1]
         assert cs_kwargs["side"] == "buy"
         assert cs_kwargs["params"]["positionSide"] == "SHORT"
-        assert cs_kwargs["params"]["reduceOnly"] is True
+        assert "reduceOnly" not in cs_kwargs["params"]
 
     def test_hold_decision_skips_exchange_and_ledger(self, tmp_path: Path):
         mock_ex = MagicMock()

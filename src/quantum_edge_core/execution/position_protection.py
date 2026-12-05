@@ -30,7 +30,7 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
     to_ccxt_swap_symbol,
 )
 from quantum_edge_core.execution.harness_bridge import HarnessBridge
-from quantum_edge_core.execution.order_ledger import OrderThesisFSMStore, OrderThesisState
+from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderThesisFSMStore, OrderThesisState
 from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
 
 _ORIG_FETCH_VST_STATUS = fetch_vst_status
@@ -80,7 +80,12 @@ class PositionProtectionWatcher:
         auto_hedge_loss_vst: float = 45.0,
         order_ledger=None,
         usage_ledger=None,
+        lock_ledger: LockLedgerV1 | None = None,
+        reconciliation_since_ms: int | None = None,
     ) -> None:
+        self.lock_ledger = lock_ledger
+        self.reconciliation_since_ms = reconciliation_since_ms
+        self._entry_by_symbol = {}
         self.order_ledger = order_ledger
         self.usage_ledger = usage_ledger
         self._tracked_legs = {}
@@ -138,10 +143,37 @@ class PositionProtectionWatcher:
         self.next_sleep_sec: float = self.interval_sec
         self._stop = asyncio.Event()
 
+    async def reconcile_all_pending_fills(self, *, symbols=None, since_ms=None):
+        if self.dry_run or self.lock_ledger is None:
+            return {}
+        results = {}
+        for symbol in symbols or sorted(self.allowed_symbols):
+            # Overlap the full session: delayed exchange events can precede the high-water timestamp.
+            since = since_ms if since_ms is not None else self.reconciliation_since_ms
+            if since is None:
+                group = self.lock_ledger.get_lock_group(symbol)
+                since = group["lock_opened_ts_ms"] if group else int(time.time()*1000)
+            fills = await asyncio.to_thread(fetch_vst_trade_fills, self.client, symbol, since_ms=since, limit=200)
+            income = await asyncio.to_thread(fetch_vst_income_history, self.client, symbol, since_ms=since, limit=200)
+            results[symbol] = reconcile_fills_by_cursor(self.lock_ledger,self.order_ledger,symbol,fills,income,
+                                                       self._entry_by_symbol.get(symbol, {}))
+        if self.usage_ledger is not None:
+            totals = {}
+            for record in self.order_ledger.list_closed_trades(symbols=list(symbols or self.allowed_symbols)):
+                decision_id = record["decision_id"]
+                totals[decision_id] = totals.get(decision_id, 0) + record["realized_net_pnl_vst"]
+            for decision_id, pnl in totals.items():
+                self.usage_ledger.update_decision_outcome(decision_id, outcome_pnl_vst=pnl,
+                                                         execution_extra={"cursor_reconciled": True})
+        return results
+
     async def reconcile_closed_trade_pnl(self, position: Mapping[str, Any], *, decision_id: str, opened_at_utc: str, exit_reason: str = "EXCHANGE_CLOSE") -> dict[str, Any] | None:
         """Persist verified fills only; absent/incomplete fills remain pending for retry."""
         if self.order_ledger is None:
             return None
+        if self.lock_ledger is not None:
+            await self.reconcile_all_pending_fills(symbols=[str(position["symbol"])])
+            return {"cursor_reconciled": True}
         symbol = str(position["symbol"])
         side = str(position.get("positionSide") or position.get("side")).upper()
         since = int(datetime.fromisoformat(opened_at_utc).timestamp() * 1000)
@@ -264,6 +296,13 @@ class PositionProtectionWatcher:
         positions = [
             p for p in all_positions if str(p.get("symbol") or "").upper() in self.allowed_symbols
         ]
+        for position in positions:
+            side = str(position.get("positionSide") or position.get("side") or "").upper()
+            entry = position.get("entry_price") or position.get("entryPrice")
+            if entry:
+                self._entry_by_symbol.setdefault(position["symbol"], {})[side] = float(entry)
+        if self.lock_ledger is not None and not self.dry_run:
+            await self.reconcile_all_pending_fills()
         # Prune closed positions from RAM BE-SL tracker so new future entries get BE protection
         active_pos_keys = {
             (
@@ -720,6 +759,7 @@ class PositionProtectionWatcher:
                     contracts=qty,
                     new_stop_price=target_be_sl,
                     old_order_id=old_sl_id,
+                    old_order_ids=[str(o["id"]) for o in managed_sl_orders if o.get("id")],
                     decision_id=f"{int(now_ts)}",
                 )
                 self._be_moved_positions[pos_key] = rounded_entry
@@ -783,3 +823,60 @@ class PositionProtectionWatcher:
 
 
 __all__ = ["PositionProtectionWatcher"]
+
+
+def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_rows,
+                              avg_entry_by_side, ensure_primary_notional_vst=None):
+    """Replay overlapping pages safely. Each exchange ID and closed row share one transaction."""
+    fills_applied = funding_applied = 0
+    if lock_ledger.get_lock_group(symbol) is None:
+        lock_ledger.ensure_lock_group(symbol, "LONG", ensure_primary_notional_vst or 0,
+                                     min((int(f.get("timestamp") or 0) for f in fills), default=0))
+    for fill in sorted(fills, key=lambda f: int(f.get("timestamp") or 0)):
+        info = fill.get("info") or {}
+        tid = fill.get("id", info.get("tradeId"))
+        side = str(info.get("positionSide") or fill.get("positionSide") or "").upper()
+        if tid is None or side not in ("LONG", "SHORT"):
+            raise ValueError("Fill requires exchange trade ID and positionSide")
+        qty, price = float(fill["amount"]), float(fill["price"])
+        close = str(fill.get("side")).lower() == ("sell" if side == "LONG" else "buy")
+        fee_raw = (fill.get("fee") or {}).get("cost", info.get("commission"))
+        if fee_raw is None:
+            raise ValueError("Fill fee unavailable; retain event for retry")
+        fee = abs(float(fee_raw))
+        gross_raw = info.get("realizedPNL", info.get("realizedPnl"))
+        entry = avg_entry_by_side.get(side)
+        if close and gross_raw is None and entry is None:
+            raise ValueError("Closing fill lacks realized PnL and entry price")
+        gross = float(gross_raw) if close and gross_raw is not None else (
+            (price-float(entry))*qty*(1 if side=="LONG" else -1) if close else 0)
+        ts = int(fill["timestamp"])
+        uid = f"fill:{symbol}:{tid}"
+        order_id = str(fill.get("order") or "")
+        with lock_ledger.transaction() as conn:
+            order = conn.execute("SELECT decision_id FROM orders WHERE exchange_order_id=?", (order_id,)).fetchone()
+        decision_id = order["decision_id"] if order else str(fill.get("decision_id") or uid)
+        record = dict(trade_id=uid, decision_id=decision_id, symbol=symbol, side=side,
+                      exit_order_id=str(fill.get("order") or ""), entry_price=entry, exit_price=price, qty=qty,
+                      gross_pnl_vst=gross, fees_vst=fee, funding_vst=0., realized_net_pnl_vst=gross-fee,
+                      exit_reason="FILL_CLOSE", closed_at_utc=datetime.fromtimestamp(ts/1000,timezone.utc).isoformat())
+        if not close:
+            record.update(exit_reason="ENTRY_FEE", realized_net_pnl_vst=-fee)
+        fills_applied += lock_ledger.record_cashflow_idempotent(uid,symbol,"FILL_CLOSE" if close else "FILL_OPEN",
+            ts,side,qty,price,gross,fee,order_id=str(fill.get("order") or ""),
+            is_losing_leg_trim=bool(fill.get("is_losing_leg_trim")),closed_trade=record)
+    for row in income_rows:
+        if row.get("incomeType") != "FUNDING_FEE":
+            continue
+        tid = row.get("tranId", row.get("id"))
+        if tid is None:
+            raise ValueError("Funding requires transaction ID")
+        amount, ts = float(row["income"]), int(row.get("time") or row.get("timestamp") or 0)
+        uid = f"fund:{symbol}:{tid}"
+        record = dict(trade_id=uid, decision_id=uid,symbol=symbol,side=str(row.get("positionSide") or "BOTH"),
+            gross_pnl_vst=0.,fees_vst=0.,funding_vst=amount,realized_net_pnl_vst=amount,
+            exit_reason="FUNDING_FEE",closed_at_utc=datetime.fromtimestamp(ts/1000,timezone.utc).isoformat())
+        funding_applied += lock_ledger.record_cashflow_idempotent(uid,symbol,"FUNDING_FEE",ts,
+            funding_signed_vst=amount,closed_trade=record)
+    return dict(fills_applied=fills_applied, funding_applied=funding_applied,
+                last_reconciled_ts_ms=lock_ledger.get_lock_group(symbol)["last_reconciled_ts_ms"])
