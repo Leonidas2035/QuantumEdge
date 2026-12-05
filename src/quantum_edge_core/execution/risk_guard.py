@@ -186,7 +186,7 @@ class RiskConfig:
 
     @property
     def shark_demo(self) -> bool:
-        return self.trading_style == "shark-cross-hedge" and os.getenv("REAL_TRADING", "false").lower() in ("false", "0")
+        return self.trading_style in ("shark-cross-hedge", "shark-lock-ddn") and os.getenv("REAL_TRADING", "false").lower() in ("false", "0")
 
 
     @classmethod

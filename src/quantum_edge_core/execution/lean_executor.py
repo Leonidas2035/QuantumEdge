@@ -62,7 +62,7 @@ class LeanExecutor:
         self.ledger = ledger
         self.risk_guard = risk_guard or LeanRiskGuard()
         cfg = getattr(self.risk_guard, "config", None)
-        if getattr(cfg, "trading_style", None) == "shark-cross-hedge" and (
+        if getattr(cfg, "trading_style", None) in ("shark-cross-hedge", "shark-lock-ddn") and (
             not cfg.shark_demo or margin_mode != "CROSS" or not allow_hedge or order_fsm is None
         ):
             raise ValueError("Shark requires demo CROSS execution with a side-aware FSM")

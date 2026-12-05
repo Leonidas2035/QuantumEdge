@@ -7,10 +7,16 @@ import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import pytest
+
 from quantum_edge_core.execution.bingx_vst_adapter import (
     ApiBudgetStats,
     apply_ws_signal_preserving_vst_spread,
 )
+from quantum_edge_core.execution.harness_bridge import PaperExchangeClient
+from quantum_edge_core.execution.lean_executor import LeanExecutor
+from quantum_edge_core.execution.order_ledger import OrderLedger, OrderThesisFSMStore
+from quantum_edge_core.execution.risk_guard import LeanRiskGuard, RiskConfig
 from quantum_edge_core.execution.venue_profile import build_venue_profile
 from quantum_edge_core.market_data.hub import (
     DEFAULT_HUB_SYMBOLS,
@@ -213,3 +219,37 @@ def test_run_vst_session_cli_parses_stage6_shark_lock_ddn_flags_and_keeps_real_t
     assert parsed.lock_order_tif == "PostOnly"
     assert parsed.close_on_exit is True
     assert os.environ.get("REAL_TRADING", "false").lower() == "false"
+
+
+def test_shark_lock_ddn_enabled_in_risk_guard_and_lean_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REAL_TRADING", "false")
+    cfg = RiskConfig(trading_style="shark-lock-ddn", max_open_positions=6)
+    assert cfg.shark_demo is True
+
+    client = PaperExchangeClient()
+    orders = OrderLedger(tmp_path / "orders.sqlite3")
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    guard = LeanRiskGuard(cfg)
+
+    executor = LeanExecutor(
+        client,
+        orders,
+        guard,
+        order_fsm=fsm,
+        allow_hedge=True,
+        margin_mode="CROSS",
+        no_llm_loss_close=True,
+    )
+    assert executor.margin_mode == "CROSS"
+
+    with pytest.raises(ValueError, match="Shark requires demo CROSS execution"):
+        LeanExecutor(client, orders, guard, order_fsm=None, allow_hedge=True, margin_mode="CROSS")
+    with pytest.raises(ValueError, match="Shark requires demo CROSS execution"):
+        LeanExecutor(client, orders, guard, order_fsm=fsm, allow_hedge=True, margin_mode="ISOLATED")
+
+    monkeypatch.setenv("REAL_TRADING", "true")
+    assert cfg.shark_demo is False
+    fsm.close()
+
