@@ -375,12 +375,16 @@ class CodexDirectCliTransport(LLMTransport):
     def __init__(self, ledger: UsageLedger, *, codex_bin: str | None = None,
                  sandbox_cwd: Path | None = None, reasoning_effort_override: str | None = None,
                  extra_args: Sequence[str] = (), reuse_session: bool = False,
-                 max_session_turns: int = 30, session_salt: str | None = None) -> None:
+                 max_session_turns: int = 30, session_salt: str | None = None,
+                 stage1_reasoning_effort: str | None = None, stage2_reasoning_effort: str | None = None,
+                 compact_output: bool = False) -> None:
         super().__init__(ledger)
         self.session_salt = session_salt
         self.codex_bin = codex_bin or shutil.which("codex") or "codex"
         self.sandbox_cwd = Path(sandbox_cwd or "/dev/shm/quantumedge/codex_exec_cwd")
-        if reasoning_effort_override not in (None, "low", "medium", "high"):
+        self.compact_output = compact_output
+        self.stage_efforts = {"stage1_screen": stage1_reasoning_effort, "stage2_drill": stage2_reasoning_effort}
+        if any(level not in (None, "low", "medium", "high") for level in (reasoning_effort_override, *self.stage_efforts.values())):
             raise ValueError("Invalid Codex reasoning effort")
         self.reasoning_effort_override = reasoning_effort_override
         self.extra_args = tuple(extra_args)
@@ -480,7 +484,9 @@ class CodexDirectCliTransport(LLMTransport):
     ) -> LLMResponse:
         start = time.perf_counter()
         prompt = self._format_prompt(req, thread_id)
-        level = self.reasoning_effort_override or ("high" if req.thinking_level == ThinkingLevel.XHIGH else req.thinking_level.value)
+        if self.compact_output and req.stage in self.stage_efforts:
+            prompt += f"\nKeep the final JSON within {req.max_output_tokens} output tokens."
+        level = self.stage_efforts.get(req.stage) or self.reasoning_effort_override or ("high" if req.thinking_level == ThinkingLevel.XHIGH else req.thinking_level.value)
         common = dict(record_id=record_id, decision_id=req.decision_id,
                       stage=req.stage, transport=TransportChannel.CODEX_DIRECT, model_provider_id=req.model,
                       thinking_level=ThinkingLevel(level), retry_of=retry_of, input_chars=len(prompt),

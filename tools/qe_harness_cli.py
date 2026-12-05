@@ -20,6 +20,7 @@ Subcommands:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Inexact, localcontext
 import argparse
 import asyncio
 import json
@@ -79,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
         "context",
         help="Fetch uncompressed FullMarketContext from BingX VST sandbox",
     )
+    p_ctx.add_argument("--compact", action="store_true", help="Encode all OHLCV bars as reversible tick deltas")
     p_ctx.add_argument("--symbol", required=True, help="Trading symbol, e.g. BTCUSDT")
     p_ctx.add_argument(
         "--out",
@@ -472,7 +474,20 @@ def _cmd_context(args: argparse.Namespace) -> int:
         orderbook_limit=args.orderbook_limit,
         include_analytics=include_analytics,
     )
-    payload_json = ctx.model_dump_json(indent=2)
+    if args.compact:
+        from quantum_edge_core.execution.market_context_serializer import MarketContextSerializer
+        serializer = MarketContextSerializer()
+        payload = ctx.model_dump(mode="json", exclude={"ohlcv_by_tf"})
+        # The canonical encoder refines tick and volume steps on an Inexact signal.
+        with localcontext() as decimal_context:
+            decimal_context.traps[Inexact] = True
+            payload["ohlcv_by_tf"] = {
+                tf: serializer.encode_ohlcv_tick_delta(ctx.market_snapshot.symbol, tf, bars)
+                for tf, bars in ctx.ohlcv_by_tf.items()
+            }
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    else:
+        payload_json = ctx.model_dump_json(indent=2)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(payload_json, encoding="utf-8")

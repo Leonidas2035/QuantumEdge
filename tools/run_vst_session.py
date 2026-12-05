@@ -59,6 +59,7 @@ from quantum_edge_core.execution.harness_bridge import (
     PaperExchangeClient,
 )
 from quantum_edge_core.execution.lean_executor import LeanExecutor
+from quantum_edge_core.contracts.optimization import ThinkingLevel
 from quantum_edge_core.execution.market_context_serializer import MarketContextSerializer
 from quantum_edge_core.execution.order_ledger import OrderLedger, OrderThesisFSMStore
 from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
@@ -354,6 +355,7 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"API_RL_RETRIES={api.get('rate_limit_retries', 0)}",
         "```",
         f"- **Mode / Transport / Model:** `{'DRY_RUN' if summary.get('dry_run') else 'LIVE_VST'}` / `{summary.get('transport')}` / `{summary.get('model')}` (reuse_session=`{summary.get('reuse_session')}`)",
+        f"- Persona `{summary.get('persona', 'default')}`, stage1_effort=`{summary.get('stage1_effort')}`, stage2_effort=`{summary.get('stage2_effort')}`, cache_hit_pct=`{summary.get('cache_hit_pct')}`",
         f"- **Trading style / scalp TP:** `{summary.get('trading_style', 'standard')}` / `{summary.get('scalp_tp_vst')}` VST",
         f"- **Universe:** `{','.join(summary.get('symbols') or [])}` | **Prefix Hash Stable:** `{summary.get('prefix_hash_stable')}` (`{summary.get('unique_prefix_hashes')}`)",
     ]
@@ -449,6 +451,10 @@ def _build_codex_transport(args: argparse.Namespace, ledger: UsageLedger) -> Cod
     return CodexDirectCliTransport(
         ledger, codex_bin=getattr(args, "codex_bin", None),
         reasoning_effort_override=getattr(args, "codex_reasoning_effort", None),
+        stage1_reasoning_effort=getattr(args, "codex_stage1_effort", None),
+        stage2_reasoning_effort=getattr(args, "codex_stage2_effort", None),
+        compact_output=getattr(args, "hermes_token_diet", False),
+        max_session_turns=16 if getattr(args, "hermes_token_diet", False) else 30,
         reuse_session=bool(getattr(args, "reuse_session", False)),
     )
 
@@ -626,7 +632,13 @@ async def run_persistent_session(
     bridge = bridge_type(executor, journal_path=args.journal_path)
     snapshot_store = SnapshotStore()
     serializer = MarketContextSerializer()
+    persona = getattr(args, "persona", "default")
+    effort1 = effort2 = None
+    if args.transport == "codex-direct":
+        effort1 = getattr(args, "codex_stage1_effort", None) or getattr(args, "codex_reasoning_effort", None)
+        effort2 = getattr(args, "codex_stage2_effort", None) or getattr(args, "codex_reasoning_effort", None)
     assembler = PrefixContextAssembler(
+        persona=persona,
         serializer=serializer,
         thesis_store=thesis_store,
         snapshot_store=snapshot_store,
@@ -663,6 +675,9 @@ async def run_persistent_session(
         enable_adversarial_critic=bool(enable_local_critic and local_transport is not None),
         model_id=args.model,
         stage1_model_id=getattr(args, "stage1_model", None),
+        stage1_thinking_override=ThinkingLevel(effort1) if effort1 else None,
+        stage2_thinking_override=ThinkingLevel(effort2) if effort2 else None,
+        hermes_token_diet=getattr(args, "hermes_token_diet", False),
         stage1_timeout_sec=args.stage1_timeout,
         stage2_timeout_sec=args.stage2_timeout,
         trading_style=trading_style, allow_hedge=allow_hedge, no_llm_loss_close=no_llm_loss_close,
@@ -756,6 +771,7 @@ async def run_persistent_session(
     print(
         f"[START] QuantumEdge VST Session | mode={'DRY_RUN' if dry_run else 'LIVE_VST'} "
         f"| transport={args.transport} | model={args.model} | reuse_session={reuse_session} | style={trading_style} | scalp_tp_vst={scalp_tp_vst} "
+        f"| persona={persona} stage1_effort={effort1 or 'low'} stage2_effort={effort2 or 'router'} cache_hit_pct=N/A "
         f"| symbols={','.join(symbols)} | TFs=1d/4h(P1)+1h/15m/5m(P2) "
         f"| cap={args.max_margin_vst} VST x {args.max_leverage}x | start_equity={start_equity_vst} VST",
         flush=True,
@@ -818,6 +834,7 @@ async def run_persistent_session(
         symbols=symbols,
         risk_config=risk_cfg,
         include_btc_leader=bool(getattr(args, "include_btc_leader", True)),
+        include_live_btc=persona == "hermes",
         ohlcv_cache=session_ohlcv_cache,
         market_bridge=hub_bridge,
         replay_recorder=replay_recorder,
@@ -916,6 +933,9 @@ async def run_persistent_session(
             "watcher_actions": list(watcher_actions),
             "exit_cleanup": exit_cleanup,
             "usage_summary": usage_snap,
+            "persona": persona, "stage1_effort": effort1 or "low", "stage2_effort": effort2 or "router",
+            "cache_hit_pct": (round(100 * usage_snap.get("cache_token_fraction", 0), 2)
+                              if usage_snap.get("sum_provider_input_tokens") else None),
             "api_stats": api_snap,
             "external_advisory": last_external_advisory,
             "external_intel_stats": ext_intel_client.stats if ext_intel_client is not None else {},
@@ -1489,6 +1509,14 @@ async def run_persistent_session(
 class _SessionParser(argparse.ArgumentParser):
     def parse_args(self, args=None, namespace=None):
         values = super().parse_args(args, namespace)
+        if values.persona is None:
+            values.persona = "hermes" if values.hermes_token_diet else "default"
+        diet_codex = values.hermes_token_diet and values.transport == "codex-direct"
+        if values.reuse_session is None:
+            values.reuse_session = diet_codex
+        if diet_codex:
+            values.codex_stage1_effort = values.codex_stage1_effort or values.codex_reasoning_effort or "low"
+            values.codex_stage2_effort = values.codex_stage2_effort or values.codex_reasoning_effort or "medium"
         shark = values.trading_style == "shark-cross-hedge"
         if values.margin_mode is None:
             values.margin_mode = "CROSS" if shark else "ISOLATED"
@@ -1536,13 +1564,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--min-ev-floor-bps', type=float, default=None)
     parser.add_argument("--transport", choices=("mock", "agy-proxy", "agy-direct", "codex-direct", "gemini-direct"), default="agy-direct", help="LLM transport (default: agy-direct)")
     parser.add_argument("--codex-bin", default=None)
+    parser.add_argument("--persona", choices=("default", "hermes"))
+    parser.add_argument("--hermes-token-diet", action="store_true")
+    parser.add_argument("--codex-stage1-effort", choices=("low", "medium", "high"))
+    parser.add_argument("--codex-stage2-effort", choices=("low", "medium", "high"))
     parser.add_argument("--codex-reasoning-effort", choices=("low", "medium", "high"), default=None)
     parser.add_argument("--proxy-url", default="http://127.0.0.1:8045/v1", help="Proxy URL if --transport agy-proxy")
     parser.add_argument("--local-llm-url", default=None, help="Optional local llama-server URL (e.g. http://127.0.0.1:8081/v1) for 0-IECU Stage-1 screening")
     parser.add_argument("--local-llm-model", default="qwen3.5-4b-q4_k_m", help="Local llama-server model alias (default: qwen3.5-4b-q4_k_m)")
     parser.add_argument("--enable-local-critic", action="store_true", default=False, help="Enable post-Stage-2 local Adversarial Critic when --local-llm-url is set")
     reuse_grp = parser.add_mutually_exclusive_group()
-    reuse_grp.add_argument("--reuse-session", dest="reuse_session", action="store_true", default=False, help="Reuse CLI history with agy-direct or codex-direct (Codex persists session files)")
+    reuse_grp.add_argument("--reuse-session", dest="reuse_session", action="store_true", default=None, help="Reuse CLI history with agy-direct or codex-direct (Codex persists session files)")
     reuse_grp.add_argument("--no-reuse-session", dest="reuse_session", action="store_false", help="Start a fresh CLI session for each request (default)")
     parser.add_argument("--reuse-agy-session", action="store_true", default=False, help=argparse.SUPPRESS)
     parser.add_argument("--max-margin-vst", type=float, default=1000.0)

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 from quantum_edge_core.contracts.optimization import ForecastBundleV1, TradeDecisionV2
 from quantum_edge_core.execution.market_context_serializer import (
@@ -370,6 +370,7 @@ class PrefixContextAssembler:
         extra_reference_playbook: str = "",
         risk_limits: RiskConfig | Mapping[str, Any] | None = None,
         trading_style: str = 'standard',
+        persona: Literal['default', 'hermes'] = 'default',
         allow_hedge: bool = False,
         no_llm_loss_close: bool = False,
         scalp_tp_vst: float | None = None,
@@ -381,9 +382,11 @@ class PrefixContextAssembler:
         self.include_images = include_images
         self.risk_limits = risk_limits
         self.trading_style = trading_style
+        self.persona = persona
+        self._session_tag = ""
         self.last_resync_mode: ResyncMode | None = None
         self.p0_static = build_p0_static_prefix(
-            extra_reference_playbook=extra_reference_playbook
+            extra_reference_playbook=extra_reference_playbook, persona=persona
         )
 
         if trading_style == "shark-cross-hedge":
@@ -506,6 +509,11 @@ class PrefixContextAssembler:
         ]
         if self.trading_style == "shark-cross-hedge":
             p2_parts.append(self._leg_status_line(bundle))
+        if self.persona == "hermes":
+            hour = datetime.fromtimestamp(time.time() if now_ts is None else now_ts, timezone.utc).hour
+            session = "ASIA" if hour < 7 else "EU" if hour < 13 else "US" if hour < 21 else "OFF"
+            self._session_tag = f"SESSION|{session}"
+            p2_parts.append(self._session_tag)
         intra_delta = self._intra_hour_thesis_delta()
         if intra_delta:
             p2_parts.append(intra_delta)
@@ -612,6 +620,8 @@ class PrefixContextAssembler:
             p2_parts.append('EXEC_PROFILE_V1|style=SCALP_HEDGE|target_net_tp_vst=30..50|no_loss_close=CONDITIONAL|invalidation_escape=YES|hedge_on_setup_flip=YES|prefer_limit=YES|note=Harvest 30-50 VST profits quickly; Close invalidated legs if no positive EV hedge exists; open opposing hedge leg when setup flips.')
         if self.trading_style == "shark-cross-hedge":
             p2_parts.append(self._leg_status_line(bundle))
+        if self.persona == "hermes" and self._session_tag:
+            p2_parts.append(self._session_tag)
         intra_delta = self._intra_hour_thesis_delta()
         if intra_delta:
             p2_parts.append(intra_delta)
@@ -671,6 +681,19 @@ class PrefixContextAssembler:
         images: list[ImageAttachment],
         resync_mode: ResyncMode,
     ) -> AssembledPrompt:
+        if self.persona == "hermes":
+            from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
+            remaining = 7500 - estimate_gemini_sp_tokens(self.p0_static + "\n")
+            if remaining < 0:
+                raise ValueError("Hermes P0 exceeds the 7500-token prefix budget")
+            # Keep complete macro/thesis lines. Overflow stays visible in the dynamic tail.
+            lines = p1_slow.splitlines(keepends=True)
+            for index, line in enumerate(lines):
+                remaining -= estimate_gemini_sp_tokens(line)
+                if remaining < 0:
+                    p1_slow = "".join(lines[:index]).rstrip("\n")
+                    p2_dynamic = "".join(lines[index:]) + "\n" + p2_dynamic
+                    break
         prefix_hash = hashlib.sha256(
             (self.p0_static + "\n" + p1_slow).encode("utf-8")
         ).hexdigest()[:16]

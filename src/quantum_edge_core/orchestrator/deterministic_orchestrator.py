@@ -71,6 +71,7 @@ from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
 from quantum_edge_ml.forecasting.tsfm_shadow import TSFMShadowManager
 from quantum_edge_ml.model_router.backends.local_llamacpp import LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT, LocalLlamaCppTransport
 from quantum_edge_ml.model_router.backends.transport import (
+    CodexDirectCliTransport,
     ImageAttachment,
     LLMRequest,
     LLMTransport,
@@ -434,11 +435,20 @@ def format_btc_leader_line(market_leader: Mapping[str, Any] | None) -> str:
     """Render compact read-only BTC_LEADER macro pulse line for Stage-1/Stage-2 P2."""
     if not isinstance(market_leader, Mapping) or market_leader.get("px") is None:
         return ""
+    closed = market_leader.get("chg_4h_bps", 0.0)
+    quarter = market_leader.get("chg_15m_live_bps", market_leader.get("chg_15m_bps", 0.0))
+    four_hour = f"|4h={closed}bps"
+    if "chg_4h_live_bps" in market_leader:
+        live = market_leader["chg_4h_live_bps"]
+        conflict = abs(quarter) >= 40 and (closed * quarter < 0 or (live is not None and closed * live < 0))
+        live_text = f"{live}bps" if live is not None else "NA"
+        flag = ("Y" if conflict else "N") if live is not None else "NA"
+        four_hour = f"|4h_closed={closed}bps|4h_live={live_text}|conflict={flag}"
     return (
         f"BTC_LEADER|px={market_leader.get('px')}"
-        f"|15m={market_leader.get('chg_15m_bps', 0.0)}bps"
+        f"|15m={quarter}bps"
         f"|1h={market_leader.get('chg_1h_bps', 0.0)}bps"
-        f"|4h={market_leader.get('chg_4h_bps', 0.0)}bps"
+        f"{four_hour}"
         f"|rsi15m={market_leader.get('rsi14_15m', 50.0)}"
         f"|mc15m={market_leader.get('macd_15m', 'FLAT')}"
         f"|trend={market_leader.get('trend', 'RANGE')}"
@@ -486,6 +496,7 @@ def format_btc_liqmap_line(market_leader: Mapping[str, Any] | None) -> str:
 def _fetch_btc_leader_pulse(
     client: Any,
     *,
+    include_live: bool = True,
     ohlcv_cache: OhlcvRamTtlCache | None = None,
     rate_limiter: BingXRestRateLimiter | None = None,
     api_stats: ApiBudgetStats | None = None,
@@ -613,12 +624,30 @@ def _fetch_btc_leader_pulse(
             elif chg_4h_bps >= 80.0:
                 btc_4h_regime, btc_4h_p_down, btc_4h_p_up = "UP", 0.10, 0.72
 
+        live_metrics = {}
+        if include_live:
+            live_metrics["chg_4h_live_bps"] = None
+            try:
+                ticker = _exec_rest_call(client, client.fetch_ticker, ccxt_sym, rate_limiter=rate_limiter, stats=target_stats)
+                last = float(ticker.get("last") or 0)
+                tick_ms = float(ticker.get("timestamp") or now_ms)
+                if math.isfinite(last) and last > 0 and abs(now_ms - tick_ms) <= 60_000:
+                    px = last
+                    for key, horizon in (("chg_4h_live_bps", 14_400_000), ("chg_15m_live_bps", 900_000)):
+                        cutoff = tick_ms - horizon
+                        anchor = next((bar["close"] for bar in reversed(btc_bars["15m"])
+                                       if cutoff - 900_000 < bar["ts"] + 900_000 <= cutoff), None)
+                        if anchor and anchor > 0:
+                            live_metrics[key] = round((last / anchor - 1) * 10000, 1)
+            except Exception as exc:
+                logger.debug("BTC live ticker unavailable: %s", exc)
         return {
             "symbol": "BTCUSDT",
             "px": round(px, 2),
             "chg_15m_bps": round(chg_15m_bps, 1),
             "chg_1h_bps": round(chg_1h_bps, 1),
             "chg_4h_bps": round(chg_4h_bps, 1),
+            **live_metrics,
             "rsi14_15m": rsi14_15m,
             "macd_15m": macd_15m,
             "trend": trend,
@@ -796,6 +825,7 @@ class PreFetchCoordinator:
         risk_config: RiskConfig | None = None,
         *,
         include_btc_leader: bool = True,
+        include_live_btc: bool = False,
         ohlcv_cache: OhlcvRamTtlCache | None = None,
         market_bridge: Any | None = None,
         replay_recorder: Any | None = None,
@@ -807,6 +837,7 @@ class PreFetchCoordinator:
         self.symbols = tuple(s.upper() for s in symbols)
         self.risk_config = risk_config or RiskConfig()
         self.include_btc_leader = bool(include_btc_leader)
+        self.include_live_btc = include_live_btc
         self.ohlcv_cache = ohlcv_cache if ohlcv_cache is not None else OhlcvRamTtlCache()
         self.market_bridge = market_bridge
         self.replay_recorder = replay_recorder
@@ -850,6 +881,7 @@ class PreFetchCoordinator:
             asyncio.to_thread(
                 _fetch_btc_leader_pulse,
                 self.client,
+                include_live=self.include_live_btc,
                 ohlcv_cache=self.ohlcv_cache,
                 rate_limiter=self.rate_limiter,
                 api_stats=self.api_stats,
@@ -1242,6 +1274,9 @@ class DeterministicTradingOrchestrator:
         enable_adversarial_critic: bool = False,
         model_id: str = "gemini-4-carbon",
         stage1_model_id: str | None = None,
+        stage1_thinking_override: ThinkingLevel | None = None,
+        stage2_thinking_override: ThinkingLevel | None = None,
+        hermes_token_diet: bool = False,
         stage1_timeout_sec: float = 90.0,
         stage2_timeout_sec: float = 150.0,
         trading_style: Literal['standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge'] = 'standard',
@@ -1271,6 +1306,9 @@ class DeterministicTradingOrchestrator:
         self.enable_adversarial_critic = bool(enable_adversarial_critic)
         self.model_id = model_id
         self.stage1_model_id = stage1_model_id or model_id
+        self.stage1_thinking_override = stage1_thinking_override
+        self.stage2_thinking_override = stage2_thinking_override
+        self.hermes_token_diet = hermes_token_diet
         self.stage1_timeout_sec = float(stage1_timeout_sec)
         self.stage2_timeout_sec = float(stage2_timeout_sec)
 
@@ -1442,6 +1480,9 @@ class DeterministicTradingOrchestrator:
             current_seq=current_seq,
             regime_signature=regime_signature,
         )
+        if (self.hermes_token_diet and isinstance(self.transport, CodexDirectCliTransport)
+                and getattr(self.assembler, "last_resync_mode", None) == "RESYNC"):
+            self.transport.reset_session()
         s1_req = LLMRequest(
             decision_id=decision_id,
             stage="stage1_screen",
@@ -1450,8 +1491,8 @@ class DeterministicTradingOrchestrator:
             p1_slow_prefix=s1_prompt.p1_slow,
             p2_dynamic_tail=s1_prompt.p2_dynamic,
             images=s1_prompt.images,
-            thinking_level=ThinkingLevel.LOW,
-            max_output_tokens=8_192,
+            thinking_level=self.stage1_thinking_override or ThinkingLevel.LOW,
+            max_output_tokens=512 if self.hermes_token_diet else 8_192,
             response_schema=ScreeningDecisionV1.model_json_schema(),
             timeout_sec=self.stage1_timeout_sec,
             prefix_hash=s1_prompt.prefix_hash,
@@ -1724,6 +1765,7 @@ class DeterministicTradingOrchestrator:
         else:
             complexity_score, s2_level = None, ThinkingLevel.MEDIUM
 
+        s2_level = self.stage2_thinking_override or s2_level
         s2_prompt = self.assembler.assemble_stage2(
             bundle=scoped_bundle,
             candidate_symbol=cand_sym,
@@ -1740,7 +1782,7 @@ class DeterministicTradingOrchestrator:
                 p2_dynamic_tail=s2_prompt.p2_dynamic,
                 images=s2_prompt.images,
                 thinking_level=s2_level,
-                max_output_tokens=16_384,
+                max_output_tokens=1024 if self.hermes_token_diet else 16_384,
                 response_schema=TradeDecisionV2.model_json_schema(),
                 timeout_sec=self.stage2_timeout_sec,
                 prefix_hash=s2_prompt.prefix_hash,

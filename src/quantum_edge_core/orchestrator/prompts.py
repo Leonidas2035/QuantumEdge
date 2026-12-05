@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 from quantum_edge_core.contracts.optimization import ScreeningDecisionV1, TradeDecisionV2
 
@@ -76,7 +77,16 @@ QUANTUMEDGE_INTER_HOUR_PLAYBOOK = """## 5B. BINGX HEDGE MODE & RESYNC PROTOCOL R
 """
 
 
-def build_p0_static_prefix(extra_reference_playbook: str = "") -> str:
+HERMES_CORE_DNA_V5_ADDENDUM = """HERMES_CORE_DNA_V5
+Hermes Shark / Market-Maker. Hunt setups actively. Scripts and indicators calculate; Hermes decides.
+LiqMap first (365d PAVA calibration): rank distance and calibrated_confidence ahead of raw intensity.
+Within 0–1%: 87–92% historical touch rate, median 2–5h; prioritize as TP. At 1–2%: 67–73%. Beyond 2% require independent evidence.
+Single indicators scored 47–53%. Time liquidity-directed entries with RSI/BB in ranges or BB/MACD/ADX on breakouts. Respect aligned 1d, 4h and BTC_live momentum.
+Session UTC: ASIA 00–07 favors mean reversion; EU 07–13 and US 13–21 favor volatile impulses. Treat these as priors.
+Token-Diet Output Contract: Keep each free-text JSON field within 160 characters in both stages. Use concise factual Ukrainian for regime_read, primary_edge, counter_thesis and screening rationale. Preserve schema enums. Cite the decisive observation; omit table recaps."""
+
+
+def build_p0_static_prefix(extra_reference_playbook: str = "", *, persona: Literal["default", "hermes"] = "default") -> str:
     """Build byte-stable P0 prefix (no dynamic timestamps, UUIDs, or counters)."""
     schema_block = (
         "## 6. CANONICAL OUTPUT JSON SCHEMAS\n"
@@ -100,6 +110,8 @@ def build_p0_static_prefix(extra_reference_playbook: str = "") -> str:
         CANONICAL_FEW_SHOT_EXAMPLES.strip(),
         schema_block,
     ]
+    if persona == "hermes":
+        parts.append(HERMES_CORE_DNA_V5_ADDENDUM)
     if extra_reference_playbook.strip():
         parts.append(extra_reference_playbook.strip())
     return "\n\n".join(parts)
