@@ -1022,6 +1022,59 @@ def fetch_vst_status(
     }
 
 
+def apply_ws_signal_preserving_vst_spread(
+    *,
+    market_snapshot: Mapping[str, Any],
+    ws_snap: Mapping[str, Any] | None,
+    target_stats: ApiBudgetStats | None = None,
+) -> dict[str, Any]:
+    """Attach fresh WS signal price and count ws_updates while preserving VST bid/ask/spread when cross-venue."""
+    out = dict(market_snapshot)
+    if not isinstance(ws_snap, Mapping):
+        return out
+    ws_bids = ws_snap.get("bids") or []
+    ws_asks = ws_snap.get("asks") or []
+    ws_bid = _opt_float(ws_snap.get("bid"))
+    if (ws_bid is None or ws_bid <= 0) and ws_bids:
+        ws_bid = _opt_float(ws_bids[0][0])
+    ws_ask = _opt_float(ws_snap.get("ask"))
+    if (ws_ask is None or ws_ask <= 0) and ws_asks:
+        ws_ask = _opt_float(ws_asks[0][0])
+    ws_last = _opt_float(ws_snap.get("last_price"))
+    if ws_last is None or ws_last <= 0:
+        if ws_bid and ws_ask:
+            ws_last = (ws_bid + ws_ask) / 2.0
+        else:
+            ws_last = ws_bid or ws_ask
+    if ws_last is None or ws_last <= 0:
+        return out
+
+    stats = target_stats or GLOBAL_API_BUDGET_STATS
+    stats.inc_ws_update(1)
+    out["signal_ws_price"] = float(ws_last)
+    ws_age = _opt_float(ws_snap.get("age_sec"))
+    if ws_age is not None:
+        out["signal_ws_age_sec"] = float(ws_age)
+
+    if bool(ws_snap.get("spread_override_allowed", False)):
+        eff_bid = ws_bid if (ws_bid is not None and ws_bid > 0) else float(ws_last)
+        eff_ask = ws_ask if (ws_ask is not None and ws_ask > 0) else float(ws_last)
+        mid = (eff_bid + eff_ask) / 2.0 if (eff_bid > 0 and eff_ask > 0) else float(ws_last)
+        eff_spread = _opt_float(ws_snap.get("spread_bps"))
+        if eff_spread is None:
+            eff_spread = (
+                round(((eff_ask - eff_bid) / mid) * 10_000.0, 4)
+                if (mid > 0 and eff_ask >= eff_bid)
+                else 0.0
+            )
+        out["bid"] = eff_bid
+        out["ask"] = eff_ask
+        out["last_price"] = float(ws_last)
+        out["spread_bps"] = float(eff_spread)
+        out["source"] = "hub_ws_ram"
+    return out
+
+
 def fetch_full_vst_context(
     client: Any,
     symbol: str,
@@ -1137,6 +1190,22 @@ def fetch_full_vst_context(
             if (mid_val and mid_val > 0 and ask_val >= bid_val)
             else 0.0
         )
+        ws_signal_meta: dict[str, Any] = {}
+        if isinstance(ws_snap, Mapping) and not ws_spread_override_ok:
+            ws_merged = apply_ws_signal_preserving_vst_spread(
+                market_snapshot={
+                    "bid": bid_val,
+                    "ask": ask_val,
+                    "last_price": last_price,
+                    "spread_bps": spread_bps,
+                },
+                ws_snap=ws_snap,
+                target_stats=target_stats,
+            )
+            if "signal_ws_price" in ws_merged:
+                ws_signal_meta["signal_ws_price"] = ws_merged["signal_ws_price"]
+            if "signal_ws_age_sec" in ws_merged:
+                ws_signal_meta["signal_ws_age_sec"] = ws_merged["signal_ws_age_sec"]
 
     ohlcv_by_tf: dict[str, list[dict[str, Any]]] = {}
     for tf in timeframes:
@@ -1358,7 +1427,7 @@ def fetch_full_vst_context(
         ts_utc=datetime.now(timezone.utc),
         source=snapshot_source,
         is_stale=False,
-        indicators={},
+        indicators=ws_signal_meta if "ws_signal_meta" in locals() else {},
     )
 
     return build_full_market_context(

@@ -665,6 +665,15 @@ async def run_persistent_session(
     tier2_model = getattr(args, "tier2_model", None) or args.model
     tier2_escalation_model = getattr(args, "tier2_escalation_model", "gemini-4-neon")
     deep_lock_escalation_vst = float(getattr(args, "deep_lock_escalation_vst", 150.0))
+    lock_ddn_cfg = None
+    if trading_style == "shark-lock-ddn":
+        from quantum_edge_core.lock_bot.ddn import LockDDNConfig
+
+        lock_ddn_cfg = LockDDNConfig(
+            max_step_frac=min(0.25, max(0.10, float(getattr(args, "lock_scalp_chunk_pct", 0.25)))),
+            alloc_alpha=float(getattr(args, "lock_trim_alloc", 0.70)),
+            exit_profit_target_vst=float(getattr(args, "lock_exit_target_vst", 25.0)),
+        )
     watcher = PositionProtectionWatcher(
         ex_client,
         bridge,
@@ -680,6 +689,7 @@ async def run_persistent_session(
         thesis_store=thesis_store,
         order_ledger=order_ledger, usage_ledger=usage_ledger,
         lock_ledger=lock_ledger,
+        lock_ddn_config=lock_ddn_cfg,
         reconciliation_since_ms=int(datetime.fromisoformat(session_started_utc).timestamp()*1000),
         dry_run=dry_run,
         allow_hedge=allow_hedge, scalp_take_profit_vst=args.shark_tp_vst if shark else scalp_tp_vst,
@@ -1537,6 +1547,8 @@ class _SessionParser(argparse.ArgumentParser):
             values.margin_mode = "CROSS" if shark else "ISOLATED"
         if values.limit_order_ttl_min is None:
             values.limit_order_ttl_min = 6.0 if shark else 20.0
+        if getattr(values, "tier2_model", None) is None:
+            values.tier2_model = values.model or "gemini-4-carbon"
         return values
 
 
@@ -1572,6 +1584,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tier2-model", default=None, help="Optional Tier-2 default model (defaults to --model / gemini-4-carbon)")
     parser.add_argument("--tier2-escalation-model", default="gemini-4-neon", help="Tier-2 escalation model for deep locks/conflicts (default: gemini-4-neon)")
     parser.add_argument("--deep-lock-escalation-vst", type=float, default=150.0, help="LockDebt VST threshold for Tier-2 Neon High escalation (default: 150.0)")
+    parser.add_argument("--hedge-trigger-atr-mult", type=float, default=1.25, help="Adaptive hedge trigger ATR multiplier (default: 1.25)")
+    parser.add_argument("--hedge-trigger-spread-mult", type=float, default=3.0, help="Adaptive hedge trigger spread multiplier (default: 3.0)")
+    parser.add_argument("--lock-scalp-chunk-pct", type=float, default=0.25, help="Lock DDN max step fraction per scalp chunk (default: 0.25)")
+    parser.add_argument("--lock-trim-alloc", type=float, default=0.70, help="Profit-Funded Trim RealizedBank allocation ratio (default: 0.70)")
+    parser.add_argument("--lock-exit-target-vst", type=float, default=25.0, help="Clean profit exit target P_liq in VST (default: 25.0)")
+    parser.add_argument("--lock-order-tif", choices=("PostOnly", "GTC", "IOC"), default="PostOnly", help="Lock DDN normal order timeInForce (default: PostOnly)")
     parser.add_argument('--min-risk-vst', type=float, default=25.0)
     parser.add_argument('--max-risk-vst', type=float, default=40.0)
     parser.add_argument('--fail-on-foreign-positions', action='store_true')
