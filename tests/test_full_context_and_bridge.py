@@ -211,7 +211,8 @@ class TestHarnessBridgeExecutionAndJournal:
         assert ord1["symbol"] == "BTC/USDT:USDT"
         assert ord1["side"] == "buy"
         assert ord1["params"]["positionSide"] == "LONG"
-        assert ord1["params"]["reduceOnly"] is False
+        assert "reduceOnly" not in ord1["params"]
+        assert ord1["params"]["hedged"] is True
         assert ord1["params"]["clientOrderId"] == res1.client_order_id
         assert ord1["params"]["stopLoss"] == {"triggerPrice": 64100.0}
         assert ord1["params"]["takeProfit"] == {"triggerPrice": 66800.0}
@@ -219,7 +220,10 @@ class TestHarnessBridgeExecutionAndJournal:
         ord2 = paper.submitted_orders[1]
         assert ord2["symbol"] == "ETH/USDT:USDT"
         assert ord2["params"]["positionSide"] == "LONG"
-        assert ord2["params"]["reduceOnly"] is False
+        assert "reduceOnly" not in ord2["params"]
+        assert ord2["params"]["hedged"] is True
+        assert ord2["side"] == "buy"
+        assert bridge.executor.last_is_reduce_only is False
         assert ord2["params"]["clientOrderId"] == res2.client_order_id
         assert ord2["params"]["stopLoss"] == {"triggerPrice": 3350.0}
         assert ord2["params"]["takeProfit"] == {"triggerPrice": 3650.0}
@@ -256,7 +260,9 @@ class TestHarnessBridgeExecutionAndJournal:
         submitted = paper.submitted_orders[0]
         assert submitted["side"] == "sell"
         assert submitted["params"]["positionSide"] == "LONG"
-        assert submitted["params"]["reduceOnly"] is True
+        assert "reduceOnly" not in submitted["params"]
+        assert submitted["params"]["hedged"] is True
+        assert bridge.executor.last_is_reduce_only is True
         assert "stopLoss" not in submitted["params"]
         assert "takeProfit" not in submitted["params"]
 

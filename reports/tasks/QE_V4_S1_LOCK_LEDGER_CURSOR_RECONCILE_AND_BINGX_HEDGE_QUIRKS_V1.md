@@ -4,7 +4,7 @@
 
 База fe28c938ac258713173da6c00e6221da45770827, гілка feat/qe-v4-hermes-lock-unwind. Виконано пряме офлайн-впровадження Codex. AGY_CLI_CALLS=0, CODEX_CLI_CALLS=0, LIVE_READS=0, LIVE_WRITES=0, SERVICE_RESTARTS=0. Попередні untracked звіти збережено.
 
-Поточний вердикт PARTIAL. Нові тести бухгалтерії та протоколу проходять. У повній регресії залишаються 6 застарілих assertions щодо reduceOnly у чотирьох файлах поза ALLOWED_WRITE_SCOPE. Дозвіл на їх точкове оновлення запитано.
+Фінальний вердикт **PASS**. У S1B поверх 23e738f52249fdad698a1d432d3b46973c8aae7f власник дозволив узгодити Hedge wire assertions у чотирьох тестових файлах. Усі шість раніше відхилених сценаріїв проходять. SOURCE_CODE_MODIFIED=false.
 
 ## 2. Бухгалтерський контракт
 
@@ -41,13 +41,17 @@ move_vst_stop_loss створює новий ордер до скасуванн�
 
 compileall PASS. Новий Stage-1 файл — 6 passed, включно з 300 Hypothesis-прикладами, конкурентним резервом, рестартом і пагінацією. AST-гарди пройшли.
 
-Цільовий прогін восьми файлів — 63 passed, 2 failed, 1 deselected. Повний одноразовий прогін 43 активних файлів — 295 passed, 6 failed, 1 skipped, 1 deselected за 77.65 с. Усі 6 відмов є KeyError('reduceOnly') у застарілих Hedge wire assertions.
+S1B цільовий прогін шести файлів — **34 passed**, 0 failed за 4.68 с. Єдиний повний прогін **43 активних файлів** із seed 42 — **301 passed, 1 skipped, 1 deselected, 0 failed** за 76.34 с. Наявні попередження Hypothesis про .hypothesis та Python про fork у багатопотоковому процесі.
 
-Файли, що потребують окремого дозволу на зміну assertions:
-- tests/test_full_context_and_bridge.py
-- tests/test_live_vst_fixes.py
-- tests/test_qe06a_safety_venue_fsm.py
-- tests/test_v3_shark_cross_hedge_and_agy_fix.py
+Оновлено шість раніше відхилених сценаріїв у tests/test_full_context_and_bridge.py, tests/test_live_vst_fixes.py, tests/test_qe06a_safety_venue_fsm.py і tests/test_v3_shark_cross_hedge_and_agy_fix.py. Сценарій двох входів містить два окремі місця перевірки. Перевіряються відсутність reduceOnly у wire, hedged=True, точні side/positionSide та last_is_reduce_only. Усі перевірки SL/TP, кількості контрактів і послідовності автохеджу збережено. Git diff підтвердив нуль змін у src/ і tools/.
+
+| Acceptance gate | Результат |
+|---|---|
+| Знакова бухгалтерія, SUI VST/Mainnet, 300 Hypothesis | PASS |
+| Ідемпотентний облік філів/funding і рестарт | PASS |
+| Unfiltered positions, Hedge wire, PostOnly/IOC, усі старі SL | PASS |
+| AST zero duplication | PASS |
+| Повна регресія 43 файлів, TOTAL_FAILED=0 | PASS |
 
 Повна команда відтворення:
 

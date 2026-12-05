@@ -153,7 +153,7 @@ class TestBingxSlTpParsingAndFormatting:
         assert json.loads(req["takeProfit"])["stopPrice"] == 59100.0
         assert json.loads(req["takeProfit"])["type"] == "TAKE_PROFIT_MARKET"
 
-        # Close order must NOT attach stopLoss/takeProfit and MUST keep reduceOnly=True
+        # Closing intent remains reduce-only internally and omits reduceOnly on Hedge wire.
         close_dec = TradeDecision(
             decision_id="dec-bingx-fmt-close",
             symbol="BTCUSDT",
@@ -167,7 +167,11 @@ class TestBingxSlTpParsingAndFormatting:
         res_close = executor.execute(close_dec, current_price=58500.0)
         assert res_close.status == "SUBMITTED"
         submitted_close = paper.submitted_orders[1]
-        assert submitted_close["params"]["reduceOnly"] is True
+        assert "reduceOnly" not in submitted_close["params"]
+        assert submitted_close["params"]["positionSide"] == "LONG"
+        assert submitted_close["params"]["hedged"] is True
+        assert submitted_close["side"] == "sell"
+        assert executor.last_is_reduce_only is True
         assert "stopLoss" not in submitted_close["params"]
         assert "takeProfit" not in submitted_close["params"]
 
@@ -340,4 +344,9 @@ class TestXrpDefaultAndMinimalCloseSchema:
         )
         res = executor.execute(min_close, current_price=58500.0, open_positions_count=3)
         assert res.status == "SUBMITTED"
-        assert paper.submitted_orders[0]["params"]["reduceOnly"] is True
+        submitted = paper.submitted_orders[0]
+        assert "reduceOnly" not in submitted["params"]
+        assert submitted["params"]["positionSide"] == "LONG"
+        assert submitted["params"]["hedged"] is True
+        assert submitted["side"] == "sell"
+        assert executor.last_is_reduce_only is True
