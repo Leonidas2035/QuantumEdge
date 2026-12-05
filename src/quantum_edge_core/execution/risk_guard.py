@@ -182,6 +182,7 @@ class RiskConfig:
     entry_enabled: bool = True
     trading_style: str = "standard"
     shark_margin_vst: float = 500.0
+    enable_anti_knife_gate: bool = False
 
     @property
     def shark_demo(self) -> bool:
@@ -219,7 +220,13 @@ class LeanRiskGuard:
 
     def __init__(self, config: RiskConfig | None = None) -> None:
         self.config = config or RiskConfig()
+        self._pending_anti_knife: dict[str, dict[str, Any]] = {}
         self._pending_htf_verdicts: dict[str, HTFAlignmentVerdict] = {}
+
+    def bind_next_anti_knife_metadata(self, decision_id, metadata):
+        if len(self._pending_anti_knife) >= 64:
+            self._pending_anti_knife.clear()
+        self._pending_anti_knife[decision_id] = dict(metadata)
 
     def bind_next_htf_verdict(
         self, decision_id: str, verdict: HTFAlignmentVerdict | None
@@ -238,6 +245,7 @@ class LeanRiskGuard:
         current_price: float,
         *,
         htf_verdict: HTFAlignmentVerdict | None = None,
+        anti_knife_metadata: Mapping[str, Any] | None = None,
         allow_hedge: bool = False,
         no_llm_loss_close: bool = False,
         open_position_unrealized_pnl_vst: float | None = None,
@@ -253,6 +261,13 @@ class LeanRiskGuard:
         venue_profile: VenueProfile | None = None,
         live_spread_bps: float | None = None,
     ) -> tuple[bool, str]:
+        metadata = self._pending_anti_knife.pop(str(decision.decision_id), None)
+        if anti_knife_metadata is not None:
+            metadata = anti_knife_metadata
+        if (self.config.enable_anti_knife_gate or self.config.trading_style == "shark-lock-ddn") and metadata is not None:
+            allowed, reason = evaluate_anti_knife_entry_gate(action=decision.action, **metadata)
+            if not allowed:
+                return False, reason
         eff_htf = htf_verdict or self._pending_htf_verdicts.pop(
             str(decision.decision_id), None
         )
@@ -379,3 +394,34 @@ class LeanRiskGuard:
                 return False, "RISK_BUDGET_EXCEEDED"
 
         return True, "OK"
+
+
+def compute_adaptive_hedge_trigger_bps(atr_15m_bps, spread_bps, *, is_sandbox=True,
+                                      taker_fee_bps=5., slip_bps=2.):
+    if not all(math.isfinite(v) for v in (atr_15m_bps,spread_bps,taker_fee_bps,slip_bps)):
+        raise ValueError("Adaptive trigger requires finite inputs")
+    if min(atr_15m_bps,taker_fee_bps,slip_bps)<0:
+        raise ValueError("Negative trigger input")
+    spread = max(0.,spread_bps)
+    return round(max((1.25 if is_sandbox else 1.15)*atr_15m_bps,3*spread,
+                     2*taker_fee_bps+spread+slip_bps+(25 if is_sandbox else 15)),2)
+
+
+def evaluate_anti_knife_entry_gate(*, action, di_diff_1d, di_diff_4h, di_diff_1h,
+                                 btc_15m_bps, btc_4h_live_bps, btc_impulse_conflict=False,
+                                 liq_sweep_reclaim_confirmed=False, cvd_value=0., adx_15m=0.,
+                                 is_hedge_or_lock_step=False):
+    if is_hedge_or_lock_step or action not in ("OPEN_LONG","OPEN_SHORT"):
+        return True, "BYPASS_NON_PRIMARY"
+    values = (di_diff_1d,di_diff_4h,di_diff_1h,btc_15m_bps,btc_4h_live_bps,cvd_value,adx_15m)
+    if not all(math.isfinite(v) for v in values):
+        return False, "ANTI_KNIFE_INVALID_METADATA"
+    sign = 1 if action=="OPEN_LONG" else -1
+    adverse_htf = all(sign*v<0 for v in (di_diff_1d,di_diff_4h,di_diff_1h))
+    adverse_impulse = sign*btc_15m_bps<=-10 or sign*btc_4h_live_bps<=-30 or btc_impulse_conflict
+    if adverse_htf and adverse_impulse:
+        if liq_sweep_reclaim_confirmed and sign*cvd_value>0 and adx_15m<22:
+            return True, "ALLOW_SWEEP_RECLAIM_ABSORPTION"
+        return False, ("BLOCK_ANTI_KNIFE_LONG_VS_HTF_BTC_BEAR" if sign==1
+                       else "BLOCK_ANTI_KNIFE_SHORT_VS_HTF_BTC_BULL")
+    return True, "OK"

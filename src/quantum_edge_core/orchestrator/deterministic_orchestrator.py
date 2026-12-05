@@ -37,7 +37,9 @@ from quantum_edge_core.contracts.optimization import (
     ThinkingLevel,
     TradeDecisionV2,
 )
-from quantum_edge_core.execution.analytics_enricher import compute_btc_beta
+from quantum_edge_core.execution.analytics_enricher import (
+    compute_btc_beta, compute_structural_levels, closed_analytics_bars, classify_pava_liqmap_distance,
+)
 from quantum_edge_core.execution.bingx_vst_adapter import (
     ApiBudgetStats,
     BingXRestRateLimiter,
@@ -431,11 +433,28 @@ def _range_edge_bps(
     return 0.0, 0.0
 
 
+def compute_btc_leader_pulse_v4(*, live_price, closes_15m, closes_1h):
+    values = [live_price, *closes_15m, *closes_1h]
+    if not all(math.isfinite(float(v)) and float(v)>0 for v in values):
+        raise ValueError("BTC pulse requires finite positive prices")
+    def ret(base):
+        return (live_price/base-1)*10000
+    quarter = ret(closes_15m[-1]) if len(closes_15m) else 0.
+    hour = ret(closes_1h[-1]) if len(closes_1h) else 0.
+    closed = (closes_1h[-1]/closes_1h[-5]-1)*10000 if len(closes_1h)>=5 else 0.
+    live = ret(closes_1h[-4]) if len(closes_1h)>=4 else closed
+    conflict = (closed>25 and quarter < -30) or (closed < -25 and quarter>30) or closed*live < -900
+    return dict(btc_4h_closed_ret_bps=closed,btc_4h_live_ret_bps=live,
+                chg_4h_bps=live,chg_15m_bps=quarter,chg_1h_bps=hour,
+                btc_impulse_conflict=bool(conflict),
+                btc_4h_regime="UP" if live>=60 else "DOWN" if live<=-60 else "RANGE")
+
+
 def format_btc_leader_line(market_leader: Mapping[str, Any] | None) -> str:
     """Render compact read-only BTC_LEADER macro pulse line for Stage-1/Stage-2 P2."""
     if not isinstance(market_leader, Mapping) or market_leader.get("px") is None:
         return ""
-    closed = market_leader.get("chg_4h_bps", 0.0)
+    closed = market_leader.get("btc_4h_closed_ret_bps", market_leader.get("chg_4h_bps", 0.0))
     quarter = market_leader.get("chg_15m_live_bps", market_leader.get("chg_15m_bps", 0.0))
     four_hour = f"|4h={closed}bps"
     if "chg_4h_live_bps" in market_leader:
@@ -444,6 +463,11 @@ def format_btc_leader_line(market_leader: Mapping[str, Any] | None) -> str:
         live_text = f"{live}bps" if live is not None else "NA"
         flag = ("Y" if conflict else "N") if live is not None else "NA"
         four_hour = f"|4h_closed={closed}bps|4h_live={live_text}|conflict={flag}"
+    if "btc_impulse_conflict" in market_leader:
+        # Legacy pulse field remains available to older consumers; v4 is explicit.
+        flag = "Y" if market_leader["btc_impulse_conflict"] else "N"
+        live = market_leader["btc_4h_live_ret_bps"]
+        four_hour = f"|4h_closed={closed:.1f}bps|4h_live={live:.1f}bps|conflict={flag}"
     return (
         f"BTC_LEADER|px={market_leader.get('px')}"
         f"|15m={quarter}bps"
@@ -467,7 +491,7 @@ def compute_btc_liqmap(bars_1h: Sequence[Any], *, now_ms: float, current_price: 
         if len(row) == 6 and row[0] is not None and float(row[0]) + 3_600_000 <= now_ms:
             if all(v is not None and math.isfinite(float(v)) for v in row) and min(float(v) for v in row[1:5]) > 0:
                 closed.append([float(v) for v in row])
-    result = {'source': 'OHLCV_MODEL', 'up': None, 'dn': None}
+    result = {'source': 'OHLCV_MODEL', 'source_type': 'SYNTHETIC_HEURISTIC', 'up': None, 'dn': None}
     if len(closed) < 2 or current_price <= 0:
         return result
     closed.sort(key=lambda row: row[0])
@@ -477,7 +501,7 @@ def compute_btc_liqmap(bars_1h: Sequence[Any], *, now_ms: float, current_price: 
         if candidates:
             zone = min(candidates, key=lambda z: abs(z['price'] - current_price))
             # tools.liqmap.model reports dist_pct in percent. Recompute in bps.
-            result[key] = {**zone, 'dist_bps': round((zone['price']/current_price-1)*10000, 2)}
+            result[key] = {**zone, **classify_pava_liqmap_distance(zone.get('dist_pct'),zone.get('calibrated_confidence')), 'dist_bps': round((zone['price']/current_price-1)*10000, 2)}
     return result
 
 
@@ -490,13 +514,14 @@ def format_btc_liqmap_line(market_leader: Mapping[str, Any] | None) -> str:
         if not zone:
             return 'NA'
         return f"{zone['price']}({zone['dist_bps']:+.2f}bps,i={zone['intensity']})"
-    return f"BTC_LIQMAP|px={market_leader.get('px')}|up={zone_text('up')}|dn={zone_text('dn')}|src=OHLCV_MODEL"
+    return f"BTC_LIQMAP|px={market_leader.get('px')}|up={zone_text('up')}|dn={zone_text('dn')}|src=OHLCV_MODEL|source_type=SYNTHETIC_HEURISTIC"
 
 
 def _fetch_btc_leader_pulse(
     client: Any,
     *,
     include_live: bool = True,
+    legacy_aliases: bool = True,
     ohlcv_cache: OhlcvRamTtlCache | None = None,
     rate_limiter: BingXRestRateLimiter | None = None,
     api_stats: ApiBudgetStats | None = None,
@@ -641,6 +666,9 @@ def _fetch_btc_leader_pulse(
                             live_metrics[key] = round((last / anchor - 1) * 10000, 1)
             except Exception as exc:
                 logger.debug("BTC live ticker unavailable: %s", exc)
+        canonical = compute_btc_leader_pulse_v4(live_price=px,closes_15m=closes_15m_list,closes_1h=closes_1h_list)
+        if legacy_aliases:
+            canonical["chg_4h_bps"] = round(chg_4h_bps,1)
         return {
             "symbol": "BTCUSDT",
             "px": round(px, 2),
@@ -654,6 +682,7 @@ def _fetch_btc_leader_pulse(
             "btc_4h_regime": btc_4h_regime,
             "btc_4h_p_down": btc_4h_p_down,
             "btc_4h_p_up": btc_4h_p_up,
+            **canonical,
             "_closes_15m": closes_15m_list,
             "liqmap": compute_btc_liqmap(btc_bars.get('1h', []), now_ms=now_ms, current_price=px),
         }
@@ -825,7 +854,7 @@ class PreFetchCoordinator:
         risk_config: RiskConfig | None = None,
         *,
         include_btc_leader: bool = True,
-        include_live_btc: bool = False,
+        include_live_btc: bool = True,
         ohlcv_cache: OhlcvRamTtlCache | None = None,
         market_bridge: Any | None = None,
         replay_recorder: Any | None = None,
@@ -881,7 +910,9 @@ class PreFetchCoordinator:
             asyncio.to_thread(
                 _fetch_btc_leader_pulse,
                 self.client,
-                include_live=self.include_live_btc,
+                include_live=(self.include_live_btc or self.risk_config.enable_anti_knife_gate
+                              or self.risk_config.trading_style == "shark-lock-ddn"),
+                legacy_aliases=False,
                 ohlcv_cache=self.ohlcv_cache,
                 rate_limiter=self.rate_limiter,
                 api_stats=self.api_stats,
@@ -915,6 +946,12 @@ class PreFetchCoordinator:
 
         features_by_symbol: dict[str, MarketFeatureSetV1] = {}
         for sym, ctx in contexts.items():
+            spread = float((ctx.get("market_snapshot") or {}).get("spread_bps") or 0)
+            try:
+                ctx["structural_levels"] = compute_structural_levels(ctx.get("ohlcv_by_tf") or {},
+                                                                     spread_bps=spread,now_ms=time.time()*1000)
+            except (ValueError, TypeError, KeyError) as exc:
+                ctx["structural_levels"] = {"status":"UNAVAILABLE","error":str(exc)}
             micro = ctx.get("microstructure_and_liquidity") or {}
             mf_raw = dict(micro.get("market_features") or {})
             ohlcv_sym = ctx.get("ohlcv_by_tf") or {}
@@ -1411,6 +1448,8 @@ class DeterministicTradingOrchestrator:
 
         # Defensive symbol scoping so foreign positions/orders never reach LLM, router, or RiskGuard
         risk_cfg = self._get_risk_config()
+        if self.trading_style == "shark-lock-ddn":
+            risk_cfg.enable_anti_knife_gate = True
         scoped_vst = scope_vst_status_to_symbols(
             bundle.vst_status, list(bundle.contexts_by_symbol.keys())
         )
@@ -2071,6 +2110,29 @@ class DeterministicTradingOrchestrator:
 
                 lean_dec = TradeDecision.model_validate(lean_dict)
                 rg_inst = getattr(getattr(self.bridge, "executor", None), "risk_guard", None)
+                if rg_inst is not None and (risk_cfg.enable_anti_knife_gate or self.trading_style=="shark-lock-ddn"):
+                    leader = scoped_bundle.market_leader or {}
+                    diffs = {}
+                    for tf, step in (("1d",86400000),("4h",14400000),("1h",3600000)):
+                        rows = closed_analytics_bars((target_ctx.get("ohlcv_by_tf") or {}).get(tf,[]),step)
+                        if len(rows)>=15:
+                            profile = MarketContextSerializer().build_structural_profile(tf,rows)
+                            diffs[f"di_diff_{tf}"] = profile.get("di_diff")
+                    if len(diffs)==3 and all(v is not None for v in diffs.values()):
+                        micro = target_ctx.get("microstructure_and_liquidity") or {}
+                        profile15 = MarketContextSerializer().build_structural_profile("15m",
+                            closed_analytics_bars((target_ctx.get("ohlcv_by_tf") or {}).get("15m",[]),900000))
+                        rg_inst.bind_next_anti_knife_metadata(lean_dec.decision_id,dict(
+                            **diffs, btc_15m_bps=leader.get("chg_15m_bps",0.),
+                            btc_4h_live_bps=leader.get("btc_4h_live_ret_bps",0.),
+                            btc_impulse_conflict=leader.get("btc_impulse_conflict",False),
+                            liq_sweep_reclaim_confirmed=micro.get("liq_sweep_reclaim_confirmed") is True,
+                            cvd_value=float((micro.get("orderflow") or {}).get("cvd_or_delta") or 0),
+                            adx_15m=float(profile15["adx14"]) if profile15.get("adx14") is not None else math.nan,
+                            is_hedge_or_lock_step=self.allow_hedge and any(
+                                str(p.get("positionSide") or p.get("side") or "").upper() !=
+                                ("LONG" if lean_dec.action=="OPEN_LONG" else "SHORT")
+                                for p in self._find_open_positions(scoped_vst,lean_dec.symbol))))
                 if rg_inst is not None and hasattr(rg_inst, "bind_next_htf_verdict"):
                     rg_inst.bind_next_htf_verdict(lean_dec.decision_id, htf_verdict)
                 executor = getattr(self.bridge, "executor", None)

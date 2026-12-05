@@ -35,6 +35,7 @@ from quantum_edge_core.orchestrator.deterministic_orchestrator import (
     format_tactical_indicators_line,
     serialize_stage2_candidate,
 )
+from quantum_edge_core.execution.analytics_enricher import format_struct_v1_line
 from quantum_edge_core.orchestrator.prompts import SHARK_CROSS_HEDGE_ADDENDUM, build_p0_static_prefix
 from quantum_edge_ml.model_router.backends.transport import ImageAttachment
 from quantum_edge_ml.model_router.router.cache import ImplicitCacheEvictionMonitor
@@ -421,6 +422,9 @@ class PrefixContextAssembler:
                     "near_S": liq.get("nearest_short_liq"),
                     "strong": liq.get("strongest_zone"),
                 }
+                provenance_keys = {"source_type","pava_tier","actionable","calibrated_confidence"}
+                top_liq = {key: ({k:v for k,v in zone.items() if k not in provenance_keys}
+                                 if isinstance(zone, Mapping) else zone) for key,zone in top_liq.items()}
                 parts.append(
                     f"MACRO_LIQ|{sym}|"
                     + json.dumps(top_liq, separators=(",", ":"), sort_keys=True)
@@ -646,6 +650,15 @@ class PrefixContextAssembler:
         )
         if scen_line:
             p2_parts.append(scen_line)
+        liq = (cand_ctx.get("microstructure_and_liquidity") or {}).get("liqmap") or {}
+        if liq.get("source_type"):
+            tiers = ",".join(f"{key}={(liq.get(key) or {}).get('pava_tier','UNAVAILABLE')}"
+                             for key in ("nearest_long_liq","nearest_short_liq"))
+            p2_parts.append(f"LIQMAP_SRC|source_type={liq['source_type']}|{tiers}")
+        levels = cand_ctx.get("structural_levels") or (cand_ctx.get("microstructure_and_liquidity") or {}).get("structural_levels")
+        if levels:
+            p2_parts.append(format_struct_v1_line(sym,levels.get("vwap_metrics") or {},levels.get("avwap_lock"),
+                                                levels.get("vbp_swings") or {},levels.get("hedge_trigger_bps")))
         p2_parts.append(cand_text)
         p2_parts.append("OUTPUT_CONTRACT: Return ONLY valid JSON matching STAGE2_SCHEMA.")
         return self._finalize(p1_slow, "\n".join(p2_parts), images, ResyncMode.CACHE_HIT)

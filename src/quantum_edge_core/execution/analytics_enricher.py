@@ -13,6 +13,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+import math
+import time
 from typing import Any
 
 import numpy as np
@@ -355,6 +357,9 @@ def _compute_liqmap_section(
         raw_zones.append(z)
 
     zones = _deduplicate_liqmap_zones(raw_zones, current_regime=current_regime)
+    for zone in zones:
+        zone["calibrated_confidence"] = zone.get("confidence")
+        zone.update(classify_pava_liqmap_distance(zone.get("dist_pct"),zone["calibrated_confidence"]))
     longs = [z for z in zones if z["side"] == "LONG_LIQ"]
     shorts = [z for z in zones if z["side"] == "SHORT_LIQ"]
     nearest_long = max(longs, key=lambda z: z["price"]) if longs else None
@@ -368,6 +373,7 @@ def _compute_liqmap_section(
         "timeframe": tf_used,
         "regime": current_regime,
         "last_price": round(last_price, price_decimals),
+        "source_type": "SYNTHETIC_HEURISTIC",
         "funding_rate": (derivatives or {}).get("funding_rate"),
         "open_interest": (derivatives or {}).get("open_interest"),
         "used_real_oi": used_real_oi,
@@ -695,11 +701,18 @@ def compute_market_analytics(
         "resid_alpha_4h_bps": beta_metrics.resid_alpha_4h_bps,
     }
 
+    try:
+        structural_levels = compute_structural_levels(ohlcv_by_tf,
+            spread_bps=float((ticker or {}).get("spread_bps") or 0))
+    except (ValueError, TypeError, KeyError) as exc:
+        structural_levels = {"status":"UNAVAILABLE","error":str(exc)}
+
     return {
         "liqmap": liqmap_section,
         "orderflow": orderflow_section,
         "composite_signal": composite_section,
         "market_features": market_features,
+        "structural_levels": structural_levels,
         "_provider_gets": extra_provider_gets,
     }
 
@@ -715,3 +728,137 @@ __all__ = [
     "compute_market_analytics",
     "enrich_vst_context",
 ]
+
+
+def closed_analytics_bars(bars, step_ms, *, now_ms=None):
+    """Timestamped bars must be closed. Untimestamped rows are caller-confirmed closed."""
+    cutoff = time.time()*1000 if now_ms is None else now_ms
+    rows = []
+    for bar in bars:
+        if isinstance(bar, Mapping):
+            ts = bar.get("ts", bar.get("timestamp"))
+            row = [ts, bar.get("open", bar["close"]), bar["high"], bar["low"], bar["close"], bar.get("volume", 0)]
+        else:
+            row = list(bar[:6])
+            ts = row[0]
+        if ts is None or float(ts) + step_ms <= cutoff:
+            if not all(math.isfinite(float(v)) for v in row[1:]) or float(row[5]) < 0:
+                raise ValueError("Nonfinite or negative-volume market bar")
+            rows.append(row)
+    return sorted(rows, key=lambda r: float(r[0] or 0))
+
+
+@dataclass(slots=True)
+class WeightedWelfordVWAP:
+    """Volume-weighted population variance, reset at UTC midnight."""
+    day_bucket: int | None = None
+    sum_w: float = 0.
+    mean: float = 0.
+    m2: float = 0.
+    last_ts_ms: int | None = None
+
+    def update(self, ts_ms, high, low, close, volume) -> dict[str, float]:
+        if not all(math.isfinite(float(v)) for v in (ts_ms, high, low, close, volume)):
+            raise ValueError("VWAP requires finite observations")
+        if self.last_ts_ms is not None and ts_ms <= self.last_ts_ms:
+            raise ValueError("VWAP bars must have increasing unique timestamps")
+        bucket = int(ts_ms)//86_400_000
+        if bucket != self.day_bucket:
+            self.day_bucket, self.sum_w, self.mean, self.m2 = bucket, 0., 0., 0.
+        self.last_ts_ms = int(ts_ms)
+        typical = (high+low+close)/3
+        if volume > 0 and typical > 0:
+            weight = self.sum_w + volume
+            delta = typical-self.mean
+            mean = self.mean + volume/weight*delta
+            self.m2 += volume*delta*(typical-mean)
+            self.sum_w, self.mean = weight, mean
+        mean = self.mean if self.sum_w > 0 else close
+        std = math.sqrt(max(0.,self.m2/self.sum_w)) if self.sum_w > 0 else 0.
+        return dict(vwap_d=mean,vwap_std=std,vwap_z=(close-mean)/std if std>1e-12 else 0.,
+                    band_1u=mean+std,band_1l=mean-std,band_2u=mean+2*std,band_2l=mean-2*std)
+
+    @classmethod
+    def compute_from_bars(cls, bars_1m, *, now_ms=None) -> dict[str, float]:
+        cutoff = time.time()*1000 if now_ms is None else now_ms
+        accumulator = cls()
+        metrics = {}
+        for ts, _, high, low, close, volume in closed_analytics_bars(bars_1m,60000,now_ms=cutoff):
+            if ts is None:
+                raise ValueError("Daily VWAP requires timestamps")
+            if int(ts)//86_400_000 == int(cutoff)//86_400_000:
+                metrics = accumulator.update(int(ts),float(high),float(low),float(close),float(volume))
+        return metrics
+
+
+def compute_causal_vbp_poc_swings(bars_15m, bars_1h, *, n_bins=24, now_ms=None):
+    if n_bins < 1:
+        raise ValueError("Positive bin count required")
+    result = dict(poc=None,val=None,vah=None,swing_high_1h=None,swing_low_1h=None)
+    rows = closed_analytics_bars(bars_15m,900000,now_ms=now_ms)[-192:]
+    if len(rows) >= 20:
+        low, high = min(float(r[3]) for r in rows), max(float(r[2]) for r in rows)
+        if low == high:
+            result.update(poc=low,val=low,vah=high)
+        else:
+            hist, edges = np.histogram([(float(r[2])+float(r[3])+float(r[4]))/3 for r in rows],
+                                       bins=n_bins,range=(low,high),weights=[float(r[5]) for r in rows])
+            if hist.sum() > 0:
+                peak = int(hist.argmax())
+                left = right = peak
+                volume = hist[peak]
+                while volume < .7*hist.sum() and (left>0 or right<n_bins-1):
+                    if right<n_bins-1 and (left==0 or hist[right+1] > hist[left-1]):
+                        right += 1
+                        volume += hist[right]
+                    else:
+                        left -= 1
+                        volume += hist[left]
+                result.update(poc=float((edges[peak]+edges[peak+1])/2),
+                              val=float(edges[left]),vah=float(edges[right+1]))
+    hours = closed_analytics_bars(bars_1h,3600000,now_ms=now_ms)[-48:]
+    for i in range(len(hours)-3,1,-1):
+        neighbors = hours[i-2:i]+hours[i+1:i+3]
+        if result["swing_high_1h"] is None and hours[i][2] > max(r[2] for r in neighbors):
+            result["swing_high_1h"] = float(hours[i][2])
+        if result["swing_low_1h"] is None and hours[i][3] < min(r[3] for r in neighbors):
+            result["swing_low_1h"] = float(hours[i][3])
+    return result
+
+
+def classify_pava_liqmap_distance(dist_pct, calibrated_confidence):
+    result = dict(source_type="SYNTHETIC_HEURISTIC",pava_tier="UNAVAILABLE",actionable=False)
+    if dist_pct is None or not math.isfinite(float(dist_pct)):
+        return result
+    confidence = float(calibrated_confidence or 0)
+    distance = abs(float(dist_pct))
+    tier = "IGNORE_FAR_HEURISTIC"
+    if distance <= 1 and confidence >= .75:
+        tier = "TIER1_HIGH_CONF_MAGNET"
+    elif distance <= 2 and confidence >= .65:
+        tier = "TIER2_WORKING_ZONE"
+    result.update(pava_tier=tier,actionable=tier!="IGNORE_FAR_HEURISTIC")
+    return result
+
+
+def format_struct_v1_line(symbol, vwap_metrics, avwap_lock, vbp_swings, hedge_trigger_bps):
+    def fmt(value):
+        return "NA" if value is None else f"{value:.6g}"
+    return (f"STRUCT_V1|{symbol}|vwD={fmt(vwap_metrics.get('vwap_d'))},s={fmt(vwap_metrics.get('vwap_std'))},"
+            f"z={fmt(vwap_metrics.get('vwap_z'))}|avL={fmt(avwap_lock)}|poc={fmt(vbp_swings.get('poc'))},"
+            f"va={fmt(vbp_swings.get('val'))}:{fmt(vbp_swings.get('vah'))}|swH={fmt(vbp_swings.get('swing_high_1h'))},"
+            f"swL={fmt(vbp_swings.get('swing_low_1h'))}|hTrig={fmt(hedge_trigger_bps)}bps")
+
+
+def compute_structural_levels(ohlcv_by_tf, *, spread_bps, is_sandbox=True, now_ms=None, avwap_lock=None):
+    from quantum_edge_core.execution.risk_guard import compute_adaptive_hedge_trigger_bps
+    rows = closed_analytics_bars(ohlcv_by_tf.get("15m",[]),900000,now_ms=now_ms)
+    ranges = [max(float(r[2])-float(r[3]),
+                  abs(float(r[2])-float(prev[4])),abs(float(r[3])-float(prev[4])))
+              for prev,r in zip(rows,rows[1:])][-14:]
+    atr_bps = float(np.mean(ranges))/float(rows[-1][4])*10000 if ranges and rows[-1][4] > 0 else None
+    return dict(vwap_metrics=WeightedWelfordVWAP.compute_from_bars(ohlcv_by_tf.get("1m",[]),now_ms=now_ms),
+                vbp_swings=compute_causal_vbp_poc_swings(ohlcv_by_tf.get("15m",[]),ohlcv_by_tf.get("1h",[]),now_ms=now_ms),
+                avwap_lock=avwap_lock, atr_15m_bps=atr_bps,
+                hedge_trigger_bps=compute_adaptive_hedge_trigger_bps(atr_bps,spread_bps,is_sandbox=is_sandbox)
+                if atr_bps is not None else None)
