@@ -1585,18 +1585,63 @@ def move_vst_stop_loss(
     }
 
 
+def normalize_vst_trade_fill(fill: Mapping[str, Any]) -> dict[str, Any]:
+    """Preserve exchange identity, or derive it from the observable fill tuple."""
+    info = fill.get("info") if isinstance(fill.get("info"), Mapping) else {}
+
+    def first(*values):
+        return next((v for v in values if v is not None and str(v).strip().lower() not in ("", "none", "null")), None)
+
+    order = first(fill.get("order"), fill.get("orderId"), info.get("orderId"))
+    ts = first(fill.get("timestamp"), info.get("tradeTime"), info.get("time"))
+    if ts is None and info.get("filledTime"):
+        ts = ccxt.Exchange.parse8601(str(info["filledTime"]))
+    side = str(first(fill.get("side"), info.get("side")) or "").lower()
+    qty = first(fill.get("amount"), info.get("volume"), info.get("qty"))
+    price = first(fill.get("price"), info.get("tradePrice"), info.get("price"))
+    identity = first(fill.get("id"), fill.get("tradeId"), info.get("tradeId"), info.get("fillId"), info.get("tranId"))
+    if identity is None and order is not None and ts is not None and qty is not None and price is not None:
+        try:
+            identity = f"synth-{order}-{int(ts)}-{side}-{float(qty):.8f}-{float(price):.8f}"
+        except (ValueError, TypeError):
+            pass
+    return dict(fill, info=info, id=str(identity) if identity is not None else None,
+                order=str(order) if order is not None else None, timestamp=ts,
+                side=side, amount=qty, price=price)
+
+
+def fetch_vst_watcher_bbo(client, symbol, *, rate_limiter=None, stats=None):
+    """Read the execution venue touch through the existing sandbox rate limiter."""
+    if not is_vst_sandbox_client(client) or not callable(getattr(client, "fetch_order_book", None)):
+        return {}
+    requested_at_ms = int(time.time() * 1000)
+    book = _exec_rest_call(client, client.fetch_order_book, to_ccxt_swap_symbol(symbol),
+                           limit=5, rate_limiter=rate_limiter, stats=stats)
+    if not book.get("bids") or not book.get("asks"):
+        return {}
+    bid, ask = float(book["bids"][0][0]), float(book["asks"][0][0])
+    if not 0 < bid < ask:
+        return {}
+    return dict(best_bid=bid, best_ask=ask, spread_bps=(ask-bid)/((bid+ask)/2)*10000,
+                timestamp_ms=int(book.get("timestamp") or requested_at_ms))
+
+
 def fetch_vst_trade_fills(client, symbol, *, since_ms=None, limit=50):
     """Read overlapping trade pages. Refuse an ambiguous full timestamp page."""
     if not is_vst_sandbox_client(client) or not callable(getattr(client, "fetch_my_trades", None)):
         return []
-    rows, cursor = {}, since_ms
+    rows, unidentified, cursor = {}, [], since_ms
     while True:
         page = list(_exec_rest_call(client, client.fetch_my_trades, to_ccxt_swap_symbol(symbol), cursor, limit) or [])
-        for row in page:
-            rows[str(row["id"])] = row
+        normalized = [normalize_vst_trade_fill(row) for row in page]
+        for row in normalized:
+            if row["id"] is None:
+                unidentified.append(row)
+            else:
+                rows[row["id"]] = row
         if len(page) < limit:
-            return sorted(rows.values(), key=lambda row: int(row["timestamp"]))
-        next_cursor = max(int(row["timestamp"]) for row in page)
+            return [*rows.values(), *unidentified]
+        next_cursor = max((int(row["timestamp"]) for row in normalized if row["timestamp"]), default=0)
         if cursor is not None and next_cursor <= cursor:
             raise RuntimeError("Trade pagination stalled at a full timestamp page")
         cursor = next_cursor

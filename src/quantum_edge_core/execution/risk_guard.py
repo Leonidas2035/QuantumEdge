@@ -14,6 +14,25 @@ from quantum_edge_core.execution.venue_profile import VenueProfile
 QUANTUMEDGE_DEFAULT_UNIVERSE: tuple[str, ...] = ("BNBUSDT", "LINKUSDT", "SUIUSDT")
 
 
+def align_emergency_sl_beyond_hedge_trigger(
+    *, entry_price: float, sl_price: float | None, side: str, hedge_trigger_bps: float,
+    min_emergency_mult: float = 2.0, min_floor_bps: float = 120.0,
+) -> tuple[float | None, bool]:
+    """Move a valid protective stop outward to leave room for a passive hedge."""
+    if sl_price is None or not all(math.isfinite(v) for v in (entry_price, sl_price, hedge_trigger_bps)):
+        return sl_price, False
+    if entry_price <= 0 or sl_price <= 0 or hedge_trigger_bps <= 0 or side not in ("LONG", "SHORT"):
+        return sl_price, False
+    direction = -1 if side == "LONG" else 1
+    distance_bps = direction * (sl_price - entry_price) / entry_price * 10_000
+    required_bps = max(min_emergency_mult * hedge_trigger_bps, min_floor_bps)
+    if 0 < distance_bps < required_bps:
+        adjusted = entry_price * (1 + direction * required_bps / 10_000)
+        if adjusted > 0:
+            return adjusted, True
+    return sl_price, False
+
+
 @dataclass(frozen=True, slots=True)
 class HTFAlignmentVerdict:
     """Soft macro-beta alignment verdict gating counter-trend altcoin entries vs BTC 4h regime."""

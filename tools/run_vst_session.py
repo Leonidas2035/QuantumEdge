@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import time
+import logging
 import traceback
 import uuid
 from datetime import datetime, timezone
@@ -48,6 +49,7 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
     cancel_vst_open_orders,
     create_bingx_vst_client,
     fetch_vst_status,
+    fetch_vst_watcher_bbo,
 )
 from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
 from quantum_edge_core.market_data.shm_store import DEFAULT_SHM_DIR, ShmSnapshotStore
@@ -296,6 +298,17 @@ def _append_durable_event(
         os.fsync(fh.fileno())
 
 
+def _session_model_fields(args: argparse.Namespace, local_model: str | None = None) -> dict[str, Any]:
+    tier2 = getattr(args, "tier2_model", None) or args.model
+    return {
+        "model": tier2,
+        "stage1_model": getattr(args, "stage1_model", None) or local_model or tier2,
+        "tier2_model": tier2,
+        "tier2_escalation_model": getattr(args, "tier2_escalation_model", None) or "gemini-4-neon",
+        "effective_models": [],
+    }
+
+
 def _render_session_report(summary: dict[str, Any]) -> str:
     u = summary.get("usage_summary") or {}
     api = summary.get("api_stats") or {}
@@ -345,7 +358,17 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"CYCLES_COMPLETED={summary.get('cycles_count', len(cycles))}",
         f"CYCLE_ERRORS={summary.get('cycle_errors_count', len(errors))}",
         f"TRADES_SUBMITTED={trades_submitted}",
+        f"WATCHER_ATTEMPTS={summary.get('watcher_attempts', 0)}",
         f"WATCHER_RUNS={summary.get('watcher_runs', 0)}",
+        f"WATCHER_ERRORS={summary.get('watcher_errors', 0)}",
+        f"WATCHER_RECONCILE_ERRORS={summary.get('watcher_reconcile_errors', 0)}",
+        f"WATCHER_QUARANTINED_FILLS={summary.get('watcher_quarantined_fills', 0)}",
+        f"WATCHER_LAST_TICK_TS_MS={summary.get('watcher_last_tick_ts_ms', 0)}",
+        f"WATCHER_LAST_ERROR={summary.get('watcher_last_error')}",
+        f"STAGE1_MODEL={summary.get('stage1_model')}",
+        f"TIER2_MODEL={summary.get('tier2_model')}",
+        f"TIER2_ESCALATION_MODEL={summary.get('tier2_escalation_model')}",
+        f"EFFECTIVE_MODELS={','.join(summary.get('effective_models') or [])}",
         f"WATCHER_BE_MOVES={be_moves}",
         f"USAGE_LEDGER_IECU={sum_iecu}",
         f"USAGE_LEDGER_INPUT_TOKENS={u.get('sum_provider_input_tokens', 0)}",
@@ -647,7 +670,6 @@ async def run_persistent_session(
         trading_style=trading_style,
     )
     forecast_provider = LocalForecastProvider(refit_interval_sec=900.0)
-    effort_router = ReasoningEffortRouter(model_id=args.model)
     position_sizer = ConvictionPositionSizer()
     local_llm_url = getattr(args, "local_llm_url", None)
     local_llm_model = str(getattr(args, "local_llm_model", "qwen3.5-4b-q4_k_m"))
@@ -662,8 +684,16 @@ async def run_persistent_session(
         else None
     )
     lock_ledger = LockLedgerV1(order_ledger)
-    tier2_model = getattr(args, "tier2_model", None) or args.model
-    tier2_escalation_model = getattr(args, "tier2_escalation_model", "gemini-4-neon")
+    model_fields = _session_model_fields(args, local_llm_model if local_transport is not None else None)
+    tier2_model = model_fields["tier2_model"]
+    tier2_escalation_model = model_fields["tier2_escalation_model"]
+    effort_router = ReasoningEffortRouter(model_id=tier2_model)
+
+    def refresh_effective_models() -> None:
+        model_fields["effective_models"] = sorted({
+            row["model_provider_id"] for row in usage_ledger.fetch_usage_rows(since_utc=session_started_utc)
+            if row["model_provider_id"]
+        })
     deep_lock_escalation_vst = float(getattr(args, "deep_lock_escalation_vst", 150.0))
     lock_ddn_cfg = None
     if trading_style == "shark-lock-ddn":
@@ -722,7 +752,7 @@ async def run_persistent_session(
         tier2_escalation_model_id=tier2_escalation_model,
         deep_lock_escalation_vst=deep_lock_escalation_vst,
     )
-    watcher_runs = 0
+    watcher_error_classes: dict[str, str] = {}
     watcher_actions: list[str] = []
     session_api_stats = ApiBudgetStats()
     session_ohlcv_cache = OhlcvRamTtlCache()
@@ -740,6 +770,58 @@ async def run_persistent_session(
         )
         if hub_ep:
             hub_bridge.start_background()
+
+    atr_by_symbol: dict[str, tuple[float, int]] = {}
+
+    def observe_market_contexts(contexts) -> None:
+        now_ms = int(time.time() * 1000)
+        for symbol, ctx in contexts.items():
+            atr = (ctx.get("structural_levels") or {}).get("atr_15m_bps")
+            if atr is None:
+                continue
+            atr_by_symbol[symbol] = (atr, now_ms)
+            snap = ctx.get("market_snapshot") or {}
+            book = ctx.get("orderbook") or {}
+            if snap.get("source") != "hub_ws_ram" and book.get("timestamp") and book.get("bids") and book.get("asks"):
+                bid, ask = float(book["bids"][0][0]), float(book["asks"][0][0])
+                if not 0 < bid < ask:
+                    continue
+                watcher.update_market_data(symbol, {
+                    "atr_15m_bps": atr, "timestamp_ms": book["timestamp"],
+                    "best_bid": bid, "best_ask": ask, "spread_bps": (ask - bid) / ((bid + ask) / 2) * 10_000,
+                })
+
+    def watcher_market_data():
+        result = {}
+        now_ms = int(time.time() * 1000)
+        for symbol, (atr, atr_observed_at) in atr_by_symbol.copy().items():
+            if now_ms - atr_observed_at > 900_000:
+                continue
+            hub = hub_bridge.get_fresh_snapshot(symbol, watcher.max_market_lag_ms / 1000) if hub_bridge else None
+            if (hub and hub.get("spread_override_allowed") and
+                    str(hub.get("last_topic") or "").startswith("market.depth.") and
+                    0 <= now_ms - int(hub.get("timestamp") or 0) <= watcher.max_market_lag_ms):
+                quote = {
+                    "best_bid": hub["bid"], "best_ask": hub["ask"],
+                    "spread_bps": hub["spread_bps"], "timestamp_ms": hub["timestamp"],
+                }
+            elif not dry_run:
+                try:
+                    quote = fetch_vst_watcher_bbo(
+                        ex_client, symbol, rate_limiter=session_rate_limiter, stats=session_api_stats,
+                    )
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("VST watcher BBO unavailable for %s (%s)",
+                                                        symbol, type(exc).__name__)
+                    continue
+            else:
+                continue
+            if quote:
+                result[symbol] = dict(quote, atr_15m_bps=atr)
+        return result
+
+    if trading_style == "shark-lock-ddn":
+        watcher.market_data_provider = watcher_market_data
 
     replay_arg = getattr(args, "record_replay", None)
     replay_recorder: MarketSnapshotRecorder | None = None
@@ -780,7 +862,7 @@ async def run_persistent_session(
         {
             "mode": "DRY_RUN" if dry_run else "LIVE_VST",
             "transport": args.transport,
-            "model": args.model,
+            **model_fields,
             "reuse_session": reuse_session,
             "symbols": list(symbols),
             "start_equity_vst": start_equity_vst,
@@ -790,20 +872,33 @@ async def run_persistent_session(
     )
     print(
         f"[START] QuantumEdge VST Session | mode={'DRY_RUN' if dry_run else 'LIVE_VST'} "
-        f"| transport={args.transport} | model={args.model} | reuse_session={reuse_session} | style={trading_style} | scalp_tp_vst={scalp_tp_vst} "
+        f"| transport={args.transport} | stage1_model={model_fields['stage1_model']} "
+        f"| tier2_model={tier2_model} | tier2_escalation_model={tier2_escalation_model} | effective_models=pending "
+        f"| reuse_session={reuse_session} | style={trading_style} | scalp_tp_vst={scalp_tp_vst} "
         f"| persona={persona} stage1_effort={effort1 or 'low'} stage2_effort={effort2 or 'router'} cache_hit_pct=N/A "
         f"| symbols={','.join(symbols)} | TFs=1d/4h(P1)+1h/15m/5m(P2) "
         f"| cap={args.max_margin_vst} VST x {args.max_leverage}x | start_equity={start_equity_vst} VST",
         flush=True,
     )
 
+    def record_watcher_error(kind: str) -> None:
+        error = watcher.last_error or "UNKNOWN"
+        if watcher_error_classes.get(kind) != error:
+            watcher_error_classes[kind] = error
+            with contextlib.suppress(OSError):
+                _append_durable_event(event_log_path, "WATCHER_ERROR", {
+                    "kind": kind, "error_class": error, "traceback": watcher.last_error_frames,
+                    "attempt": watcher.ticks_attempted,
+                })
+
     async def _watcher_loop() -> None:
-        nonlocal watcher_runs
         while not watcher._stop.is_set():
             try:
+                prior_reconcile_errors = watcher.reconcile_errors
                 res = await watcher.check_once()
+                if watcher.reconcile_errors != prior_reconcile_errors:
+                    record_watcher_error("reconcile")
                 watcher.touch_feed_heartbeat()
-                watcher_runs += 1
                 new_acts = res.get("actions") or []
                 with contextlib.suppress(OSError, ValueError, TypeError):
                     invalidated = {
@@ -827,7 +922,7 @@ async def run_persistent_session(
                         },
                     )
             except Exception:
-                pass
+                record_watcher_error("tick")
             try:
                 await asyncio.wait_for(watcher._stop.wait(), timeout=watcher.next_sleep_sec)
             except asyncio.TimeoutError:
@@ -861,6 +956,7 @@ async def run_persistent_session(
         rate_limiter=session_rate_limiter,
         api_stats=session_api_stats,
         external_intel_client=ext_intel_client,
+        market_context_observer=observe_market_contexts if trading_style == "shark-lock-ddn" else None,
     )
     dispatcher = None
     pairs = {}
@@ -928,7 +1024,7 @@ async def run_persistent_session(
             "transport": args.transport,
             "trading_style": trading_style, "margin_mode": margin_mode,
             "scalp_tp_vst": scalp_tp_vst,
-            "model": args.model,
+            **model_fields,
             "reuse_session": reuse_session,
             "symbols": list(symbols),
             "scoped_realized_pnl_vst": sum(r["realized_net_pnl_vst"] for r in order_ledger.list_closed_trades(symbols=symbols, since_utc=session_started_utc)),
@@ -948,7 +1044,13 @@ async def run_persistent_session(
             "cycles": list(cycles),
             "errors": list(errors_log),
             "fatal_traceback": fatal_traceback,
-            "watcher_runs": watcher_runs,
+            "watcher_attempts": watcher.ticks_attempted,
+            "watcher_runs": watcher.ticks_completed,
+            "watcher_errors": watcher.ticks_failed,
+            "watcher_reconcile_errors": watcher.reconcile_errors,
+            "watcher_quarantined_fills": watcher.quarantined_fills_total,
+            "watcher_last_error": watcher.last_error,
+            "watcher_last_tick_ts_ms": watcher.last_tick_ts_ms,
             "watcher_mode": watcher.last_mode,
             "watcher_actions": list(watcher_actions),
             "exit_cleanup": exit_cleanup,
@@ -1034,6 +1136,7 @@ async def run_persistent_session(
                 exec_res = audit.execution_result or {}
                 sizing = dp.get("sizing")
                 usage_snap = usage_ledger.summarize()
+                refresh_effective_models()
 
                 elapsed_s = round(time.monotonic() - t_start_mono, 1)
                 now_utc_str = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
@@ -1456,6 +1559,7 @@ async def run_persistent_session(
         end_equity_vst = end_eq_bd["total_vst"]
         end_scoped = scope_vst_status_to_symbols(end_status, symbols)
         usage_summary = usage_ledger.summarize()
+        refresh_effective_models()
         if local_transport is not None:
             with contextlib.suppress(Exception):
                 await local_transport.close()
