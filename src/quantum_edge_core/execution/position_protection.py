@@ -20,7 +20,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 from quantum_edge_core.contracts.lean import TradeDecision
 from quantum_edge_core.execution.bingx_vst_adapter import (
-    normalize_vst_trade_fill, fetch_vst_trade_fills, fetch_vst_income_history,
+    _exec_rest_call, normalize_vst_trade_fill, fetch_vst_trade_fills, fetch_vst_income_history,
     cancel_vst_open_orders,
     cancel_vst_order_by_id,
     fetch_vst_positions_and_orders,
@@ -92,10 +92,13 @@ class PositionProtectionWatcher:
         max_market_lag_ms: int = 5000,
     ) -> None:
         self.market_data_provider = market_data_provider
+        self.active_market_symbols: tuple[str, ...] = ()
+        self.latest_vst_status: tuple[int, Mapping[str, Any]] | None = None
         self.max_market_lag_ms = max_market_lag_ms
         self._market_data_cache = {}
         self.ticks_attempted = self.ticks_completed = self.ticks_failed = 0
         self.reconcile_errors = self.quarantined_fills_total = self.last_tick_ts_ms = 0
+        self._income_requires_row_validation: set[str] = set()
         self.last_error: str | None = None
         self.last_error_frames: list[str] = []
         self.lock_ledger = lock_ledger
@@ -284,8 +287,10 @@ class PositionProtectionWatcher:
             timestamp = int(market.get("timestamp_ms") or market.get("ts_ms") or 0)
             lag = now_ms - timestamp
             market_lags[symbol] = lag if timestamp else None
-            book_ok = (0 < bid < ask and 0 <= lag <= self.max_market_lag_ms
-                       and atr is not None and math.isfinite(float(atr)) and float(atr) >= 0)
+            lag_limit = 15_000 if market.get("source") == "vst_rest" else self.max_market_lag_ms
+            book_ok = (0 < bid < ask and 0 <= lag <= lag_limit
+                       and atr is not None and math.isfinite(float(atr)) and float(atr) >= 0
+                       and 0 <= now_ms - int(market.get("atr_observed_at_ms", now_ms)) <= 1_200_000)
             if not book_ok:
                 actions.append(f"STALE_OR_MISSING_BBO:{symbol}")
             position_mark = float(legs[0].get("mark_price") or legs[0].get("markPrice") or 0)
@@ -373,7 +378,9 @@ class PositionProtectionWatcher:
             opened = group.get("lock_opened_ts_ms") or 0
             lock_age = max(0., (now_ms-opened)/3600000) if opened > 0 else 0.
             # Feed failure disables ordinary entries. Independent account switches still run.
-            controller_lag = lag if book_ok else 0
+            # The controller uses a 5s reference window. The watcher validates venue-specific
+            # freshness first and preserves the measured age in its telemetry.
+            controller_lag = min(lag, 5_000) if book_ok else 0
             plans=controller.evaluate_symbol_tick(snap,mark_price=mark,best_bid=bid,best_ask=ask,
                 now_ms=now_ms,spread_bps=spread,pending_working_delta_0=pending,working_orders=len(working),
                 group=group,policy=policy,cross_risk_pct=cross_risk,
@@ -396,6 +403,45 @@ class PositionProtectionWatcher:
         return {"actions":actions,"watcher_mode":self.last_mode,"open_positions":len(positions),
                 "open_orders":len(orders),"cross_risk_pct":cross_risk,"market_lag_ms":market_lags}
 
+    async def _read_reconciliation_income(self, symbol: str, since: int) -> list:
+        if symbol not in self._income_requires_row_validation:
+            try:
+                return await asyncio.to_thread(fetch_vst_income_history, self.client, symbol, since_ms=since, limit=200)
+            except ValueError as exc:
+                if str(exc) not in ("Income history lacks transaction ID", "Unexpected income history format"):
+                    raise
+                self._income_requires_row_validation.add(symbol)
+
+        # The shared adapter requires an ID before yielding any row. Recover the same
+        # pages with the same client and REST wrapper so malformed rows can be quarantined.
+        method = getattr(self.client, "swapV2PrivateGetUserIncome", None)
+        if not is_vst_sandbox_client(self.client) or not callable(method):
+            return []
+        cursor, rows = since, []
+        while True:
+            response = await asyncio.to_thread(
+                _exec_rest_call, self.client, method,
+                {"symbol": symbol.replace("USDT", "-USDT"), "limit": 200, "startTime": cursor},
+            )
+            page = response.get("data", []) if isinstance(response, Mapping) else response
+            if page is None or page == {}:
+                return rows
+            if isinstance(page, Mapping):
+                arrays = [page[key] for key in ("income", "incomes", "incomeList", "list", "rows")
+                          if isinstance(page.get(key), list)]
+                if len(arrays) == 1:
+                    page = arrays[0]
+            if not isinstance(page, list):
+                raise ValueError("Unexpected reconciliation income envelope")
+            rows.extend(row for row in page if isinstance(row, Mapping))
+            if len(page) < 200:
+                return rows
+            next_cursor = max((_event_timestamp(row.get("time") or row.get("timestamp"))
+                               for row in page if isinstance(row, Mapping)), default=0)
+            if next_cursor <= cursor:
+                raise RuntimeError("Income pagination stalled")
+            cursor = next_cursor
+
     async def reconcile_all_pending_fills(self, *, symbols=None, since_ms=None):
         if self.dry_run or self.lock_ledger is None:
             return {}
@@ -411,10 +457,13 @@ class PositionProtectionWatcher:
                 with self.lock_ledger.transaction() as conn:
                     trim_ids = {str(row["order_id"]) for row in conn.execute(
                         "SELECT order_id FROM lock_working_orders WHERE json_extract(plan_json,'$.is_losing_leg_trim')=1")}
-                fills = [dict(fill,is_losing_leg_trim=True) if str(fill.get("order")) in trim_ids else fill for fill in fills]
-            income = await asyncio.to_thread(fetch_vst_income_history, self.client, symbol, since_ms=since, limit=200)
+                fills = [dict(fill, is_losing_leg_trim=True)
+                         if isinstance(fill, Mapping) and str(fill.get("order")) in trim_ids else fill
+                         for fill in fills]
+            income = await self._read_reconciliation_income(symbol, since)
             results[symbol] = reconcile_fills_by_cursor(self.lock_ledger,self.order_ledger,symbol,fills,income,
-                self._entry_by_symbol.get(symbol, {}), order_fsm=self.order_fsm)
+                self._entry_by_symbol.get(symbol, {}), order_fsm=self.order_fsm,
+                session_start_ms=self.reconciliation_since_ms or since or 0)
             self.quarantined_fills_total += results[symbol]["new_quarantined_fills_count"]
         if self.usage_ledger is not None:
             totals = {}
@@ -567,6 +616,7 @@ class PositionProtectionWatcher:
                     fallback_symbols=tuple(sorted(self.allowed_symbols)),
                     cache_ttl_sec=self._effective_status_ttl_sec(),
                 )
+        self.latest_vst_status = (int(time.time() * 1000), status)
         drawdown = float(status.get("account_drawdown_pct") or 0)
         balance = status.get("balance_vst") or {}
         equity = balance.get("equity", balance.get("total"))
@@ -594,7 +644,12 @@ class PositionProtectionWatcher:
                 self._record_health_error(exc)
                 logger.warning("Watcher fill reconciliation failed (%s)", self.last_error)
         if self.lock_ddn_controller is not None:
-            if positions and self.market_data_provider is not None:
+            self.active_market_symbols = tuple(sorted(
+                {p["symbol"] for p in positions} |
+                {symbol for symbol in self.allowed_symbols
+                 if (self.lock_ledger.get_lock_group(symbol) or {}).get("state", "FLAT") not in ("FLAT", "SINGLE_LEG")}
+            )) if self.lock_ledger is not None else ()
+            if self.active_market_symbols and self.market_data_provider is not None:
                 try:
                     for symbol, snapshot in (await asyncio.to_thread(self.market_data_provider)).items():
                         self.update_market_data(symbol, snapshot)
@@ -1127,15 +1182,33 @@ class PositionProtectionWatcher:
 __all__ = ["PositionProtectionWatcher"]
 
 
+def _event_timestamp(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_rows,
-                              avg_entry_by_side, ensure_primary_notional_vst=None, *, order_fsm=None):
+                              avg_entry_by_side, ensure_primary_notional_vst=None, *, order_fsm=None, session_start_ms=0):
     """Reconcile valid rows independently. Persist unresolved identities for replay."""
     fills_applied = funding_applied = quarantined = newly_quarantined = 0
-    normalized = [normalize_vst_trade_fill(fill) for fill in fills]
+    normalized = [normalize_vst_trade_fill(fill if isinstance(fill, Mapping) else {}) for fill in fills]
     with lock_ledger.transaction() as conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS lock_fill_quarantine (
           event_uid TEXT PRIMARY KEY, symbol TEXT, order_id TEXT, ts_ms INTEGER, reason TEXT)""")
-    for fill in sorted(normalized, key=lambda f: str(f["timestamp"] or "").zfill(20)):
+    def quarantine(uid, order_id, ts, reason):
+        with lock_ledger.transaction() as conn:
+            new = conn.execute("INSERT OR IGNORE INTO lock_fill_quarantine VALUES (?,?,?,?,?)",
+                               (uid, symbol, order_id, ts, reason)).rowcount
+        if new:
+            logger.warning("Quarantined reconciliation row for %s (%s)", symbol, reason)
+        return new
+
+    for fill in sorted(normalized, key=lambda f: _event_timestamp(f["timestamp"])):
+        ts = _event_timestamp(fill["timestamp"])
+        if 0 < ts < session_start_ms:
+            continue
         info = fill.get("info") or {}
         order_id = fill["order"] or ""
         uid = f"fill:{symbol}:{fill['id']}"
@@ -1156,7 +1229,10 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
                 side = sides[0]
         decision_id = order["decision_id"] if order else str(fill.get("decision_id") or uid)
         try:
-            qty, price, ts = float(fill["amount"]), float(fill["price"]), int(fill["timestamp"])
+            if ts <= 0:
+                raise ValueError("INVALID_FILL_TIMESTAMP")
+            qty, price = float(fill["amount"]), float(fill["price"])
+            closed_at = datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat()
             wire_side = fill["side"]
             if not wire_side and order and order["action"] in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT"):
                 wire_side = "buy" if order["action"] in ("OPEN_LONG", "CLOSE_SHORT") else "sell"
@@ -1166,28 +1242,38 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
             expected_action = ("CLOSE_" if close else "OPEN_") + side
             if order and order["action"] != expected_action:
                 raise ValueError("INCONSISTENT_ORDER_SIDE")
-            fee_raw = (fill.get("fee") or {}).get("cost")
-            fee = abs(float(info.get("commission") if fee_raw is None else fee_raw))
-            gross_raw = info.get("realizedPNL", info.get("realizedPnl"))
+            fee_info = fill.get("fee")
+            fee_raw = fee_info.get("cost") if isinstance(fee_info, Mapping) else None
+            if fee_raw is None:
+                fee_raw = info.get("commission")
+            if fee_raw is None:
+                raise ValueError("MISSING_FILL_FEE")
+            fee = abs(float(fee_raw))
+            gross_raw = info.get("realizedPNL")
+            if gross_raw in (None, ""):
+                gross_raw = info.get("realizedPnl")
             entry = avg_entry_by_side.get(side)
+            if close and gross_raw in (None, ""):
+                if entry is None or not math.isfinite(float(entry)) or float(entry) <= 0:
+                    raise ValueError("MISSING_FILL_ENTRY_PRICE")
+                gross_raw = None
             gross = float(gross_raw) if close and gross_raw is not None else (
                 (price-float(entry))*qty*(1 if side=="LONG" else -1) if close else 0.)
             if min(qty, price, ts) <= 0 or not all(math.isfinite(v) for v in (qty,price,fee,gross)):
                 raise ValueError("INVALID_FILL_METRICS")
-        except (ValueError, TypeError, OverflowError):
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
             quarantined += 1
-            with lock_ledger.transaction() as conn:
-                new = conn.execute("INSERT OR IGNORE INTO lock_fill_quarantine VALUES (?,?,?,?,?)",
-                                   (uid,symbol,order_id,fill["timestamp"],"UNRESOLVED_FILL")).rowcount
-            newly_quarantined += new
-            if new:
-                logger.warning("Quarantined unresolved fill for %s", symbol)
+            reason = str(exc)
+            if reason not in {"INVALID_FILL_TIMESTAMP", "AMBIGUOUS_FILL_IDENTITY", "INCONSISTENT_ORDER_SIDE",
+                              "MISSING_FILL_FEE", "MISSING_FILL_ENTRY_PRICE", "INVALID_FILL_METRICS"}:
+                reason = "INVALID_FILL_METRICS"
+            newly_quarantined += quarantine(uid, order_id, ts, reason)
             continue
         lock_ledger.ensure_lock_group(symbol,side,ensure_primary_notional_vst or 0,ts)
         record = dict(trade_id=uid, decision_id=decision_id, symbol=symbol, side=side,
                       exit_order_id=str(fill.get("order") or ""), entry_price=entry, exit_price=price, qty=qty,
                       gross_pnl_vst=gross, fees_vst=fee, funding_vst=0., realized_net_pnl_vst=gross-fee,
-                      exit_reason="FILL_CLOSE", closed_at_utc=datetime.fromtimestamp(ts/1000,timezone.utc).isoformat())
+                      exit_reason="FILL_CLOSE", closed_at_utc=closed_at)
         if not close:
             record.update(exit_reason="ENTRY_FEE", realized_net_pnl_vst=-fee)
         fills_applied += lock_ledger.record_cashflow_idempotent(uid,symbol,"FILL_CLOSE" if close else "FILL_OPEN",
@@ -1196,19 +1282,32 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
         with lock_ledger.transaction() as conn:
             conn.execute("DELETE FROM lock_fill_quarantine WHERE event_uid=?", (uid,))
     for row in income_rows:
-        if row.get("incomeType") != "FUNDING_FEE":
+        if not isinstance(row, Mapping) or row.get("incomeType") != "FUNDING_FEE":
             continue
-        tid = row.get("tranId", row.get("id"))
-        if tid is None:
-            raise ValueError("Funding requires transaction ID")
-        amount, ts = float(row["income"]), int(row.get("time") or row.get("timestamp") or 0)
-        lock_ledger.ensure_lock_group(symbol,"LONG",ensure_primary_notional_vst or 0,ts)
+        tid = row.get("tranId") or row.get("id")
+        ts = _event_timestamp(row.get("time") or row.get("timestamp"))
+        if 0 < ts < session_start_ms:
+            continue
         uid = f"fund:{symbol}:{tid}"
+        if not tid:
+            uid += f":{ts}:{row.get('positionSide')}"
+        try:
+            amount = float(row["income"])
+            if not tid or ts <= 0 or not math.isfinite(amount):
+                raise ValueError("INVALID_FUNDING")
+            closed_at = datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat()
+        except (KeyError, ValueError, TypeError, OverflowError, OSError):
+            quarantined += 1
+            newly_quarantined += quarantine(uid, "", ts, "INVALID_FUNDING")
+            continue
+        lock_ledger.ensure_lock_group(symbol, "LONG", ensure_primary_notional_vst or 0, ts)
         record = dict(trade_id=uid, decision_id=uid,symbol=symbol,side=str(row.get("positionSide") or "BOTH"),
             gross_pnl_vst=0.,fees_vst=0.,funding_vst=amount,realized_net_pnl_vst=amount,
-            exit_reason="FUNDING_FEE",closed_at_utc=datetime.fromtimestamp(ts/1000,timezone.utc).isoformat())
+            exit_reason="FUNDING_FEE",closed_at_utc=closed_at)
         funding_applied += lock_ledger.record_cashflow_idempotent(uid,symbol,"FUNDING_FEE",ts,
             funding_signed_vst=amount,closed_trade=record)
+        with lock_ledger.transaction() as conn:
+            conn.execute("DELETE FROM lock_fill_quarantine WHERE event_uid=?", (uid,))
     group = lock_ledger.get_lock_group(symbol) or {}
     return dict(fills_applied=fills_applied, funding_applied=funding_applied,
                 quarantined_fills_count=quarantined, new_quarantined_fills_count=newly_quarantined,

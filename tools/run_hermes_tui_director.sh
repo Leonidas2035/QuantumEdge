@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+python_bin="$repo/.venv/bin/python"
+hermes="/home/layman/.local/bin/hermes"
+profile="$repo/runtime/hermes_tui_director_home"
+model="google/gemini-4-hydrogen"
+port=8765
+check=0
+show_prompt=0
+while (($#)); do
+    case "$1" in
+        --check-only) check=1; shift ;;
+        --print-director-prompt) show_prompt=1; shift ;;
+        --model) model="${2:?missing model}"; shift 2 ;;
+        --bridge-port) port="${2:?missing port}"; shift 2 ;;
+        *) printf 'Unknown argument %s\n' "$1" >&2; exit 2 ;;
+    esac
+done
+if ((check)); then
+    # A check may use a disposable profile supplied by the offline test.
+    profile="${QE_HERMES_CHECK_HOME:-${HERMES_HOME:-$profile}}"
+fi
+token_file="${QE_POLICY_BRIDGE_TOKEN_FILE:-/dev/shm/quantumedge/policy_bridge.token}"
+cd "$repo"
+PYTHONPATH="$repo/src:$repo" "$python_bin" - "$repo" "$profile" "$model" "$port" "$token_file" "$check" "$show_prompt" "$hermes" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+import tempfile
+
+from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
+from tools.qe_hermes_mcp_server import TOOLS, bridge_call
+
+repo, profile, model, port, token_file, check, show, hermes = sys.argv[1:]
+repo, profile = Path(repo), Path(profile).absolute()
+default = repo / "runtime" / "hermes_tui_director_home"
+if not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,100}", model) or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+    raise SystemExit("Invalid model or bridge port")
+if (profile.resolve() != profile or ".hermes" in profile.parts or
+        (profile != default and not (check == "1" and any(p in profile.parents for p in (Path("/tmp"), Path("/dev/shm")))))):
+    raise SystemExit("Refusing profile outside the isolated runtime directory")
+if profile.exists() and (profile.stat().st_uid != os.geteuid() or profile.stat().st_mode & 0o022):
+    raise SystemExit("Unsafe owner or permissions on profile")
+for path in profile.rglob("*"):
+    if path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
+        raise SystemExit("Refusing a profile containing links")
+profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+profile.chmod(0o700)
+(profile / "memories").mkdir(exist_ok=True)
+(profile / "skills").mkdir(exist_ok=True)
+
+soul = """# Hermes Director v5.0
+Ти директор, QuantumEdge керує виконанням і захистом. На кожному ході спершу виклич qe_get_snapshot. Оціни його вік, стан watcher-а, BTC_live проти закритого BTC 4h, спред і наявні ноги. Реагуй на матеріальну зміну, а не на кожен тик. Для дії подай один qe_submit_policy з поточним snapshot_id та унікальним idempotency_key. Після неоднозначної відповіді повтори той самий запит із тим самим ключем. Після STALE_SNAPSHOT_ID онови зріз.
+
+P_liq = P_mark мінус резерв закриття, LockDebt = max(0, -P_liq). delta_0 вимірює чистий номінал відносно початкового. Знижуй валовий ризик через Profit-Funded Trim лише в межах вільного RealizedBank. Для lock policy перевір lock_id, наступний sequence і короткий TTL. За загрози ліквідації дай детермінованому захисту пріоритет.
+
+365-денне калібрування PAVA є історичною оцінкою синтетичних зон LiqMap. Зони до 1% від ціни зазвичай найсильніші. Використовуй їх для цілей і структури, а індикатори для таймінгу. Asia частіше флетова, EU й US частіше дають імпульс. Узгоджуй напрям із живим BTC.
+
+Замість сліпого HOLD назви конкретний ринковий блокер і рівень, після якого рішення зміниться. Звітуй українською трьома рядками: ринок, рішення, умова наступної дії.
+"""
+memory = """# Інваріанти
+Виконує тільки QuantumEdge через захищений міст. Веню BingX VST, CROSS, REAL_TRADING=false. Зберігай збиткову ногу до плану розв'язання замка й залиш аварійний захист watcher-у. Повторюй лише з тим самим ключем ідемпотентності.
+"""
+user = """# Оператор
+Стисла українська. Показуй фактичні метрики і код прийняття або відхилення. Якщо зріз застарів, онови його перед директивою.
+"""
+prompt = (
+    "Працюй директором QuantumEdge VST. Прочитай свіжий зріз і оцінюй кожну матеріальну зміну. "
+    "Подай одну обґрунтовану директиву або HOLD із конкретним блокером. "
+    "Використовуй лише два інструменти QuantumEdge. Підсумок українською у три рядки."
+)
+schemas = json.dumps(TOOLS, ensure_ascii=True, separators=(",", ":"))
+schema_tokens = estimate_gemini_sp_tokens(schemas)
+tokens = sum(estimate_gemini_sp_tokens(part) for part in (soul, memory, user, schemas))
+if tokens > 3000 or schema_tokens >= 800:
+    raise SystemExit("Static prompt exceeds budget")
+
+endpoint = f"http://127.0.0.1:{int(port)}"
+disabled = ["terminal", "file", "web", "browser", "skills", "memory", "session_search",
+            "delegation", "cronjob", "code_execution", "context_engine"]
+config = {
+    "model": {"default": model},
+    "platform_toolsets": {"cli": ["quantumedge_bridge"], "tui": ["quantumedge_bridge"]},
+    "agent": {"disabled_toolsets": disabled, "max_turns": 12},
+    "skills": {"external_dirs": [], "inline_shell": False},
+    "compression": {"enabled": True},
+    "mcp_servers": {"quantumedge_bridge": {
+        "command": str(repo / ".venv/bin/python"),
+        "args": [str(repo / "tools/qe_hermes_mcp_server.py")],
+        "env": {"QE_POLICY_BRIDGE_URL": endpoint, "QE_POLICY_BRIDGE_TOKEN_FILE": token_file},
+    }},
+}
+for relative, content in (
+    ("SOUL.md", soul), ("memories/MEMORY.md", memory), ("memories/USER.md", user),
+    ("config.yaml", json.dumps(config, ensure_ascii=False, indent=2) + "\n"),
+):
+    destination = profile / relative
+    with tempfile.NamedTemporaryFile(dir=destination.parent, mode="w", encoding="utf-8", delete=False) as out:
+        out.write(content)
+    os.replace(out.name, destination)
+if show == "1":
+    print(prompt)
+if check == "1":
+    os.environ.update(QE_POLICY_BRIDGE_URL=endpoint, QE_POLICY_BRIDGE_TOKEN_FILE=token_file)
+    try:
+        health = bridge_call("/v1/health")
+        state = "READY" if health.get("ok") and health.get("venue") == "BINGX_VST" and health.get("real_trading") is False else "UNAVAILABLE"
+    except (OSError, ValueError):
+        state = "UNAVAILABLE"
+    print(f"HERMES_HOME={profile}")
+    print(f"HERMES_TUI_STATIC_EST_TOKENS={tokens}")
+    print(f"MCP_SCHEMA_EST_TOKENS={schema_tokens}")
+    print(f"POLICY_BRIDGE_HEALTH={state}")
+    print(f"LAUNCH={shlex.join([str(repo / 'tools/run_hermes_tui_director.sh'), '--model', model, '--bridge-port', port])}")
+PY
+
+if ((check || show_prompt)); then
+    exit 0
+fi
+export HERMES_HOME="$profile"
+export HOME="$profile" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/share" XDG_CACHE_HOME="$profile/cache"
+unset HERMES_PROFILE HERMES_ACTIVE_PROFILE HERMES_CONFIG HERMES_ENV PYTHONPATH
+cd "$profile"
+exec "$hermes" --tui

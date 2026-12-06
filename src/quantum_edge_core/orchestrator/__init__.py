@@ -26,7 +26,16 @@ from quantum_edge_core.orchestrator.prompts import (
     build_p0_static_prefix,
 )
 
+from quantum_edge_core.orchestrator.policy_bridge import (
+    DaemonPolicyBridgeServer,
+    PolicyBridgeRequestV1,
+    PolicyBridgeResponseV1,
+)
+
 __all__ = [
+    "DaemonPolicyBridgeServer",
+    "PolicyBridgeRequestV1",
+    "PolicyBridgeResponseV1",
     "AssembledPrompt",
     "AssembledStagePrompt",
     "CANONICAL_FEW_SHOT_EXAMPLES",
