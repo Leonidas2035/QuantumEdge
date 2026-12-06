@@ -13,8 +13,14 @@ skip_proxy_check=0
 port=8765
 check=0
 show_prompt=0
+autonomous=0
+duration=60
+cycle=180
 while (($#)); do
     case "$1" in
+        --autonomous) autonomous=1; shift ;;
+        --duration-minutes) duration="${2:?missing duration}"; shift 2 ;;
+        --cycle-sec) cycle="${2:?missing cycle}"; shift 2 ;;
         --check-only) check=1; shift ;;
         --print-director-prompt) show_prompt=1; shift ;;
         --model) model="${2:?missing model}"; shift 2 ;;
@@ -64,7 +70,7 @@ if (profile.resolve() != profile or ".hermes" in profile.parts or
     raise SystemExit("Refusing profile outside the isolated runtime directory")
 if profile.exists() and (profile.stat().st_uid != os.geteuid() or profile.stat().st_mode & 0o022):
     raise SystemExit("Unsafe owner or permissions on profile")
-for path in profile.rglob("*"):
+for path in [profile / rel for rel in ("memories", "skills", "SOUL.md", "memories/MEMORY.md", "memories/USER.md", "config.yaml", ".env")]:
     if path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
         raise SystemExit("Refusing a profile containing links")
 profile.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -170,4 +176,42 @@ if [[ "$provider" == custom ]]; then
     export OPENAI_API_KEY="$local_proxy_key" OPENAI_BASE_URL="${base_url%/}" HERMES_API_TIMEOUT=180
 fi
 cd "$profile"
-exec "$hermes" --tui --provider "$provider" --model "$model"
+if ((autonomous)); then
+    "$python_bin" - "$hermes" "$provider" "$model" "$duration" "$cycle" <<'PYLOOP'
+import math
+import subprocess
+import sys
+import time
+hermes, provider, model, duration, cycle = sys.argv[1:]
+duration, cycle = float(duration) * 60, float(cycle)
+if not all(math.isfinite(v) and v > 0 for v in (duration, cycle)):
+    raise SystemExit("Invalid autonomous duration or cycle")
+end = time.monotonic() + duration
+turn = 0
+prompt = (
+    "Ти Hermes Shark Director на BingX VST. На цьому ході виклич qe_get_snapshot і "
+    "перевір усі BNBUSDT, LINKUSDT, SUIUSDT. Знайди найкращий позитивний EV сетап, "
+    "узгоджений із BTC_live, CVD та LiqMap. Подай SUBMIT_TRADE_INTENT з LIMIT біля bid "
+    "для LONG або ask для SHORT. Використовуй entry_limits, margin_vst <=400, leverage<=25, "
+    "номінал <=10000, обов'язкові SL/TP. Не дублюй зайняту ногу. Якщо позиція прибуткова "
+    "на цілі або імпульс вичерпався, можна CLOSE_LONG/CLOSE_SHORT. Для замка SET_LOCK_POLICY "
+    "з точним lock_id, sequence і TTL. Якщо краю немає, HOLD_ACK з валідним blocker. "
+    "Після відмови прочитай detail і зроби одне обґрунтоване виправлення. Закінчи хід "
+    "трьома стислими рядками українською. Захист між ходами виконує QE."
+)
+while time.monotonic() < end:
+    started = time.monotonic()
+    turn += 1
+    print(f"HERMES_TURN_START={turn}", flush=True)
+    try:
+        result = subprocess.run([hermes, "--provider", provider, "--model", model,
+                                 "--toolsets", "quantumedge_bridge", "--oneshot", prompt],
+                                timeout=min(240, max(1, end - started)))
+        print(f"HERMES_TURN_END={turn} RETURN_CODE={result.returncode}", flush=True)
+    except subprocess.TimeoutExpired:
+        print(f"HERMES_TURN_TIMEOUT={turn}", flush=True)
+    time.sleep(max(0, min(cycle - (time.monotonic() - started), end - time.monotonic())))
+PYLOOP
+else
+    exec "$hermes" --tui --provider "$provider" --model "$model"
+fi

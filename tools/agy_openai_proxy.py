@@ -473,6 +473,13 @@ class AgyProxyEngine:
             if not isinstance(structured, dict):
                 structured = _extract_json_object(raw_response_str)
 
+            if isinstance(structured, dict) and not structured.get("tool_calls"):
+                # Some CLI responses wrap the requested envelope inside content.
+                nested = _extract_json_object(str(structured.get("content") or ""))
+                allowed_names = {tool.get("function", {}).get("name") for tool in request_body.get("tools") or []}
+                if (isinstance(nested, dict) and nested.get("tool_calls") and
+                        all(call.get("name") in allowed_names for call in nested["tool_calls"] if isinstance(call, dict))):
+                    structured = nested
             if isinstance(structured, dict):
                 raw_tcs = structured.get("tool_calls") or []
                 for tc in raw_tcs:
@@ -527,6 +534,7 @@ class AgyProxyEngine:
                 "input_chars": input_chars,
                 "output_chars": output_chars,
                 "tool_calls_count": len(openai_tool_calls),
+                "tools_available": [t.get("function", {}).get("name") for t in request_body.get("tools") or []],
                 "latency_ms": latency_ms,
                 "timeout_ms": self.timeout_sec * 1000.0,
                 "is_censored": False,
@@ -678,7 +686,7 @@ def make_http_handler(engine: AgyProxyEngine) -> type[BaseHTTPRequestHandler]:
                 self.wfile.write(data)
                 self.wfile.flush()
                 return True
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 engine.log_event(
                     {
                         "status": "client_disconnected",
@@ -696,7 +704,7 @@ def make_http_handler(engine: AgyProxyEngine) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", str(len(encoded)))
                 self.send_header("Connection", "close")
                 self.end_headers()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 engine.log_event(
                     {
                         "status": "client_disconnected",
@@ -751,7 +759,7 @@ def make_http_handler(engine: AgyProxyEngine) -> type[BaseHTTPRequestHandler]:
                 else:
                     completion = engine.create_chat_completion(request_body)
                     self._send_json(200, completion)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 engine.log_event(
                     {
                         "status": "client_disconnected",
@@ -786,7 +794,7 @@ def make_http_handler(engine: AgyProxyEngine) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 engine.log_event({"status": "client_disconnected", "context": "sse_headers"})
                 return
 

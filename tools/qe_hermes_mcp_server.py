@@ -32,7 +32,10 @@ TOOLS = [
                     "Modes: LOCK_RANGE_SCALP, LOCK_TREND_UNLOCK (trail_winning_leg_bps), CLOSE_LOCK_PROFIT, HOLD_LOCK_WAIT. "
                     "TRADE: symbol, action (OPEN_LONG/OPEN_SHORT/CLOSE_LONG/CLOSE_SHORT), order_type, "
                     "entry_price (LIMIT), sl_price, tp_price, margin_vst, leverage, confidence, "
-                    "regime_read, primary_edge, counter_thesis. HOLD_ACK: hold_blocker_code. PAUSE: paused boolean."
+                    "regime_read, primary_edge, counter_thesis. HOLD_ACK: hold_blocker_code must be NEGATIVE_EV_NET, SPREAD_EXCEEDS_EDGE, CONFLICTING_HTF_REGIME, "
+                    "NO_LIQ_ASYMMETRY or ACTIVE_POSITION_ON_TRACK. PAUSE: paused boolean. "
+                    "Respect snapshot entry_limits for margin_vst and leverage. Texts regime_read and primary_edge need 8+ chars. "
+                    "On rejection read detail and missing_fields before correcting the payload."
                 )},
                 "rationale": {"type": "string", "maxLength": 220},
             },

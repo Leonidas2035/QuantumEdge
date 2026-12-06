@@ -51,6 +51,9 @@ class PolicyBridgeResponseV1(BaseModel):
     ok: bool
     code: str
     order_status: str | None = None
+    detail: str | None = None
+    guard_reason: str | None = None
+    missing_fields: list[str] = Field(default_factory=list)
 
 
 def _encode(obj: dict) -> bytes:
@@ -239,6 +242,9 @@ class DaemonPolicyBridgeServer:
                 **{key: _number(btc.get(key)) for key in ("chg_15m_bps", "btc_4h_closed_ret_bps", "btc_4h_live_ret_bps")},
                 "btc_impulse_conflict": bool(btc.get("btc_impulse_conflict")),
             },
+            entry_limits=dict(max_margin_vst=self.bridge.executor.risk_guard.config.max_margin_vst,
+                              max_leverage=self.bridge.executor.risk_guard.config.max_leverage,
+                              max_notional_vst=self.bridge.executor.risk_guard.config.max_notional_per_pair_vst),
             acc_risk_wire=format_acc_risk_wire(risk), lock_states_wire=lock_lines, struct_lines=struct_lines,
             pairs_summary=pairs, policy_seq_by_symbol=sequences, lock_id_by_symbol=lock_ids,
         )
@@ -258,13 +264,19 @@ class DaemonPolicyBridgeServer:
         )
 
     def _apply(self, req):
-        def result(ok, code, order_status=None):
-            return PolicyBridgeResponseV1(ok=ok, code=code, order_status=order_status).model_dump(exclude_none=True)
+        def result(ok, code, order_status=None, detail=None):
+            return PolicyBridgeResponseV1(ok=ok, code=code, order_status=order_status,
+                                          detail=detail, guard_reason=detail).model_dump(exclude_none=True)
 
         if req.symbol and req.symbol not in self.allowed_symbols:
             return result(False, "SYMBOL_NOT_ALLOWED")
         if req.kind == "HOLD_ACK":
-            blocker = HoldBlockerCode(req.payload.get("hold_blocker_code"))
+            value = req.payload.get("hold_blocker_code")
+            try:
+                blocker = HoldBlockerCode(value)
+            except ValueError:
+                return result(False, "INVALID_HOLD_ACK", detail="hold_blocker_code must be one of " +
+                              ",".join(v.value for v in HoldBlockerCode if v != HoldBlockerCode.NONE))
             if blocker == HoldBlockerCode.NONE or not req.rationale.strip():
                 return result(False, "INVALID_HOLD_ACK")
             if self.event_sink is not None:
@@ -382,7 +394,7 @@ class DaemonPolicyBridgeServer:
             open_positions=status.get("open_positions") or [], open_orders=status.get("open_orders") or [],
         )
         accepted = order.status not in ("REJECTED", "UNKNOWN", "FAILED")
-        return result(accepted, "ORDER_ACCEPTED" if accepted else "ORDER_NOT_ACCEPTED", order.status)
+        return result(accepted, "ORDER_ACCEPTED" if accepted else "ORDER_NOT_ACCEPTED", order.status, order.error)
 
     def _mutate(self, data):
         req = PolicyBridgeRequestV1.model_validate(data)
@@ -404,8 +416,12 @@ class DaemonPolicyBridgeServer:
             return 409, {"ok": False, "code": "STALE_SNAPSHOT_ID"}
         try:
             response = self._apply(req)
-        except (ValidationError, ValueError, TypeError):
-            response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT"}
+        except ValidationError as exc:
+            fields = [".".join(map(str, error["loc"])) for error in exc.errors(include_input=False)]
+            response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT",
+                        "missing_fields": fields, "detail": "Correct payload fields: " + ", ".join(fields)}
+        except (ValueError, TypeError) as exc:
+            response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT", "detail": type(exc).__name__}
         except Exception:
             response = {"ok": False, "code": "DIRECTOR_MUTATION_FAILED"}
         status = 200 if response["ok"] else 422

@@ -150,6 +150,11 @@ def test_policy_bridge_auth_snapshot_lock_policy_trade_intent_and_idempotency(ex
             assert first[0] == 200, first
             assert await post("SUBMIT_TRADE_INTENT", "trade", "BNBUSDT", intent) == first
             assert len(client.submitted_orders) == 1
+            assert server._apply(__import__("quantum_edge_core.orchestrator.policy_bridge",
+                fromlist=["PolicyBridgeRequestV1"]).PolicyBridgeRequestV1(
+                    kind="HOLD_ACK", idempotency_key="diagnostic", snapshot_id=bundle.snapshot_id,
+                    payload={"hold_blocker_code": "MADE_UP"}, rationale="Explain why",
+                ))["detail"].startswith("hold_blocker_code must be one of")
             assert client.submitted_orders[0]["params"]["stopLoss"]["triggerPrice"] < 618
             assert (await post("SUBMIT_TRADE_INTENT", "trade", "BNBUSDT", dict(intent, tp_price=630)))[1]["code"] == "IDEMPOTENCY_KEY_CONFLICT"
             assert (await post("HOLD_ACK", "old", snapshot_id="older"))[1]["code"] == "STALE_SNAPSHOT_ID"
