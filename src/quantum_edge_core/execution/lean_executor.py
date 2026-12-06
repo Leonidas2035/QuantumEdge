@@ -1,6 +1,7 @@
 """Lean Execution Engine combining RiskGuard, SQLite OrderLedger, and BingX Hedge Mode intents."""
 
 from __future__ import annotations
+from quantum_edge_core.execution.bingx_intent import _build_safe_bingx_wire_params
 
 from typing import Any, Literal
 import logging
@@ -61,7 +62,7 @@ class LeanExecutor:
         self.ledger = ledger
         self.risk_guard = risk_guard or LeanRiskGuard()
         cfg = getattr(self.risk_guard, "config", None)
-        if getattr(cfg, "trading_style", None) == "shark-cross-hedge" and (
+        if getattr(cfg, "trading_style", None) in ("shark-cross-hedge", "shark-lock-ddn") and (
             not cfg.shark_demo or margin_mode != "CROSS" or not allow_hedge or order_fsm is None
         ):
             raise ValueError("Shark requires demo CROSS execution with a side-aware FSM")
@@ -117,6 +118,7 @@ class LeanExecutor:
         protective_close: bool = False,
         dca_level_limit: int | None = None,
         immediate_or_cancel: bool = False,
+        post_only: bool = False,
         thesis_invalidated: bool = False,
         opposing_hedge_ev_bps: float | None = None,
         venue_profile: VenueProfile | None = None,
@@ -295,14 +297,8 @@ class LeanExecutor:
                     error=err_msg,
                 )
 
-        params: dict[str, Any] = {
-            "positionSide": mapped["positionSide"],
-            "reduceOnly": mapped["reduceOnly"],
-            "hedged": mapped["hedged"],
-            "clientOrderId": coid,
-        }
-        if immediate_or_cancel and decision.order_type == "LIMIT":
-            params["timeInForce"] = "IOC"
+        self.last_is_reduce_only = bool(mapped["reduceOnly"])
+        params = _build_safe_bingx_wire_params(mapped, coid, decision.order_type, post_only, immediate_or_cancel)
 
         if decision.action in ("OPEN_LONG", "OPEN_SHORT") and not mapped["reduceOnly"]:
             if decision.sl_price is not None:
@@ -449,6 +445,10 @@ class LeanExecutor:
                     if self.allow_same_side_dca and full_close:
                         self.order_fsm.release_dca_leg(decision.symbol, side)
                     cur_st = self.order_fsm.get_state(decision.symbol, side if self.allow_hedge else None)
+                    if cur_st == OrderThesisState.PENDING_LIMIT and matched:
+                        self.order_fsm.transition(decision.symbol, OrderThesisState.OPEN_PROTECTED,
+                                                  side=side, reason="EXCHANGE_POSITION_CONFIRMED")
+                        cur_st = OrderThesisState.OPEN_PROTECTED
                     if cur_st != OrderThesisState.FLAT:
                         target_st = (
                             OrderThesisState.FLAT

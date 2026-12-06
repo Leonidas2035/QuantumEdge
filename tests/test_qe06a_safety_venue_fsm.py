@@ -179,7 +179,12 @@ def test_position_protection_computes_synthetic_liq_when_exchange_returns_null_a
     res_danger = asyncio.run(watcher_danger.check_once())
     assert "EMERGENCY_CLOSE_SHORT:BNBUSDT" in res_danger["actions"]
     assert len(danger_client.submitted_orders) == 1
-    assert danger_client.submitted_orders[0]["params"]["reduceOnly"] is True
+    submitted = danger_client.submitted_orders[0]
+    assert "reduceOnly" not in submitted["params"]
+    assert submitted["params"]["positionSide"] == "SHORT"
+    assert submitted["params"]["hedged"] is True
+    assert submitted["side"] == "buy"
+    assert bridge2.executor.last_is_reduce_only is True
 
 
 def test_cancel_vst_open_orders_entry_only_preserves_protective_stops(

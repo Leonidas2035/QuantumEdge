@@ -772,6 +772,7 @@ def _fetch_raw_positions_and_orders(
     stats: ApiBudgetStats | None = None,
 ) -> dict[str, Any]:
     provider_gets = 0
+    # BingX filtered position requests can hide SHORT legs; always fetch unfiltered.
     positions_raw = _exec_rest_call(
         client, client.fetch_positions, rate_limiter=rate_limiter, stats=stats
     )
@@ -1021,6 +1022,59 @@ def fetch_vst_status(
     }
 
 
+def apply_ws_signal_preserving_vst_spread(
+    *,
+    market_snapshot: Mapping[str, Any],
+    ws_snap: Mapping[str, Any] | None,
+    target_stats: ApiBudgetStats | None = None,
+) -> dict[str, Any]:
+    """Attach fresh WS signal price and count ws_updates while preserving VST bid/ask/spread when cross-venue."""
+    out = dict(market_snapshot)
+    if not isinstance(ws_snap, Mapping):
+        return out
+    ws_bids = ws_snap.get("bids") or []
+    ws_asks = ws_snap.get("asks") or []
+    ws_bid = _opt_float(ws_snap.get("bid"))
+    if (ws_bid is None or ws_bid <= 0) and ws_bids:
+        ws_bid = _opt_float(ws_bids[0][0])
+    ws_ask = _opt_float(ws_snap.get("ask"))
+    if (ws_ask is None or ws_ask <= 0) and ws_asks:
+        ws_ask = _opt_float(ws_asks[0][0])
+    ws_last = _opt_float(ws_snap.get("last_price"))
+    if ws_last is None or ws_last <= 0:
+        if ws_bid and ws_ask:
+            ws_last = (ws_bid + ws_ask) / 2.0
+        else:
+            ws_last = ws_bid or ws_ask
+    if ws_last is None or ws_last <= 0:
+        return out
+
+    stats = target_stats or GLOBAL_API_BUDGET_STATS
+    stats.inc_ws_update(1)
+    out["signal_ws_price"] = float(ws_last)
+    ws_age = _opt_float(ws_snap.get("age_sec"))
+    if ws_age is not None:
+        out["signal_ws_age_sec"] = float(ws_age)
+
+    if bool(ws_snap.get("spread_override_allowed", False)):
+        eff_bid = ws_bid if (ws_bid is not None and ws_bid > 0) else float(ws_last)
+        eff_ask = ws_ask if (ws_ask is not None and ws_ask > 0) else float(ws_last)
+        mid = (eff_bid + eff_ask) / 2.0 if (eff_bid > 0 and eff_ask > 0) else float(ws_last)
+        eff_spread = _opt_float(ws_snap.get("spread_bps"))
+        if eff_spread is None:
+            eff_spread = (
+                round(((eff_ask - eff_bid) / mid) * 10_000.0, 4)
+                if (mid > 0 and eff_ask >= eff_bid)
+                else 0.0
+            )
+        out["bid"] = eff_bid
+        out["ask"] = eff_ask
+        out["last_price"] = float(ws_last)
+        out["spread_bps"] = float(eff_spread)
+        out["source"] = "hub_ws_ram"
+    return out
+
+
 def fetch_full_vst_context(
     client: Any,
     symbol: str,
@@ -1136,6 +1190,22 @@ def fetch_full_vst_context(
             if (mid_val and mid_val > 0 and ask_val >= bid_val)
             else 0.0
         )
+        ws_signal_meta: dict[str, Any] = {}
+        if isinstance(ws_snap, Mapping) and not ws_spread_override_ok:
+            ws_merged = apply_ws_signal_preserving_vst_spread(
+                market_snapshot={
+                    "bid": bid_val,
+                    "ask": ask_val,
+                    "last_price": last_price,
+                    "spread_bps": spread_bps,
+                },
+                ws_snap=ws_snap,
+                target_stats=target_stats,
+            )
+            if "signal_ws_price" in ws_merged:
+                ws_signal_meta["signal_ws_price"] = ws_merged["signal_ws_price"]
+            if "signal_ws_age_sec" in ws_merged:
+                ws_signal_meta["signal_ws_age_sec"] = ws_merged["signal_ws_age_sec"]
 
     ohlcv_by_tf: dict[str, list[dict[str, Any]]] = {}
     for tf in timeframes:
@@ -1357,7 +1427,7 @@ def fetch_full_vst_context(
         ts_utc=datetime.now(timezone.utc),
         source=snapshot_source,
         is_stale=False,
-        indicators={},
+        indicators=ws_signal_meta if "ws_signal_meta" in locals() else {},
     )
 
     return build_full_market_context(
@@ -1423,6 +1493,7 @@ def move_vst_stop_loss(
     contracts: float,
     new_stop_price: float,
     old_order_id: str | None = None,
+    old_order_ids: Sequence[str] | None = None,
     decision_id: str | None = None,
 ) -> dict[str, Any]:
     """Create a replacement reduceOnly STOP_MARKET order FIRST, then cancel old SL.
@@ -1459,7 +1530,6 @@ def move_vst_stop_loss(
     coid = f"qe-be-{compact.lower()}-{suffix}"[:36]
     params = {
         "positionSide": pos_side,
-        "reduceOnly": True,
         "hedged": True,
         "stopPrice": stop_p,
         "stopLossPrice": stop_p,
@@ -1490,20 +1560,15 @@ def move_vst_stop_loss(
 
     old_cancelled = False
     cancel_error: str | None = None
-    if old_order_id:
+    for old_id in dict.fromkeys([*([old_order_id] if old_order_id else []), *(old_order_ids or [])]):
+        if str(old_id) == new_order_id:
+            continue
         try:
-            _exec_rest_call(client, client.cancel_order, str(old_order_id), ccxt_sym)
+            _exec_rest_call(client, client.cancel_order, str(old_id), ccxt_sym)
             old_cancelled = True
         except Exception as exc:
             cancel_error = str(exc)
-            _vst_logger.warning(
-                "Created replacement SL %s (%s @ %s), but cancelling old SL %s failed: %s",
-                new_order_id,
-                compact,
-                stop_p,
-                old_order_id,
-                exc,
-            )
+            _vst_logger.warning("Replacement %s created; old stop %s cancellation failed: %s", new_order_id, old_id, exc)
 
     invalidate_vst_status_cache(client)
     return {
@@ -1520,32 +1585,95 @@ def move_vst_stop_loss(
     }
 
 
-def fetch_vst_trade_fills(client, symbol, *, since_ms=None, limit=50) -> list[dict[str, Any]]:
-    """Best-effort sandbox trade history using the canonical limiter."""
+def normalize_vst_trade_fill(fill: Mapping[str, Any]) -> dict[str, Any]:
+    """Preserve exchange identity, or derive it from the observable fill tuple."""
+    info = fill.get("info") if isinstance(fill.get("info"), Mapping) else {}
+
+    def first(*values):
+        return next((v for v in values if v is not None and str(v).strip().lower() not in ("", "none", "null")), None)
+
+    order = first(fill.get("order"), fill.get("orderId"), info.get("orderId"))
+    ts = first(fill.get("timestamp"), info.get("tradeTime"), info.get("time"))
+    if ts is None and info.get("filledTime"):
+        ts = ccxt.Exchange.parse8601(str(info["filledTime"]))
+    side = str(first(fill.get("side"), info.get("side")) or "").lower()
+    qty = first(fill.get("amount"), info.get("volume"), info.get("qty"))
+    price = first(fill.get("price"), info.get("tradePrice"), info.get("price"))
+    identity = first(fill.get("id"), fill.get("tradeId"), info.get("tradeId"), info.get("fillId"), info.get("tranId"))
+    if identity is None and order is not None and ts is not None and qty is not None and price is not None:
+        try:
+            identity = f"synth-{order}-{int(ts)}-{side}-{float(qty):.8f}-{float(price):.8f}"
+        except (ValueError, TypeError):
+            pass
+    return dict(fill, info=info, id=str(identity) if identity is not None else None,
+                order=str(order) if order is not None else None, timestamp=ts,
+                side=side, amount=qty, price=price)
+
+
+def fetch_vst_watcher_bbo(client, symbol, *, rate_limiter=None, stats=None):
+    """Read the execution venue touch through the existing sandbox rate limiter."""
+    if not is_vst_sandbox_client(client) or not callable(getattr(client, "fetch_order_book", None)):
+        return {}
+    requested_at_ms = int(time.time() * 1000)
+    book = _exec_rest_call(client, client.fetch_order_book, to_ccxt_swap_symbol(symbol),
+                           limit=5, rate_limiter=rate_limiter, stats=stats)
+    if not book.get("bids") or not book.get("asks"):
+        return {}
+    bid, ask = float(book["bids"][0][0]), float(book["asks"][0][0])
+    if not 0 < bid < ask:
+        return {}
+    return dict(best_bid=bid, best_ask=ask, spread_bps=(ask-bid)/((bid+ask)/2)*10000,
+                timestamp_ms=int(book.get("timestamp") or requested_at_ms))
+
+
+def fetch_vst_trade_fills(client, symbol, *, since_ms=None, limit=50):
+    """Read overlapping trade pages. Refuse an ambiguous full timestamp page."""
     if not is_vst_sandbox_client(client) or not callable(getattr(client, "fetch_my_trades", None)):
         return []
-    try:
-        return list(_exec_rest_call(client, client.fetch_my_trades, to_ccxt_swap_symbol(symbol), since_ms, limit) or [])
-    except Exception:
-        return []
+    rows, unidentified, cursor = {}, [], since_ms
+    while True:
+        page = list(_exec_rest_call(client, client.fetch_my_trades, to_ccxt_swap_symbol(symbol), cursor, limit) or [])
+        normalized = [normalize_vst_trade_fill(row) for row in page]
+        for row in normalized:
+            if row["id"] is None:
+                unidentified.append(row)
+            else:
+                rows[row["id"]] = row
+        if len(page) < limit:
+            return [*rows.values(), *unidentified]
+        next_cursor = max((int(row["timestamp"]) for row in normalized if row["timestamp"]), default=0)
+        if cursor is not None and next_cursor <= cursor:
+            raise RuntimeError("Trade pagination stalled at a full timestamp page")
+        cursor = next_cursor
 
 
-def fetch_vst_income_history(client, symbol, *, since_ms=None, limit=50) -> list[dict[str, Any]]:
-    """Best-effort read-only funding/income history; never substitute balance delta."""
+def fetch_vst_income_history(client, symbol, *, since_ms=None, limit=50):
+    """Read all signed income pages. Fail visibly so the caller retains pending work."""
     if not is_vst_sandbox_client(client):
         return []
     method = getattr(client, "swapV2PrivateGetUserIncome", None)
     if not callable(method):
         return []
-    try:
+    rows, cursor = {}, since_ms
+    while True:
         params = {"symbol": symbol.replace("USDT", "-USDT"), "limit": limit}
-        if since_ms is not None:
-            params["startTime"] = since_ms
+        if cursor is not None:
+            params["startTime"] = cursor
         result = _exec_rest_call(client, method, params)
-        data = result.get("data", []) if isinstance(result, dict) else result
-        return list(data) if isinstance(data, list) else []
-    except Exception:
-        return []
+        page = result.get("data", []) if isinstance(result, dict) else result
+        if not isinstance(page, list):
+            raise ValueError("Unexpected income history format")
+        for row in page:
+            uid = row.get("tranId", row.get("id"))
+            if uid is None:
+                raise ValueError("Income history lacks transaction ID")
+            rows[str(uid)] = row
+        if len(page) < limit:
+            return list(rows.values())
+        next_cursor = max(int(row.get("time") or row.get("timestamp")) for row in page)
+        if cursor is not None and next_cursor <= cursor:
+            raise RuntimeError("Income pagination stalled")
+        cursor = next_cursor
 
 
 def create_public_bingx_mainnet_client() -> ccxt.bingx:

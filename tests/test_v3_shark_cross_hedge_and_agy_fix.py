@@ -130,7 +130,10 @@ def test_shark_watcher_auto_hedge_and_fast_tp_harvest(bridge):
     opened, closed = client.submitted_orders
     assert opened["amount"] == closed["amount"] == 2
     assert opened["params"]["positionSide"] == closed["params"]["positionSide"] == "SHORT"
-    assert opened["params"]["reduceOnly"] is False and closed["params"]["reduceOnly"] is True
+    assert "reduceOnly" not in opened["params"] and "reduceOnly" not in closed["params"]
+    assert opened["params"]["hedged"] is True and closed["params"]["hedged"] is True
+    assert opened["side"] == "sell" and closed["side"] == "buy"
+    assert bridge.executor.last_is_reduce_only is True
 
 
 def test_run_vst_session_cli_parses_shark_cross_hedge_defaults_cross_and_no_reuse_for_agy():

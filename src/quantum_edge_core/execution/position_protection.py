@@ -8,16 +8,19 @@ single canonical HarnessBridge -> LeanExecutor -> OrderLedger pipeline.
 from __future__ import annotations
 
 import asyncio
+import traceback
 import logging
 import time
 import uuid
 import json
+import math
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from quantum_edge_core.contracts.lean import TradeDecision
 from quantum_edge_core.execution.bingx_vst_adapter import (
-    fetch_vst_trade_fills, fetch_vst_income_history,
+    _exec_rest_call, normalize_vst_trade_fill, fetch_vst_trade_fills, fetch_vst_income_history,
     cancel_vst_open_orders,
     cancel_vst_order_by_id,
     fetch_vst_positions_and_orders,
@@ -30,7 +33,8 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
     to_ccxt_swap_symbol,
 )
 from quantum_edge_core.execution.harness_bridge import HarnessBridge
-from quantum_edge_core.execution.order_ledger import OrderThesisFSMStore, OrderThesisState
+from quantum_edge_core.lock_bot.ddn import LockDDNConfig, LockDDNController, LockOrderPlanV4
+from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderThesisFSMStore, OrderThesisState
 from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
 
 _ORIG_FETCH_VST_STATUS = fetch_vst_status
@@ -80,7 +84,26 @@ class PositionProtectionWatcher:
         auto_hedge_loss_vst: float = 45.0,
         order_ledger=None,
         usage_ledger=None,
+        lock_ledger: LockLedgerV1 | None = None,
+        reconciliation_since_ms: int | None = None,
+        lock_ddn_controller: LockDDNController | None = None,
+        lock_ddn_config: LockDDNConfig | None = None,
+        market_data_provider: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None,
+        max_market_lag_ms: int = 5000,
     ) -> None:
+        self.market_data_provider = market_data_provider
+        self.active_market_symbols: tuple[str, ...] = ()
+        self.latest_vst_status: tuple[int, Mapping[str, Any]] | None = None
+        self.max_market_lag_ms = max_market_lag_ms
+        self._market_data_cache = {}
+        self.ticks_attempted = self.ticks_completed = self.ticks_failed = 0
+        self.reconcile_errors = self.quarantined_fills_total = self.last_tick_ts_ms = 0
+        self._income_requires_row_validation: set[str] = set()
+        self.last_error: str | None = None
+        self.last_error_frames: list[str] = []
+        self.lock_ledger = lock_ledger
+        self.reconciliation_since_ms = reconciliation_since_ms
+        self._entry_by_symbol = {}
         self.order_ledger = order_ledger
         self.usage_ledger = usage_ledger
         self._tracked_legs = {}
@@ -130,6 +153,27 @@ class PositionProtectionWatcher:
         self.auto_hedge_loss_vst = auto_hedge_loss_vst
         self.peak_equity = 0.0
         self.scalp_take_profit_vst = 30 if self.shark and scalp_take_profit_vst is None else scalp_take_profit_vst
+        self.lock_ddn_controller = lock_ddn_controller
+        if trading_style == "shark-lock-ddn" and self.lock_ddn_controller is None:
+            self.lock_ddn_controller = LockDDNController(lock_ddn_config or LockDDNConfig(), self.venue_profile)
+        if self.lock_ddn_controller is not None:
+            if self.margin_mode != "CROSS" or not self.allow_hedge or not self.venue_profile.is_sandbox:
+                raise ValueError("Lock DDN requires VST CROSS hedge mode")
+            if self.lock_ledger is None:
+                ledger = order_ledger or getattr(getattr(bridge,"executor",None),"ledger",None)
+                if ledger is None:
+                    raise ValueError("Lock DDN requires a canonical OrderLedger")
+                self.lock_ledger = LockLedgerV1(ledger)
+                self.order_ledger = ledger
+            with self.lock_ledger.transaction() as conn:
+                conn.execute("""CREATE TABLE IF NOT EXISTS lock_working_orders (
+                    decision_id TEXT PRIMARY KEY, symbol TEXT, order_id TEXT, plan_json TEXT,
+                    created_ms INTEGER, last_reprice_ms INTEGER, reprice_count INTEGER DEFAULT 0,
+                    status TEXT, filled_qty REAL DEFAULT 0)""")
+                conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS lock_working_leg
+                    ON lock_working_orders(symbol,json_extract(plan_json,'$.action'))
+                    WHERE status IN ('PENDING','SUBMITTED','UNKNOWN')""")
+            self.scalp_take_profit_vst = None
         self._harvest_pending: set[tuple[str, str]] = set()
         self._last_feed_ts = time.time()
         self._be_moved_positions: dict[tuple[str, str], float] = {}
@@ -138,10 +182,306 @@ class PositionProtectionWatcher:
         self.next_sleep_sec: float = self.interval_sec
         self._stop = asyncio.Event()
 
+    def _ddn_working(self, symbol):
+        with self.lock_ledger.transaction() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM lock_working_orders WHERE symbol=? AND status IN ('PENDING','SUBMITTED','UNKNOWN')",
+                (symbol,))]
+
+    async def _submit_lock_plan(self, plan, *, mark, positions, orders, now_ms, created_ms=None, reprice_count=0):
+        if self.dry_run:
+            return f"DRY_{plan.reason}:{plan.symbol}:{plan.action}"
+        ledger = self.lock_ledger
+        with ledger.transaction() as conn:
+            if conn.execute("""SELECT 1 FROM lock_working_orders WHERE symbol=? AND status IN
+                ('PENDING','SUBMITTED','UNKNOWN') AND json_extract(plan_json,'$.action')=?""",
+                (plan.symbol,plan.action)).fetchone():
+                return f"LOCK_WORKING_RESERVED:{plan.symbol}:{plan.action}"
+        if plan.bank_reserve_vst and not ledger.reserve_bank(plan.symbol,plan.bank_reserve_vst):
+            return f"LOCK_BANK_RESERVATION_REJECTED:{plan.symbol}"
+        decision_id = "lock-" + uuid.uuid4().hex[:24]
+        try:
+            with ledger.transaction() as conn:
+                conn.execute("INSERT INTO lock_working_orders VALUES (?,?,?,?,?,?,?,? ,0)",
+                    (decision_id,plan.symbol,None,json.dumps(asdict(plan)),created_ms if created_ms is not None else now_ms,
+                     now_ms,reprice_count,"PENDING"))
+        except Exception:
+            if plan.bank_reserve_vst:
+                ledger.release_bank(plan.symbol,plan.bank_reserve_vst)
+            raise
+        side = plan.action.split("_")[-1]
+        qty_pos = next((float(p.get("contracts") or 0) for p in positions
+                       if p.get("symbol")==plan.symbol and (p.get("positionSide") or p.get("side"))==side),None)
+        leverage = min(50, next((int(float(p.get("leverage") or 1)) for p in positions
+                                if p.get("symbol")==plan.symbol),1))
+        sign = 1 if side=="LONG" else -1
+        ref = plan.limit_price or mark
+        decision = TradeDecision(decision_id=decision_id,symbol=plan.symbol,action=plan.action,
+            qty=plan.qty,order_type=plan.order_type,entry_price=plan.limit_price,leverage=leverage,
+            margin_vst=plan.qty*ref/leverage,sl_price=ref*(1-sign*.08),
+            tp_price=ref*(1+sign*.01),reason=plan.reason)
+        executor = self.bridge.executor
+        # Existing HarnessBridge lacks a post_only argument. Use its canonical executor and journal.
+        try:
+            result = await asyncio.to_thread(executor.execute,decision,current_price=mark,
+                open_positions_count=len(positions),position_qty=qty_pos,open_positions=positions,
+                open_orders=orders,post_only=plan.post_only,
+                protective_close=plan.reason in ("FORCE_EXIT","CLEAN_PROFIT_EXIT","PROFIT_FUNDED_TRIM"))
+        except Exception as exc:
+            # Provider outcome may be unknown. Retain bank and leg reservation for reconciliation.
+            with ledger.transaction() as conn:
+                conn.execute("UPDATE lock_working_orders SET status='UNKNOWN' WHERE decision_id=?",(decision_id,))
+            return f"LOCK_SUBMISSION_UNKNOWN:{plan.symbol}:{type(exc).__name__}"
+        with ledger.transaction() as conn:
+            state = "REJECTED" if result.status in ("REJECTED","SKIPPED_HOLD") else "SUBMITTED" if result.status=="FILLED" else result.status
+            conn.execute("UPDATE lock_working_orders SET status=?,order_id=? WHERE decision_id=?",
+                         (state,result.exchange_order_id,decision_id))
+        if state=="REJECTED" and plan.bank_reserve_vst:
+            ledger.release_bank(plan.symbol,plan.bank_reserve_vst)
+        self.bridge._append_journal(decision,result)
+        if state=="REJECTED":
+            return f"LOCK_ORDER_REJECTED:{plan.symbol}:{result.error}"
+        current_group = ledger.get_lock_group(plan.symbol)
+        next_state = ("PANIC_LOCK" if plan.reason=="PANIC_LOCK" else
+                      "LOCK_RANGE_SCALP" if plan.reason=="ADAPTIVE_HEDGE_STEP1" else current_group["state"])
+        ledger.set_lock_state(plan.symbol,next_state,last_step_ts_ms=now_ms)
+        invalidate_vst_status_cache(self.client)
+        tag = {"ALLOW_STEP":"LOCK_DDN_STEP","PROFIT_FUNDED_TRIM":"LOCK_PROFIT_TRIM",
+               "PANIC_LOCK":"LOCK_PANIC_LOCK","CLEAN_PROFIT_EXIT":"LOCK_CLEAN_EXIT",
+               "FORCE_EXIT":"LOCK_FORCE_EXIT"}.get(plan.reason,plan.reason)
+        return f"{tag}:{plan.symbol}:{side}:{result.status}"
+
+    async def _check_lock_ddn(self,status,positions,orders):
+        now_ms=int(time.time()*1000)
+        controller=self.lock_ddn_controller
+        ledger=self.lock_ledger
+        actions=[]
+        equity=(status.get("balance_vst") or {}).get("equity",(status.get("balance_vst") or {}).get("total"))
+        if equity is None or not math.isfinite(float(equity)) or float(equity)<=0:
+            return {"actions":["LOCK_ACCOUNT_DATA_UNAVAILABLE"],"watcher_mode":"ACTIVE","open_positions":len(positions)}
+        exposure={}
+        for pos in status.get("open_positions") or []:
+            sym=pos["symbol"]
+            side=str(pos.get("positionSide") or pos.get("side") or "").upper()
+            mark=float(pos.get("mark_price") or pos.get("markPrice") or 0)
+            if side not in ("LONG","SHORT") or mark<=0:
+                continue
+            record=exposure.setdefault(sym,dict(long_qty=0.,short_qty=0.,mark_price=mark))
+            record[side.lower()+"_qty"]+=float(pos.get("contracts") or 0)
+        with ledger.transaction() as conn:
+            funding_paid = conn.execute("""SELECT COALESCE(SUM(-MIN(0,funding_signed_vst)),0)
+                FROM lock_cashflow_events WHERE event_kind='FUNDING_FEE' AND ts_ms>=?""",(now_ms-86400000,)).fetchone()[0]
+        funding_burn=max(float(status.get("funding_burn_24h_pct_eq") or 0),funding_paid/float(equity)*100)
+        cross_risk=ledger.compute_cross_risk_pct(exposure,float(equity),
+                         {sym:self.venue_profile.get_spec(sym).tier1_mmr for sym in exposure})
+        market_lags = {}
+        for symbol in sorted({p["symbol"] for p in positions}):
+            legs=[p for p in positions if p["symbol"]==symbol and float(p.get("contracts") or 0)>0]
+            if not legs:
+                continue
+            market=(status.get("market_data") or {}).get(symbol) or {}
+            bid=float(market.get("best_bid") or 0)
+            ask=float(market.get("best_ask") or 0)
+            atr=market.get("atr_15m_bps")
+            # Kill switches remain available on a missing book. Normal steps require actual BBO and ATR.
+            timestamp = int(market.get("timestamp_ms") or market.get("ts_ms") or 0)
+            lag = now_ms - timestamp
+            market_lags[symbol] = lag if timestamp else None
+            lag_limit = 15_000 if market.get("source") == "vst_rest" else self.max_market_lag_ms
+            book_ok = (0 < bid < ask and 0 <= lag <= lag_limit
+                       and atr is not None and math.isfinite(float(atr)) and float(atr) >= 0
+                       and 0 <= now_ms - int(market.get("atr_observed_at_ms", now_ms)) <= 1_200_000)
+            if not book_ok:
+                actions.append(f"STALE_OR_MISSING_BBO:{symbol}")
+            position_mark = float(legs[0].get("mark_price") or legs[0].get("markPrice") or 0)
+            mark = float(market.get("mark_price") or position_mark) if book_ok else position_mark
+            if mark<=0:
+                actions.append(f"LOCK_MARK_UNAVAILABLE:{symbol}")
+                continue
+            quantities={side:sum(float(p["contracts"]) for p in legs if (p.get("positionSide") or p.get("side"))==side)
+                        for side in ("LONG","SHORT")}
+            def avg(side):
+                qty=quantities[side]
+                return sum(float(p.get("entry_price") or p.get("entryPrice") or 0)*float(p["contracts"])
+                           for p in legs if (p.get("positionSide") or p.get("side"))==side)/qty if qty else 0.
+            group=ledger.get_lock_group(symbol) or ledger.ensure_lock_group(symbol,
+                "LONG" if quantities["LONG"] else "SHORT",sum(quantities.values())*mark,now_ms)
+            if group["initial_primary_notional_vst"]<=0:
+                primary="LONG" if quantities["LONG"]>=quantities["SHORT"] else "SHORT"
+                with ledger.transaction() as conn:
+                    conn.execute("""UPDATE lock_groups SET initial_primary_notional_vst=?,primary_side=?
+                                    WHERE symbol=? AND initial_primary_notional_vst<=0""",
+                                 (quantities[primary]*avg(primary),primary,symbol))
+                group=ledger.get_lock_group(symbol)
+            spread=float(market.get("spread_bps") or self.venue_profile.get_spec(symbol).typical_spread_bps)
+            snap=ledger.compute_snapshot(symbol,mark,quantities["LONG"],avg("LONG"),quantities["SHORT"],avg("SHORT"),spread)
+            working=self._ddn_working(symbol)
+            pending=0.
+            for row in working:
+                plan=LockOrderPlanV4(**json.loads(row["plan_json"]))
+                with ledger.transaction() as conn:
+                    filled=conn.execute("SELECT COALESCE(SUM(qty),0) FROM lock_cashflow_events WHERE symbol=? AND order_id=? AND event_kind IN ('FILL_OPEN','FILL_CLOSE')",
+                                        (symbol,row["order_id"])).fetchone()[0] if row["order_id"] else 0.
+                if filled>=plan.qty:
+                    with ledger.transaction() as conn:
+                        conn.execute("UPDATE lock_working_orders SET status='FILLED' WHERE decision_id=?",(row["decision_id"],))
+                    if plan.bank_reserve_vst:
+                        ledger.release_bank(symbol,plan.bank_reserve_vst)
+                    continue
+                remaining=max(0.,plan.qty-filled)
+                if plan.order_type == "LIMIT" and row["order_id"]:
+                    if not book_ok:
+                        ttl = controller.config.working_limit_ttl_ms
+                        verdict, price = ("CANCEL_EXPIRED", None) if now_ms - row["created_ms"] >= ttl else ("KEEP", None)
+                    else:
+                        verdict,price=controller.evaluate_working_order_reprice(symbol=symbol,action=plan.action,
+                            current_limit_px=plan.limit_price,best_bid=bid,best_ask=ask,atr_15m_bps=float(atr),
+                            created_ts_ms=row["created_ms"],last_reprice_ts_ms=row["last_reprice_ms"],
+                            reprice_count=row["reprice_count"],now_ms=now_ms)
+                    if verdict!="KEEP" and not self.dry_run:
+                        cancelled=await asyncio.to_thread(cancel_vst_order_by_id,self.client,symbol,row["order_id"])
+                        if cancelled.get("cancelled"):
+                            terminal = None
+                            if callable(getattr(self.client,"fetch_order",None)):
+                                terminal = await asyncio.to_thread(self.client.fetch_order,row["order_id"],to_ccxt_swap_symbol(symbol))
+                            if (not terminal or terminal.get("status") not in ("canceled","cancelled","closed")
+                                    or terminal.get("filled") is None or float(terminal["filled"])>filled):
+                                actions.append(f"LOCK_CANCEL_AWAITING_RECONCILIATION:{symbol}:{row['order_id']}")
+                            else:
+                                with ledger.transaction() as conn:
+                                    conn.execute("UPDATE lock_working_orders SET status='CANCELLED' WHERE decision_id=?",(row["decision_id"],))
+                                if plan.bank_reserve_vst:
+                                    ledger.release_bank(symbol,plan.bank_reserve_vst)
+                                actions.append(f"LOCK_{verdict}:{symbol}:{row['order_id']}")
+                                if verdict=="REPRICE":
+                                    replacement=replace(plan,qty=remaining,limit_price=price,
+                                        bank_reserve_vst=plan.bank_reserve_vst*remaining/plan.qty)
+                                    actions.append(await self._submit_lock_plan(replacement,mark=mark,positions=positions,
+                                        orders=orders,now_ms=now_ms,created_ms=row["created_ms"],
+                                        reprice_count=row["reprice_count"]+1))
+                                continue
+                sign=1 if plan.action in ("OPEN_LONG","CLOSE_SHORT") else -1
+                pending+=sign*remaining*mark/max(snap.initial_primary_notional_vst,1e-9)
+            working=self._ddn_working(symbol)
+            if group.get("last_step_ts_ms") is not None:
+                controller.last_step[symbol]=max(controller.last_step.get(symbol,0),group["last_step_ts_ms"])
+            if group.get("last_trim_ts_ms") is not None:
+                controller.last_trim[symbol]=max(controller.last_trim.get(symbol,0),group["last_trim_ts_ms"])
+            if group["state"]=="PANIC_LOCK":
+                controller.last_panic[symbol]=group.get("last_step_ts_ms") or now_ms
+            liq_distances=[abs(mark-float(p.get("liquidation_price") or p.get("liquidationPrice")))/mark*100
+                           for p in legs if p.get("liquidation_price") or p.get("liquidationPrice")]
+            try:
+                policy=json.loads(group["policy_json"]) if group.get("policy_json") else None
+            except (ValueError,TypeError):
+                policy={"mode":"INVALID"}
+            opened = group.get("lock_opened_ts_ms") or 0
+            lock_age = max(0., (now_ms-opened)/3600000) if opened > 0 else 0.
+            # Feed failure disables ordinary entries. Independent account switches still run.
+            # The controller uses a 5s reference window. The watcher validates venue-specific
+            # freshness first and preserves the measured age in its telemetry.
+            controller_lag = min(lag, 5_000) if book_ok else 0
+            plans=controller.evaluate_symbol_tick(snap,mark_price=mark,best_bid=bid,best_ask=ask,
+                now_ms=now_ms,spread_bps=spread,pending_working_delta_0=pending,working_orders=len(working),
+                group=group,policy=policy,cross_risk_pct=cross_risk,
+                min_liq_distance_pct=min(liq_distances) if liq_distances else None,
+                market_lag_ms=controller_lag,funding_burn_24h_pct_eq=funding_burn,
+                lock_age_hours=lock_age,normal_enabled=book_ok)
+            if book_ok and controller.last_reason=="SINGLE_LEG":
+                plans=controller.evaluate_single_leg_adaptive_hedge(snap,mark_price=mark,best_bid=bid,
+                    best_ask=ask,atr_15m_bps=float(atr),spread_bps=spread,now_ms=now_ms,
+                    working_orders=len(working),group=group)
+            if not book_ok:
+                imminent_liq = bool(liq_distances and min(liq_distances) < 3)
+                plans = [plan for plan in plans if plan.reason == "FORCE_EXIT" or
+                         (plan.reason == "PANIC_LOCK" and (cross_risk >= (45 if self.venue_profile.is_sandbox else 30) or imminent_liq))]
+            for plan in plans:
+                actions.append(await self._submit_lock_plan(plan,mark=mark,positions=positions,orders=orders,
+                                                           now_ms=now_ms))
+        self.last_mode="ACTIVE" if positions else "IDLE"
+        self.next_sleep_sec=self.interval_sec if positions else self.idle_interval_sec
+        return {"actions":actions,"watcher_mode":self.last_mode,"open_positions":len(positions),
+                "open_orders":len(orders),"cross_risk_pct":cross_risk,"market_lag_ms":market_lags}
+
+    async def _read_reconciliation_income(self, symbol: str, since: int) -> list:
+        if symbol not in self._income_requires_row_validation:
+            try:
+                return await asyncio.to_thread(fetch_vst_income_history, self.client, symbol, since_ms=since, limit=200)
+            except ValueError as exc:
+                if str(exc) not in ("Income history lacks transaction ID", "Unexpected income history format"):
+                    raise
+                self._income_requires_row_validation.add(symbol)
+
+        # The shared adapter requires an ID before yielding any row. Recover the same
+        # pages with the same client and REST wrapper so malformed rows can be quarantined.
+        method = getattr(self.client, "swapV2PrivateGetUserIncome", None)
+        if not is_vst_sandbox_client(self.client) or not callable(method):
+            return []
+        cursor, rows = since, []
+        while True:
+            response = await asyncio.to_thread(
+                _exec_rest_call, self.client, method,
+                {"symbol": symbol.replace("USDT", "-USDT"), "limit": 200, "startTime": cursor},
+            )
+            page = response.get("data", []) if isinstance(response, Mapping) else response
+            if page is None or page == {}:
+                return rows
+            if isinstance(page, Mapping):
+                arrays = [page[key] for key in ("income", "incomes", "incomeList", "list", "rows")
+                          if isinstance(page.get(key), list)]
+                if len(arrays) == 1:
+                    page = arrays[0]
+            if not isinstance(page, list):
+                raise ValueError("Unexpected reconciliation income envelope")
+            rows.extend(row for row in page if isinstance(row, Mapping))
+            if len(page) < 200:
+                return rows
+            next_cursor = max((_event_timestamp(row.get("time") or row.get("timestamp"))
+                               for row in page if isinstance(row, Mapping)), default=0)
+            if next_cursor <= cursor:
+                raise RuntimeError("Income pagination stalled")
+            cursor = next_cursor
+
+    async def reconcile_all_pending_fills(self, *, symbols=None, since_ms=None):
+        if self.dry_run or self.lock_ledger is None:
+            return {}
+        results = {}
+        for symbol in symbols or sorted(self.allowed_symbols):
+            # Overlap the full session: delayed exchange events can precede the high-water timestamp.
+            since = since_ms if since_ms is not None else self.reconciliation_since_ms
+            if since is None:
+                group = self.lock_ledger.get_lock_group(symbol)
+                since = group["lock_opened_ts_ms"] if group else int(time.time()*1000)
+            fills = await asyncio.to_thread(fetch_vst_trade_fills, self.client, symbol, since_ms=since, limit=200)
+            if self.lock_ddn_controller is not None:
+                with self.lock_ledger.transaction() as conn:
+                    trim_ids = {str(row["order_id"]) for row in conn.execute(
+                        "SELECT order_id FROM lock_working_orders WHERE json_extract(plan_json,'$.is_losing_leg_trim')=1")}
+                fills = [dict(fill, is_losing_leg_trim=True)
+                         if isinstance(fill, Mapping) and str(fill.get("order")) in trim_ids else fill
+                         for fill in fills]
+            income = await self._read_reconciliation_income(symbol, since)
+            results[symbol] = reconcile_fills_by_cursor(self.lock_ledger,self.order_ledger,symbol,fills,income,
+                self._entry_by_symbol.get(symbol, {}), order_fsm=self.order_fsm,
+                session_start_ms=self.reconciliation_since_ms or since or 0)
+            self.quarantined_fills_total += results[symbol]["new_quarantined_fills_count"]
+        if self.usage_ledger is not None:
+            totals = {}
+            for record in self.order_ledger.list_closed_trades(symbols=list(symbols or self.allowed_symbols)):
+                decision_id = record["decision_id"]
+                totals[decision_id] = totals.get(decision_id, 0) + record["realized_net_pnl_vst"]
+            for decision_id, pnl in totals.items():
+                self.usage_ledger.update_decision_outcome(decision_id, outcome_pnl_vst=pnl,
+                                                         execution_extra={"cursor_reconciled": True})
+        return results
+
     async def reconcile_closed_trade_pnl(self, position: Mapping[str, Any], *, decision_id: str, opened_at_utc: str, exit_reason: str = "EXCHANGE_CLOSE") -> dict[str, Any] | None:
         """Persist verified fills only; absent/incomplete fills remain pending for retry."""
         if self.order_ledger is None:
             return None
+        if self.lock_ledger is not None:
+            await self.reconcile_all_pending_fills(symbols=[str(position["symbol"])])
+            return {"cursor_reconciled": True}
         symbol = str(position["symbol"])
         side = str(position.get("positionSide") or position.get("side")).upper()
         since = int(datetime.fromisoformat(opened_at_utc).timestamp() * 1000)
@@ -237,7 +577,33 @@ class PositionProtectionWatcher:
             return 2.0
         return 0.0
 
+    def update_market_data(self, symbol: str, snapshot: Mapping[str, Any]) -> None:
+        current = self._market_data_cache.get(symbol, {})
+        def stamp(row):
+            return int(row.get("timestamp_ms") or row.get("ts_ms") or 0)
+        if stamp(snapshot) >= stamp(current):
+            self._market_data_cache[symbol] = dict(snapshot)
+
     async def check_once(self, status: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        self.ticks_attempted += 1
+        self.last_tick_ts_ms = int(time.time()*1000)
+        try:
+            result = await self._check_once(status)
+        except Exception as exc:
+            self.ticks_failed += 1
+            self._record_health_error(exc)
+            raise
+        self.ticks_completed += 1
+        return result
+
+    def _record_health_error(self, exc: Exception) -> None:
+        self.last_error = type(exc).__name__
+        self.last_error_frames = [
+            f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno}:{frame.name}"
+            for frame in traceback.extract_tb(exc.__traceback__)
+        ]
+
+    async def _check_once(self, status: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if status is None:
             if fetch_vst_status is not _ORIG_FETCH_VST_STATUS:
                 status = await asyncio.to_thread(fetch_vst_status, self.client)
@@ -250,6 +616,7 @@ class PositionProtectionWatcher:
                     fallback_symbols=tuple(sorted(self.allowed_symbols)),
                     cache_ttl_sec=self._effective_status_ttl_sec(),
                 )
+        self.latest_vst_status = (int(time.time() * 1000), status)
         drawdown = float(status.get("account_drawdown_pct") or 0)
         balance = status.get("balance_vst") or {}
         equity = balance.get("equity", balance.get("total"))
@@ -264,6 +631,35 @@ class PositionProtectionWatcher:
         positions = [
             p for p in all_positions if str(p.get("symbol") or "").upper() in self.allowed_symbols
         ]
+        for position in positions:
+            side = str(position.get("positionSide") or position.get("side") or "").upper()
+            entry = position.get("entry_price") or position.get("entryPrice")
+            if entry:
+                self._entry_by_symbol.setdefault(position["symbol"], {})[side] = float(entry)
+        if self.lock_ledger is not None and not self.dry_run:
+            try:
+                await self.reconcile_all_pending_fills()
+            except Exception as exc:
+                self.reconcile_errors += 1
+                self._record_health_error(exc)
+                logger.warning("Watcher fill reconciliation failed (%s)", self.last_error)
+        if self.lock_ddn_controller is not None:
+            self.active_market_symbols = tuple(sorted(
+                {p["symbol"] for p in positions} |
+                {symbol for symbol in self.allowed_symbols
+                 if (self.lock_ledger.get_lock_group(symbol) or {}).get("state", "FLAT") not in ("FLAT", "SINGLE_LEG")}
+            )) if self.lock_ledger is not None else ()
+            if self.active_market_symbols and self.market_data_provider is not None:
+                try:
+                    for symbol, snapshot in (await asyncio.to_thread(self.market_data_provider)).items():
+                        self.update_market_data(symbol, snapshot)
+                except Exception as exc:
+                    logger.warning("Watcher market data refresh failed (%s)", type(exc).__name__)
+            for symbol, snapshot in (status.get("market_data") or {}).items():
+                self.update_market_data(symbol, snapshot)
+            return await self._check_lock_ddn(
+                dict(status, market_data=self._market_data_cache), positions, all_orders)
+
         # Prune closed positions from RAM BE-SL tracker so new future entries get BE protection
         active_pos_keys = {
             (
@@ -720,6 +1116,7 @@ class PositionProtectionWatcher:
                     contracts=qty,
                     new_stop_price=target_be_sl,
                     old_order_id=old_sl_id,
+                    old_order_ids=[str(o["id"]) for o in managed_sl_orders if o.get("id")],
                     decision_id=f"{int(now_ts)}",
                 )
                 self._be_moved_positions[pos_key] = rounded_entry
@@ -783,3 +1180,135 @@ class PositionProtectionWatcher:
 
 
 __all__ = ["PositionProtectionWatcher"]
+
+
+def _event_timestamp(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_rows,
+                              avg_entry_by_side, ensure_primary_notional_vst=None, *, order_fsm=None, session_start_ms=0):
+    """Reconcile valid rows independently. Persist unresolved identities for replay."""
+    fills_applied = funding_applied = quarantined = newly_quarantined = 0
+    normalized = [normalize_vst_trade_fill(fill if isinstance(fill, Mapping) else {}) for fill in fills]
+    with lock_ledger.transaction() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS lock_fill_quarantine (
+          event_uid TEXT PRIMARY KEY, symbol TEXT, order_id TEXT, ts_ms INTEGER, reason TEXT)""")
+    def quarantine(uid, order_id, ts, reason):
+        with lock_ledger.transaction() as conn:
+            new = conn.execute("INSERT OR IGNORE INTO lock_fill_quarantine VALUES (?,?,?,?,?)",
+                               (uid, symbol, order_id, ts, reason)).rowcount
+        if new:
+            logger.warning("Quarantined reconciliation row for %s (%s)", symbol, reason)
+        return new
+
+    for fill in sorted(normalized, key=lambda f: _event_timestamp(f["timestamp"])):
+        ts = _event_timestamp(fill["timestamp"])
+        if 0 < ts < session_start_ms:
+            continue
+        info = fill.get("info") or {}
+        order_id = fill["order"] or ""
+        uid = f"fill:{symbol}:{fill['id']}"
+        if fill["id"] is None:
+            import hashlib
+            material = repr((order_id, fill["timestamp"], fill["side"], fill["amount"], fill["price"]))
+            uid += ":" + hashlib.sha256(material.encode()).hexdigest()
+        side = str(info.get("positionSide") or fill.get("positionSide") or "").upper()
+        with lock_ledger.transaction() as conn:
+            order = conn.execute("SELECT decision_id,action FROM orders WHERE symbol=? AND exchange_order_id=?",
+                                 (symbol,order_id)).fetchone() if order_id else None
+        if side not in ("LONG", "SHORT") and order:
+            side = order["action"].rsplit("_", 1)[-1]
+        if side not in ("LONG", "SHORT") and order_fsm is not None and order_id:
+            sides = [leg for leg in ("LONG", "SHORT") if
+                     str((order_fsm.get_record(symbol, leg) or {}).get("entry_order_id") or "") == order_id]
+            if len(sides) == 1:
+                side = sides[0]
+        decision_id = order["decision_id"] if order else str(fill.get("decision_id") or uid)
+        try:
+            if ts <= 0:
+                raise ValueError("INVALID_FILL_TIMESTAMP")
+            qty, price = float(fill["amount"]), float(fill["price"])
+            closed_at = datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat()
+            wire_side = fill["side"]
+            if not wire_side and order and order["action"] in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT"):
+                wire_side = "buy" if order["action"] in ("OPEN_LONG", "CLOSE_SHORT") else "sell"
+            if fill["id"] is None or side not in ("LONG", "SHORT") or wire_side not in ("buy", "sell"):
+                raise ValueError("AMBIGUOUS_FILL_IDENTITY")
+            close = wire_side == ("sell" if side == "LONG" else "buy")
+            expected_action = ("CLOSE_" if close else "OPEN_") + side
+            if order and order["action"] != expected_action:
+                raise ValueError("INCONSISTENT_ORDER_SIDE")
+            fee_info = fill.get("fee")
+            fee_raw = fee_info.get("cost") if isinstance(fee_info, Mapping) else None
+            if fee_raw is None:
+                fee_raw = info.get("commission")
+            if fee_raw is None:
+                raise ValueError("MISSING_FILL_FEE")
+            fee = abs(float(fee_raw))
+            gross_raw = info.get("realizedPNL")
+            if gross_raw in (None, ""):
+                gross_raw = info.get("realizedPnl")
+            entry = avg_entry_by_side.get(side)
+            if close and gross_raw in (None, ""):
+                if entry is None or not math.isfinite(float(entry)) or float(entry) <= 0:
+                    raise ValueError("MISSING_FILL_ENTRY_PRICE")
+                gross_raw = None
+            gross = float(gross_raw) if close and gross_raw is not None else (
+                (price-float(entry))*qty*(1 if side=="LONG" else -1) if close else 0.)
+            if min(qty, price, ts) <= 0 or not all(math.isfinite(v) for v in (qty,price,fee,gross)):
+                raise ValueError("INVALID_FILL_METRICS")
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
+            quarantined += 1
+            reason = str(exc)
+            if reason not in {"INVALID_FILL_TIMESTAMP", "AMBIGUOUS_FILL_IDENTITY", "INCONSISTENT_ORDER_SIDE",
+                              "MISSING_FILL_FEE", "MISSING_FILL_ENTRY_PRICE", "INVALID_FILL_METRICS"}:
+                reason = "INVALID_FILL_METRICS"
+            newly_quarantined += quarantine(uid, order_id, ts, reason)
+            continue
+        lock_ledger.ensure_lock_group(symbol,side,ensure_primary_notional_vst or 0,ts)
+        record = dict(trade_id=uid, decision_id=decision_id, symbol=symbol, side=side,
+                      exit_order_id=str(fill.get("order") or ""), entry_price=entry, exit_price=price, qty=qty,
+                      gross_pnl_vst=gross, fees_vst=fee, funding_vst=0., realized_net_pnl_vst=gross-fee,
+                      exit_reason="FILL_CLOSE", closed_at_utc=closed_at)
+        if not close:
+            record.update(exit_reason="ENTRY_FEE", realized_net_pnl_vst=-fee)
+        fills_applied += lock_ledger.record_cashflow_idempotent(uid,symbol,"FILL_CLOSE" if close else "FILL_OPEN",
+            ts,side,qty,price,gross,fee,order_id=str(fill.get("order") or ""),
+            is_losing_leg_trim=bool(fill.get("is_losing_leg_trim")),closed_trade=record)
+        with lock_ledger.transaction() as conn:
+            conn.execute("DELETE FROM lock_fill_quarantine WHERE event_uid=?", (uid,))
+    for row in income_rows:
+        if not isinstance(row, Mapping) or row.get("incomeType") != "FUNDING_FEE":
+            continue
+        tid = row.get("tranId") or row.get("id")
+        ts = _event_timestamp(row.get("time") or row.get("timestamp"))
+        if 0 < ts < session_start_ms:
+            continue
+        uid = f"fund:{symbol}:{tid}"
+        if not tid:
+            uid += f":{ts}:{row.get('positionSide')}"
+        try:
+            amount = float(row["income"])
+            if not tid or ts <= 0 or not math.isfinite(amount):
+                raise ValueError("INVALID_FUNDING")
+            closed_at = datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat()
+        except (KeyError, ValueError, TypeError, OverflowError, OSError):
+            quarantined += 1
+            newly_quarantined += quarantine(uid, "", ts, "INVALID_FUNDING")
+            continue
+        lock_ledger.ensure_lock_group(symbol, "LONG", ensure_primary_notional_vst or 0, ts)
+        record = dict(trade_id=uid, decision_id=uid,symbol=symbol,side=str(row.get("positionSide") or "BOTH"),
+            gross_pnl_vst=0.,fees_vst=0.,funding_vst=amount,realized_net_pnl_vst=amount,
+            exit_reason="FUNDING_FEE",closed_at_utc=closed_at)
+        funding_applied += lock_ledger.record_cashflow_idempotent(uid,symbol,"FUNDING_FEE",ts,
+            funding_signed_vst=amount,closed_trade=record)
+        with lock_ledger.transaction() as conn:
+            conn.execute("DELETE FROM lock_fill_quarantine WHERE event_uid=?", (uid,))
+    group = lock_ledger.get_lock_group(symbol) or {}
+    return dict(fills_applied=fills_applied, funding_applied=funding_applied,
+                quarantined_fills_count=quarantined, new_quarantined_fills_count=newly_quarantined,
+                last_reconciled_ts_ms=group.get("last_reconciled_ts_ms",0))

@@ -489,3 +489,257 @@ def _is_liq_risk(distance_bps: Optional[float], min_bps: float) -> bool:
     if distance_bps is None:
         return False
     return distance_bps < min_bps
+
+
+@dataclass(frozen=True, slots=True)
+class LockOrderPlanV4:
+    symbol: str
+    action: str
+    qty: float
+    order_type: str
+    limit_price: float | None
+    post_only: bool
+    reason: str
+    expected_step_cost_vst: float
+    is_losing_leg_trim: bool = False
+    bank_reserve_vst: float = 0.
+
+
+class LockPolicyValidator:
+    @staticmethod
+    def validate_policy(policy, lock_snap, *, now_ms, last_policy_seq=None, snapshot_id=None):
+        if policy.get("mode") not in ("LOCK_RANGE_SCALP","LOCK_TREND_UNLOCK","CLOSE_LOCK_PROFIT","PROFIT_FUNDED_TRIM","PAUSE"):
+            return False, "INVALID_POLICY_MODE"
+        if policy.get("symbol") != lock_snap.symbol or policy.get("lock_id") != lock_snap.lock_id:
+            return False, "POLICY_LOCK_MISMATCH"
+        try:
+            seq = int(policy["sequence"])
+            expiry = int(policy["expires_at_ms"])
+            budget = float(policy.get("budget_from_realized_bank_vst",0))
+            trim = float(policy.get("trim_losing_leg_pct",0))
+            target = float(policy.get("target_net_delta",0))
+            profit = float(policy.get("exit_profit_target_vst",0))
+        except (KeyError,TypeError,ValueError,OverflowError):
+            return False, "INVALID_POLICY"
+        if not all(math.isfinite(v) for v in (budget,trim,target,profit)) or min(budget,trim,profit)<0 or trim>.25 or abs(target)>1:
+            return False, "INVALID_POLICY"
+        if seq <= (lock_snap.policy_seq if last_policy_seq is None else last_policy_seq):
+            return False, "STALE_POLICY_SEQUENCE"
+        if expiry <= now_ms:
+            return False, "POLICY_EXPIRED"
+        if snapshot_id is not None and policy.get("snapshot_id") != snapshot_id:
+            return False, "POLICY_SNAPSHOT_MISMATCH"
+        if trim>0 and budget > lock_snap.realized_bank_avail_vst+1e-6:
+            return False, "TRIM_BUDGET_EXCEEDED"
+        if policy.get("mode") == "CLOSE_LOCK_PROFIT" and lock_snap.p_liq_vst < profit:
+            return False, "EXIT_PROFIT_NOT_MET"
+        return True, "OK"
+
+    @staticmethod
+    def evaluate_kill_switches(*, is_sandbox, cross_risk_pct=0., min_liq_distance_pct=None,
+                               velocity_bps_per_sec=0., market_lag_ms=0,
+                               funding_burn_24h_pct_eq=0., lock_age_hours=0.):
+        values = [cross_risk_pct,velocity_bps_per_sec,market_lag_ms,funding_burn_24h_pct_eq,lock_age_hours]
+        if min_liq_distance_pct is not None:
+            values.append(min_liq_distance_pct)
+        if not all(math.isfinite(float(v)) for v in values):
+            return "PANIC_LOCK"
+        if funding_burn_24h_pct_eq>.35 or lock_age_hours>(24 if is_sandbox else 12):
+            return "FORCE_EXIT"
+        if (cross_risk_pct >= (45 if is_sandbox else 30)
+                or min_liq_distance_pct is not None and min_liq_distance_pct<3
+                or velocity_bps_per_sec>50 or market_lag_ms>5000):
+            return "PANIC_LOCK"
+        return None
+
+
+class LockDDNController:
+    """P control in normalized notional units. Planning never invokes a provider."""
+
+    def __init__(self, config, venue_profile):
+        self.config, self.venue = config, venue_profile
+        self.rebal_active = {}
+        self.last_step = {}
+        self.last_trim = {}
+        self.last_panic = {}
+        self.price_history = {}
+        self.actions = deque()
+        self.last_reason = "INIT"
+
+    def _post_only_price(self, symbol, action, target_px, best_bid, best_ask):
+        if not all(math.isfinite(v) and v>0 for v in (target_px,best_bid,best_ask)) or best_bid>=best_ask:
+            raise ValueError("Invalid BBO")
+        buy = action in ("OPEN_LONG","CLOSE_SHORT")
+        return self.venue.quantize_price(symbol,min(target_px,best_bid) if buy else max(target_px,best_ask),
+                                         rounding_mode="FLOOR" if buy else "CEIL")
+
+    def evaluate_working_order_reprice(self, *, symbol, action, current_limit_px, best_bid, best_ask,
+                                      atr_15m_bps, created_ts_ms, last_reprice_ts_ms, reprice_count, now_ms):
+        cfg = self.config
+        if now_ms-created_ts_ms>=cfg.working_limit_ttl_ms:
+            return "CANCEL_EXPIRED", None
+        if reprice_count>=cfg.max_reprices_per_order or now_ms-last_reprice_ts_ms<cfg.reprice_min_interval_ms:
+            return "KEEP", None
+        ref = best_bid if action in ("OPEN_LONG","CLOSE_SHORT") else best_ask
+        if current_limit_px<=0 or not math.isfinite(atr_15m_bps):
+            return "KEEP", None
+        if abs(ref-current_limit_px)/current_limit_px*10000>=cfg.reprice_drift_atr_mult*max(atr_15m_bps,10):
+            return "REPRICE", self._post_only_price(symbol,action,ref,best_bid,best_ask)
+        return "KEEP", None
+
+    def _anti_chasing_ok(self, action, limit_price, last_trim_side, last_trim_price, spread_bps):
+        if action not in ("OPEN_LONG","OPEN_SHORT") or action.removeprefix("OPEN_") != last_trim_side or not last_trim_price:
+            return True
+        cfg=self.config
+        gap = (cfg.min_reentry_gap_stress_bps if spread_bps>=35 else cfg.min_reentry_gap_vst_bps) if self.venue.is_sandbox else cfg.min_reentry_gap_mainnet_bps
+        return (limit_price>=last_trim_price*(1+gap/10000) if action=="OPEN_SHORT"
+                else limit_price<=last_trim_price*(1-gap/10000))
+
+    def _normal_ready(self, snap, now_ms, working_orders):
+        while self.actions and now_ms-self.actions[0]>=60000:
+            self.actions.popleft()
+        if working_orders>=self.config.max_working_orders:
+            self.last_reason="MAX_WORKING_ORDERS"
+            return False
+        if now_ms-self.last_step.get(snap.symbol,-10**15)<self.config.step_cooldown_ms:
+            self.last_reason="STEP_COOLDOWN"
+            return False
+        if len(self.actions)>=self.config.max_steps_per_minute:
+            self.last_reason="STEP_RATE_LIMIT"
+            return False
+        return True
+
+    def _plan(self,snap,action,qty,mark,bid,ask,reason,spread,group,now_ms,*,market=False,trim=False):
+        qty=self.venue.quantize_qty(snap.symbol,qty)
+        if qty<=0:
+            self.last_reason="BELOW_QTY_STEP"
+            return []
+        price=None if market else self._post_only_price(snap.symbol,action,mark,bid,ask)
+        if not market and not self._anti_chasing_ok(action,price,group.get("last_trim_side"),group.get("last_trim_price"),spread):
+            self.last_reason="ANTI_CHASING_REENTRY_BLOCKED"
+            return []
+        cost=qty*(price or mark)*(self.venue.taker_fee_bps if market else self.venue.maker_fee_bps)/10000
+        reserve=0.
+        if trim:
+            side=action.removeprefix("CLOSE_")
+            avg=snap.long_avg if side=="LONG" else snap.short_avg
+            loss=max(0.,(avg-price)*(1 if side=="LONG" else -1))*qty
+            reserve=loss+cost
+            if reserve>snap.realized_bank_avail_vst:
+                self.last_reason="TRIM_BANK_INSUFFICIENT"
+                return []
+        self.last_reason=reason
+        self.last_step[snap.symbol]=now_ms
+        self.actions.append(now_ms)
+        if trim:
+            self.last_trim[snap.symbol]=now_ms
+        return [LockOrderPlanV4(snap.symbol,action,qty,"MARKET" if market else "LIMIT",
+                               price,not market,reason,cost,trim,reserve)]
+
+    def evaluate_single_leg_adaptive_hedge(self,snap,*,mark_price,best_bid,best_ask,atr_15m_bps,
+                                          spread_bps,now_ms,working_orders=0,group=None):
+        from quantum_edge_core.execution.risk_guard import compute_adaptive_hedge_trigger_bps
+        if bool(snap.long_qty)==bool(snap.short_qty) or working_orders or not self._normal_ready(snap,now_ms,working_orders):
+            return []
+        long=bool(snap.long_qty)
+        avg=snap.long_avg if long else snap.short_avg
+        if avg<=0:
+            return []
+        adverse=(avg-mark_price)/avg*10000*(1 if long else -1)
+        threshold=compute_adaptive_hedge_trigger_bps(atr_15m_bps,spread_bps,is_sandbox=self.venue.is_sandbox)
+        if adverse<threshold:
+            self.last_reason="ADAPTIVE_HEDGE_BELOW_TRIGGER"
+            return []
+        return self._plan(snap,"OPEN_SHORT" if long else "OPEN_LONG",
+                          .5*(snap.long_qty if long else snap.short_qty),mark_price,best_bid,best_ask,
+                          "ADAPTIVE_HEDGE_STEP1",spread_bps,group or {},now_ms)
+
+    def evaluate_symbol_tick(self,snap,*,mark_price,best_bid,best_ask,now_ms,spread_bps,
+                             pending_working_delta_0=0.,working_orders=0,policy=None,group=None,
+                             cross_risk_pct=0.,min_liq_distance_pct=None,market_lag_ms=0,
+                             velocity_bps_per_sec=0.,funding_burn_24h_pct_eq=0.,lock_age_hours=0.,normal_enabled=True):
+        from quantum_edge_core.execution.order_ledger import LockLedgerV1
+        previous=self.price_history.get(snap.symbol)
+        if previous and now_ms>previous[1]:
+            velocity_bps_per_sec=max(velocity_bps_per_sec,abs(mark_price/previous[0]-1)*10000/((now_ms-previous[1])/1000))
+        self.price_history[snap.symbol]=(mark_price,now_ms)
+        kill=LockPolicyValidator.evaluate_kill_switches(is_sandbox=self.venue.is_sandbox,
+            cross_risk_pct=cross_risk_pct,min_liq_distance_pct=min_liq_distance_pct,
+            market_lag_ms=market_lag_ms,velocity_bps_per_sec=velocity_bps_per_sec,
+            funding_burn_24h_pct_eq=funding_burn_24h_pct_eq,lock_age_hours=lock_age_hours)
+        group=group or {}
+        if kill=="FORCE_EXIT":
+            return [plan for side,qty in (("LONG",snap.long_qty),("SHORT",snap.short_qty))
+                    for plan in self._plan(snap,"CLOSE_"+side,qty,mark_price,best_bid,best_ask,kill,spread_bps,group,now_ms,market=True)]
+        if kill=="PANIC_LOCK":
+            if now_ms-self.last_panic.get(snap.symbol,-10**15)<self.config.panic_cooldown_ms:
+                self.last_reason="PANIC_COOLDOWN"
+                return []
+            # Pending orders count as exposure to avoid duplicate panic hedges.
+            delta_qty=(snap.delta_0+pending_working_delta_0)*snap.initial_primary_notional_vst/mark_price
+            self.last_panic[snap.symbol]=now_ms
+            return self._plan(snap,"OPEN_SHORT" if delta_qty>0 else "OPEN_LONG",abs(delta_qty),
+                              mark_price,best_bid,best_ask,kill,spread_bps,group,now_ms,market=True)
+        if policy:
+            ok,reason=LockPolicyValidator.validate_policy(policy,snap,now_ms=now_ms,
+                last_policy_seq=max(0,snap.policy_seq-1) if policy.get("sequence")==snap.policy_seq else snap.policy_seq)
+            if not ok:
+                self.last_reason=reason
+                return []
+        if policy and policy.get("mode")=="PAUSE":
+            self.last_reason="POLICY_PAUSED"
+            return []
+        if not normal_enabled:
+            self.last_reason="NORMAL_MARKET_DATA_UNAVAILABLE"
+            return []
+        if bool(snap.long_qty) != bool(snap.short_qty) and not policy:
+            self.last_reason="SINGLE_LEG"
+            return []
+        if not self._normal_ready(snap,now_ms,working_orders):
+            return []
+        policy=policy or {}
+        if policy.get("mode")=="CLOSE_LOCK_PROFIT" and snap.p_liq_vst>=max(self.config.exit_profit_target_vst,float(policy.get("exit_profit_target_vst",0))):
+            count=int(snap.long_qty>0)+int(snap.short_qty>0)
+            if len(self.actions)+count>self.config.max_steps_per_minute or working_orders+count>self.config.max_working_orders:
+                self.last_reason="EXIT_CAPACITY_WAIT"
+                return []
+            return [plan for side,qty in (("LONG",snap.long_qty),("SHORT",snap.short_qty))
+                    for plan in self._plan(snap,"CLOSE_"+side,qty,mark_price,best_bid,best_ask,"CLEAN_PROFIT_EXIT",spread_bps,group,now_ms)]
+        if policy.get("trim_losing_leg_pct",0)>0:
+            if now_ms-self.last_trim.get(snap.symbol,-10**15)<self.config.trim_cooldown_ms:
+                self.last_reason="TRIM_COOLDOWN"
+                return []
+            side="LONG" if snap.long_upnl < snap.short_upnl else "SHORT"
+            qty=snap.long_qty if side=="LONG" else snap.short_qty
+            avg=snap.long_avg if side=="LONG" else snap.short_avg
+            if min(snap.long_upnl,snap.short_upnl)>=0:
+                self.last_reason="NO_LOSING_LEG"
+                return []
+            bank=min(snap.realized_bank_avail_vst,float(policy.get("budget_from_realized_bank_vst",0)))
+            q=LockLedgerV1.compute_profit_funded_trim_qty(losing_leg_qty=qty,entry_price=avg,mark_price=mark_price,
+                bank_avail_vst=bank,side=side,qty_step=float(self.venue.get_spec(snap.symbol).qty_step),
+                min_bank_vst=self.config.min_bank_vst if self.venue.is_sandbox else self.config.min_bank_mainnet,
+                alloc_alpha=self.config.alloc_alpha,max_trim_frac=min(self.config.max_trim_frac,policy["trim_losing_leg_pct"]),
+                maker_fee_bps=self.venue.maker_fee_bps)
+            return self._plan(snap,"CLOSE_"+side,q,mark_price,best_bid,best_ask,"PROFIT_FUNDED_TRIM",spread_bps,group,now_ms,trim=True)
+        err=snap.delta_0+pending_working_delta_0-float(policy.get("target_net_delta",0.))
+        active=self.rebal_active.get(snap.symbol,False)
+        if abs(err)>self.config.band_enter:
+            active=True
+        elif abs(err)<=self.config.band_exit:
+            active=False
+        self.rebal_active[snap.symbol]=active
+        if not active:
+            self.last_reason="DEADBAND_OK"
+            return []
+        frac=min(self.config.max_step_frac,max(self.config.min_step_frac,
+                 self.config.kp_delta*max(0.,abs(err)-self.config.band_exit)))
+        qty=frac*max(snap.initial_primary_notional_vst,1.)/max(mark_price,1e-9)
+        # Prefer removing a profitable excess leg; losing exposure requires bank-funded policy.
+        if err>0 and snap.long_upnl>0:
+            action,qty="CLOSE_LONG",min(qty,snap.long_qty)
+        elif err<0 and snap.short_upnl>0:
+            action,qty="CLOSE_SHORT",min(qty,snap.short_qty)
+        else:
+            action="OPEN_SHORT" if err>0 else "OPEN_LONG"
+        return self._plan(snap,action,qty,mark_price,best_bid,best_ask,"ALLOW_STEP",spread_bps,group,now_ms)

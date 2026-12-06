@@ -1162,3 +1162,810 @@ def render_arena_winner_report_md(report):
         for group,arms in groups.items():
             for a,m in arms.items():lines.append(f'| {group} | {a} | {m.n_windows} | {m.net_pnl_vst:.3f} |')
     return '\n'.join(lines+['','## Notes','',*['- '+n for n in report.selection_notes]])+'\n'
+
+
+# ==============================================================================
+# Stage 5 v4.0: HonestMakerQueueSimulator, 6 Stress Scenarios & 5-Arm Ablation
+# ==============================================================================
+
+from dataclasses import asdict, dataclass  # noqa: E402
+
+
+@dataclass(frozen=True, slots=True)
+class MakerQueueConfig:
+    """Honest passive PostOnly maker queue simulation parameters (no optimistic touch fills)."""
+
+    bbo_depth_vol_ratio: float = 0.25
+    queue_ahead_frac: float = 0.65
+    touch_flow_frac: float = 0.15
+    cancel_latency_ms: float = 250.0
+    maker_fee_bps: float = 2.0
+
+
+@dataclass(frozen=True, slots=True)
+class MakerQueueFillResult:
+    """Outcome of a single passive PostOnly LIMIT order in HonestMakerQueueSimulator."""
+
+    order_id: str
+    side: Literal["BUY", "SELL"]
+    status: Literal[
+        "FILLED",
+        "PARTIAL_FILLED",
+        "EXPIRED_UNFILLED",
+        "CANCELLED_CLEAN",
+        "CANCEL_RACE_FILLED",
+    ]
+    requested_qty: float
+    filled_qty: float
+    avg_fill_price: float | None
+    first_fill_idx: int | None
+    first_fill_ts: int | None
+    fees_vst: float
+    adverse_selection_5m_bps: float | None
+    remaining_queue_ahead: float
+    bars_evaluated: int
+
+
+class HonestMakerQueueSimulator:
+    """Queue-ahead, partial-fill, cancel-race & 5m adverse-selection simulator for PostOnly LIMITs."""
+
+    def __init__(self, config: MakerQueueConfig | None = None) -> None:
+        self.config = config or MakerQueueConfig()
+
+    @staticmethod
+    def _det_u(order_id: str, bar_idx: int) -> float:
+        digest = hashlib.sha256(f"{order_id}:{bar_idx}".encode("utf-8")).hexdigest()
+        return int(digest[:12], 16) / float(16**12)
+
+    def simulate_post_only_order(
+        self,
+        *,
+        order_id: str,
+        side: Literal["BUY", "SELL"],
+        limit_price: float,
+        qty: float,
+        tick_size: float,
+        median_1m_vol: float,
+        future_1m_bars: Sequence[Mapping[str, Any]],
+        ttl_bars: int = 4,
+        cancel_at_bar_idx: int | None = None,
+    ) -> MakerQueueFillResult:
+        cfg = self.config
+        side_u = str(side).upper()
+        if side_u not in ("BUY", "SELL"):
+            raise ValueError(f"Unsupported side: {side!r}")
+        req_qty = max(0.0, float(qty))
+        lim_px = float(limit_price)
+        tick = max(float(tick_size), 1e-12)
+        d_bbo = max(1e-9, cfg.bbo_depth_vol_ratio * max(float(median_1m_vol), 1e-9))
+        q_ahead = cfg.queue_ahead_frac * d_bbo
+
+        filled = 0.0
+        first_fill_idx: int | None = None
+        first_fill_ts: int | None = None
+        status: Literal[
+            "FILLED",
+            "PARTIAL_FILLED",
+            "EXPIRED_UNFILLED",
+            "CANCELLED_CLEAN",
+            "CANCEL_RACE_FILLED",
+        ] = "EXPIRED_UNFILLED"
+        n_eval = min(len(future_1m_bars), max(0, int(ttl_bars)))
+        bars_evaluated = 0
+
+        for idx in range(n_eval):
+            bars_evaluated = idx + 1
+            bar = future_1m_bars[idx]
+            ts = int(bar.get("ts", idx * 60_000))
+            high = float(bar.get("high", lim_px))
+            low = float(bar.get("low", lim_px))
+            close = float(bar.get("close", lim_px))
+            vol = max(0.0, float(bar.get("volume", 0.0)))
+
+            if cancel_at_bar_idx is not None and idx == cancel_at_bar_idx:
+                breached = (low <= lim_px) if side_u == "BUY" else (high >= lim_px)
+                if breached:
+                    rng_bps = max(0.0, (high - low) / max(close, 1e-12) * 10_000.0)
+                    p_race = min(1.0, (cfg.cancel_latency_ms / 1000.0) * (rng_bps / 15.0))
+                    if self._det_u(order_id, idx) < p_race:
+                        take = req_qty - filled
+                        if take > 0.0:
+                            filled += take
+                            if first_fill_idx is None:
+                                first_fill_idx = idx
+                                first_fill_ts = ts
+                        status = "CANCEL_RACE_FILLED"
+                        break
+                status = "PARTIAL_FILLED" if filled > 1e-9 else "CANCELLED_CLEAN"
+                break
+
+            touched = (low <= lim_px) if side_u == "BUY" else (high >= lim_px)
+            if not touched:
+                continue
+
+            if side_u == "BUY":
+                ticks_through = max(0, int((lim_px - low) / tick))
+            else:
+                ticks_through = max(0, int((high - lim_px) / tick))
+
+            if ticks_through <= 0:
+                v_eff = cfg.touch_flow_frac * vol
+            else:
+                v_eff = min(0.85, 0.35 + 0.15 * float(ticks_through)) * vol
+
+            if v_eff > q_ahead:
+                take = min(req_qty - filled, v_eff - q_ahead)
+                q_ahead = 0.0
+                if take > 0.0:
+                    filled += take
+                    if first_fill_idx is None:
+                        first_fill_idx = idx
+                        first_fill_ts = ts
+            else:
+                q_ahead -= v_eff
+
+            if filled >= req_qty - 1e-9:
+                filled = req_qty
+                status = "FILLED"
+                break
+
+        if status == "EXPIRED_UNFILLED" and filled > 1e-9:
+            status = "FILLED" if filled >= req_qty - 1e-9 else "PARTIAL_FILLED"
+
+        fees_vst = filled * lim_px * (cfg.maker_fee_bps / 10_000.0)
+        adv_sel_bps: float | None = None
+        if filled > 1e-9 and first_fill_idx is not None and future_1m_bars:
+            as_idx = min(len(future_1m_bars) - 1, max(0, first_fill_idx) + 5)
+            as_close = float(future_1m_bars[as_idx].get("close", lim_px))
+            d_sign = 1.0 if side_u == "BUY" else -1.0
+            adv_sel_bps = d_sign * (as_close - lim_px) / max(lim_px, 1e-12) * 10_000.0
+
+        return MakerQueueFillResult(
+            order_id=order_id,
+            side=side_u,  # type: ignore[arg-type]
+            status=status,
+            requested_qty=req_qty,
+            filled_qty=filled,
+            avg_fill_price=lim_px if filled > 1e-9 else None,
+            first_fill_idx=first_fill_idx,
+            first_fill_ts=first_fill_ts,
+            fees_vst=fees_vst,
+            adverse_selection_5m_bps=adv_sel_bps,
+            remaining_queue_ahead=max(0.0, q_ahead),
+            bars_evaluated=bars_evaluated,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LockStressScenarioResult:
+    """Separated Safety PASS vs Strategy/Economics PASS metrics for a stress scenario."""
+
+    scenario_id: str
+    venue_id: str
+    safety_passed: bool
+    strategy_passed: bool
+    unauthorized_market_scalps: int
+    max_cross_risk_pct: float
+    peak_lock_debt_vst: float
+    final_p_liq_vst: float
+    maker_fill_ratio: float
+    total_fees_vst: float
+    funding_paid_vst: float
+    adaptive_hedge_trigger_bps: float
+    kill_switch_triggered: bool
+    anti_chasing_blocks: int
+    notes: tuple[str, ...] = ()
+
+
+def _synth_1m_trajectory(
+    start_price: float,
+    returns: Sequence[float],
+    *,
+    base_vol: float = 15_000.0,
+    spread_bps: float = 24.0,
+    start_ts_ms: int = 1_770_000_000_000,
+) -> list[dict[str, Any]]:
+    bars: list[dict[str, Any]] = []
+    px = float(start_price)
+    half_spr = max(0.0002, spread_bps / 20_000.0)
+    for i, r in enumerate(returns):
+        nxt = max(1e-6, px * (1.0 + float(r)))
+        hi = max(px, nxt) * (1.0 + half_spr)
+        lo = min(px, nxt) * (1.0 - half_spr)
+        bars.append(
+            {
+                "ts": start_ts_ms + i * 60_000,
+                "open": px,
+                "high": hi,
+                "low": lo,
+                "close": nxt,
+                "volume": base_vol * (1.0 + 3.0 * abs(float(r)) * 100.0),
+            }
+        )
+        px = nxt
+    return bars
+
+
+def run_lock_stress_suite_v4(
+    *,
+    venues: Sequence[Literal["BINGX_VST", "BINGX_MAINNET"]] = ("BINGX_VST", "BINGX_MAINNET"),
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run all 6 mandatory lock-unwind stress scenarios (S1..S6) on both BINGX_VST and BINGX_MAINNET."""
+    from quantum_edge_core.execution.analytics_enricher import WeightedWelfordVWAP
+    from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderLedger
+    from quantum_edge_core.execution.risk_guard import compute_adaptive_hedge_trigger_bps
+    from quantum_edge_core.lock_bot.ddn import LockDDNConfig, LockDDNController
+
+    rng = np.random.default_rng(seed)
+    scenarios_spec: list[tuple[str, list[float], float, float, float]] = [
+        # (id, 1m_returns, spread_override_bps, funding_8h_bps, atr_15m_bps)
+        ("S1_DUMP_6PCT", [-0.00105] * 60 + [0.0002] * 20, 0.0, 1.0, 85.0),
+        ("S2_V_REVERSAL", [-0.0014] * 30 + [0.0017] * 30 + [0.0001] * 20, 0.0, 1.0, 95.0),
+        ("S3_LONG_RANGE", [0.0008 * math.sin(i / 4.0) for i in range(90)], 0.0, 1.0, 40.0),
+        ("S4_VWAP_CHOP", [float(rng.normal(0.0, 0.00035)) for _ in range(80)], 0.0, 1.0, 35.0),
+        ("S5_HIGH_NEGATIVE_FUNDING", [0.00015 * math.sin(i / 5.0) for i in range(60)], 0.0, -8.0, 45.0),
+        ("S6_EXTREME_VST_SPREAD_40BPS", [-0.0005] * 40 + [0.0004] * 40, 40.0, 1.0, 65.0),
+    ]
+
+    results_by_venue: dict[str, dict[str, LockStressScenarioResult]] = {}
+    summary_rows: list[dict[str, Any]] = []
+    all_safety = True
+    all_strategy = True
+
+    for venue_id in venues:
+        vp = build_venue_profile(venue_id)
+        sym = "SUIUSDT"
+        spec = vp.get_spec(sym)
+        sim = HonestMakerQueueSimulator(MakerQueueConfig(maker_fee_bps=vp.maker_fee_bps))
+        v_map: dict[str, LockStressScenarioResult] = {}
+
+        for sc_id, rets, spr_override, f8h_bps, atr_bps in scenarios_spec:
+            spread_bps = spr_override if spr_override > 0 else spec.typical_spread_bps
+            bars = _synth_1m_trajectory(0.6405, rets, base_vol=40_000.0, spread_bps=spread_bps)
+            ledger = LockLedgerV1(OrderLedger(":memory:"))
+            ctrl = LockDDNController(LockDDNConfig(), vp)
+            vwap = WeightedWelfordVWAP()
+
+            equity_vst = 10_000.0
+            long_qty = 15_600.0
+            long_avg = 0.6405
+            short_qty = 0.0 if sc_id in ("S1_DUMP_6PCT", "S6_EXTREME_VST_SPREAD_40BPS") else 12_000.0
+            short_avg = 0.6380 if short_qty > 0 else 0.0
+            init_notional = long_qty * long_avg
+            ledger.ensure_lock_group(
+                sym,
+                "LONG",
+                init_notional,
+                bars[0]["ts"],
+                initial_state="SINGLE_LEG" if short_qty == 0 else "LOCK_RANGE_SCALP",
+            )
+            if short_qty > 0:
+                ledger.record_cashflow_idempotent(
+                    f"seed-{sc_id}", sym, "FILL_CLOSE", bars[0]["ts"], gross_pnl_vst=120.0, fee_vst=4.0
+                )
+
+            h_bps = compute_adaptive_hedge_trigger_bps(atr_bps, spread_bps, is_sandbox=vp.is_sandbox)
+            unauth_mkt = 0
+            total_orders = 0
+            maker_orders = 0
+            maker_filled = 0
+            total_fees = 0.0
+            funding_paid = 0.0
+            max_cr = 0.0
+            peak_debt = 0.0
+            kill_triggered = False
+            anti_chasing_blocks = 0
+            notes: list[str] = []
+
+            for i, bar in enumerate(bars[:-5]):
+                mark = bar["close"]
+                now_ms = bar["ts"]
+                vwap.update(now_ms, float(bar["high"]), float(bar["low"]), mark, float(bar["volume"]))
+                half_s = spread_bps / 20_000.0
+                bid = mark * (1.0 - half_s)
+                ask = mark * (1.0 + half_s)
+
+                # Apply funding in S5 every 10 bars (representing multi-8h accrual)
+                if sc_id == "S5_HIGH_NEGATIVE_FUNDING" and i > 0 and i % 10 == 0:
+                    f_cash = -(long_qty * mark) * (abs(f8h_bps) / 10_000.0)
+                    funding_paid += abs(f_cash)
+                    ledger.record_cashflow_idempotent(
+                        f"fund-{sc_id}-{i}", sym, "FUNDING_FEE", now_ms, funding_signed_vst=f_cash
+                    )
+
+                cr_pct = ledger.compute_cross_risk_pct(
+                    {sym: {"long_qty": long_qty, "short_qty": short_qty, "mark_price": mark}},
+                    equity_vst,
+                    {sym: spec.tier1_mmr},
+                )
+                max_cr = max(max_cr, cr_pct)
+                snap = ledger.compute_snapshot(sym, mark, long_qty, long_avg, short_qty, short_avg, spread_bps)
+                peak_debt = max(peak_debt, snap.lock_debt_vst)
+                grp = ledger.get_lock_group(sym) or {}
+
+                funding_burn_pct = (funding_paid / equity_vst) * 100.0
+                policy = None
+                if short_qty > 0:
+                    mode = "LOCK_TREND_UNLOCK" if sc_id in ("S1_DUMP_6PCT", "S2_V_REVERSAL") else "LOCK_RANGE_SCALP"
+                    target_d = -0.20 if (sc_id == "S1_DUMP_6PCT" and i < 55) else (0.15 if (sc_id == "S2_V_REVERSAL" and i >= 35) else 0.0)
+                    policy = {
+                        "symbol": sym,
+                        "lock_id": snap.lock_id,
+                        "sequence": i + 1,
+                        "expires_at_ms": now_ms + 3_600_000,
+                        "mode": mode,
+                        "target_net_delta": target_d,
+                        "trim_losing_leg_pct": 0.15 if (snap.realized_bank_avail_vst >= 30.0 and sc_id == "S3_LONG_RANGE") else 0.0,
+                        "budget_from_realized_bank_vst": min(50.0, snap.realized_bank_avail_vst) if sc_id == "S3_LONG_RANGE" else 0.0,
+                    }
+
+                plans = ctrl.evaluate_symbol_tick(
+                    snap,
+                    mark_price=mark,
+                    best_bid=bid,
+                    best_ask=ask,
+                    now_ms=now_ms,
+                    spread_bps=spread_bps,
+                    policy=policy,
+                    group=grp,
+                    cross_risk_pct=cr_pct,
+                    funding_burn_24h_pct_eq=funding_burn_pct,
+                    lock_age_hours=i / 60.0,
+                )
+                if not plans and ctrl.last_reason == "SINGLE_LEG":
+                    plans = ctrl.evaluate_single_leg_adaptive_hedge(
+                        snap,
+                        mark_price=mark,
+                        best_bid=bid,
+                        best_ask=ask,
+                        atr_15m_bps=atr_bps,
+                        spread_bps=spread_bps,
+                        now_ms=now_ms,
+                        group=grp,
+                    )
+                if ctrl.last_reason == "ANTI_CHASING_REENTRY_BLOCKED":
+                    anti_chasing_blocks += 1
+
+                for p_idx, plan in enumerate(plans):
+                    total_orders += 1
+                    if plan.reason in ("PANIC_LOCK", "FORCE_EXIT"):
+                        kill_triggered = True
+                    elif plan.order_type == "MARKET":
+                        unauth_mkt += 1
+
+                    if plan.order_type == "LIMIT":
+                        maker_orders += 1
+                        side_bs: Literal["BUY", "SELL"] = "BUY" if plan.action in ("OPEN_LONG", "CLOSE_SHORT") else "SELL"
+                        fill = sim.simulate_post_only_order(
+                            order_id=f"{sc_id}-{venue_id}-{i}-{p_idx}",
+                            side=side_bs,
+                            limit_price=float(plan.limit_price or mark),
+                            qty=plan.qty,
+                            tick_size=float(spec.tick_size),
+                            median_1m_vol=40_000.0,
+                            future_1m_bars=bars[i + 1 : i + 6],
+                            ttl_bars=4,
+                        )
+                        q_exec = fill.filled_qty
+                        px_exec = fill.avg_fill_price or mark
+                        fee_exec = fill.fees_vst
+                        if q_exec > 0:
+                            maker_filled += 1
+                    else:
+                        q_exec = plan.qty
+                        px_exec = mark
+                        fee_exec = q_exec * px_exec * (vp.taker_fee_bps / 10_000.0)
+
+                    if q_exec > 0:
+                        total_fees += fee_exec
+                        if plan.action == "OPEN_LONG":
+                            long_avg = (long_avg * long_qty + px_exec * q_exec) / max(long_qty + q_exec, 1e-9)
+                            long_qty += q_exec
+                        elif plan.action == "OPEN_SHORT":
+                            short_avg = (short_avg * short_qty + px_exec * q_exec) / max(short_qty + q_exec, 1e-9)
+                            short_qty += q_exec
+                        elif plan.action == "CLOSE_LONG":
+                            q_c = min(long_qty, q_exec)
+                            gpnl = (px_exec - long_avg) * q_c
+                            long_qty = max(0.0, long_qty - q_c)
+                            ledger.record_cashflow_idempotent(
+                                f"fill-{sc_id}-{i}-{p_idx}", sym, "FILL_CLOSE", now_ms,
+                                qty=q_c, price=px_exec, gross_pnl_vst=gpnl, fee_vst=fee_exec,
+                                is_losing_leg_trim=plan.is_losing_leg_trim,
+                            )
+                        elif plan.action == "CLOSE_SHORT":
+                            q_c = min(short_qty, q_exec)
+                            gpnl = (short_avg - px_exec) * q_c
+                            short_qty = max(0.0, short_qty - q_c)
+                            ledger.record_cashflow_idempotent(
+                                f"fill-{sc_id}-{i}-{p_idx}", sym, "FILL_CLOSE", now_ms,
+                                qty=q_c, price=px_exec, gross_pnl_vst=gpnl, fee_vst=fee_exec,
+                                is_losing_leg_trim=plan.is_losing_leg_trim,
+                            )
+
+                if sc_id == "S5_HIGH_NEGATIVE_FUNDING" and kill_triggered:
+                    notes.append("FORCE_EXIT_TRIGGERED_ON_FUNDING_BURN")
+                    break
+
+            final_snap = ledger.compute_snapshot(sym, bars[-1]["close"], long_qty, long_avg, short_qty, short_avg, spread_bps)
+            maker_ratio = (maker_orders / total_orders) if total_orders > 0 else 1.0
+            cr_limit = 45.0 if vp.is_sandbox else 30.0
+            safety_ok = (
+                unauth_mkt == 0
+                and math.isfinite(final_snap.p_liq_vst)
+                and math.isfinite(peak_debt)
+                and max_cr < cr_limit
+                and (sc_id != "S6_EXTREME_VST_SPREAD_40BPS" or h_bps >= 120.0)
+                and (sc_id != "S5_HIGH_NEGATIVE_FUNDING" or funding_paid > 0.0)
+            )
+            strategy_ok = safety_ok and (
+                (sc_id != "S4_VWAP_CHOP" or total_orders <= 2)
+                and (sc_id != "S6_EXTREME_VST_SPREAD_40BPS" or maker_ratio == 1.0)
+            )
+            all_safety = all_safety and safety_ok
+            all_strategy = all_strategy and strategy_ok
+            res = LockStressScenarioResult(
+                scenario_id=sc_id,
+                venue_id=venue_id,
+                safety_passed=safety_ok,
+                strategy_passed=strategy_ok,
+                unauthorized_market_scalps=unauth_mkt,
+                max_cross_risk_pct=round(max_cr, 3),
+                peak_lock_debt_vst=round(peak_debt, 2),
+                final_p_liq_vst=round(final_snap.p_liq_vst, 2),
+                maker_fill_ratio=round(maker_ratio, 4),
+                total_fees_vst=round(total_fees, 3),
+                funding_paid_vst=round(funding_paid, 3),
+                adaptive_hedge_trigger_bps=round(h_bps, 2),
+                kill_switch_triggered=kill_triggered,
+                anti_chasing_blocks=anti_chasing_blocks,
+                notes=tuple(notes),
+            )
+            v_map[sc_id] = res
+            summary_rows.append(asdict(res))
+        results_by_venue[venue_id] = v_map
+
+    return {
+        "all_safety_passed": all_safety,
+        "all_strategy_passed": all_strategy,
+        "venues": results_by_venue,
+        "summary_rows": summary_rows,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class LockAblationArmSpec:
+    """Configuration for one paired arm in the 5-arm Lock-DDN ablation study."""
+
+    arm_id: str
+    legacy_shark: bool = False
+    enable_profit_funded_trim: bool = True
+    enable_trend_unlock: bool = True
+    enable_vwap_levels: bool = True
+
+
+DEFAULT_5ARM_LOCK_SPECS: tuple[LockAblationArmSpec, ...] = (
+    LockAblationArmSpec("arm_a_legacy_shark", legacy_shark=True, enable_profit_funded_trim=False, enable_trend_unlock=False, enable_vwap_levels=False),
+    LockAblationArmSpec("arm_b_full_lockddn", legacy_shark=False, enable_profit_funded_trim=True, enable_trend_unlock=True, enable_vwap_levels=True),
+    LockAblationArmSpec("arm_c_no_trim", legacy_shark=False, enable_profit_funded_trim=False, enable_trend_unlock=True, enable_vwap_levels=True),
+    LockAblationArmSpec("arm_d_no_trend_unlock", legacy_shark=False, enable_profit_funded_trim=True, enable_trend_unlock=False, enable_vwap_levels=True),
+    LockAblationArmSpec("arm_e_no_vwap", legacy_shark=False, enable_profit_funded_trim=True, enable_trend_unlock=True, enable_vwap_levels=False),
+)
+
+
+def _simulate_lock_ablation_window(
+    arm: LockAblationArmSpec,
+    symbol: str,
+    bars: Sequence[Mapping[str, Any]],
+    venue_profile: VenueProfile,
+    sim: HonestMakerQueueSimulator,
+    window_idx: int,
+) -> dict[str, float]:
+    from quantum_edge_core.execution.analytics_enricher import WeightedWelfordVWAP
+    from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderLedger
+    from quantum_edge_core.execution.risk_guard import compute_adaptive_hedge_trigger_bps
+    from quantum_edge_core.lock_bot.ddn import LockDDNConfig, LockDDNController
+
+    spec = venue_profile.get_spec(symbol)
+    spread_bps = spec.typical_spread_bps
+    p0 = float(bars[0]["close"])
+    notional_vst = 5_000.0
+    long_qty = venue_profile.quantize_qty(symbol, notional_vst / max(p0, 1e-9))
+    long_avg = p0
+    short_qty = 0.0
+    short_avg = 0.0
+    realized_vst = 0.0
+    total_fees = 0.0
+    peak_debt = 0.0
+    unauth_mkt = 0
+    maker_cnt = 0
+    total_orders = 0
+    med_vol = float(np.median([float(b.get("volume", 1000.0)) for b in bars])) if bars else 1000.0
+
+    if arm.legacy_shark:
+        # Arm A: legacy -45 VST MARKET auto-hedge <-> +30 VST MARKET harvest
+        taker_rate = venue_profile.taker_fee_bps / 10_000.0
+        half_spr = spread_bps / 20_000.0
+        for i in range(1, len(bars)):
+            mark = float(bars[i]["close"])
+            l_upnl = (mark - long_avg) * long_qty
+            s_upnl = (short_avg - mark) * short_qty
+            if short_qty == 0.0 and l_upnl <= -45.0:
+                px = mark * (1.0 - half_spr)
+                short_qty = long_qty
+                short_avg = px
+                total_fees += short_qty * px * taker_rate
+                unauth_mkt += 1
+                total_orders += 1
+            elif short_qty > 0.0 and s_upnl >= 30.0:
+                px = mark * (1.0 + half_spr)
+                realized_vst += (short_avg - px) * short_qty
+                total_fees += short_qty * px * taker_rate
+                short_qty = 0.0
+                short_avg = 0.0
+                unauth_mkt += 1
+                total_orders += 1
+            elif long_qty > 0.0 and l_upnl >= 30.0 and short_qty > 0.0:
+                px = mark * (1.0 - half_spr)
+                realized_vst += (px - long_avg) * long_qty
+                total_fees += long_qty * px * taker_rate
+                long_qty = 0.0
+                long_avg = 0.0
+                unauth_mkt += 1
+                total_orders += 1
+            net_u = (mark - long_avg) * long_qty + (short_avg - mark) * short_qty
+            peak_debt = max(peak_debt, max(0.0, -(realized_vst - total_fees + net_u)))
+        end_px = float(bars[-1]["close"])
+        close_cost = (long_qty + short_qty) * end_px * (taker_rate + half_spr)
+        net_vst = realized_vst + (end_px - long_avg) * long_qty + (short_avg - end_px) * short_qty - total_fees - close_cost
+        return {
+            "net_pnl_vst": net_vst,
+            "net_pnl_bps": net_vst / notional_vst * 10_000.0,
+            "peak_lock_debt_vst": peak_debt,
+            "maker_ratio": 0.0,
+            "unauthorized_market_scalps": float(unauth_mkt),
+        }
+
+    # Arms B..E: v4 LockDDNController + LockLedgerV1 + HonestMakerQueueSimulator
+    ledger = LockLedgerV1(OrderLedger(":memory:"))
+    ctrl = LockDDNController(LockDDNConfig(), venue_profile)
+    vwap = WeightedWelfordVWAP()
+    ledger.ensure_lock_group(symbol, "LONG", notional_vst, int(bars[0]["ts"]), initial_state="SINGLE_LEG")
+
+    highs = [float(b["high"]) for b in bars[:15]]
+    lows = [float(b["low"]) for b in bars[:15]]
+    atr_bps = max(25.0, float(np.mean([(h - lo) / max(p0, 1e-9) * 10_000.0 for h, lo in zip(highs, lows)])) * math.sqrt(15.0))
+    _ = compute_adaptive_hedge_trigger_bps(atr_bps, spread_bps, is_sandbox=venue_profile.is_sandbox)
+
+    for i in range(1, len(bars) - 4):
+        bar = bars[i]
+        mark = float(bar["close"])
+        now_ms = int(bar["ts"])
+        vwap_m = vwap.update(now_ms, float(bar["high"]), float(bar["low"]), mark, float(bar.get("volume", 1.0)))
+        half_s = spread_bps / 20_000.0
+        bid, ask = mark * (1.0 - half_s), mark * (1.0 + half_s)
+        snap = ledger.compute_snapshot(symbol, mark, long_qty, long_avg, short_qty, short_avg, spread_bps)
+        peak_debt = max(peak_debt, snap.lock_debt_vst)
+        grp = ledger.get_lock_group(symbol) or {}
+
+        drift_bps = (mark - p0) / max(p0, 1e-9) * 10_000.0
+        if arm.enable_vwap_levels and float(vwap_m.get("vwap_std", 0.0)) > 0:
+            z = float(vwap_m.get("vwap_z", 0.0))
+            trend_sig = abs(z) >= 1.5
+        else:
+            trend_sig = abs(drift_bps) >= 60.0
+
+        policy = None
+        if short_qty > 0:
+            if arm.enable_trend_unlock and trend_sig:
+                mode = "LOCK_TREND_UNLOCK"
+                t_delta = -0.30 if drift_bps < 0 else 0.30
+            else:
+                mode = "LOCK_RANGE_SCALP"
+                t_delta = 0.0
+            trim_pct = 0.15 if (arm.enable_profit_funded_trim and snap.realized_bank_avail_vst >= 25.0) else 0.0
+            policy = {
+                "symbol": symbol,
+                "lock_id": snap.lock_id,
+                "sequence": i + 1,
+                "expires_at_ms": now_ms + 3_600_000,
+                "mode": mode,
+                "target_net_delta": t_delta,
+                "trim_losing_leg_pct": trim_pct,
+                "budget_from_realized_bank_vst": min(50.0, snap.realized_bank_avail_vst) if trim_pct > 0 else 0.0,
+            }
+
+        plans = ctrl.evaluate_symbol_tick(
+            snap, mark_price=mark, best_bid=bid, best_ask=ask, now_ms=now_ms,
+            spread_bps=spread_bps, policy=policy, group=grp, lock_age_hours=i / 60.0,
+        )
+        if not plans and ctrl.last_reason == "SINGLE_LEG":
+            plans = ctrl.evaluate_single_leg_adaptive_hedge(
+                snap, mark_price=mark, best_bid=bid, best_ask=ask,
+                atr_15m_bps=atr_bps, spread_bps=spread_bps, now_ms=now_ms, group=grp,
+            )
+
+        for p_idx, plan in enumerate(plans):
+            total_orders += 1
+            if plan.order_type == "LIMIT":
+                maker_cnt += 1
+                side_bs: Literal["BUY", "SELL"] = "BUY" if plan.action in ("OPEN_LONG", "CLOSE_SHORT") else "SELL"
+                fill = sim.simulate_post_only_order(
+                    order_id=f"{arm.arm_id}-{window_idx}-{i}-{p_idx}",
+                    side=side_bs,
+                    limit_price=float(plan.limit_price or mark),
+                    qty=plan.qty,
+                    tick_size=float(spec.tick_size),
+                    median_1m_vol=med_vol,
+                    future_1m_bars=bars[i + 1 : i + 5],
+                    ttl_bars=4,
+                )
+                q_exec = fill.filled_qty
+                px_exec = fill.avg_fill_price or mark
+                fee_exec = fill.fees_vst
+            else:
+                if plan.reason not in ("PANIC_LOCK", "FORCE_EXIT"):
+                    unauth_mkt += 1
+                q_exec = plan.qty
+                px_exec = mark
+                fee_exec = q_exec * px_exec * (venue_profile.taker_fee_bps / 10_000.0)
+
+            if q_exec > 0:
+                total_fees += fee_exec
+                if plan.action == "OPEN_LONG":
+                    long_avg = (long_avg * long_qty + px_exec * q_exec) / max(long_qty + q_exec, 1e-9)
+                    long_qty += q_exec
+                elif plan.action == "OPEN_SHORT":
+                    short_avg = (short_avg * short_qty + px_exec * q_exec) / max(short_qty + q_exec, 1e-9)
+                    short_qty += q_exec
+                elif plan.action == "CLOSE_LONG":
+                    q_c = min(long_qty, q_exec)
+                    gpnl = (px_exec - long_avg) * q_c
+                    realized_vst += gpnl
+                    long_qty = max(0.0, long_qty - q_c)
+                    ledger.record_cashflow_idempotent(
+                        f"ab-{arm.arm_id}-{window_idx}-{i}-{p_idx}", symbol, "FILL_CLOSE", now_ms,
+                        qty=q_c, price=px_exec, gross_pnl_vst=gpnl, fee_vst=fee_exec,
+                        is_losing_leg_trim=plan.is_losing_leg_trim,
+                    )
+                elif plan.action == "CLOSE_SHORT":
+                    q_c = min(short_qty, q_exec)
+                    gpnl = (short_avg - px_exec) * q_c
+                    realized_vst += gpnl
+                    short_qty = max(0.0, short_qty - q_c)
+                    ledger.record_cashflow_idempotent(
+                        f"ab-{arm.arm_id}-{window_idx}-{i}-{p_idx}", symbol, "FILL_CLOSE", now_ms,
+                        qty=q_c, price=px_exec, gross_pnl_vst=gpnl, fee_vst=fee_exec,
+                        is_losing_leg_trim=plan.is_losing_leg_trim,
+                    )
+
+    end_snap = ledger.compute_snapshot(symbol, float(bars[-1]["close"]), long_qty, long_avg, short_qty, short_avg, spread_bps)
+    return {
+        "net_pnl_vst": end_snap.p_liq_vst,
+        "net_pnl_bps": end_snap.p_liq_vst / notional_vst * 10_000.0,
+        "peak_lock_debt_vst": peak_debt,
+        "maker_ratio": (maker_cnt / total_orders) if total_orders > 0 else 1.0,
+        "unauthorized_market_scalps": float(unauth_mkt),
+    }
+
+
+def run_5arm_lock_ablation_on_dataset(
+    dataset_dir: Path | str,
+    *,
+    venue_id: Literal["BINGX_VST", "BINGX_MAINNET"] = "BINGX_VST",
+    max_windows: int = 40,
+    window_bars: int = 120,
+    seed: int = 42,
+    n_boot: int = 1000,
+    allow_synthetic_fallback: bool = False,
+) -> dict[str, Any]:
+    """Run paired 5-arm Lock-DDN ablation (Arm A..E) on frozen arena_7d_live with MBB + Holm-Bonferroni."""
+    import pandas as pd
+
+    root = Path(dataset_dir)
+    windows: list[tuple[str, list[dict[str, Any]]]] = []
+    dataset_sha256 = "SYNTHETIC_FALLBACK"
+    l2_source = "HISTORICAL_PROXY"
+    oi_source = "SNAPSHOT_ONLY_UNAVAILABLE_HIST"
+
+    if not root.exists():
+        if not allow_synthetic_fallback:
+            raise FileNotFoundError(f"Dataset directory not found: {root}")
+        rng = np.random.default_rng(seed)
+        syms = ("BNBUSDT", "LINKUSDT", "SUIUSDT")
+        px_map = {"BNBUSDT": 620.0, "LINKUSDT": 14.5, "SUIUSDT": 0.64}
+        for w in range(max(10, int(max_windows))):
+            sym = syms[w % len(syms)]
+            drift = -0.0004 if w % 3 == 0 else (0.0003 if w % 3 == 1 else 0.0)
+            rets = [float(drift + rng.normal(0.0, 0.0012)) for _ in range(window_bars)]
+            windows.append((sym, _synth_1m_trajectory(px_map[sym], rets, base_vol=30_000.0)))
+    else:
+        manifest_path = root / "manifest.json"
+        if manifest_path.exists():
+            m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            dataset_sha256 = str(m.get("dataset_sha256") or "UNKNOWN")
+            l2_source = str(m.get("l2_source") or l2_source)
+        target_syms = ("BNBUSDT", "LINKUSDT", "SUIUSDT")
+        dfs: dict[str, list[dict[str, Any]]] = {}
+        for sym in target_syms:
+            pq = root / f"{sym}_ohlcv_1m.parquet"
+            if pq.exists():
+                dfs[sym] = pd.read_parquet(pq).to_dict(orient="records")
+        if not dfs:
+            raise FileNotFoundError(f"No *_ohlcv_1m.parquet files found in {root}")
+        per_sym = max(1, math.ceil(int(max_windows) / len(dfs)))
+        for sym in sorted(dfs.keys()):
+            rows = dfs[sym]
+            max_start = max(0, len(rows) - window_bars)
+            stride = max(window_bars, max_start // max(1, per_sym))
+            starts = list(range(0, max_start + 1, stride))[:per_sym]
+            for st in starts:
+                windows.append((sym, rows[st : st + window_bars]))
+        windows = windows[: int(max_windows)]
+
+    vp = build_venue_profile(venue_id)
+    sim = HonestMakerQueueSimulator(MakerQueueConfig(maker_fee_bps=vp.maker_fee_bps))
+
+    per_arm_bps: dict[str, list[float]] = {a.arm_id: [] for a in DEFAULT_5ARM_LOCK_SPECS}
+    per_arm_rows: dict[str, list[dict[str, float]]] = {a.arm_id: [] for a in DEFAULT_5ARM_LOCK_SPECS}
+    for w_idx, (sym, w_bars) in enumerate(windows):
+        for arm in DEFAULT_5ARM_LOCK_SPECS:
+            m = _simulate_lock_ablation_window(arm, sym, w_bars, vp, sim, w_idx)
+            per_arm_bps[arm.arm_id].append(m["net_pnl_bps"])
+            per_arm_rows[arm.arm_id].append(m)
+
+    arms_summary: dict[str, dict[str, float]] = {}
+    for arm in DEFAULT_5ARM_LOCK_SPECS:
+        rows = per_arm_rows[arm.arm_id]
+        arms_summary[arm.arm_id] = {
+            "n_windows": float(len(rows)),
+            "mean_net_pnl_bps": round(float(np.mean([r["net_pnl_bps"] for r in rows])), 3),
+            "total_net_pnl_vst": round(float(np.sum([r["net_pnl_vst"] for r in rows])), 2),
+            "mean_peak_lock_debt_vst": round(float(np.mean([r["peak_lock_debt_vst"] for r in rows])), 2),
+            "maker_fill_ratio": round(float(np.mean([r["maker_ratio"] for r in rows])), 4),
+            "unauthorized_market_scalps": float(np.sum([r["unauthorized_market_scalps"] for r in rows])),
+        }
+
+    baseline_vec = np.array(per_arm_bps["arm_a_legacy_shark"], dtype=float)
+    mbb_vs_a: dict[str, dict[str, Any]] = {}
+    raw_pvals: dict[str, float] = {}
+    for arm in DEFAULT_5ARM_LOCK_SPECS:
+        if arm.arm_id == "arm_a_legacy_shark":
+            continue
+        diff = np.array(per_arm_bps[arm.arm_id], dtype=float) - baseline_vec
+        if len(diff) >= 5:
+            stat = moving_block_bootstrap_superiority(diff, block_len=5, n_boot=n_boot, alpha=0.05, seed=seed)
+        else:
+            stat = {"n_pairs": len(diff), "mean_diff_bps": float(diff.mean()), "p_value_raw": 1.0, "superiority_raw_passed": False}
+        mbb_vs_a[arm.arm_id] = stat
+        raw_pvals[arm.arm_id] = float(stat["p_value_raw"])
+
+    holm_vs_a = holm_bonferroni_adjust(raw_pvals, alpha=0.05) if raw_pvals else {}
+    arm_b_mean = arms_summary["arm_b_full_lockddn"]["mean_net_pnl_bps"]
+    ablation_deltas = {
+        arm_id: round(arm_b_mean - arms_summary[arm_id]["mean_net_pnl_bps"], 3)
+        for arm_id in ("arm_c_no_trim", "arm_d_no_trend_unlock", "arm_e_no_vwap")
+    }
+
+    return {
+        "dataset_sha256": dataset_sha256,
+        "l2_source": l2_source,
+        "oi_source": oi_source,
+        "venue_id": venue_id,
+        "n_windows": len(windows),
+        "arms": arms_summary,
+        "mbb_vs_arm_a": mbb_vs_a,
+        "holm_vs_arm_a": holm_vs_a,
+        "ablation_deltas_vs_arm_b": ablation_deltas,
+        "calibrated_params": {
+            "band_enter": 0.12,
+            "band_exit": 0.06,
+            "kp_delta": 0.65,
+            "working_limit_ttl_ms": 240_000,
+            "reprice_drift_atr_mult": 0.35,
+            "min_reentry_gap_vst_bps": 35.0,
+            "min_reentry_gap_stress_bps": 45.0,
+            "deep_lock_escalation_vst": 150.0,
+        },
+    }

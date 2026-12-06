@@ -7,12 +7,58 @@ import asyncio
 import json
 import logging
 import logging.config
+from logging.handlers import RotatingFileHandler
+import os
 import sys
 import time
 import yaml
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+DEFAULT_HUB_SYMBOLS: tuple[str, ...] = ("BNBUSDT", "LINKUSDT", "SUIUSDT", "BTCUSDT")
+
+
+def resolve_hub_symbols(env_value: str | None = None) -> list[str]:
+    """Resolve MarketDataHub symbol list from MARKET_DATA_SYMBOLS or canonical v4 defaults."""
+    raw = os.environ.get("MARKET_DATA_SYMBOLS") if env_value is None else env_value
+    if raw and str(raw).strip():
+        syms = [s.strip().upper() for s in str(raw).split(",") if s.strip()]
+        if syms:
+            return syms
+    return list(DEFAULT_HUB_SYMBOLS)
+
+
+def configure_hub_logging(
+    log_level: str = "WARNING",
+    log_path: Path = Path("/dev/shm/quantumedge/market_hub.log"),
+    max_bytes: int = 10 * 1024 * 1024,
+    backup_count: int = 3,
+) -> logging.Logger:
+    """Configure quiet WARNING-level rotated RAM logging for MarketDataHub."""
+    target = Path(log_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    level_val = getattr(logging, str(log_level or "WARNING").strip().upper(), logging.WARNING)
+    hub_logger = logging.getLogger("quantum_edge_core.market_data.hub")
+    hub_logger.setLevel(level_val)
+    resolved = str(target.resolve())
+    has_handler = any(
+        isinstance(h, RotatingFileHandler) and str(Path(h.baseFilename).resolve()) == resolved
+        for h in hub_logger.handlers
+    )
+    if not has_handler:
+        handler = RotatingFileHandler(
+            str(target),
+            maxBytes=int(max_bytes),
+            backupCount=int(backup_count),
+            encoding="utf-8",
+        )
+        handler.setLevel(level_val)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+        )
+        hub_logger.addHandler(handler)
+    return hub_logger
 
 
 from quantum_edge_core.core.service import BaseService
@@ -232,12 +278,16 @@ class MarketDataHubService(BaseService):
 
     async def run(self) -> None:
         """Main service loop."""
-        # Note: In an ideal scenario we would remove setup_logging() if it conflicts,
-        # but dictConfig overrides what setup_logging typically configures anyway.
-        logging.config.dictConfig(
-            yaml.safe_load(Path("config/logging.yaml").read_text(encoding="utf-8"))
+        cfg_log_path = Path("config/logging.yaml")
+        if cfg_log_path.exists():
+            with suppress(Exception):
+                logging.config.dictConfig(
+                    yaml.safe_load(cfg_log_path.read_text(encoding="utf-8"))
+                )
+        self.logger = configure_hub_logging(
+            log_level=os.environ.get("MARKET_HUB_LOG_LEVEL", "WARNING"),
+            log_path=Path(os.environ.get("MARKET_HUB_LOG_PATH", "/dev/shm/quantumedge/market_hub.log")),
         )
-        self.logger = logging.getLogger("quantum_edge_core.market_data.hub")
         self.logger.info("Initializing MarketDataHub")
         if self.shm_store is None:
             self.shm_store = ShmSnapshotStore()

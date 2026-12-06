@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_FLOOR
+import uuid
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import hashlib
@@ -864,3 +868,221 @@ __all__ = [
     "OrderThesisFSMStore",
     "OrderThesisState",
 ]
+
+# Lock accounting shares OrderLedger's connection and transaction boundary.
+LOCK_GROUPS_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS lock_groups (
+ symbol TEXT PRIMARY KEY, lock_id TEXT NOT NULL, state TEXT NOT NULL, primary_side TEXT,
+ initial_primary_notional_vst REAL NOT NULL, lock_opened_ts_ms INTEGER,
+ realized_gross_vst REAL DEFAULT 0, realized_bank_vst REAL DEFAULT 0,
+ reserved_bank_vst REAL DEFAULT 0, cumulative_fees_vst REAL DEFAULT 0,
+ cumulative_funding_signed_vst REAL DEFAULT 0, avwap_lock_num REAL DEFAULT 0,
+ avwap_lock_den REAL DEFAULT 0, last_trim_side TEXT, last_trim_price REAL,
+ last_step_ts_ms INTEGER, last_trim_ts_ms INTEGER, policy_seq INTEGER DEFAULT 0,
+ policy_json TEXT, policy_expires_at_ms INTEGER, updated_at_utc TEXT,
+ last_reconciled_ts_ms INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS lock_cashflow_events (
+ event_uid TEXT PRIMARY KEY, symbol TEXT NOT NULL, lock_id TEXT NOT NULL,
+ event_kind TEXT CHECK(event_kind IN ('FILL_OPEN','FILL_CLOSE','FUNDING_FEE','TRADING_FEE')),
+ side TEXT, qty REAL, price REAL, gross_pnl_vst REAL, fee_vst REAL,
+ funding_signed_vst REAL, order_id TEXT, ts_ms INTEGER, recorded_at_utc TEXT);
+CREATE INDEX IF NOT EXISTS idx_lock_cf_symbol_ts ON lock_cashflow_events(symbol,ts_ms);
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class LockAccountingSnapshot:
+    symbol: str
+    lock_id: str
+    state: str
+    initial_primary_notional_vst: float
+    long_qty: float
+    long_avg: float
+    long_upnl: float
+    short_qty: float
+    short_avg: float
+    short_upnl: float
+    unrealized_total: float
+    realized_gross: float
+    funding_signed: float
+    fees_cum: float
+    est_exit_cost: float
+    p_mark_vst: float
+    p_liq_vst: float
+    lock_debt_vst: float
+    realized_bank_avail_vst: float
+    delta_0: float
+    delta_g: float
+    lock_gap_bps: float
+    avwap_lock: float | None
+    gross_notional_vst: float
+    policy_seq: int
+    policy_expires_at_ms: int | None
+
+
+class LockLedgerV1:
+    """Persistent signed cashflows. Fees are positive costs, funding is signed income."""
+
+    def __init__(self, order_ledger: OrderLedger):
+        self.orders = order_ledger
+        with self.transaction() as conn:
+            for statement in LOCK_GROUPS_SCHEMA_SQL.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+
+    @contextmanager
+    def transaction(self):
+        with self.orders._lock:
+            conn = self.orders._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                if self.orders._memory_conn is None:
+                    conn.close()
+
+    @staticmethod
+    def _finite(*values):
+        if not all(math.isfinite(float(value)) for value in values):
+            raise ValueError("Lock accounting requires finite values")
+
+    def ensure_lock_group(self, symbol, primary_side, initial_primary_notional_vst, now_ms, initial_state="SINGLE_LEG"):
+        self._finite(initial_primary_notional_vst, now_ms)
+        if initial_primary_notional_vst < 0 or primary_side not in ("LONG", "SHORT"):
+            raise ValueError("Invalid primary leg")
+        with self.transaction() as conn:
+            conn.execute("""INSERT OR IGNORE INTO lock_groups
+                (symbol,lock_id,state,primary_side,initial_primary_notional_vst,lock_opened_ts_ms,updated_at_utc)
+                VALUES (?,?,?,?,?,?,?)""", (symbol, uuid.uuid4().hex, initial_state, primary_side,
+                                           initial_primary_notional_vst, now_ms, _utc_now_iso()))
+        return self.get_lock_group(symbol)
+
+    def get_lock_group(self, symbol):
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM lock_groups WHERE symbol=?", (symbol,)).fetchone()
+            return dict(row) if row else None
+
+    def set_lock_state(self, symbol, state, *, policy_seq=None, policy_json=None,
+                       policy_expires_at_ms=None, last_step_ts_ms=None):
+        with self.transaction() as conn:
+            conn.execute("""UPDATE lock_groups SET state=?, policy_seq=COALESCE(?,policy_seq),
+                policy_json=COALESCE(?,policy_json), policy_expires_at_ms=COALESCE(?,policy_expires_at_ms),
+                last_step_ts_ms=COALESCE(?,last_step_ts_ms), updated_at_utc=? WHERE symbol=?""",
+                (state, policy_seq, policy_json, policy_expires_at_ms, last_step_ts_ms, _utc_now_iso(), symbol))
+
+    def reserve_bank(self, symbol, amount_vst):
+        self._finite(amount_vst)
+        if amount_vst < 0:
+            raise ValueError("Negative reservation")
+        with self.transaction() as conn:
+            return conn.execute("""UPDATE lock_groups SET reserved_bank_vst=reserved_bank_vst+?
+                WHERE symbol=? AND ? <= MAX(0,realized_bank_vst-reserved_bank_vst)""",
+                (amount_vst, symbol, amount_vst)).rowcount == 1
+
+    def release_bank(self, symbol, amount_vst):
+        self._finite(amount_vst)
+        if amount_vst < 0:
+            raise ValueError("Negative release")
+        with self.transaction() as conn:
+            conn.execute("UPDATE lock_groups SET reserved_bank_vst=MAX(0,reserved_bank_vst-?) WHERE symbol=?",
+                         (amount_vst, symbol))
+
+    def record_cashflow_idempotent(self, event_uid, symbol, event_kind, ts_ms, side=None,
+                                  qty=0., price=0., gross_pnl_vst=0., fee_vst=0.,
+                                  funding_signed_vst=0., order_id=None, is_losing_leg_trim=False,
+                                  *, closed_trade=None):
+        """Requires ensure_lock_group first. Optional closed_trade is committed atomically."""
+        self._finite(qty, price, gross_pnl_vst, fee_vst, funding_signed_vst, ts_ms)
+        if qty < 0 or price < 0:
+            raise ValueError("Negative fill")
+        with self.transaction() as conn:
+            group = conn.execute("SELECT * FROM lock_groups WHERE symbol=?", (symbol,)).fetchone()
+            if group is None:
+                raise ValueError("Call ensure_lock_group before recording cashflows")
+            inserted = conn.execute("INSERT INTO lock_cashflow_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_uid) DO NOTHING",
+                (event_uid, symbol, group["lock_id"], event_kind, side, qty, price, gross_pnl_vst,
+                 abs(fee_vst), funding_signed_vst, order_id, ts_ms, _utc_now_iso())).rowcount
+            if not inserted:
+                return False
+            gross = gross_pnl_vst if event_kind == "FILL_CLOSE" else 0
+            net = gross - abs(fee_vst)
+            bank_delta = net if event_kind == "FILL_CLOSE" and (net > 0 or is_losing_leg_trim) else 0
+            conn.execute("""UPDATE lock_groups SET realized_gross_vst=realized_gross_vst+?,
+                cumulative_fees_vst=cumulative_fees_vst+?,
+                cumulative_funding_signed_vst=cumulative_funding_signed_vst+?,
+                realized_bank_vst=MAX(0,realized_bank_vst+?),
+                last_reconciled_ts_ms=MAX(last_reconciled_ts_ms,?), updated_at_utc=? WHERE symbol=?""",
+                (gross, abs(fee_vst), funding_signed_vst, bank_delta, ts_ms, _utc_now_iso(), symbol))
+            if is_losing_leg_trim:
+                conn.execute("""UPDATE lock_groups SET last_trim_side=?,last_trim_price=?,last_trim_ts_ms=?
+                    WHERE symbol=?""", (side, price, ts_ms, symbol))
+            if closed_trade:
+                columns = list(closed_trade)
+                conn.execute("INSERT OR IGNORE INTO closed_trades (" + ",".join(columns) +
+                             ") VALUES (" + ",".join("?" for _ in columns) + ")", list(closed_trade.values()))
+            return True
+
+    def update_avwap_lock(self, symbol, typical_price, bar_volume):
+        self._finite(typical_price, bar_volume)
+        if typical_price <= 0 or bar_volume < 0:
+            raise ValueError("Invalid VWAP sample")
+        with self.transaction() as conn:
+            conn.execute("""UPDATE lock_groups SET avwap_lock_num=avwap_lock_num+?,
+                avwap_lock_den=avwap_lock_den+? WHERE symbol=?""",
+                (typical_price * bar_volume, bar_volume, symbol))
+            row = conn.execute("SELECT avwap_lock_num,avwap_lock_den FROM lock_groups WHERE symbol=?", (symbol,)).fetchone()
+            return row[0] / row[1] if row and row[1] else None
+
+    def compute_snapshot(self, symbol, mark_price, long_qty, long_avg, short_qty, short_avg,
+                         spread_bps, taker_fee_bps=5., exit_slip_bps=2.):
+        self._finite(mark_price, long_qty, long_avg, short_qty, short_avg, spread_bps, taker_fee_bps, exit_slip_bps)
+        if mark_price <= 0 or min(long_qty, short_qty, taker_fee_bps, exit_slip_bps) < 0:
+            raise ValueError("Invalid snapshot")
+        g = self.get_lock_group(symbol)
+        if g is None:
+            raise ValueError("Unknown lock")
+        ul = (mark_price-long_avg)*long_qty if long_qty > 0 and long_avg > 0 else 0.
+        us = (short_avg-mark_price)*short_qty if short_qty > 0 and short_avg > 0 else 0.
+        nl, ns = long_qty*mark_price, short_qty*mark_price
+        cost = (nl+ns)*(taker_fee_bps+.5*max(0.,spread_bps)+exit_slip_bps)/10000
+        pm = ul+us+g["realized_gross_vst"]+g["cumulative_funding_signed_vst"]-g["cumulative_fees_vst"]
+        return LockAccountingSnapshot(symbol,g["lock_id"],g["state"],g["initial_primary_notional_vst"],
+            long_qty,long_avg,ul,short_qty,short_avg,us,ul+us,g["realized_gross_vst"],
+            g["cumulative_funding_signed_vst"],g["cumulative_fees_vst"],cost,pm,pm-cost,max(0.,cost-pm),
+            max(0.,g["realized_bank_vst"]-g["reserved_bank_vst"]),
+            (nl-ns)/max(g["initial_primary_notional_vst"],1e-9),(nl-ns)/max(nl+ns,1e-9),
+            (long_avg-short_avg)/mark_price*10000 if long_qty and short_qty else 0.,
+            g["avwap_lock_num"]/g["avwap_lock_den"] if g["avwap_lock_den"] else None,
+            nl+ns,g["policy_seq"],g["policy_expires_at_ms"])
+
+    @staticmethod
+    def compute_cross_risk_pct(positions_by_symbol, cross_equity_vst, mmr_by_symbol, closing_fee_rate=.0005):
+        LockLedgerV1._finite(cross_equity_vst, closing_fee_rate)
+        for symbol, position in positions_by_symbol.items():
+            LockLedgerV1._finite(position["long_qty"], position["short_qty"], position["mark_price"], mmr_by_symbol[symbol])
+            if min(position["long_qty"], position["short_qty"], position["mark_price"], mmr_by_symbol[symbol]) < 0:
+                raise ValueError("Negative cross exposure")
+        if cross_equity_vst <= 0:
+            raise ValueError("Positive cross equity required")
+        return sum((p["long_qty"]+p["short_qty"])*p["mark_price"]*
+                   (mmr_by_symbol[sym]+closing_fee_rate) for sym,p in positions_by_symbol.items())/cross_equity_vst*100
+
+    @staticmethod
+    def compute_profit_funded_trim_qty(*, losing_leg_qty, entry_price, mark_price, bank_avail_vst,
+                                      side, qty_step, min_bank_vst=25., alloc_alpha=.70,
+                                      max_trim_frac=.25, maker_fee_bps=2.):
+        LockLedgerV1._finite(losing_leg_qty, entry_price, mark_price, bank_avail_vst, qty_step,
+                             min_bank_vst, alloc_alpha, max_trim_frac, maker_fee_bps)
+        if min_bank_vst < 0 or maker_fee_bps < 0 or not .6 <= alloc_alpha <= .8 or not 0 <= max_trim_frac <= .25 or qty_step <= 0 or side not in ("LONG","SHORT"):
+            raise ValueError("Invalid trim policy")
+        if bank_avail_vst < min_bank_vst or losing_leg_qty <= 0 or mark_price <= 0:
+            return 0.
+        unit = max(0.,(entry_price-mark_price)*(1 if side=="LONG" else -1))+mark_price*maker_fee_bps/10000
+        if unit <= 0:
+            return 0.
+        q = min(max_trim_frac*losing_leg_qty,alloc_alpha*bank_avail_vst/unit)
+        return float((Decimal(str(q))/Decimal(str(qty_step))).to_integral_value(rounding=ROUND_FLOOR)*Decimal(str(qty_step)))

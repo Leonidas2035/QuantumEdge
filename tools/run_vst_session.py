@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import time
+import logging
 import traceback
 import uuid
 from datetime import datetime, timezone
@@ -37,6 +38,7 @@ if str(SRC_DIR) not in sys.path:
 
 from quantum_edge_core.contracts.lean import OrderResult, TradeDecision
 from quantum_edge_core.contracts.optimization import (
+    DecisionAuditV1,
     RequestStatus,
     TransportChannel,
     UsageRecordV1,
@@ -48,8 +50,10 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
     cancel_vst_open_orders,
     create_bingx_vst_client,
     fetch_vst_status,
+    fetch_vst_watcher_bbo,
 )
 from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
+from quantum_edge_core.orchestrator.policy_bridge import DaemonPolicyBridgeServer
 from quantum_edge_core.market_data.shm_store import DEFAULT_SHM_DIR, ShmSnapshotStore
 from quantum_edge_core.orchestrator.event_loop import EventDrivenTradingLoop
 from quantum_edge_core.market_data.replay_store import MarketSnapshotRecorder
@@ -61,7 +65,7 @@ from quantum_edge_core.execution.harness_bridge import (
 from quantum_edge_core.execution.lean_executor import LeanExecutor
 from quantum_edge_core.contracts.optimization import ThinkingLevel
 from quantum_edge_core.execution.market_context_serializer import MarketContextSerializer
-from quantum_edge_core.execution.order_ledger import OrderLedger, OrderThesisFSMStore
+from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderLedger, OrderThesisFSMStore
 from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
 from quantum_edge_core.execution.position_sizer import ConvictionPositionSizer
 from quantum_edge_core.execution.venue_profile import build_venue_profile
@@ -296,6 +300,17 @@ def _append_durable_event(
         os.fsync(fh.fileno())
 
 
+def _session_model_fields(args: argparse.Namespace, local_model: str | None = None) -> dict[str, Any]:
+    tier2 = getattr(args, "tier2_model", None) or args.model
+    return {
+        "model": tier2,
+        "stage1_model": getattr(args, "stage1_model", None) or local_model or tier2,
+        "tier2_model": tier2,
+        "tier2_escalation_model": getattr(args, "tier2_escalation_model", None) or "gemini-4-neon",
+        "effective_models": [],
+    }
+
+
 def _render_session_report(summary: dict[str, Any]) -> str:
     u = summary.get("usage_summary") or {}
     api = summary.get("api_stats") or {}
@@ -345,7 +360,17 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"CYCLES_COMPLETED={summary.get('cycles_count', len(cycles))}",
         f"CYCLE_ERRORS={summary.get('cycle_errors_count', len(errors))}",
         f"TRADES_SUBMITTED={trades_submitted}",
+        f"WATCHER_ATTEMPTS={summary.get('watcher_attempts', 0)}",
         f"WATCHER_RUNS={summary.get('watcher_runs', 0)}",
+        f"WATCHER_ERRORS={summary.get('watcher_errors', 0)}",
+        f"WATCHER_RECONCILE_ERRORS={summary.get('watcher_reconcile_errors', 0)}",
+        f"WATCHER_QUARANTINED_FILLS={summary.get('watcher_quarantined_fills', 0)}",
+        f"WATCHER_LAST_TICK_TS_MS={summary.get('watcher_last_tick_ts_ms', 0)}",
+        f"WATCHER_LAST_ERROR={summary.get('watcher_last_error')}",
+        f"STAGE1_MODEL={summary.get('stage1_model')}",
+        f"TIER2_MODEL={summary.get('tier2_model')}",
+        f"TIER2_ESCALATION_MODEL={summary.get('tier2_escalation_model')}",
+        f"EFFECTIVE_MODELS={','.join(summary.get('effective_models') or [])}",
         f"WATCHER_BE_MOVES={be_moves}",
         f"USAGE_LEDGER_IECU={sum_iecu}",
         f"USAGE_LEDGER_INPUT_TOKENS={u.get('sum_provider_input_tokens', 0)}",
@@ -514,15 +539,22 @@ async def run_persistent_session(
     started_utc = datetime.now(timezone.utc).isoformat()
     symbols = tuple(s.strip().upper() for s in str(args.symbols).split(",") if s.strip())
     runner_mode = getattr(args, "mode", "polling")
+    director_mode = getattr(args, "director_mode", "internal-llm")
+    external_director = director_mode == "external-tui"
+    policy_port = getattr(args, "policy_bridge_port", 0)
+    if type(policy_port) is not int or not 0 <= policy_port <= 65535 or (external_director and not policy_port):
+        raise ValueError("External director requires a valid nonzero policy bridge port")
     trading_style = getattr(args, 'trading_style', 'standard')
-    allow_hedge = bool(getattr(args, 'allow_hedge', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge'))
-    no_llm_loss_close = bool(getattr(args, 'no_llm_loss_close', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge'))
+    allow_hedge = bool(getattr(args, 'allow_hedge', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge', 'shark-lock-ddn'))
+    no_llm_loss_close = bool(getattr(args, 'no_llm_loss_close', False) or trading_style in ('scalp-hedge', 'shark-cross-hedge', 'shark-lock-ddn'))
     scalp_tp_vst = _resolve_scalp_tp_vst(getattr(args, "scalp_tp_vst", None), trading_style)
     min_ev_floor_bps = getattr(args, 'min_ev_floor_bps', None)
     if min_ev_floor_bps is None:
         min_ev_floor_bps = 1.5 if trading_style == 'scalp-hedge' else 8.0
     shm = ShmSnapshotStore(getattr(args, "shm_dir", DEFAULT_SHM_DIR))
     dry_run = not bool(args.live_vst)
+    if external_director and not dry_run and trading_style != "shark-lock-ddn":
+        raise ValueError("Live VST external director requires shark-lock-ddn")
     reuse_session = bool(getattr(args, "reuse_session", False) or (
         args.transport == "agy-direct" and getattr(args, "reuse_agy_session", False)
     ))
@@ -546,7 +578,7 @@ async def run_persistent_session(
     )
     if not 0 < args.min_risk_vst <= args.max_risk_vst:
         raise ValueError("risk budgets must be positive and ordered")
-    shark = trading_style == "shark-cross-hedge"
+    shark = trading_style in ("shark-cross-hedge", "shark-lock-ddn")
     margin_mode = getattr(args, "margin_mode", "ISOLATED")
     if shark:
         if margin_mode != "CROSS" or not set(symbols) <= set(QUANTUMEDGE_DEFAULT_UNIVERSE):
@@ -590,8 +622,10 @@ async def run_persistent_session(
 
         ex_client = _SessionOfflinePaperClient()
 
-    if transport_override is not None:
-        transport: LLMTransport = transport_override
+    if external_director:
+        transport: LLMTransport = _SessionMockTransport(usage_ledger)
+    elif transport_override is not None:
+        transport = transport_override
     elif args.transport == "mock":
         transport = _SessionMockTransport(
             usage_ledger, default_symbol=symbols[0] if symbols else "BNBUSDT"
@@ -647,9 +681,8 @@ async def run_persistent_session(
         trading_style=trading_style,
     )
     forecast_provider = LocalForecastProvider(refit_interval_sec=900.0)
-    effort_router = ReasoningEffortRouter(model_id=args.model)
     position_sizer = ConvictionPositionSizer()
-    local_llm_url = getattr(args, "local_llm_url", None)
+    local_llm_url = None if external_director else getattr(args, "local_llm_url", None)
     local_llm_model = str(getattr(args, "local_llm_model", "qwen3.5-4b-q4_k_m"))
     enable_local_critic = bool(getattr(args, "enable_local_critic", False))
     local_transport: LocalLlamaCppTransport | None = (
@@ -661,28 +694,29 @@ async def run_persistent_session(
         if local_llm_url
         else None
     )
-    orchestrator = DeterministicTradingOrchestrator(
-        transport=transport,
-        ledger=usage_ledger,
-        assembler=assembler,
-        bridge=bridge,
-        effort_router=effort_router,
-        position_sizer=position_sizer,
-        order_fsm=order_fsm,
-        venue_profile=venue_profile,
-        local_transport=local_transport,
-        enable_local_stage1=local_transport is not None and not getattr(args, "stage1_model", None),
-        enable_adversarial_critic=bool(enable_local_critic and local_transport is not None),
-        model_id=args.model,
-        stage1_model_id=getattr(args, "stage1_model", None),
-        stage1_thinking_override=ThinkingLevel(effort1) if effort1 else None,
-        stage2_thinking_override=ThinkingLevel(effort2) if effort2 else None,
-        hermes_token_diet=getattr(args, "hermes_token_diet", False),
-        stage1_timeout_sec=args.stage1_timeout,
-        stage2_timeout_sec=args.stage2_timeout,
-        trading_style=trading_style, allow_hedge=allow_hedge, no_llm_loss_close=no_llm_loss_close,
-        scalp_tp_vst=scalp_tp_vst, min_ev_floor_bps=min_ev_floor_bps,
-    )
+    lock_ledger = LockLedgerV1(order_ledger)
+    model_fields = _session_model_fields(args, local_llm_model if local_transport is not None else None)
+    if external_director:
+        model_fields.update(model="external-tui", stage1_model=None, tier2_model=None, tier2_escalation_model=None)
+    tier2_model = model_fields["tier2_model"]
+    tier2_escalation_model = model_fields["tier2_escalation_model"]
+    effort_router = ReasoningEffortRouter(model_id=tier2_model or args.model)
+
+    def refresh_effective_models() -> None:
+        model_fields["effective_models"] = sorted({
+            row["model_provider_id"] for row in usage_ledger.fetch_usage_rows(since_utc=session_started_utc)
+            if row["model_provider_id"]
+        })
+    deep_lock_escalation_vst = float(getattr(args, "deep_lock_escalation_vst", 150.0))
+    lock_ddn_cfg = None
+    if trading_style == "shark-lock-ddn":
+        from quantum_edge_core.lock_bot.ddn import LockDDNConfig
+
+        lock_ddn_cfg = LockDDNConfig(
+            max_step_frac=min(0.25, max(0.10, float(getattr(args, "lock_scalp_chunk_pct", 0.25)))),
+            alloc_alpha=float(getattr(args, "lock_trim_alloc", 0.70)),
+            exit_profit_target_vst=float(getattr(args, "lock_exit_target_vst", 25.0)),
+        )
     watcher = PositionProtectionWatcher(
         ex_client,
         bridge,
@@ -697,12 +731,41 @@ async def run_persistent_session(
         order_fsm=order_fsm,
         thesis_store=thesis_store,
         order_ledger=order_ledger, usage_ledger=usage_ledger,
+        lock_ledger=lock_ledger,
+        lock_ddn_config=lock_ddn_cfg,
+        reconciliation_since_ms=int(datetime.fromisoformat(session_started_utc).timestamp()*1000),
         dry_run=dry_run,
         allow_hedge=allow_hedge, scalp_take_profit_vst=args.shark_tp_vst if shark else scalp_tp_vst,
         trading_style=trading_style, margin_mode=margin_mode,
         auto_hedge_loss_vst=args.auto_hedge_loss_vst if shark else 0,
     )
-    watcher_runs = 0
+    orchestrator = DeterministicTradingOrchestrator(
+        transport=transport,
+        ledger=usage_ledger,
+        assembler=assembler,
+        bridge=bridge,
+        effort_router=effort_router,
+        position_sizer=position_sizer,
+        order_fsm=order_fsm,
+        venue_profile=venue_profile,
+        local_transport=local_transport,
+        enable_local_stage1=local_transport is not None and not getattr(args, "stage1_model", None),
+        enable_adversarial_critic=bool(enable_local_critic and local_transport is not None),
+        model_id=tier2_model or args.model,
+        stage1_model_id=getattr(args, "stage1_model", None),
+        stage1_thinking_override=ThinkingLevel(effort1) if effort1 else None,
+        stage2_thinking_override=ThinkingLevel(effort2) if effort2 else None,
+        hermes_token_diet=getattr(args, "hermes_token_diet", False),
+        stage1_timeout_sec=args.stage1_timeout,
+        stage2_timeout_sec=args.stage2_timeout,
+        trading_style=trading_style, allow_hedge=allow_hedge, no_llm_loss_close=no_llm_loss_close,
+        scalp_tp_vst=scalp_tp_vst, min_ev_floor_bps=min_ev_floor_bps,
+        lock_ledger=lock_ledger,
+        lock_ddn_controller=watcher.lock_ddn_controller,
+        tier2_escalation_model_id=tier2_escalation_model,
+        deep_lock_escalation_vst=deep_lock_escalation_vst,
+    )
+    watcher_error_classes: dict[str, str] = {}
     watcher_actions: list[str] = []
     session_api_stats = ApiBudgetStats()
     session_ohlcv_cache = OhlcvRamTtlCache()
@@ -720,6 +783,74 @@ async def run_persistent_session(
         )
         if hub_ep:
             hub_bridge.start_background()
+
+    atr_by_symbol: dict[str, tuple[float, int]] = {}
+    rest_bbo_attempts: dict[str, float] = {}
+
+    def observe_market_contexts(contexts) -> None:
+        now_ms = int(time.time() * 1000)
+        for symbol, ctx in contexts.items():
+            atr = (ctx.get("structural_levels") or {}).get("atr_15m_bps")
+            if atr is None:
+                continue
+            atr_by_symbol[symbol] = (atr, now_ms)
+            snap = ctx.get("market_snapshot") or {}
+            book = ctx.get("orderbook") or {}
+            if snap.get("source") != "hub_ws_ram" and book.get("timestamp") and book.get("bids") and book.get("asks"):
+                bid, ask = float(book["bids"][0][0]), float(book["asks"][0][0])
+                if not 0 < bid < ask:
+                    continue
+                watcher.update_market_data(symbol, {
+                    "atr_15m_bps": atr, "timestamp_ms": book["timestamp"], "source": "vst_rest",
+                    "atr_observed_at_ms": now_ms,
+                    "best_bid": bid, "best_ask": ask, "spread_bps": (ask - bid) / ((bid + ask) / 2) * 10_000,
+                })
+
+    def watcher_market_data():
+        result = {}
+        now_ms = int(time.time() * 1000)
+        for symbol in watcher.active_market_symbols:
+            atr, atr_observed_at = atr_by_symbol.get(symbol, (None, 0))
+            if now_ms - atr_observed_at > 1_200_000:
+                continue
+            hub = hub_bridge.get_fresh_snapshot(symbol, watcher.max_market_lag_ms / 1000) if hub_bridge else None
+            if (hub and hub.get("spread_override_allowed") and hub.get("bids") and hub.get("asks") and
+                    str(hub.get("last_topic") or "").startswith("market.depth.") and
+                    0 < float(hub["bid"]) < float(hub["ask"]) and
+                    0 <= now_ms - int(hub.get("timestamp") or 0) <= watcher.max_market_lag_ms):
+                quote = {
+                    "best_bid": hub["bid"], "best_ask": hub["ask"], "source": "vst_ws",
+                    "spread_bps": hub["spread_bps"], "timestamp_ms": hub["timestamp"],
+                }
+            elif not dry_run and time.monotonic() - rest_bbo_attempts.get(symbol, -math.inf) >= 4.5:
+                rest_bbo_attempts[symbol] = time.monotonic()
+                try:
+                    quote = fetch_vst_watcher_bbo(
+                        ex_client, symbol, rate_limiter=session_rate_limiter, stats=session_api_stats,
+                    )
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("VST watcher BBO unavailable for %s (%s)",
+                                                        symbol, type(exc).__name__)
+                    continue
+                quote["source"] = "vst_rest"
+            else:
+                continue
+            bid, ask = quote.get("best_bid", 0), quote.get("best_ask", 0)
+            if 0 < bid < ask:
+                result[symbol] = dict(quote, atr_15m_bps=atr, mark_price=(bid + ask) / 2,
+                                      atr_observed_at_ms=atr_observed_at)
+        return result
+
+    if trading_style == "shark-lock-ddn":
+        watcher.market_data_provider = watcher_market_data
+
+    policy_bridge = DaemonPolicyBridgeServer(
+        port=policy_port, token_file=getattr(args, "policy_bridge_token_file", "/dev/shm/quantumedge/policy_bridge.token"),
+        allowed_symbols=symbols, bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue_profile,
+        watcher=watcher, mode=director_mode, dry_run=dry_run,
+        snapshot_max_age_sec=max(15, min(180, float(args.cycle_interval_sec) * 1.5)),
+        event_sink=lambda kind, payload: _append_durable_event(event_log_path, kind, payload),
+    ) if policy_port else None
 
     replay_arg = getattr(args, "record_replay", None)
     replay_recorder: MarketSnapshotRecorder | None = None
@@ -760,7 +891,8 @@ async def run_persistent_session(
         {
             "mode": "DRY_RUN" if dry_run else "LIVE_VST",
             "transport": args.transport,
-            "model": args.model,
+            "director_mode": director_mode,
+            **model_fields,
             "reuse_session": reuse_session,
             "symbols": list(symbols),
             "start_equity_vst": start_equity_vst,
@@ -770,20 +902,34 @@ async def run_persistent_session(
     )
     print(
         f"[START] QuantumEdge VST Session | mode={'DRY_RUN' if dry_run else 'LIVE_VST'} "
-        f"| transport={args.transport} | model={args.model} | reuse_session={reuse_session} | style={trading_style} | scalp_tp_vst={scalp_tp_vst} "
+        f"| transport={args.transport} | stage1_model={model_fields['stage1_model']} "
+        f"| tier2_model={tier2_model} | tier2_escalation_model={tier2_escalation_model} | effective_models=pending "
+        f"| reuse_session={reuse_session} | style={trading_style} | scalp_tp_vst={scalp_tp_vst} "
         f"| persona={persona} stage1_effort={effort1 or 'low'} stage2_effort={effort2 or 'router'} cache_hit_pct=N/A "
         f"| symbols={','.join(symbols)} | TFs=1d/4h(P1)+1h/15m/5m(P2) "
         f"| cap={args.max_margin_vst} VST x {args.max_leverage}x | start_equity={start_equity_vst} VST",
         flush=True,
     )
 
+    def record_watcher_error(kind: str) -> None:
+        error = watcher.last_error or "UNKNOWN"
+        if watcher_error_classes.get(kind) != error:
+            watcher_error_classes[kind] = error
+            with contextlib.suppress(OSError):
+                _append_durable_event(event_log_path, "WATCHER_ERROR", {
+                    "kind": kind, "error_class": error, "traceback": watcher.last_error_frames,
+                    "attempt": watcher.ticks_attempted,
+                })
+
     async def _watcher_loop() -> None:
-        nonlocal watcher_runs
         while not watcher._stop.is_set():
+            tick_started = time.monotonic()
             try:
+                prior_reconcile_errors = watcher.reconcile_errors
                 res = await watcher.check_once()
+                if watcher.reconcile_errors != prior_reconcile_errors:
+                    record_watcher_error("reconcile")
                 watcher.touch_feed_heartbeat()
-                watcher_runs += 1
                 new_acts = res.get("actions") or []
                 with contextlib.suppress(OSError, ValueError, TypeError):
                     invalidated = {
@@ -807,24 +953,24 @@ async def run_persistent_session(
                         },
                     )
             except Exception:
-                pass
+                record_watcher_error("tick")
             try:
-                await asyncio.wait_for(watcher._stop.wait(), timeout=watcher.next_sleep_sec)
+                await asyncio.wait_for(watcher._stop.wait(), timeout=max(0.1, watcher.next_sleep_sec - (time.monotonic() - tick_started)))
             except asyncio.TimeoutError:
                 continue
 
-    watcher_task = asyncio.create_task(_watcher_loop())
+    watcher_task = None
     cycles: list[dict[str, Any]] = []
     errors_log: list[dict[str, Any]] = []
     fatal_traceback: str | None = None
     duration_sec = max(0.0, float(args.duration_minutes) * 60.0)
     t_start_mono = time.monotonic()
-    deadline = t_start_mono + duration_sec
+    deadline = math.inf if getattr(args, "run_until_stopped", False) else t_start_mono + duration_sec
     cg_flag = getattr(args, "enable_coingecko", None)
     enable_coingecko = (
         bool(cg_flag)
         if cg_flag is not None
-        else (not dry_run and str(getattr(args, "transport", "")) != "mock")
+        else (not external_director and not dry_run and str(getattr(args, "transport", "")) != "mock")
     )
     cg_ttl_sec = float(getattr(args, "coingecko_ttl_sec", 600.0))
     ext_intel_client = CoinGeckoIntelClient(ttl_sec=cg_ttl_sec) if enable_coingecko else None
@@ -841,11 +987,12 @@ async def run_persistent_session(
         rate_limiter=session_rate_limiter,
         api_stats=session_api_stats,
         external_intel_client=ext_intel_client,
+        market_context_observer=observe_market_contexts if trading_style == "shark-lock-ddn" else None,
     )
     dispatcher = None
     pairs = {}
     market_leader = {}
-    if runner_mode == "event-driven":
+    if runner_mode == "event-driven" and not external_director:
         dispatcher = EventDrivenTradingLoop(
             orchestrator=orchestrator, prefetch=prefetch, shm_store=shm, hub_bridge=hub_bridge,
             symbols=symbols, poll_tick_sec=getattr(args, "wakeup_tick_sec", 2.0),
@@ -896,6 +1043,7 @@ async def run_persistent_session(
             "status": sess_status,
             "session_status": sess_status,
             "runner_mode": runner_mode,
+            "director_mode": director_mode,
             "venue_id": "BINGX_VST",
             "pairs": pairs,
             "market_leader": market_leader,
@@ -908,7 +1056,7 @@ async def run_persistent_session(
             "transport": args.transport,
             "trading_style": trading_style, "margin_mode": margin_mode,
             "scalp_tp_vst": scalp_tp_vst,
-            "model": args.model,
+            **model_fields,
             "reuse_session": reuse_session,
             "symbols": list(symbols),
             "scoped_realized_pnl_vst": sum(r["realized_net_pnl_vst"] for r in order_ledger.list_closed_trades(symbols=symbols, since_utc=session_started_utc)),
@@ -928,7 +1076,13 @@ async def run_persistent_session(
             "cycles": list(cycles),
             "errors": list(errors_log),
             "fatal_traceback": fatal_traceback,
-            "watcher_runs": watcher_runs,
+            "watcher_attempts": watcher.ticks_attempted,
+            "watcher_runs": watcher.ticks_completed,
+            "watcher_errors": watcher.ticks_failed,
+            "watcher_reconcile_errors": watcher.reconcile_errors,
+            "watcher_quarantined_fills": watcher.quarantined_fills_total,
+            "watcher_last_error": watcher.last_error,
+            "watcher_last_tick_ts_ms": watcher.last_tick_ts_ms,
             "watcher_mode": watcher.last_mode,
             "watcher_actions": list(watcher_actions),
             "exit_cleanup": exit_cleanup,
@@ -965,6 +1119,9 @@ async def run_persistent_session(
                         )
 
     try:
+        if policy_bridge is not None:
+            await policy_bridge.start()
+        watcher_task = asyncio.create_task(_watcher_loop())
         while not stop_requested.is_set():
             trigger = None
             if dispatcher is not None:
@@ -992,14 +1149,26 @@ async def run_persistent_session(
                 regime_sig = _derive_regime_signature(
                     forecasts, bundle.contexts_by_symbol, serializer
                 )
-                audit = await orchestrator.run_decision_cycle(
-                    bundle,
-                    trigger_summary=trigger or f"SESSION_CYCLE_{seq}",
-                    forecasts_by_symbol=forecasts or None,
-                    dry_run=dry_run,
-                    current_seq=seq,
-                    regime_signature=regime_sig,
-                )
+                if policy_bridge is not None:
+                    policy_bridge.publish(bundle)
+                    shm.write_atomic("director_snapshot", policy_bridge.snapshot())
+                if external_director:
+                    audit = DecisionAuditV1(
+                        decision_id=f"snapshot-{bundle.snapshot_id}", snapshot_id=bundle.snapshot_id,
+                        context_hash="", prefix_hash="", model_provider_id="external-tui",
+                        thinking_level=ThinkingLevel.LOW, decision_payload={"action": "DIRECTOR_WAIT"},
+                        validator_passed=True, validator_reason="SNAPSHOT_PUBLISHED",
+                        execution_result={"status": "SKIPPED_HOLD"},
+                    )
+                else:
+                    audit = await orchestrator.run_decision_cycle(
+                        bundle,
+                        trigger_summary=trigger or f"SESSION_CYCLE_{seq}",
+                        forecasts_by_symbol=forecasts or None,
+                        dry_run=dry_run,
+                        current_seq=seq,
+                        regime_signature=regime_sig,
+                    )
                 resync_mode_val = (
                     assembler.last_resync_mode.value
                     if assembler.last_resync_mode is not None
@@ -1014,6 +1183,7 @@ async def run_persistent_session(
                 exec_res = audit.execution_result or {}
                 sizing = dp.get("sizing")
                 usage_snap = usage_ledger.summarize()
+                refresh_effective_models()
 
                 elapsed_s = round(time.monotonic() - t_start_mono, 1)
                 now_utc_str = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
@@ -1344,6 +1514,8 @@ async def run_persistent_session(
         )
         raise
     finally:
+        if policy_bridge is not None:
+            await policy_bridge.stop_accepting()
         for sig, prev in old_handlers.items():
             with contextlib.suppress(Exception):
                 signal.signal(sig, prev)
@@ -1351,12 +1523,13 @@ async def run_persistent_session(
         if dispatcher is not None:
             dispatcher.gate.shadow_logger.close()
         watcher.stop()
-        try:
-            await asyncio.wait_for(watcher_task, timeout=2.0)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            watcher_task.cancel()
-            with contextlib.suppress(Exception):
-                await watcher_task
+        if watcher_task is not None:
+            try:
+                await asyncio.wait_for(watcher_task, timeout=2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                watcher_task.cancel()
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await watcher_task
 
         if hub_bridge is not None:
             with contextlib.suppress(Exception):
@@ -1367,6 +1540,7 @@ async def run_persistent_session(
 
         should_close_on_exit = (
             not dry_run
+            and watcher_task is not None
             and bool(args.close_on_exit)
             and (not unhandled_crash or bool(getattr(args, "close_on_crash", False)))
         )
@@ -1420,6 +1594,11 @@ async def run_persistent_session(
                 )
                 exit_cleanup["cancelled_orders"][sym] = c_res.get("cancelled_count", 0)
 
+        if not dry_run:
+            try:
+                await watcher.reconcile_all_pending_fills()
+            except Exception as exc:
+                errors_log.append({"error": f"FINAL_RECONCILE_FAILED: {exc}"})
         end_status = await asyncio.to_thread(
             fetch_vst_status,
             ex_client,
@@ -1431,6 +1610,7 @@ async def run_persistent_session(
         end_equity_vst = end_eq_bd["total_vst"]
         end_scoped = scope_vst_status_to_symbols(end_status, symbols)
         usage_summary = usage_ledger.summarize()
+        refresh_effective_models()
         if local_transport is not None:
             with contextlib.suppress(Exception):
                 await local_transport.close()
@@ -1438,6 +1618,8 @@ async def run_persistent_session(
         order_fsm.close()
         thesis_store.close()
         usage_ledger.close()
+        if policy_bridge is not None:
+            await policy_bridge.close()
 
     prefix_hashes = [c["prefix_hash"] for c in cycles if c.get("prefix_hash")]
     prefix_hash_stable = len(set(prefix_hashes)) <= 1 if prefix_hashes else False
@@ -1517,11 +1699,13 @@ class _SessionParser(argparse.ArgumentParser):
         if diet_codex:
             values.codex_stage1_effort = values.codex_stage1_effort or values.codex_reasoning_effort or "low"
             values.codex_stage2_effort = values.codex_stage2_effort or values.codex_reasoning_effort or "medium"
-        shark = values.trading_style == "shark-cross-hedge"
+        shark = values.trading_style in ("shark-cross-hedge", "shark-lock-ddn")
         if values.margin_mode is None:
             values.margin_mode = "CROSS" if shark else "ISOLATED"
         if values.limit_order_ttl_min is None:
             values.limit_order_ttl_min = 6.0 if shark else 20.0
+        if getattr(values, "tier2_model", None) is None:
+            values.tier2_model = values.model or "gemini-4-carbon"
         return values
 
 
@@ -1547,6 +1731,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Execute against BingX VST sandbox",
     )
+    parser.add_argument("--run-until-stopped", action="store_true", help="Run continuously until SIGTERM or SIGINT")
     parser.add_argument("--duration-minutes", type=float, default=15.0, help="Session duration in minutes (default: 15.0)")
     parser.add_argument("--cycle-interval-sec", type=float, default=180.0, help="Seconds between decision cycles (default: 180.0)")
     parser.add_argument("--protection-interval-sec", type=float, default=5.0, help="PositionProtectionWatcher active interval in seconds (default: 5.0)")
@@ -1554,10 +1739,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--symbols", default=",".join(QUANTUMEDGE_DEFAULT_UNIVERSE), help="Comma-separated symbols (default: BNBUSDT,LINKUSDT,SUIUSDT)")
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
     parser.add_argument("--stage1-model", default=None, help="Optional separate screening model (defaults to --model)")
+    parser.add_argument("--tier2-model", default=None, help="Optional Tier-2 default model (defaults to --model / gemini-4-carbon)")
+    parser.add_argument("--tier2-escalation-model", default="gemini-4-neon", help="Tier-2 escalation model for deep locks/conflicts (default: gemini-4-neon)")
+    parser.add_argument("--deep-lock-escalation-vst", type=float, default=150.0, help="LockDebt VST threshold for Tier-2 Neon High escalation (default: 150.0)")
+    parser.add_argument("--hedge-trigger-atr-mult", type=float, default=1.25, help="Adaptive hedge trigger ATR multiplier (default: 1.25)")
+    parser.add_argument("--hedge-trigger-spread-mult", type=float, default=3.0, help="Adaptive hedge trigger spread multiplier (default: 3.0)")
+    parser.add_argument("--lock-scalp-chunk-pct", type=float, default=0.25, help="Lock DDN max step fraction per scalp chunk (default: 0.25)")
+    parser.add_argument("--lock-trim-alloc", type=float, default=0.70, help="Profit-Funded Trim RealizedBank allocation ratio (default: 0.70)")
+    parser.add_argument("--lock-exit-target-vst", type=float, default=25.0, help="Clean profit exit target P_liq in VST (default: 25.0)")
+    parser.add_argument("--lock-order-tif", choices=("PostOnly", "GTC", "IOC"), default="PostOnly", help="Lock DDN normal order timeInForce (default: PostOnly)")
     parser.add_argument('--min-risk-vst', type=float, default=25.0)
     parser.add_argument('--max-risk-vst', type=float, default=40.0)
     parser.add_argument('--fail-on-foreign-positions', action='store_true')
-    parser.add_argument('--trading-style' , choices=('standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge'), default='standard')
+    parser.add_argument('--trading-style' , choices=('standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge', 'shark-lock-ddn'), default='standard')
     parser.add_argument('--allow-hedge', action='store_true')
     parser.add_argument('--no-llm-loss-close', action='store_true')
     parser.add_argument('--scalp-tp-vst', type=float, default=None)
@@ -1592,6 +1786,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--auto-hedge-loss-vst", type=float, default=45.0)
     parser.add_argument("--limit-order-ttl-min", type=float, default=None, help="Cancel unfilled entry LIMIT orders older than N minutes (default: 20.0, 0=disabled)")
     parser.add_argument("--no-breakeven-sl", dest="enable_breakeven_sl", action="store_false", default=True, help="Disable deterministic breakeven SL move in watcher")
+    parser.add_argument("--director-mode", choices=("internal-llm", "external-tui"), default="internal-llm")
+    parser.add_argument("--policy-bridge-port", type=int, default=0)
+    parser.add_argument("--policy-bridge-token-file", default="/dev/shm/quantumedge/policy_bridge.token")
     parser.add_argument("--no-btc-leader", dest="include_btc_leader", action="store_false", default=True, help="Disable read-only BTC_LEADER pulse in PreFetchCoordinator")
     cg_grp = parser.add_mutually_exclusive_group()
     cg_grp.add_argument("--enable-coingecko", dest="enable_coingecko", action="store_true", default=None, help="Enable CoinGecko global market intelligence (default: auto-enabled on --live-vst)")

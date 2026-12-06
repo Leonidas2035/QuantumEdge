@@ -379,7 +379,7 @@ def test_position_protection_zero_llm_orphan_cleanup_and_emergency_close(
     assert "EMERGENCY_CLOSE_LONG:BTCUSDT" in res_emerg["actions"]
     assert "EMERGENCY_CLOSE_SHORT:ETHUSDT" in res_emerg["actions"]
     assert len(danger_client.submitted_orders) == 2
-    assert all(o["params"]["reduceOnly"] is True for o in danger_client.submitted_orders)
+    assert all("reduceOnly" not in o["params"] for o in danger_client.submitted_orders)
 
 
 def test_eval_wakeup_shadow_72h_meets_acceptance_gates(tmp_path: Path) -> None:
@@ -715,7 +715,7 @@ def test_move_vst_stop_loss_creates_new_first_and_cancels_old() -> None:
     assert events[0][3] == "sell"
     assert events[1] == ("cancel_order", "old-sl-1", "BNB/USDT:USDT")
     assert c_ok.last_create_params["positionSide"] == "LONG"
-    assert c_ok.last_create_params["reduceOnly"] is True
+    assert "reduceOnly" not in c_ok.last_create_params
     assert c_ok.last_create_params["stopPrice"] == 600.72
     assert str(c_ok.last_create_params["clientOrderId"]).startswith("qe-be-")
 

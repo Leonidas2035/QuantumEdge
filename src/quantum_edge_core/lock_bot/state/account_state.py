@@ -60,3 +60,21 @@ class AccountState:
         if not distances:
             return None
         return min(distances)
+
+    def update_from_exchange(self, *, positions=None, totals=None):
+        """Canonical update path preserves explicit zero quantities and separates PnL from margin."""
+        if positions is not None:
+            self.long_qty = self.short_qty = 0.
+            for position in positions:
+                side = str(position.get("positionSide") or position.get("side") or "").upper()
+                qty = position.get("contracts", position.get("positionAmt"))
+                if qty is not None and side in ("LONG","SHORT"):
+                    setattr(self,side.lower()+"_qty",abs(float(qty)))
+                    avg = position.get("entry_price",position.get("entryPrice"))
+                    if avg is not None:
+                        setattr(self,side.lower()+"_avg_px",float(avg))
+        if totals is not None:
+            for source,target in (("totalUnrealizedProfit","unrealized_pnl"),
+                                  ("totalMaintMargin","maintenance_margin"),("equity","equity")):
+                if totals.get(source) is not None:
+                    setattr(self,target,float(totals[source]))

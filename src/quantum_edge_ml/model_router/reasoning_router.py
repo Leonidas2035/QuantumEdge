@@ -206,5 +206,38 @@ class ReasoningEffortRouter:
 
         return False, "LOCAL_STAGE1_SUFFICIENT_HOLD"
 
+    def select_tier2_model_and_effort(
+        self,
+        *,
+        lock_debt_vst: float = 0.0,
+        cross_risk_pct: float = 0.0,
+        is_lock_management: bool = False,
+        btc_impulse_conflict: bool = False,
+        complexity_score: float = 0.0,
+        deep_lock_threshold_vst: float = 150.0,
+        default_model_id: str | None = None,
+        escalation_model_id: str = "gemini-4-neon",
+    ) -> tuple[str, ThinkingLevel, str]:
+        """Select Tier-2 model & thinking level: Carbon Medium by default, Neon High on deep lock/conflict."""
+        escalate = (
+            float(lock_debt_vst) >= float(deep_lock_threshold_vst)
+            or float(cross_risk_pct) >= 15.0
+            or (bool(is_lock_management) and bool(btc_impulse_conflict))
+            or float(complexity_score) >= 0.65
+        )
+        if escalate:
+            esc_model = str(escalation_model_id or "gemini-4-neon")
+            return (
+                esc_model,
+                clamp_thinking_level(esc_model, ThinkingLevel.HIGH),
+                "ESCALATE_NEON_HIGH_DEEP_LOCK_OR_CONFLICT",
+            )
+        base_model = str(default_model_id or self.model_id or "gemini-4-carbon")
+        return (
+            base_model,
+            clamp_thinking_level(base_model, ThinkingLevel.MEDIUM),
+            "DEFAULT_CARBON_MEDIUM",
+        )
+
 
 __all__ = ["ReasoningEffortRouter"]

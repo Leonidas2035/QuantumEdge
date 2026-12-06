@@ -219,6 +219,7 @@ class HubSnapshotBridge:
         out = dict(snap)
         for field in ("bids", "asks"):
             out[field] = [list(level) for level in snap.get(field, [])]
+        out["source"] = "hub_shm_ram" if from_shm else "hub_zmq_ram"
         out["age_sec"] = round(age, 4)
         venue = str(snap.get("feed_venue_id") or ("UNKNOWN" if from_shm else self.feed_venue_id)).upper()
         out["feed_venue_id"] = venue

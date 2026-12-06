@@ -49,3 +49,17 @@ def build_bingx_order_params(intent: str, hedged: bool = True) -> dict:
         }
 
     raise ValueError(f"Unknown order intent: {intent!r}")
+
+
+def _build_safe_bingx_wire_params(mapped, coid, order_type, post_only=False, immediate_or_cancel=False):
+    if post_only and immediate_or_cancel:
+        raise ValueError("PostOnly and IOC are mutually exclusive")
+    params = {"positionSide": mapped["positionSide"], "hedged": mapped["hedged"], "clientOrderId": coid}
+    if not mapped["hedged"]:
+        params["reduceOnly"] = bool(mapped.get("reduceOnly", False))
+    if order_type.lower() == "limit":
+        if post_only:
+            params.update(timeInForce="PostOnly", postOnly=True)
+        elif immediate_or_cancel:
+            params["timeInForce"] = "IOC"
+    return params

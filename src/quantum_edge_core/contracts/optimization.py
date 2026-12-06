@@ -170,7 +170,7 @@ class ScreeningDecisionV1(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     market_regime_summary: str = Field(..., max_length=400)
-    action: Literal["HOLD", "DRILL_DOWN", "MANAGE_OPEN_POSITION"]
+    action: Literal["HOLD", "DRILL_DOWN", "MANAGE_OPEN_POSITION", "MANAGE_LOCK"]
     candidate_symbol: str | None = None
     hold_blocker_code: HoldBlockerCode = HoldBlockerCode.NONE
     candidate_rationale: str = Field(..., max_length=400)
@@ -220,7 +220,7 @@ class ScreeningDecisionV1(BaseModel):
         return data
 
     @property
-    def stage1_action(self) -> Literal["HOLD", "DRILL_DOWN", "MANAGE_OPEN_POSITION"]:
+    def stage1_action(self) -> Literal["HOLD", "DRILL_DOWN", "MANAGE_OPEN_POSITION", "MANAGE_LOCK"]:
         return self.action
 
     @field_validator("market_regime_summary", "candidate_rationale", mode="before")
@@ -240,14 +240,72 @@ class ScreeningDecisionV1(BaseModel):
 
     @model_validator(mode="after")
     def _validate_candidate(self) -> ScreeningDecisionV1:
-        if self.action in ("DRILL_DOWN", "MANAGE_OPEN_POSITION") and not self.candidate_symbol:
+        if self.action in ("DRILL_DOWN", "MANAGE_OPEN_POSITION", "MANAGE_LOCK") and not self.candidate_symbol:
             raise ValueError(
-                "candidate_symbol is required for DRILL_DOWN / MANAGE_OPEN_POSITION."
+                "candidate_symbol is required for DRILL_DOWN / MANAGE_OPEN_POSITION / MANAGE_LOCK."
             )
         if self.action == "HOLD" and self.hold_blocker_code == HoldBlockerCode.NONE:
             raise ValueError(
                 "Trade-or-Justify: HOLD requires an explicit hold_blocker_code != NONE."
             )
+        return self
+
+
+class LockPolicyIntentV1(BaseModel):
+    """Supervisor policy intent consumed by 5s LockDDNController."""
+
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
+
+    symbol: str = Field(..., min_length=4, max_length=20)
+    lock_id: str = Field(..., min_length=1, max_length=64)
+    sequence: int = Field(..., ge=1)
+    snapshot_id: str = Field(..., min_length=1, max_length=64)
+    expires_at_ms: int = Field(..., gt=0)
+    mode: Literal[
+        "LOCK_RANGE_SCALP",
+        "LOCK_TREND_UNLOCK",
+        "PANIC_LOCK",
+        "CLOSE_LOCK_PROFIT",
+        "HOLD_LOCK_WAIT",
+    ]
+    target_net_delta: float = Field(0.0, ge=-0.70, le=0.70)
+    max_hedge_ratio: float = Field(1.0, ge=0.50, le=1.25)
+    scalp_chunk_pct: float = Field(0.15, ge=0.10, le=0.30)
+    scalp_upper_limit: float | None = Field(default=None, gt=0)
+    scalp_lower_limit: float | None = Field(default=None, gt=0)
+    trim_losing_leg_pct: float = Field(0.0, ge=0.0, le=0.25)
+    trim_price_limit: float | None = Field(default=None, gt=0)
+    budget_from_realized_bank_vst: float = Field(0.0, ge=0.0)
+    profit_trim_alloc_ratio: float = Field(0.70, ge=0.50, le=0.85)
+    trail_winning_leg_bps: float | None = Field(default=None, ge=15.0, le=250.0)
+    be_protect_price: float | None = Field(default=None, gt=0)
+    exit_profit_target_vst: float = Field(25.0, ge=0.0, le=500.0)
+    rationale: str = Field(..., min_length=8, max_length=220)
+
+    @field_validator("symbol")
+    @classmethod
+    def _normalize_symbol(cls, value: str) -> str:
+        return _normalize_trading_symbol(value)
+
+    @model_validator(mode="after")
+    def _validate_policy_semantics(self) -> LockPolicyIntentV1:
+        if self.mode == "PANIC_LOCK":
+            self.target_net_delta = 0.0
+            self.max_hedge_ratio = 1.0
+        elif self.mode == "LOCK_RANGE_SCALP":
+            if abs(self.target_net_delta) > 0.25:
+                raise ValueError("LOCK_RANGE_SCALP requires |target_net_delta| <= 0.25.")
+            if (
+                self.scalp_upper_limit is not None
+                and self.scalp_lower_limit is not None
+                and self.scalp_upper_limit <= self.scalp_lower_limit
+            ):
+                raise ValueError("scalp_upper_limit must be strictly greater than scalp_lower_limit.")
+        elif self.mode == "LOCK_TREND_UNLOCK":
+            if self.trail_winning_leg_bps is None:
+                raise ValueError("LOCK_TREND_UNLOCK requires trail_winning_leg_bps.")
+        if self.trim_losing_leg_pct > 0.0 and self.budget_from_realized_bank_vst <= 0.0:
+            raise ValueError("trim_losing_leg_pct > 0 requires budget_from_realized_bank_vst > 0.")
         return self
 
 
@@ -285,12 +343,14 @@ class TradeDecisionV2(BaseModel):
         "CLOSE_SHORT",
         "REDUCE",
         "HOLD",
+        "SET_LOCK_POLICY",
     ]
     symbol: str = Field(..., min_length=4, max_length=20)
     hold_blocker_code: HoldBlockerCode = HoldBlockerCode.NONE
     thesis_status: Literal["NEW", "CONFIRMED", "WEAKENED", "INVALIDATED"] = "NEW"
     confidence: float = Field(..., ge=0.0, le=1.0)
     evidence_refs: list[str] = Field(default_factory=list, max_length=8)
+    lock_policy: LockPolicyIntentV1 | None = None
 
     @field_validator("symbol")
     @classmethod
@@ -312,6 +372,8 @@ class TradeDecisionV2(BaseModel):
             raise ValueError(
                 "Trade-or-Justify: HOLD requires a non-NONE hold_blocker_code."
             )
+        if self.action == "SET_LOCK_POLICY" and self.lock_policy is None:
+            raise ValueError("SET_LOCK_POLICY requires a valid lock_policy payload.")
         if self.action in ("OPEN_LONG", "OPEN_SHORT"):
             if self.sl_price is None or self.tp_price is None:
                 raise ValueError(
