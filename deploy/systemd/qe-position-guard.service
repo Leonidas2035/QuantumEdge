@@ -1,0 +1,22 @@
+[Unit]
+Description=QuantumEdge Independent position protection check (BingX VST paper profile)
+
+[Service]
+Type=notify
+User=layman
+WorkingDirectory=/home/layman/QuantumEdge
+Environment=PYTHONPATH=/home/layman/QuantumEdge/src:/home/layman/QuantumEdge
+Environment=REAL_TRADING=false
+Environment=QE_VENUE_ID=BINGX_VST
+ExecStart=/home/layman/QuantumEdge/.venv/bin/python -m quantum_edge_core.ops.sd_notify guard
+Restart=on-failure
+RestartSec=5s
+NotifyAccess=main
+WatchdogSec=30s
+MemoryMax=512M
+CPUQuota=100%
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

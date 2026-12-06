@@ -1,22 +1,15 @@
-bot_id: "dyndca_v1"
-mode: "live" # paper або live
-market_data:
-  zmq_port: 5555
-  topics:
-    - "ETHUSDT:depth_l2"
-    - "ETHUSDT:trade"
-telemetry:
-  zmq_port: 5567
-strategy:
-  grid_spacing_pct: 0.5
-  gamma: 1.2
-  atr_period: 14
-  wall_detection_threshold: 10.0
-execution:
-  base_profit_pct: 1.0
-  funding_comp_pct: 0.2
-  total_capital_vst: 150000.0
-  max_orders_per_side: 15
-  initial_order_qty: 0.01
-  order_value_pct_balance: 0.03
-  min_order_value_vst: 500.0
+symbol: XRPUSDT
+capital_budget_vst: 1000.0
+leverage: 20
+base_margin_vst: 120.0
+safety_margins_vst: [120.0, 160.0, 200.0]
+hedge_ratio: 0.60
+grid_spacing_pct: 0.45
+gamma: 1.25
+base_profit_pct: 0.45
+funding_comp_pct: 0.20
+target_net_tp_vst: 12.0
+trailing_pullback_vst: 3.0
+max_allowed_spread_bps: 35.0
+max_spread_grid_ratio: 0.85
+enable_magnet_effect: true

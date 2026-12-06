@@ -104,6 +104,12 @@ class HarnessBridge:
         current_price: float,
         open_positions_count: int = 0,
         position_qty: float | None = None,
+        *,
+        open_positions: list[dict[str, Any]] | None = None,
+        open_orders: list[dict[str, Any]] | None = None,
+        protective_close: bool = False,
+        dca_level_limit: int | None = None,
+        immediate_or_cancel: bool = False,
     ) -> OrderResult:
         parsed = (
             decision
@@ -115,6 +121,10 @@ class HarnessBridge:
             current_price=current_price,
             open_positions_count=open_positions_count,
             position_qty=position_qty,
+            **({'open_positions': open_positions, 'open_orders': open_orders, 'protective_close': protective_close}
+               if open_positions is not None or open_orders is not None or protective_close else {}),
+            **({"dca_level_limit": dca_level_limit} if dca_level_limit is not None else {}),
+            **({"immediate_or_cancel": True} if immediate_or_cancel else {}),
         )
         self._append_journal(parsed, result)
         return result

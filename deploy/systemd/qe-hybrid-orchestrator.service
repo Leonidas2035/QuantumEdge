@@ -1,0 +1,27 @@
+[Unit]
+Description=QuantumEdge Event-driven VST paper session (mock LLM transport)
+Wants=qe-market-hub.service qe-local-llm.service qe-position-guard.service
+After=qe-market-hub.service qe-local-llm.service qe-position-guard.service
+
+[Service]
+Type=notify
+User=layman
+WorkingDirectory=/home/layman/QuantumEdge
+Environment=PYTHONPATH=/home/layman/QuantumEdge/src:/home/layman/QuantumEdge
+Environment=REAL_TRADING=false
+Environment=QE_VENUE_ID=BINGX_VST
+ExecStart=/home/layman/QuantumEdge/.venv/bin/python -m quantum_edge_core.ops.sd_notify orchestrator \
+    --mode event-driven --dry-run --transport mock --no-coingecko --duration-minutes 10080 \
+    --trading-style arena_standard --min-risk-vst 25.0 --max-risk-vst 40.0 \
+    --max-leverage 50 --limit-order-ttl-min 20.0 --fail-on-foreign-positions
+Restart=on-failure
+RestartSec=5s
+NotifyAccess=main
+WatchdogSec=30s
+MemoryMax=4G
+CPUQuota=300%
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

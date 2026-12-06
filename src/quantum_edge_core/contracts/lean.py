@@ -70,3 +70,22 @@ class FullMarketContext(BaseModel):
     account_state: dict[str, Any] = Field(default_factory=dict)
     risk_limits: dict[str, Any] = Field(default_factory=dict)
     raw_extras: dict[str, Any] = Field(default_factory=dict)
+
+
+from quantum_edge_core.contracts.optimization import (  # noqa: E402, F401
+    CritiqueVerdictV1,
+    DecisionAuditV1,
+    DecisionEventV1,
+    ExternalAdvisoryV1,
+    ForecastBundleV1,
+    HoldBlockerCode,
+    MarketFeatureSetV1,
+    RequestStatus,
+    ScenarioEvalV1,
+    ScreeningDecisionV1,
+    SymbolScenariosV1,
+    ThinkingLevel,
+    TradeDecisionV2,
+    TransportChannel,
+    UsageRecordV1,
+)
