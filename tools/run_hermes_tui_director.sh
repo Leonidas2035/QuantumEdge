@@ -5,7 +5,11 @@ repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 python_bin="$repo/.venv/bin/python"
 hermes="/home/layman/.local/bin/hermes"
 profile="$repo/runtime/hermes_tui_director_home"
-model="google/gemini-4-hydrogen"
+model="gemini-4-hydrogen-medium"
+provider="custom"
+base_url="http://127.0.0.1:8045/v1"
+local_proxy_key="sk-antigravity-local"
+skip_proxy_check=0
 port=8765
 check=0
 show_prompt=0
@@ -14,6 +18,9 @@ while (($#)); do
         --check-only) check=1; shift ;;
         --print-director-prompt) show_prompt=1; shift ;;
         --model) model="${2:?missing model}"; shift 2 ;;
+        --provider) provider="${2:?missing provider}"; shift 2 ;;
+        --base-url) base_url="${2:?missing base URL}"; shift 2 ;;
+        --skip-proxy-check) skip_proxy_check=1; shift ;;
         --bridge-port) port="${2:?missing port}"; shift 2 ;;
         *) printf 'Unknown argument %s\n' "$1" >&2; exit 2 ;;
     esac
@@ -24,7 +31,9 @@ if ((check)); then
 fi
 token_file="${QE_POLICY_BRIDGE_TOKEN_FILE:-/dev/shm/quantumedge/policy_bridge.token}"
 cd "$repo"
-PYTHONPATH="$repo/src:$repo" "$python_bin" - "$repo" "$profile" "$model" "$port" "$token_file" "$check" "$show_prompt" "$hermes" <<'PY'
+PYTHONPATH="$repo/src:$repo" "$python_bin" - "$repo" "$profile" "$model" "$port" "$token_file" "$check" "$show_prompt" \
+    "$provider" "$base_url" "$local_proxy_key" "$skip_proxy_check" <<'PY'
+import http.client
 import json
 import os
 from pathlib import Path
@@ -32,15 +41,24 @@ import re
 import shlex
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
 from tools.qe_hermes_mcp_server import TOOLS, bridge_call
 
-repo, profile, model, port, token_file, check, show, hermes = sys.argv[1:]
+repo, profile, model, port, token_file, check, show, provider, base_url, proxy_key, skip_proxy_check = sys.argv[1:]
 repo, profile = Path(repo), Path(profile).absolute()
 default = repo / "runtime" / "hermes_tui_director_home"
 if not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,100}", model) or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
     raise SystemExit("Invalid model or bridge port")
+base_url = base_url.rstrip("/")
+url = urlsplit(base_url)
+if (not re.fullmatch(r"[A-Za-z0-9_.:-]{1,60}", provider)
+        or url.scheme not in ("http", "https") or not url.hostname
+        or url.username is not None or url.password is not None
+        or url.query or url.fragment or any(c.isspace() or ord(c) < 32 for c in base_url)):
+    raise SystemExit("Invalid provider or base URL")
+proxy_port = url.port
 if (profile.resolve() != profile or ".hermes" in profile.parts or
         (profile != default and not (check == "1" and any(p in profile.parents for p in (Path("/tmp"), Path("/dev/shm")))))):
     raise SystemExit("Refusing profile outside the isolated runtime directory")
@@ -84,7 +102,9 @@ endpoint = f"http://127.0.0.1:{int(port)}"
 disabled = ["terminal", "file", "web", "browser", "skills", "memory", "session_search",
             "delegation", "cronjob", "code_execution", "context_engine"]
 config = {
-    "model": {"default": model},
+    "model": {"provider": provider, "base_url": base_url, "default": model},
+    "fallback_model": [],
+    "fallback_providers": [],
     "platform_toolsets": {"cli": ["quantumedge_bridge"], "tui": ["quantumedge_bridge"]},
     "agent": {"disabled_toolsets": disabled, "max_turns": 12},
     "skills": {"external_dirs": [], "inline_shell": False},
@@ -95,9 +115,13 @@ config = {
         "env": {"QE_POLICY_BRIDGE_URL": endpoint, "QE_POLICY_BRIDGE_TOKEN_FILE": token_file},
     }},
 }
+if provider == "custom":
+    config["model"].update(api_key=proxy_key, api_mode="chat_completions")
+    config["providers"] = {"custom": {"request_timeout_seconds": 180, "stale_timeout_seconds": 300}}
 for relative, content in (
     ("SOUL.md", soul), ("memories/MEMORY.md", memory), ("memories/USER.md", user),
     ("config.yaml", json.dumps(config, ensure_ascii=False, indent=2) + "\n"),
+    (".env", f"OPENAI_API_KEY={proxy_key}\nHERMES_API_TIMEOUT=180\n"),
 ):
     destination = profile / relative
     with tempfile.NamedTemporaryFile(dir=destination.parent, mode="w", encoding="utf-8", delete=False) as out:
@@ -116,7 +140,23 @@ if check == "1":
     print(f"HERMES_TUI_STATIC_EST_TOKENS={tokens}")
     print(f"MCP_SCHEMA_EST_TOKENS={schema_tokens}")
     print(f"POLICY_BRIDGE_HEALTH={state}")
-    print(f"LAUNCH={shlex.join([str(repo / 'tools/run_hermes_tui_director.sh'), '--model', model, '--bridge-port', port])}")
+    if skip_proxy_check == "1" or url.hostname not in ("127.0.0.1", "::1", "localhost"):
+        proxy_status = "SKIPPED"
+    else:
+        connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        connection = connection_type(url.hostname, proxy_port, timeout=2)
+        try:
+            connection.request("GET", f"{url.path}/models")
+            with connection.getresponse() as response:
+                proxy_status = str(response.status == 200).lower()
+        except (OSError, ValueError, http.client.HTTPException):
+            proxy_status = "false"
+        finally:
+            connection.close()
+    print(f"PROXY_REACHABLE={proxy_status}")
+    launch = [str(repo / "tools/run_hermes_tui_director.sh"), "--model", model,
+              "--provider", provider, "--base-url", base_url, "--bridge-port", port]
+    print(f"LAUNCH={shlex.join(launch)}")
 PY
 
 if ((check || show_prompt)); then
@@ -125,5 +165,9 @@ fi
 export HERMES_HOME="$profile"
 export HOME="$profile" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/share" XDG_CACHE_HOME="$profile/cache"
 unset HERMES_PROFILE HERMES_ACTIVE_PROFILE HERMES_CONFIG HERMES_ENV PYTHONPATH
+unset CUSTOM_BASE_URL OPENROUTER_BASE_URL HERMES_INFERENCE_PROVIDER
+if [[ "$provider" == custom ]]; then
+    export OPENAI_API_KEY="$local_proxy_key" OPENAI_BASE_URL="${base_url%/}" HERMES_API_TIMEOUT=180
+fi
 cd "$profile"
-exec "$hermes" --tui
+exec "$hermes" --tui --provider "$provider" --model "$model"

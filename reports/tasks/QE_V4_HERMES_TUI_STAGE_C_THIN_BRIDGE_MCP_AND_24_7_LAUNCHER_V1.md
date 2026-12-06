@@ -61,3 +61,44 @@ tools/run_hermes_tui_director.sh --model google/gemini-4-hydrogen --bridge-port 
 ## 6. Регресія
 
 `compileall` і `bash -n` пройшли. Цільовий набір дав `35 passed`, включно з усіма п’ятьма AST-гардами. Повний прогін 50 файлів активного ядра дав `341 passed, 1 skipped, 2 deselected, 0 failed` із заданими виключеннями. Чинні тестові стоп-умови й суворий VST lock перевірено без біржових викликів.
+
+### Доповнення · локальний Antigravity-проксі
+
+Для Hermes TUI використовуйте `provider=custom`, `http://127.0.0.1:8045/v1` і `gemini-4-hydrogen-medium`. Ця команда замінює попередній приклад запуску з ідентифікатором моделі `google/gemini-4-hydrogen`. Лаунчер створює в ізольованому профілі конфіг і файл оточення з правами `0600`, очищає обидва списки fallback та встановлює службове значення для OpenAI-сумісного клієнта. Авторизацію Gemini виконує Antigravity за проксі. Офлайн-перевірка `--check-only` виконує лише локальний `GET /v1/models`, а `--skip-proxy-check` вимикає цей запит.
+
+**Термінал 1 · QuantumEdge VST**
+
+```bash
+cd /home/layman/QuantumEdge
+mkdir -p runtime/hermes_director_session
+REAL_TRADING=false PYTHONPATH=src:. .venv/bin/python tools/run_vst_session.py \
+  --live-vst --director-mode external-tui --policy-bridge-port 8765 \
+  --trading-style shark-lock-ddn --margin-mode CROSS --transport mock \
+  --symbols BNBUSDT,LINKUSDT,SUIUSDT --fail-on-foreign-positions \
+  --run-until-stopped --cycle-interval-sec 60 --protection-interval-sec 5 \
+  --protection-idle-interval-sec 5 --max-leverage 25 --shark-margin-vst 400 \
+  --ledger-db runtime/hermes_director_session/usage.sqlite3 \
+  --order-ledger-db runtime/hermes_director_session/lean_orders.sqlite3 \
+  --thesis-db runtime/hermes_director_session/thesis.sqlite3 \
+  --journal-path runtime/hermes_director_session/journal.jsonl \
+  --event-log-path runtime/hermes_director_session/events.jsonl --close-on-exit
+```
+
+**Термінал 2 · Antigravity OpenAI proxy**
+
+```bash
+cd /home/layman/QuantumEdge
+PYTHONPATH=src:. .venv/bin/python -m tools.agy_openai_proxy \
+  --host 127.0.0.1 --port 8045 --default-model gemini-4-hydrogen-medium
+```
+
+**Термінал 3 · ізольований Hermes TUI**
+
+```bash
+cd /home/layman/QuantumEdge
+env -u HERMES_HOME tools/run_hermes_tui_director.sh --check-only
+tools/run_hermes_tui_director.sh --provider custom \
+  --base-url http://127.0.0.1:8045/v1 --model gemini-4-hydrogen-medium --bridge-port 8765
+```
+
+Офлайн-тести перевірили конфіг, права файлів і маршрут `/v1/models` на тестовому loopback-сервері. Статичний бюджет профілю становить 1 704 оцінкові SP-токени. Живий запит до моделі або запуск TUI не виконувалися.

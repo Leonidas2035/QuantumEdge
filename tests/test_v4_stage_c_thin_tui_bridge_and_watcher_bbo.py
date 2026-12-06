@@ -210,11 +210,21 @@ def test_isolated_hermes_tui_launcher_check_only_budget_and_dot_hermes_untouched
     profile = tmp_path / "director"
     env = dict(os.environ, HOME=str(home), HERMES_HOME=str(profile),
                QE_HERMES_CHECK_HOME=str(profile), QE_POLICY_BRIDGE_TOKEN_FILE=str(tmp_path / "absent"))
-    result = subprocess.run(["bash", "tools/run_hermes_tui_director.sh", "--check-only"],
+    result = subprocess.run(["bash", "tools/run_hermes_tui_director.sh", "--check-only", "--skip-proxy-check"],
                             env=env, check=True, text=True, capture_output=True)
     config = profile / "config.yaml"
     assert stat.S_IMODE(config.stat().st_mode) == 0o600
     loaded = json.loads(config.read_text())
+    assert loaded["model"]["provider"] == "custom"
+    assert loaded["model"]["base_url"] == "http://127.0.0.1:8045/v1"
+    assert loaded["model"]["default"] == "gemini-4-hydrogen-medium"
+    assert loaded["model"]["api_mode"] == "chat_completions"
+    assert not loaded["fallback_model"] and not loaded["fallback_providers"]
+    assert "openrouter" not in config.read_text().lower() and "vertex" not in config.read_text().lower()
+    dotenv = profile / ".env"
+    assert stat.S_IMODE(dotenv.stat().st_mode) == 0o600
+    assert "OPENAI_API_KEY=sk-antigravity-local" in dotenv.read_text().splitlines()
+    assert "PROXY_REACHABLE=SKIPPED" in result.stdout
     assert loaded["platform_toolsets"] == {"cli": ["quantumedge_bridge"], "tui": ["quantumedge_bridge"]}
     assert {"terminal", "file", "web", "browser", "skills"} <= set(loaded["agent"]["disabled_toolsets"])
     parts = [profile / rel for rel in ("SOUL.md", "memories/MEMORY.md", "memories/USER.md")]
@@ -234,6 +244,39 @@ def test_isolated_hermes_tui_launcher_check_only_budget_and_dot_hermes_untouched
     assert list(global_profile.iterdir()) == [sentinel]
     assert sentinel.read_text() == "leave this profile alone"
     assert global_profile.stat().st_mtime_ns == original.st_mtime_ns
+
+
+def test_director_probe_checks_only_models_on_the_selected_loopback_proxy(tmp_path):
+    async def verify():
+        requests = []
+
+        async def handle(reader, writer):
+            requests.append((await reader.readuntil(b"\r\n\r\n")).split(b"\r\n")[0])
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+
+        async with await asyncio.start_server(handle, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}/v1"
+            profile = tmp_path / "director"
+            child = await asyncio.create_subprocess_exec(
+                "bash", "tools/run_hermes_tui_director.sh", "--check-only", "--base-url", url + "/",
+                "--provider", "custom", "--model", "gemini-4-hydrogen-low",
+                stdout=asyncio.subprocess.PIPE,
+                env=dict(os.environ, QE_HERMES_CHECK_HOME=str(profile),
+                         QE_POLICY_BRIDGE_TOKEN_FILE=str(tmp_path / "absent")),
+            )
+            out, _ = await asyncio.wait_for(child.communicate(), timeout=10)
+        assert child.returncode == 0
+        assert requests == [b"GET /v1/models HTTP/1.1"]
+        assert b"PROXY_REACHABLE=true" in out
+        config = json.loads((profile / "config.yaml").read_text())
+        assert config["model"]["base_url"] == url
+        assert config["model"]["default"] == "gemini-4-hydrogen-low"
+        assert config["fallback_providers"] == config["fallback_model"] == []
+
+    asyncio.run(verify())
 
 
 def test_run_vst_session_cli_parses_external_tui_and_policy_bridge_flags(tmp_path, monkeypatch):
