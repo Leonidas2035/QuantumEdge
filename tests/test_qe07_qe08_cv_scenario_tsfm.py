@@ -451,3 +451,67 @@ def test_benchmark_tsfm_shadow_synthetic_cli_runs_and_p0_p1_p2_tokens_within_bud
         assert p2_tok >= 2_050
     finally:
         store.close()
+
+
+def test_kronos_ohlcv_and_disagreement_diagnostics():
+    from quantum_edge_ml.forecasting.tsfm_shadow import (
+        KronosSmallShadowAdapter, evaluate_disagreement_diagnostics,
+    )
+
+    def predict(frame, horizon):
+        assert horizon == 3
+        assert list(frame.columns) == ["open", "high", "low", "close", "volume"]
+        return (-3, 2, 5)
+
+    adapter = KronosSmallShadowAdapter(predict_override=predict)
+    assert adapter.predict_quantiles_bps(ohlcv=np.ones((30, 5))).q50_ret_bps == 2
+    diagnostics = evaluate_disagreement_diagnostics([
+        dict(disagreement_level="HIGH", lgbm_q50_bps=10, y_true_bps=-30),
+    ])
+    assert diagnostics["HIGH"]["baseline_mae_bps"] == 40
+    assert diagnostics["LOW"]["n"] == 0
+
+
+def test_arena_cli_uses_only_closed_bars(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import hashlib
+    import json
+    from quantum_edge_core.market_data import replay_store
+    from tools import benchmark_tsfm_shadow as bench
+
+    step = 900_000
+    t0 = 120 * step + 1
+    manifest = {"symbols": ["BTCUSDT"]}
+    manifest["dataset_sha256"] = hashlib.sha256(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    (tmp_path / "frozen_t0_windows.jsonl.gz").write_bytes(b"fixture")
+    df = bench.generate_synthetic_15m_bars()
+    df["ts"] = np.arange(len(df)) * step
+
+    class Store:
+        eval_end_ms = t0 + 3 * step
+
+        def __init__(self, _):
+            self.manifest = manifest
+
+        def load_frozen_windows(self, _):
+            return [SimpleNamespace(t0_ms=t0, window_id="fixture", regime_bucket="BULL")]
+
+        def slice_closed_bars(self, symbol, tf, stamp, limit):
+            return df[df.ts + step <= stamp].tail(limit)
+
+    monkeypatch.setattr(replay_store, "CausalArenaDatasetStore", Store)
+    import quantum_edge_ml.forecasting.tsfm_shadow as shadow
+    for name in ("Chronos2ShadowAdapter", "KronosSmallShadowAdapter"):
+        monkeypatch.setattr(shadow, name, lambda: shadow._BaseLazyTSFMAdapter(
+            predict_override=lambda frame, horizon: (0, 0, 0)
+        ))
+    out = tmp_path.parent / f"{tmp_path.name}_output.json"
+    assert bench.main(["--arena-dataset-dir", str(tmp_path), "--out-json", str(out)]) == 0
+    rows = json.loads(out.read_text())["records"]
+    assert [row["horizon"] for row in rows] == [1, 3]
+    for row in rows:
+        expected = (df.close.iloc[119 + row["horizon"]] / df.close.iloc[119] - 1) * 10_000
+        assert abs(row["y_true_bps"] - expected) < 1e-9

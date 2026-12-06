@@ -75,3 +75,6 @@ models/*.gguf
 
 # Frozen arena market archives
 *.parquet
+
+.venv_tsfm/
+models/tsfm_cache/

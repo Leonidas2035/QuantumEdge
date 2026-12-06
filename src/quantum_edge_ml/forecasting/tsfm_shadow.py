@@ -13,6 +13,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import importlib.util
 import math
+import os
+from threading import Lock
 import subprocess
 import time
 from typing import Any, Literal
@@ -22,6 +24,7 @@ import pandas as pd
 
 
 MAX_SAFE_RTX4060_VRAM_MIB: int = 7_372
+_KRONOS_RNG_LOCK = Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +241,8 @@ class _BaseLazyTSFMAdapter:
             else:
                 q10, q50, q90 = self._run_native_inference(ohlcv_df, int(horizon_steps))
             q_lo, q_mid, q_hi = sorted((float(q10), float(q50), float(q90)))
+            if not all(map(math.isfinite, (q_lo, q_mid, q_hi))):
+                raise ValueError("Non-finite forecast")
             if self.device.lower().startswith("cuda"):
                 post_vram, _ = check_cuda_vram_guard(
                     self.max_vram_mib, vram_reader=self._vram_reader
@@ -257,7 +262,7 @@ class _BaseLazyTSFMAdapter:
             return TSFMShadowResult(
                 model_name=self.model_name,
                 device=self.device,
-                status="ERROR",
+                status="UNAVAILABLE" if isinstance(exc, (ImportError, OSError)) else "ERROR",
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 peak_vram_mib=peak_vram,
                 error=str(exc),
@@ -275,31 +280,19 @@ class Chronos2ShadowAdapter(_BaseLazyTSFMAdapter):
     def _run_native_inference(
         self, ohlcv_df: pd.DataFrame, horizon_steps: int
     ) -> tuple[float, float, float]:
-        from chronos import Chronos2Pipeline  # type: ignore[import-not-found]
+        import torch
+        from chronos import Chronos2Pipeline
 
         if self._pipe is None:
+            if self.device == "cpu":
+                torch.set_num_threads(min(torch.get_num_threads(), int(os.getenv("OMP_NUM_THREADS", "4")), 8))
             self._pipe = Chronos2Pipeline.from_pretrained(self.repo_id, device_map=self.device)
-        last_p = float(ohlcv_df["close"].iloc[-1])
-        df = pd.DataFrame(
-            {
-                "item_id": "asset",
-                "timestamp": pd.date_range("2026-01-01", periods=len(ohlcv_df), freq="15min"),
-                "target": ohlcv_df["close"].values.astype(np.float64),
-            }
-        )
-        pred = self._pipe.predict_df(
-            df,
-            prediction_length=horizon_steps,
-            quantile_levels=[0.1, 0.5, 0.9],
-            id_column="item_id",
-            timestamp_column="timestamp",
-            target="target",
-        )
-        return (
-            (float(pred["0.1"].iloc[-1]) - last_p) / max(last_p, 1e-12) * 10_000.0,
-            (float(pred["0.5"].iloc[-1]) - last_p) / max(last_p, 1e-12) * 10_000.0,
-            (float(pred["0.9"].iloc[-1]) - last_p) / max(last_p, 1e-12) * 10_000.0,
-        )
+        closes = ohlcv_df["close"].to_numpy(dtype=np.float32)
+        with torch.no_grad():
+            forecasts, _ = self._pipe.predict_quantiles(
+                [closes], prediction_length=horizon_steps, quantile_levels=[0.1, 0.5, 0.9],
+            )
+        return tuple((float(price) / closes[-1] - 1) * 10_000 for price in forecasts[0][0, -1])
 
 
 class TimesFM25ShadowAdapter(_BaseLazyTSFMAdapter):
@@ -339,34 +332,75 @@ class KronosSmallShadowAdapter(_BaseLazyTSFMAdapter):
     license_id = "MIT"
     required_module = "model"
 
-    def _run_native_inference(
-        self, ohlcv_df: pd.DataFrame, horizon_steps: int
-    ) -> tuple[float, float, float]:
-        from model import Kronos, KronosPredictor, KronosTokenizer  # type: ignore[import-not-found]
+    def __init__(self, *, sample_count: int = 5, seed: int = 42, **kwargs) -> None:
+        super().__init__(**kwargs)
+        if sample_count < 2:
+            raise ValueError("At least two Kronos trajectories are required")
+        self.sample_count = sample_count
+        self.seed = seed
+
+    def predict_quantiles_bps(self, closes=None, *, ohlcv=None, horizon_steps: int = 3):
+        data = ohlcv if ohlcv is not None else closes
+        columns = ["open", "high", "low", "close", "volume"]
+        if isinstance(data, pd.DataFrame):
+            frame = data.copy()
+        else:
+            values = np.asarray(data)
+            frame = (pd.DataFrame(values, columns=columns) if values.ndim == 2
+                     else pd.DataFrame({"close": np.atleast_1d(values)}))
+        if "close" in frame:
+            for column in columns[:-2]:
+                if column not in frame:
+                    frame[column] = frame.close
+            if "volume" not in frame:
+                frame["volume"] = 0.0
+        return super().predict_quantiles_bps(frame, horizon_steps=horizon_steps)
+
+    def _run_native_inference(self, ohlcv_df, horizon_steps):
+        import torch
+        from model import Kronos, KronosPredictor, KronosTokenizer
 
         if self._pipe is None:
-            tok = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
-            mdl = Kronos.from_pretrained(self.repo_id)
-            self._pipe = KronosPredictor(mdl, tok, device=self.device)
-        last_p = float(ohlcv_df["close"].iloc[-1])
-        x_ts = pd.Series(pd.date_range("2026-01-01", periods=len(ohlcv_df), freq="15min"))
-        y_ts = pd.Series(
-            pd.date_range(
-                x_ts.iloc[-1] + pd.Timedelta(minutes=15),
-                periods=horizon_steps,
-                freq="15min",
+            if self.device == "cpu":
+                torch.set_num_threads(min(torch.get_num_threads(), int(os.getenv("OMP_NUM_THREADS", "4")), 8))
+            tok = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base").eval()
+            mdl = Kronos.from_pretrained(self.repo_id).eval()
+            self._pipe = KronosPredictor(mdl, tok, device=self.device, max_context=512)
+        context = ohlcv_df.tail(512).reset_index(drop=True)
+        if "ts" in context:
+            past = pd.to_datetime(context.ts, unit="ms", utc=True)
+        elif "timestamp" in context:
+            past = pd.to_datetime(context.timestamp, utc=True)
+        else:
+            past = pd.Series(pd.date_range("2026-01-01", periods=len(context), freq="15min"))
+        interval = past.diff().dropna().median()
+        future = pd.Series(pd.date_range(past.iloc[-1] + interval, periods=horizon_steps, freq=interval))
+        # Kronos averages samples internally. Separate batch rows preserve individual paths.
+        frame = context[["open", "high", "low", "close", "volume"]]
+        devices = [torch.device(self.device)] if self.device.startswith("cuda") else []
+        with _KRONOS_RNG_LOCK, torch.random.fork_rng(devices=devices), torch.no_grad():
+            torch.random.default_generator.manual_seed(self.seed)
+            if devices:
+                torch.cuda.manual_seed(self.seed)
+            paths = self._pipe.predict_batch(
+                [frame] * self.sample_count, [past] * self.sample_count, [future] * self.sample_count,
+                horizon_steps, sample_count=1, verbose=False,
             )
-        )
-        pred = self._pipe.predict(
-            df=ohlcv_df[["open", "high", "low", "close", "volume"]],
-            x_timestamp=x_ts,
-            y_timestamp=y_ts,
-            pred_len=horizon_steps,
-        )
-        p50 = float(pred["close"].iloc[-1])
-        spread = float(np.std(ohlcv_df["close"].pct_change().dropna().values[-20:])) * math.sqrt(horizon_steps) * 10_000.0
-        q50_bps = (p50 - last_p) / max(last_p, 1e-12) * 10_000.0
-        return q50_bps - 1.28 * max(spread, 10.0), q50_bps, q50_bps + 1.28 * max(spread, 10.0)
+        returns = [(float(path.close.iloc[-1]) / float(frame.close.iloc[-1]) - 1) * 10_000 for path in paths]
+        return tuple(np.quantile(returns, [0.1, 0.5, 0.9]))
+
+
+def evaluate_disagreement_diagnostics(records: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Summarize paired baseline errors and realized moves by disagreement level."""
+    out = {}
+    for level in ("LOW", "MEDIUM", "HIGH"):
+        rows = [row for row in records if row["disagreement_level"] == level]
+        out[level] = {
+            "n": len(rows),
+            "baseline_mae_bps": float(np.mean([abs(row["y_true_bps"] - row["lgbm_q50_bps"]) for row in rows])) if rows else None,
+            "mean_abs_move_bps": float(np.mean([abs(row["y_true_bps"]) for row in rows])) if rows else None,
+        }
+    return out
 
 
 class TSFMShadowManager:
@@ -421,4 +455,5 @@ __all__ = [
     "check_cuda_vram_guard",
     "compute_ensemble_disagreement",
     "evaluate_tsfm_promotion_gate",
+    "evaluate_disagreement_diagnostics",
 ]

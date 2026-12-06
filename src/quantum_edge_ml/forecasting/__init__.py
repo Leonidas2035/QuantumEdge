@@ -36,6 +36,7 @@ from quantum_edge_ml.forecasting.tsfm_shadow import (
     check_cuda_vram_guard,
     compute_ensemble_disagreement,
     evaluate_tsfm_promotion_gate,
+    evaluate_disagreement_diagnostics,
 )
 from quantum_edge_ml.forecasting.volatility_gjr import (
     StabilizedGJRGARCH,
@@ -71,6 +72,7 @@ __all__ = [
     "compute_triple_barrier_labels",
     "crps_from_quantiles",
     "evaluate_tsfm_promotion_gate",
+    "evaluate_disagreement_diagnostics",
     "expected_calibration_error",
     "interval_coverage",
     "log_loss",
