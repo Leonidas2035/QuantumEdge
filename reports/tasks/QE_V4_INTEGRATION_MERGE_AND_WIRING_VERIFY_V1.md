@@ -44,7 +44,7 @@ Final combined offline suite: **370 passed, 2 skipped, 2 deselected, 7 warnings 
 
 Before cleanup, Wave2 and Wave3 worktrees were verified clean and their branch tips recorded. Removal uses git worktree remove without --force or git clean, after the merge is committed and both source histories are reachable from the release branch. Source branches are retained. Pre-existing untracked reports in the primary checkout are neither staged nor deleted.
 
-Publication and cleanup status: PENDING.
+Merge commit: 8e4bc16. Both source SHAs were verified as ancestors of the merge commit. Both clean temporary worktrees were removed successfully without force; git worktree list now contains only the primary checkout. Source branches remain available. The release is published only to origin/feat/qe-v4-integrated-release; pre-existing untracked reports remain in place.
 
 ## 6. Deployment boundary
 
