@@ -69,10 +69,10 @@ def test_coingecko_client_fetches_parses_basis_and_caches_in_ram_for_ttl() -> No
     assert adv1.status == "OK"
     assert adv1.total_market_cap_usd_b == 2850.0
     assert adv1.btc_dominance_pct == 54.2
-    assert adv1.asset_snapshots["BNBUSDT"]["bingx_basis_bps"] == 10.0
-    assert adv1.asset_snapshots["LINKUSDT"]["bingx_basis_bps"] == -20.0
-    assert adv1.asset_snapshots["SUIUSDT"]["bingx_basis_bps"] == 0.0
-    assert len(calls) == 2
+    assert not adv1.asset_snapshots
+    assert not adv1.asset_snapshots
+    assert not adv1.asset_snapshots
+    assert len(calls) == 1
 
     # Within TTL -> zero additional HTTP calls, cache_hits increments
     adv2 = client.get_advisory(
@@ -80,12 +80,12 @@ def test_coingecko_client_fetches_parses_basis_and_caches_in_ram_for_ttl() -> No
         bingx_prices={"BNBUSDT": 601.2},
         now_ts=1200.0,
     )
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert adv2.status == "OK"
     assert round(adv2.age_sec, 1) == 200.0
-    assert adv2.asset_snapshots["BNBUSDT"]["bingx_basis_bps"] == 20.0
+    assert not adv1.asset_snapshots
     assert client.stats["cache_hits"] == 1
-    assert client.stats["http_calls"] == 2
+    assert client.stats["http_calls"] == 1
 
     # Past TTL -> refreshes
     adv3 = client.get_advisory(
@@ -93,7 +93,7 @@ def test_coingecko_client_fetches_parses_basis_and_caches_in_ram_for_ttl() -> No
         bingx_prices={"BNBUSDT": 600.0},
         now_ts=1700.0,
     )
-    assert len(calls) == 4
+    assert len(calls) == 2
     assert adv3.status == "OK"
     assert adv3.age_sec == 0.0
 

@@ -1,7 +1,7 @@
 """CoinGecko Global Market Intelligence adapter (RAM TTL cache + fail-soft advisory).
 
 Strictly read-only global macro context (Market Cap, BTC/ETH dominance, 24h volume,
-and cross-exchange basis check vs BingX). NEVER used as an execution price authority.
+without execution-price comparisons). NEVER used as an execution price authority.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ class CoinGeckoIntelClient:
     def __init__(
         self,
         *,
-        ttl_sec: float = 600.0,
+        ttl_sec: float = 900.0,
         stale_max_sec: float = 3600.0,
         timeout_sec: float = 8.0,
         api_key: str | None = None,
@@ -101,24 +101,6 @@ class CoinGeckoIntelClient:
             return "RISK_ON"
         return "NEUTRAL"
 
-    @staticmethod
-    def _with_basis(
-        base_snapshots: Mapping[str, Mapping[str, float]],
-        bingx_prices: Mapping[str, float] | None,
-    ) -> dict[str, dict[str, float]]:
-        out: dict[str, dict[str, float]] = {
-            sym: dict(vals) for sym, vals in base_snapshots.items()
-        }
-        if not bingx_prices:
-            return out
-        for sym, snap in out.items():
-            ref_usd = float(snap.get("ref_usd") or 0.0)
-            bx_raw = bingx_prices.get(sym)
-            if ref_usd > 0 and bx_raw is not None and float(bx_raw) > 0:
-                basis_bps = (float(bx_raw) - ref_usd) / ref_usd * 10_000.0
-                snap["bingx_basis_bps"] = round(basis_bps, 2)
-        return out
-
     def get_advisory(
         self,
         symbols: Sequence[str],
@@ -135,14 +117,11 @@ class CoinGeckoIntelClient:
                 age = max(0.0, ref_now - self._cached_at)
                 if age < self.ttl_sec:
                     self.stats["cache_hits"] += 1
-                    updated_assets = self._with_basis(
-                        self._cached_advisory.asset_snapshots, bingx_prices
-                    )
                     return self._cached_advisory.model_copy(
                         update={
                             "status": "OK",
                             "age_sec": round(age, 2),
-                            "asset_snapshots": updated_assets,
+                            "asset_snapshots": {},
                         }
                     )
 
@@ -171,38 +150,6 @@ class CoinGeckoIntelClient:
             btc_dom = round(float(dom_map["btc"]), 2) if dom_map.get("btc") is not None else None
             eth_dom = round(float(dom_map["eth"]), 2) if dom_map.get("eth") is not None else None
 
-            id_to_sym: dict[str, str] = {}
-            for sym in norm_syms:
-                cg_id = SYMBOL_TO_COINGECKO_ID.get(sym)
-                if cg_id:
-                    id_to_sym[cg_id] = sym
-
-            raw_assets: dict[str, dict[str, float]] = {}
-            if id_to_sym:
-                prices_raw = self._http_get_json(
-                    "/simple/price",
-                    params={
-                        "ids": ",".join(sorted(id_to_sym.keys())),
-                        "vs_currencies": "usd",
-                        "include_24hr_vol": "true",
-                        "include_24hr_change": "true",
-                    },
-                )
-                for cg_id, sym in id_to_sym.items():
-                    row = prices_raw.get(cg_id)
-                    if not isinstance(row, Mapping):
-                        continue
-                    usd_px = row.get("usd")
-                    if usd_px is None or float(usd_px) <= 0:
-                        continue
-                    snap_row: dict[str, float] = {"ref_usd": round(float(usd_px), 6)}
-                    if row.get("usd_24h_change") is not None:
-                        snap_row["chg_24h_pct"] = round(float(row["usd_24h_change"]), 2)
-                    if row.get("usd_24h_vol") is not None:
-                        snap_row["vol_24h_m"] = round(float(row["usd_24h_vol"]) / 1e6, 2)
-                    raw_assets[sym] = snap_row
-
-            assets_with_basis = self._with_basis(raw_assets, bingx_prices)
             regime_tag = self._classify_macro_regime(mcap_chg, btc_dom)
             advisory = ExternalAdvisoryV1(
                 source="coingecko",
@@ -215,7 +162,7 @@ class CoinGeckoIntelClient:
                 eth_dominance_pct=eth_dom,
                 global_volume_24h_usd_b=vol_b,
                 macro_regime_tag=regime_tag,
-                asset_snapshots=assets_with_basis,
+                asset_snapshots={},
                 trending_symbols=[],
             )
             with self._lock:
@@ -230,14 +177,11 @@ class CoinGeckoIntelClient:
                     age = max(0.0, ref_now - self._cached_at)
                     if age < self.stale_max_sec:
                         self.stats["stale_fallbacks"] += 1
-                        updated_assets = self._with_basis(
-                            self._cached_advisory.asset_snapshots, bingx_prices
-                        )
                         return self._cached_advisory.model_copy(
                             update={
                                 "status": "STALE",
                                 "age_sec": round(age, 2),
-                                "asset_snapshots": updated_assets,
+                                "asset_snapshots": {},
                             }
                         )
             return ExternalAdvisoryV1(

@@ -29,7 +29,6 @@ ZMQ_SUB_PREFIXES: tuple[bytes, ...] = (
     b"trade.",
     b"depth.",
     b"orderbook.",
-    b"market.depth.",
     b"kline.",
     b"liquidation.",
 )
@@ -101,12 +100,14 @@ class SymmetricCusumFilter:
     s_neg: float = 0.0
 
     def update(self, price: float, *, min_h: float = 0.0) -> str | None:
-        if price <= 0.0:
+        if not math.isfinite(price) or price <= 0.0:
             return None
         if self.last_price <= 0.0:
             self.last_price = price
             return None
         y = math.log(price / self.last_price)
+        if abs(y) > 0.15:
+            return None
         self.last_price = price
         innov = y - self.ewma_mean
         h = max(self.k_mult * max(math.sqrt(self.ewma_var), self.min_sigma), min_h)
@@ -138,7 +139,7 @@ class ShadowWakeupLogger:
 
     def __init__(
         self,
-        path: Path | str = Path("/dev/shm/quantum_edge/wakeup_shadow_log.jsonl"),
+        path: Path | str = Path("/dev/shm/quantumedge/wakeup_shadow_log.jsonl"),
         *,
         flush_max_items: int = 100,
         flush_interval_sec: float = 30.0,
@@ -207,7 +208,8 @@ class EventDrivenWakeupGate:
         shadow_mode: bool = False,
         coalesce_ms: int = 700,
         coalesce_window_sec: float | None = None,
-        per_symbol_cooldown_sec: float = 90.0,
+        per_symbol_cooldown_sec: float = 300.0,
+        global_min_wakeup_interval_sec: float = 180.0,
         hawkes_threshold: float = 3.0,
         cvd_z_threshold: float = 2.5,
         imbalance_threshold: float = 0.75,
@@ -223,6 +225,8 @@ class EventDrivenWakeupGate:
         self.shadow_mode = shadow_mode
         self.coalesce_sec = coalesce_ms / 1000.0 if coalesce_window_sec is None else coalesce_window_sec
         self.cooldown_sec = per_symbol_cooldown_sec
+        self.global_min_wakeup_interval_sec = global_min_wakeup_interval_sec
+        self._last_global_wake = -float("inf")
         self.hawkes_threshold = hawkes_threshold
         self.cvd_z_threshold = cvd_z_threshold
         self.imbalance_threshold = imbalance_threshold
@@ -283,6 +287,8 @@ class EventDrivenWakeupGate:
         nearest_liq_usd: float = 0.0,
         intensity: float = 0.0,
         cvd_zscore_5m: float = 0.0,
+        cvd_ratio_60s: float = 0.0,
+        ofi_1s: float = 0.0,
         imbalance_top10: float = 0.0,
         hmm_regime_delta: float = 0.0,
         thesis_invalidated: bool = False,
@@ -354,7 +360,7 @@ class EventDrivenWakeupGate:
         ):
             latched.discard("LIQ")
 
-        if abs(cvd_zscore_5m) >= self.cvd_z_threshold:
+        if abs(cvd_zscore_5m) >= self.cvd_z_threshold or abs(cvd_ratio_60s) >= 0.5:
             if "CVD" not in latched:
                 fired.append(f"{sym}:CVD_Z({cvd_zscore_5m:+.2f})")
                 latched.add("CVD")
@@ -422,6 +428,7 @@ class EventDrivenWakeupGate:
             "spread_bps": spread_bps,
             "hawkes": round(h_ratio, 2),
             "cvd_z": round(cvd_zscore_5m, 2),
+            "cvd_ratio_60s": cvd_ratio_60s, "ofi_1s": ofi_1s,
             "imb10": round(imbalance_top10, 3),
         }
 
@@ -453,7 +460,7 @@ class EventDrivenWakeupGate:
         if self._pending_opened_ts is None or now < self._pending_opened_ts + self.coalesce_sec:
             return None
         event = await self._emit_pending(ts_sec=self._pending_opened_ts + self.coalesce_sec)
-        return CoalescedWakeEvent.from_decision(event)
+        return CoalescedWakeEvent.from_decision(event) if event else None
 
     async def flush_pending(self) -> DecisionEventV1 | None:
         """Immediately emit any pending coalesced event (used on shutdown or virtual replay end)."""
@@ -466,7 +473,7 @@ class EventDrivenWakeupGate:
         if self._pending_symbols:
             await self._emit_pending(ts_sec=self._pending_opened_ts)
 
-    async def _emit_pending(self, *, ts_sec: float | None = None) -> DecisionEventV1:
+    async def _emit_pending(self, *, ts_sec: float | None = None) -> DecisionEventV1 | None:
         ev_ts = (
             datetime.fromtimestamp(ts_sec, tz=timezone.utc)
             if ts_sec is not None and ts_sec > 0
@@ -479,6 +486,14 @@ class EventDrivenWakeupGate:
             priority=self._pending_priority,
             metrics_snapshot=dict(self._pending_metrics),
         )
+        if ev.priority != "CRITICAL" and ev.ts_utc.timestamp() - self._last_global_wake < self.global_min_wakeup_interval_sec:
+            self._pending_symbols.clear()
+            self._pending_reasons.clear()
+            self._pending_metrics.clear()
+            self._pending_opened_ts = None
+            self._pending_priority = "NORMAL"
+            return None
+        self._last_global_wake = ev.ts_utc.timestamp()
         for symbol in ev.symbols:
             self._last_wake_by_sym[symbol] = ev.ts_utc.timestamp()
         self._pending_symbols.clear()

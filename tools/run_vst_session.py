@@ -58,7 +58,6 @@ from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
 from quantum_edge_core.orchestrator.policy_bridge import DaemonPolicyBridgeServer
 from quantum_edge_core.market_data.shm_store import DEFAULT_SHM_DIR, ShmSnapshotStore
 from quantum_edge_core.orchestrator.event_loop import EventDrivenTradingLoop
-from quantum_edge_core.orchestrator.event_wakeup import admit_wakeup
 from quantum_edge_core.ops.sd_notify import sd_notify, notify_stopping, SystemdWatchdogHeartbeat
 from quantum_edge_core.market_data.replay_store import MarketSnapshotRecorder
 from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
@@ -1065,7 +1064,7 @@ async def run_persistent_session(
         if cg_flag is not None
         else (not external_director and not dry_run and str(getattr(args, "transport", "")) != "mock")
     )
-    cg_ttl_sec = float(getattr(args, "coingecko_ttl_sec", 600.0))
+    cg_ttl_sec = float(getattr(args, "coingecko_ttl_sec", 900.0))
     ext_intel_client = CoinGeckoIntelClient(ttl_sec=cg_ttl_sec) if enable_coingecko else None
     last_external_advisory: dict[str, Any] | None = None
     prefetch = PreFetchCoordinator(
@@ -1092,7 +1091,8 @@ async def run_persistent_session(
             shadow_mode=getattr(args, "wakeup_shadow_mode", False),
             fallback_poll_interval_sec=float(args.cycle_interval_sec), dry_run=dry_run,
         )
-    wakeup_admission: dict[str, Any] = {}
+    if dispatcher is not None:
+        dispatcher.gate.global_min_wakeup_interval_sec = max(180.0, float(getattr(args, "min_wakeup_interval_sec", 180.0)))
     seq = 0
     cycle_errors_count = 0
     quota_stopped = False
@@ -1236,9 +1236,6 @@ async def run_persistent_session(
                 if time.monotonic() >= deadline:
                     break
                 trigger = await dispatcher.poll_trigger()
-                if trigger and not admit_wakeup(trigger, wakeup_admission, now=time.time(),
-                        min_wakeup_interval_sec=getattr(args, "min_wakeup_interval_sec", 180.0)):
-                    trigger = None
                 if trigger is None:
                     try:
                         await asyncio.wait_for(stop_requested.wait(), min(dispatcher.next_delay(), max(0, deadline - time.monotonic())))
@@ -1876,7 +1873,7 @@ def build_parser() -> argparse.ArgumentParser:
     cg_grp = parser.add_mutually_exclusive_group()
     cg_grp.add_argument("--enable-coingecko", dest="enable_coingecko", action="store_true", default=None, help="Enable CoinGecko global market intelligence (default: auto-enabled on --live-vst)")
     cg_grp.add_argument("--no-coingecko", dest="enable_coingecko", action="store_false", help="Disable CoinGecko global market intelligence")
-    parser.add_argument("--coingecko-ttl-sec", type=float, default=600.0, help="RAM TTL in seconds for CoinGecko external advisory (default: 600.0)")
+    parser.add_argument("--coingecko-ttl-sec", type=float, default=900.0, help="RAM TTL in seconds for CoinGecko external advisory (default: 600.0)")
     parser.add_argument("--hub-zmq-endpoint", default=None, help="Optional MarketDataHub ZMQ PUB endpoint (e.g. tcp://127.0.0.1:5555) for WS-First RAM snapshots")
     parser.add_argument("--record-replay", nargs="?", const="AUTO_RAM", default=None, help="Record PreFetchedBundles via RAM-buffered MarketSnapshotRecorder")
     parser.add_argument("--latest-session-ram", type=Path, default=None, help=argparse.SUPPRESS)

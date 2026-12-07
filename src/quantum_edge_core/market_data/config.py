@@ -4,12 +4,8 @@ from dataclasses import dataclass, field
 import os
 from typing import Dict, List
 
-DEFAULT_QE_HUB_SYMBOLS: tuple[str, ...] = (
-    "BNBUSDT",
-    "LINKUSDT",
-    "SUIUSDT",
-    "BTCUSDT",
-)
+CANONICAL_7_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AAVEUSDT")
+DEFAULT_QE_HUB_SYMBOLS = CANONICAL_7_SYMBOLS
 
 
 def _resolve_hub_symbols(primary_env: str, secondary_env: str = "") -> List[str]:
@@ -55,7 +51,7 @@ class QuestConfig:
 
 @dataclass
 class TsdbConfig:
-    enabled: bool = os.getenv("MARKET_DATA_TSDB_ENABLED", "1") in {"1", "true", "True"}
+    enabled: bool = os.getenv("MARKET_DATA_TSDB_ENABLED", "0") in {"1", "true", "True"}
     host: str = os.getenv("MARKET_DATA_TSDB_HOST", "127.0.0.1")
     ilp_port: int = int(os.getenv("MARKET_DATA_TSDB_ILP_PORT", "9009"))
     batch_rows: int = int(os.getenv("MARKET_DATA_TSDB_BATCH_ROWS", "1024"))

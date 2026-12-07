@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 import json
 import logging
 import logging.config
@@ -16,7 +17,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-DEFAULT_HUB_SYMBOLS: tuple[str, ...] = ("BNBUSDT", "LINKUSDT", "SUIUSDT", "BTCUSDT")
+from quantum_edge_core.market_data.config import CANONICAL_7_SYMBOLS
+DEFAULT_HUB_SYMBOLS = CANONICAL_7_SYMBOLS
 
 
 def resolve_hub_symbols(env_value: str | None = None) -> list[str]:
@@ -168,9 +170,19 @@ class MarketDataHubService(BaseService):
     """Service orchestrating the data-plane components."""
 
     def __init__(self, config: HubConfig | None = None, *,
-                 shm_store: ShmSnapshotStore | None = None, shm_publish_interval_sec: float = 0.25) -> None:
+                 shm_store: ShmSnapshotStore | None = None, shm_publish_interval_sec: float = 0.25,
+                 public_fetcher=None, enable_questdb: bool | None = None) -> None:
         super().__init__("MarketDataHub")
         self.config = config or HubConfig.load()
+        if enable_questdb is not None:
+            self.config.tsdb.enabled = enable_questdb
+        from quantum_edge_core.market_data.warm_start import fetch_public_json
+        self.public_fetcher = public_fetcher or fetch_public_json
+        self._flow_by_symbol = {}
+        self._warm_bars = {}
+        self._derivs_by_symbol = {}
+        self.oi_history = {}
+        self._instrument_steps = {}
         self.shm_store = shm_store
         self._shm_interval = max(0.25, shm_publish_interval_sec)
         self._shm_last: dict[str, float] = {}
@@ -253,7 +265,7 @@ class MarketDataHubService(BaseService):
                 heatmap_top_n=lockbot_cfg.heatmap_top_n,
             )
         # Legacy OrderBookAggregator disabled — replaced by self.ob_aggregator (L138)
-        self.orderbook: Optional[OrderBookAggregator] = self.ob_aggregator
+        self.orderbook: Optional[OrderBookAggregator] = None
         self.account_state = AccountState(self.config.account)
         self.account_publisher = AccountPublisher(self.publisher)
         self._account_repair_manager = AccountRepairManager(
@@ -295,10 +307,20 @@ class MarketDataHubService(BaseService):
         if self.writer:
             await self.writer.connect()
 
-            # Historical warm start backfill
-            from quantum_edge_core.market_data.warm_start import run_warm_start
-
-            await run_warm_start(self.alpha_engine.symbol, self.writer)
+        from quantum_edge_core.market_data.warm_start import run_warm_start
+        for symbol in self.config.symbols:
+            try:
+                self._warm_bars[symbol] = await run_warm_start(symbol, self.writer, fetcher=self.public_fetcher)
+            except Exception as exc:
+                self.logger.warning("Warm start unavailable for %s: %s", symbol, type(exc).__name__)
+        try:
+            contracts = await self.public_fetcher('/openApi/swap/v2/quote/contracts', {})
+            for row in contracts.get('data') or []:
+                sym = row['symbol'].replace('-', '')
+                self._instrument_steps[sym] = (float(row.get('tickSize') or 10**-int(row['pricePrecision'])),
+                    float(row.get('stepSize') or 10**-int(row['quantityPrecision'])))
+        except Exception as exc:
+            self.logger.warning("Instrument metadata unavailable: %s", type(exc).__name__)
 
         if self.orderbook:
             await self.orderbook.start()
@@ -314,6 +336,7 @@ class MarketDataHubService(BaseService):
             [
                 asyncio.create_task(self._dispatcher_loop()),
                 asyncio.create_task(self._heartbeat_loop()),
+                asyncio.create_task(self._derivatives_loop()),
             ]
         )
         # Status loop disabled as writer metrics changed
@@ -346,6 +369,40 @@ class MarketDataHubService(BaseService):
             with suppress(asyncio.CancelledError):
                 await task
 
+    async def refresh_derivatives(self, now=None):
+        now = time.time() if now is None else now
+        premium = await self.public_fetcher('/openApi/swap/v2/quote/premiumIndex', {})
+        rows = premium.get('data') or []
+        rows = rows if isinstance(rows, list) else [rows]
+        by_symbol = {r['symbol'].replace('-', ''): r for r in rows}
+        async def fetch_oi(sym):
+            try:
+                raw = await self.public_fetcher('/openApi/swap/v2/quote/openInterest', {'symbol':sym.replace('USDT','-USDT')})
+                row = raw.get('data') or {}
+                if isinstance(row, list): row = row[0]
+                oi = float(row['openInterest'])
+                history = self.oi_history.setdefault(sym, deque(maxlen=360))
+                if not history or now - history[-1][0] >= 60:
+                    history.append((now, oi))
+                def change(hours):
+                    prior = next((v for t,v in reversed(history) if t<=now-hours*3600), None)
+                    return (oi/prior-1)*100 if prior and prior>0 else None
+                p = by_symbol.get(sym, {})
+                self._derivs_by_symbol[sym] = dict(funding_rate=p.get('lastFundingRate'),
+                    mark_price=p.get('markPrice'), index_price=p.get('indexPrice'), open_interest=oi,
+                    oi_delta_1h_pct=change(1), oi_delta_4h_pct=change(4), updated_at=now)
+            except Exception as exc:
+                self.logger.warning("Derivatives unavailable for %s: %s", sym, type(exc).__name__)
+        await asyncio.gather(*(fetch_oi(sym) for sym in self.config.symbols))
+
+    async def _derivatives_loop(self):
+        while not self._stop_event.is_set():
+            try:
+                await self.refresh_derivatives()
+            except Exception as exc:
+                self.logger.warning("Derivatives batch unavailable: %s", type(exc).__name__)
+            await asyncio.sleep(30)
+
     def _publish_shm(self, topic: str, event: Any) -> None:
         if not isinstance(event, (MarketTrade, TradeEvent, OrderBookUpdate, KlineEvent)):
             return
@@ -361,10 +418,24 @@ class MarketDataHubService(BaseService):
             self._shm_last["hub_health"] = now
         fields = ("symbol", "price", "mid_price", "close", "bids", "asks", "timestamp")
         payload = {name: getattr(event, name) for name in fields if hasattr(event, name)}
+        if hasattr(event, "ts_ns"):
+            payload["ts_exchange_ms"] = int(event.ts_ns / 1_000_000)
         snap = self._shm_bridge.ingest_message(topic, payload)
         if snap is None:
             return
+        snap["bids"], snap["asks"] = snap["bids"][:20], snap["asks"][:20]
         sym = snap["symbol"]
+        calc = self._flow_by_symbol.setdefault(sym, MicrostructureCalculator())
+        ts_ns = int(snap['ts_exchange_ms'] * 1_000_000)
+        if isinstance(event, (TradeEvent, MarketTrade)):
+            calc.update_trade(ts_ns, float(getattr(event, 'price', 0)),
+                float(getattr(event, 'size', getattr(event, 'quantity', 0))),
+                str(getattr(event, 'side', getattr(event, 'taker_side', 'unknown'))))
+        tick, step = self._instrument_steps.get(sym, (None, None))
+        snap['tick_size'], snap['qty_step'] = tick, step
+        if tick:
+            snap['orderflow'] = calc.snapshot_v2(sym, snap['bids'], snap['asks'], ts_ns, tick)
+        snap['derivs'] = dict(self._derivs_by_symbol.get(sym, {}))
         # Count every arrival before throttling the published aggregate.
         if sym not in self._shm_hawkes:
             self._shm_hawkes[sym] = HawkesTracker()
@@ -504,33 +575,6 @@ class MarketDataHubService(BaseService):
                             await self.publisher.publish(
                                 "market.alpha.whale", whale_event
                             )
-
-                    # 4b. Order Book Aggregation (Whale Wall Detection)
-                    if isinstance(event, OrderBookUpdate):
-                        bids = getattr(event, "bids", [])
-                        asks = getattr(event, "asks", [])
-                        # Use mid-price from best bid/ask, or cached price
-                        if bids and asks:
-                            mid = (float(bids[0][0]) + float(asks[0][0])) / 2.0
-                            self._last_mid_price = mid
-                        walls = self.ob_aggregator.process_book(
-                            getattr(event, "symbol", "unknown"), bids, asks
-                        )
-                        if any(v != 0.0 for v in walls.values()):
-                            await self.publisher.publish("market.walls", walls)
-
-                    # Update cached mid price from kline close
-                    if isinstance(event, KlineEvent):
-                        self._last_mid_price = float(
-                            getattr(event, "close", self._last_mid_price)
-                        )
-
-                    # Publish Metrics (Throttled 100ms)
-                    now = time.time()
-                    if now - self.last_metrics_pub > 0.1:
-                        metrics = self.alpha_engine.compute_metrics()
-                        await self.publisher.publish("market.metrics", metrics)
-                        self.last_metrics_pub = now
 
                     # 5. Persist (only if QuestDB writer is available)
                     if self.writer:
@@ -964,6 +1008,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="MarketDataHub service")
     subparsers = parser.add_subparsers(dest="command")
     run_parser = subparsers.add_parser("run", help="Run the MarketDataHub service")
+    run_parser.add_argument("--enable-questdb", action="store_true", default=None)
     status_parser = subparsers.add_parser("status", help="Print latest status JSON")
     status_parser.add_argument("--file", "-f", help="Status file override")
     status_parser.add_argument("--json", action="store_true", help="Print compact JSON")
@@ -974,7 +1019,7 @@ def main() -> None:
     try:
         if args.command == "run":
             # Initialize service and run via async_runner
-            service = MarketDataHubService()
+            service = MarketDataHubService(enable_questdb=args.enable_questdb)
             run_service(service._runner_wrapper())
         else:
             run_service(run())

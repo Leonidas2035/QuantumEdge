@@ -509,7 +509,7 @@ class ExternalAdvisoryV1(BaseModel):
     def to_compact_prompt_line(self) -> str:
         """Render ~40-65 token EXT_MACRO_V1 advisory line for P2."""
         if self.status == "UNAVAILABLE":
-            return f"EXT_MACRO_V1|src={self.source}|st=UNAVAILABLE|age={int(self.age_sec)}s"
+            return f"EXT_MACRO_V1|src={self.source}|st=UNAVAILABLE|age_m={int(self.age_sec / 60)}"
         mcap_s = (
             f"{round(self.total_market_cap_usd_b)}B"
             if self.total_market_cap_usd_b is not None
@@ -530,18 +530,9 @@ class ExternalAdvisoryV1(BaseModel):
             if self.global_volume_24h_usd_b is not None
             else "N/A"
         )
-        basis_parts: list[str] = []
-        for sym in sorted(self.asset_snapshots.keys()):
-            snap = self.asset_snapshots[sym]
-            if (self.status == "OK" and self.age_sec <= 30.0
-                    and isinstance(snap, dict) and snap.get("bingx_basis_bps") is not None):
-                short_sym = sym[:-4] if sym.endswith("USDT") and len(sym) > 4 else sym
-                basis_parts.append(f"{short_sym}:{float(snap['bingx_basis_bps']):+.1f}bps")
-        basis_s = f"|basis={','.join(basis_parts)}" if basis_parts else ""
         return (
-            f"EXT_MACRO_V1|src={self.source}|st={self.status}|age={int(self.age_sec)}s"
-            f"|mcap={mcap_s}{chg_s}|btcd={btcd_s}|vol24h={vol_s}|reg={self.macro_regime_tag}"
-            f"{basis_s}"
+            f"EXT_MACRO_V1|src={self.source}|st={self.status}|age_m={int(self.age_sec / 60)}"
+            f"|mcap={mcap_s}{chg_s}|btcd={btcd_s}|ethd={self.eth_dominance_pct}%|vol24h={vol_s}|reg={self.macro_regime_tag}"
         )
 
 

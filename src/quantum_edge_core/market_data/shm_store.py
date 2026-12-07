@@ -13,7 +13,7 @@ from typing import Any
 
 from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir
 
-DEFAULT_SHM_DIR = Path("/dev/shm/quantum_edge")
+DEFAULT_SHM_DIR = Path("/dev/shm/quantumedge")
 
 
 def _is_ram_path(path: Path) -> bool:
@@ -32,6 +32,7 @@ class ShmSnapshotStore:
     def __init__(self, base_dir: str | Path = DEFAULT_SHM_DIR):
         self.base_dir = Path(base_dir)
         self._ready = False
+        self.snapshot_status: dict[str, str] = {}
 
     @staticmethod
     def _key(key: str) -> str:
@@ -65,12 +66,21 @@ class ShmSnapshotStore:
 
     def read_latest(self, key: str, *, max_age_sec: float = 15.0) -> tuple[dict[str, Any] | None, bool, float]:
         try:
-            obj = json.loads((self.base_dir / f"{self._key(key)}.json").read_bytes())
+            key = self._key(key)
+            directory = self.base_dir
+            if directory == DEFAULT_SHM_DIR and not directory.exists():
+                directory = Path("/dev/shm/quantum_edge")
+            obj = json.loads((directory / f"{key}.json").read_bytes())
             age = time.monotonic() - float(obj["ts_monotonic"])
             if not isinstance(obj["data"], dict) or not math.isfinite(age) or age < 0:
                 raise ValueError("Invalid snapshot")
+            self.snapshot_status[key] = "STALE" if age > max_age_sec else "FRESH"
             return obj["data"], age > max_age_sec, age
+        except FileNotFoundError:
+            self.snapshot_status[key] = "MISSING"
+            return None, True, math.inf
         except (ValueError, TypeError, KeyError, OSError):
+            self.snapshot_status[key] = "CORRUPT"
             return None, True, math.inf
 
     def list_keys(self) -> list[str]:

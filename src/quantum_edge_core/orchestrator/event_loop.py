@@ -29,6 +29,7 @@ class EventDrivenTradingLoop:
         wakeup_gate: EventDrivenWakeupGate | None = None, poll_tick_sec: float = 1.0,
         shadow_mode: bool = False, max_cycles: int | None = None,
         fallback_poll_interval_sec: float = 300.0, dry_run: bool = True,
+        max_silence_fallback_sec: float = 900.0,
     ):
         self.orchestrator = orchestrator
         self.prefetch = prefetch
@@ -47,6 +48,7 @@ class EventDrivenTradingLoop:
         self.fallback_interval = max(0.001, fallback_poll_interval_sec)
         self.dry_run = dry_run
         self.stats = EventLoopStats()
+        self.max_silence_fallback_sec = max(180.0, max_silence_fallback_sec)
         self.last_cycle: float | None = None
         self.last_triggers: dict[str, list[str]] = {}
         self._seen: dict[str, Any] = {}
@@ -99,7 +101,16 @@ class EventDrivenTradingLoop:
                 continue
             fields = ("spread_bps", "atr_15m_bps", "nearest_liq_dist_bps", "nearest_liq_usd",
                       "intensity", "cvd_zscore_5m", "imbalance_top10", "hmm_regime_delta",
-                      "thesis_invalidated", "position_r_multiple", "is_trade", "hawkes_ratio")
+                      "thesis_invalidated", "position_r_multiple", "is_trade", "hawkes_ratio", "ofi_1s", "cvd_ratio_60s")
+            snapshot = dict(snapshot)
+            flow = snapshot.get("orderflow") or {}
+            liq = snapshot.get("liqmap") or {}
+            snapshot.update({k: v for k, v in liq.items() if k in fields})
+            if "imbalance_top10" in flow:
+                snapshot["imbalance_top10"] = flow["imbalance_top10"]
+            for key in ("cvd_ratio_60s", "ofi_1s"):
+                if key in flow:
+                    snapshot[key] = flow[key]
             metrics = {k: snapshot[k] for k in fields if snapshot.get(k) is not None}
             for source, dest in (("z_cvd_5m", "cvd_zscore_5m"), ("hmm_delta_p", "hmm_regime_delta"),
                                  ("r", "position_r_multiple")):
@@ -135,6 +146,8 @@ class EventDrivenTradingLoop:
                 reasons.extend(event.triggers)
         if self.shadow_mode and now - self.last_cycle >= self.fallback_interval:
             reasons.append("SCHEDULED_POLL")
+        if not reasons and now - self.last_cycle >= self.max_silence_fallback_sec:
+            reasons.append("SILENCE_FALLBACK_POLL")
         if reasons:
             self.last_cycle = now
             self.stats.cycles_triggered += 1

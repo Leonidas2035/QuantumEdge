@@ -260,7 +260,7 @@ def test_zmq_subscriber_ingests_inproc_or_tcp_pub_messages_and_stops_cleanly(
                     "ts_ns": 1_795_644_055_010_000_000,
                 }
             )
-            await pub.send_multipart([b"market.depth.ethusdt", mp_frame])
+            await pub.send_multipart([b"depth.ethusdt", mp_frame])
 
             await asyncio.sleep(0.12)
             gate.stop()

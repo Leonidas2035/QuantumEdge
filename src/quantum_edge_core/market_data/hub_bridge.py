@@ -32,7 +32,6 @@ HUB_BRIDGE_SUB_PREFIXES: tuple[bytes, ...] = (
     b"trade.",
     b"orderbook.",
     b"depth.",
-    b"market.depth.",
     b"kline.",
 )
 
@@ -67,6 +66,7 @@ class HubSnapshotBridge:
         self,
         *,
         shm_store: ShmSnapshotStore | None = None,
+        enable_zmq: bool = False,
         endpoint: str = "tcp://127.0.0.1:5555",
         ring_maxlen: int = 128,
         default_max_age_sec: float = 15.0,
@@ -74,6 +74,7 @@ class HubSnapshotBridge:
         feed_venue_id: str = "BINGX_MAINNET",
     ) -> None:
         self.shm_store = shm_store
+        self.enable_zmq = enable_zmq
         self.endpoint = endpoint
         self.ring_maxlen = max(8, int(ring_maxlen))
         self.default_max_age_sec = float(default_max_age_sec)
@@ -111,6 +112,8 @@ class HubSnapshotBridge:
         now_ts: float | None = None,
     ) -> dict[str, Any] | None:
         """Ingest one decoded ZMQ message deterministically into RAM RingMarketBuffer."""
+        if topic.startswith(("market.depth.", "market.walls", "market.metrics")):
+            return None
         if not isinstance(payload, Mapping):
             return None
         sym = self._extract_symbol(topic, payload)
@@ -145,16 +148,14 @@ class HubSnapshotBridge:
 
             bid_raw = payload.get("bid") or payload.get("best_bid")
             ask_raw = payload.get("ask") or payload.get("best_ask")
-            eff_bid = (
-                float(bid_raw)
-                if bid_raw is not None and float(bid_raw) > 0
-                else (eff_bids[0][0] if eff_bids else float(prev.get("bid") or 0.0))
-            )
-            eff_ask = (
-                float(ask_raw)
-                if ask_raw is not None and float(ask_raw) > 0
-                else (eff_asks[0][0] if eff_asks else float(prev.get("ask") or 0.0))
-            )
+            def positive(raw, fallback):
+                try:
+                    value = float(raw)
+                    return value if math.isfinite(value) and value > 0 else fallback
+                except (TypeError, ValueError):
+                    return fallback
+            eff_bid = positive(bid_raw, eff_bids[0][0] if eff_bids else float(prev.get("bid") or 0))
+            eff_ask = positive(ask_raw, eff_asks[0][0] if eff_asks else float(prev.get("ask") or 0))
             eff_last = parsed_last or (
                 (eff_bid + eff_ask) / 2.0
                 if (eff_bid > 0 and eff_ask > 0)
@@ -174,6 +175,9 @@ class HubSnapshotBridge:
                 else float(payload.get("spread_bps") or prev.get("spread_bps") or 0.0)
             )
 
+            stamp = positive(payload.get("ts_exchange_ms") or payload.get("timestamp"), ref_now * 1000)
+            if stamp < 1e11:
+                stamp *= 1000
             snap = {
                 "symbol": sym,
                 "last_price": eff_last,
@@ -182,7 +186,11 @@ class HubSnapshotBridge:
                 "spread_bps": spread_bps,
                 "bids": eff_bids,
                 "asks": eff_asks,
-                "timestamp": payload.get("timestamp") or int(ref_now * 1000),
+                "timestamp": int(stamp),
+                "ts_exchange_ms": int(stamp),
+                "feed_venue_id": str(payload.get("feed_venue_id") or self.feed_venue_id).upper(),
+                "orderflow": dict(payload.get("orderflow") or prev.get("orderflow") or {}),
+                "derivs": dict(payload.get("derivs") or prev.get("derivs") or {}),
                 "updated_at": ref_now,
                 "last_topic": topic,
             }
@@ -207,7 +215,7 @@ class HubSnapshotBridge:
         limit_age = self.default_max_age_sec if max_age_sec is None else float(max_age_sec)
         ref_now = time.time() if now_ts is None else float(now_ts)
         with self._lock:
-            snap = self._latest.get(sym)
+            snap = self._latest.get(sym) if self.enable_zmq or self.shm_store is None else None
         age = max(0.0, ref_now - snap["updated_at"]) if snap else float("inf")
         from_shm = snap is None or age > limit_age
         if from_shm:
@@ -248,6 +256,16 @@ class HubSnapshotBridge:
                 symbol: max(0.0, ref_now - self._latest[symbol]["updated_at"])
                 for symbol in scope if symbol in self._latest
             }
+        if self.shm_store is not None:
+            if requested is None:
+                scope.update(key.removeprefix("market_") for key in self.shm_store.list_keys() if key.startswith("market_"))
+            for symbol in scope:
+                snapshot = self.get_fresh_snapshot(symbol, max_age_sec, now_ts=ref_now)
+                if snapshot is not None:
+                    ages[symbol] = snapshot["age_sec"]
+                elif not self.enable_zmq:
+                    ages.pop(symbol, None)
+            tracked = sorted(scope)
         fresh = {symbol for symbol, age in ages.items() if age <= max_age_sec}
         stale = scope - fresh
         return {
@@ -256,7 +274,7 @@ class HubSnapshotBridge:
             "symbols_fresh": sorted(fresh),
             "symbols_stale": sorted(stale),
             "max_snapshot_age_sec": max(ages.values(), default=None),
-            "live_ws_active": updates > 0 and bool(fresh) and (requested is None or not stale),
+            "live_ws_active": (updates > 0 or self.shm_store is not None) and bool(fresh) and (requested is None or not stale),
         }
 
     def get_ring_history(self, symbol: str) -> list[dict[str, Any]]:
@@ -302,7 +320,9 @@ class HubSnapshotBridge:
         finally:
             sock.close(linger=0)
 
-    def start_background(self) -> asyncio.Task[None]:
+    def start_background(self) -> asyncio.Task[None] | None:
+        if self.shm_store is not None and not self.enable_zmq:
+            return None
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self.run_subscriber())
         return self._task

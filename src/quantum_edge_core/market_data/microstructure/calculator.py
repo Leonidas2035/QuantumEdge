@@ -55,6 +55,9 @@ class MicrostructureCalculator:
         buy_vol = size if side_upper in ("BUY", "1") else 0.0
         sell_vol = size if side_upper in ("SELL", "0") else 0.0
 
+        if not hasattr(self, '_usd_trades'):
+            self._usd_trades = deque(maxlen=100000)
+        self._usd_trades.append((ts_ns, buy_vol*price, sell_vol*price, price))
         self._trade_ticks.append((ts_ns, buy_vol, sell_vol))
         self._drain_trades(ts_ns)
 
@@ -158,3 +161,29 @@ class MicrostructureCalculator:
             "imbalance_top10": imbalance_top10,
             "whale_walls": whale_walls
         }
+
+    def snapshot_v2(self, symbol, bids, asks, ts_ns, tick_size):
+        """USD flow windows and tick-aware absorption on the canonical calculator."""
+        metrics = self.update_book(symbol, bids, asks, ts_ns)
+        trades = getattr(self, '_usd_trades', deque())
+        while trades and trades[0][0] < ts_ns - 60_000_000_000:
+            trades.popleft()
+        buy = sum(x[1] for x in trades)
+        sell = sum(x[2] for x in trades)
+        metrics.update(cvd_usd_60s=buy-sell,
+            cvd_usd_10s=sum(x[1]-x[2] for x in trades if x[0]>=ts_ns-10_000_000_000),
+            cvd_ratio_60s=(buy-sell)/max(buy+sell,1e-9))
+        threshold = 50000 if symbol in ('BTCUSDT','ETHUSDT') else 15000
+        mid = (float(bids[0][0])+float(asks[0][0]))/2 if bids and asks else 0
+        recent = [x for x in trades if x[0]>=ts_ns-10_000_000_000]
+        stable = bool(recent and mid and abs(mid-recent[0][3]) <= 2*tick_size)
+        metrics['absorption_score'] = min(1., sum(x[1]+x[2] for x in recent)/threshold) if stable else 0.
+        candidates = [(float(p)*float(q), side, round(float(p)/tick_size))
+            for side, levels in (('BID',bids),('ASK',asks)) for p,q in levels[:15]
+            if float(p)*float(q)>=threshold]
+        wall = max(candidates, default=None)
+        identity = wall[1:] if wall else None
+        if identity != getattr(self, '_wall_identity', None):
+            self._wall_identity, self._wall_since = identity, ts_ns
+        metrics['wall_persistence_sec'] = max(0,(ts_ns-getattr(self,'_wall_since',ts_ns))/1e9) if wall else 0.
+        return metrics
