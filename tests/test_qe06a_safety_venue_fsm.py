@@ -397,7 +397,7 @@ def test_hub_bridge_cross_venue_blocks_mainnet_spread_override_on_vst(
     monkeypatch.delenv("MARKET_DATA_SYMBOLS", raising=False)
     cfg = HubConfig()
     assert cfg.symbols == list(DEFAULT_QE_HUB_SYMBOLS)
-    assert cfg.symbols == ["BNBUSDT", "LINKUSDT", "SUIUSDT", "BTCUSDT"]
+    assert cfg.symbols == ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AAVEUSDT"]
 
     vst_cross = build_venue_profile("BINGX_VST", signal_feed_venue="BINGX_MAINNET")
     assert vst_cross.allow_signal_spread_override is False

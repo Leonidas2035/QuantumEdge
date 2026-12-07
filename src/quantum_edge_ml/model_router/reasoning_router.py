@@ -61,7 +61,7 @@ class ReasoningEffortRouter:
             f_map.get(
                 "tsfm_disagreement",
                 f_map.get("forecast_disagreement", f_map.get("disagreement_score", 0.0)),
-            )
+            ) or 0.0
         )
 
         feats = {

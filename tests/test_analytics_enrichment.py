@@ -87,6 +87,7 @@ class TestAnalyticsEnricherCoreAndFailSoft:
         }
 
         res = compute_market_analytics(
+                enable_composite_signal=True,
             symbol="BTCUSDT",
             ohlcv_by_tf=ohlcv_by_tf,
             orderbook=orderbook,
@@ -146,6 +147,7 @@ class TestAnalyticsEnricherCoreAndFailSoft:
 
         with patch(failing_helper, side_effect=RuntimeError(f"boom in {failed_key}")):
             res = compute_market_analytics(
+                enable_composite_signal=True,
                 symbol="BTCUSDT",
                 ohlcv_by_tf=ohlcv_by_tf,
                 orderbook=orderbook,
@@ -202,7 +204,7 @@ class TestContextIntegrationAndCliFlags:
         micro = ctx_enriched.microstructure_and_liquidity
         assert micro["liqmap"]["status"] == "OK"
         assert micro["orderflow"]["status"] == "OK"
-        assert micro["composite_signal"]["status"] == "OK"
+        assert micro["composite_signal"]["status"] == "DISABLED"
         assert "imbalance_top10" in micro
 
         ctx_plain = fetch_full_vst_context(
@@ -224,7 +226,7 @@ class TestContextIntegrationAndCliFlags:
             assert summary1["analytics_status"] == {
                 "liqmap": "OK",
                 "orderflow": "OK",
-                "composite_signal": "OK",
+                "composite_signal": "DISABLED",
             }
 
             rc2 = qe_harness_cli.main(

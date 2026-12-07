@@ -127,7 +127,7 @@ def calculate_composite_score(df: pd.DataFrame, funding_rate: float = 0.0,
     is_squeeze = False
     if len(bandwidths) >= 100:
         recent_bandwidths = bandwidths.iloc[-100:]
-        percentile_20 = np.percentile(recent_bandwidths, 20)
+        percentile_20 = np.nanpercentile(recent_bandwidths, 20)
         is_squeeze = current_bandwidth <= percentile_20
         
     squeeze_contrib = 0.0

@@ -150,8 +150,8 @@ def calibrate_pava(regime_data):
     return regime_data
 
 
-def backtest(ohlcv, horizon=72, warmup=120, step=6, bins=140, oi_series=None,
-             max_dist_pct=None):
+def backtest(ohlcv, horizon=12, warmup=120, step=6, bins=140, oi_series=None,
+             max_dist_pct=None, symbol=None, tick_size=None):
     """
     horizon: скільки свічок (годин) уперед перевіряти торкання.
     warmup: мін. історія перед першою точкою.
@@ -174,7 +174,7 @@ def backtest(ohlcv, horizon=72, warmup=120, step=6, bins=140, oi_series=None,
             if len(oi_win) < 2:
                 oi_win = None
         
-        hm = build_heatmap(window, price_bins=bins, oi_series=oi_win)
+        hm = build_heatmap(window, price_bins=bins, oi_series=oi_win, symbol=symbol, tick_size=tick_size)
         current_regime = classify_regime(ohlcv, t)
         
         future_hi = hi[t: t + horizon]
@@ -246,7 +246,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tf", default="1h")
     ap.add_argument("--days", type=int, default=180, help="кількість днів історії")
-    ap.add_argument("--horizon", type=int, default=72, help="вікно перевірки торкання (год)")
+    ap.add_argument("--horizon", type=int, default=12, help="вікно перевірки торкання (год)")
     ap.add_argument("--step", type=int, default=6)
     ap.add_argument("--warmup", type=int, default=120)
     ap.add_argument("--bins", type=int, default=140)

@@ -320,6 +320,7 @@ def _compute_liqmap_section(
     symbol: str,
     ohlcv_by_tf: Mapping[str, Sequence[Any]],
     derivatives: Mapping[str, Any] | None = None,
+    tick_size: float | None = None,
 ) -> dict[str, Any]:
     tf_used, ohlcv_rows = _select_timeframe(
         ohlcv_by_tf,
@@ -333,7 +334,7 @@ def _compute_liqmap_section(
     paired_oi = _build_paired_oi_series(ohlcv_rows, aligned_oi)
     used_real_oi = paired_oi is not None
 
-    hm = build_heatmap(ohlcv_rows, price_bins=140, oi_series=paired_oi)
+    hm = build_heatmap(ohlcv_rows, price_bins=140, oi_series=paired_oi, symbol=symbol, tick_size=tick_size)
     current_regime = classify_regime(ohlcv_rows, len(ohlcv_rows))
     last_price = float(hm["meta"]["last_price"])
     price_decimals = 6 if last_price < 1.0 else (4 if last_price < 100.0 else 2)
@@ -342,13 +343,6 @@ def _compute_liqmap_section(
     centers = hm["price_levels"]
     for raw_zone in hm["zones"]:
         z = dict(raw_zone)
-        if price_decimals > 2 and centers is not None and len(centers) > 0:
-            nearest_center = min(centers, key=lambda c: abs(float(c) - float(z["price"])))
-            if abs(float(nearest_center) - float(z["price"])) <= max(float(hm["meta"]["bin_width"]), 0.01):
-                z["price"] = round(float(nearest_center), price_decimals)
-                z["dist_pct"] = round((z["price"] - last_price) / last_price * 100.0, 3)
-        else:
-            z["price"] = round(float(z["price"]), price_decimals)
         b = _liq_bucket(z["intensity"])
         d = _liq_dist_bucket(z["dist_pct"])
         z["confidence"] = (
@@ -379,6 +373,7 @@ def _compute_liqmap_section(
         "used_real_oi": used_real_oi,
         "oi_series_points": len(paired_oi) if paired_oi is not None else 0,
         "zones": zones,
+        "recent_sweeps_3h": hm["recent_sweeps_3h"],
         "nearest_long_liq": nearest_long,
         "nearest_short_liq": nearest_short,
         "strongest_zone": strongest,
@@ -607,6 +602,7 @@ def compute_market_analytics(
     ticker: dict[str, Any] | None = None,
     client: Any = None,
     btc_ohlcv_15m: Sequence[Any] | None = None,
+    enable_composite_signal: bool = False,
 ) -> dict[str, Any]:
     """Compute untruncated liqmap, orderflow, composite_signal, and market_features with fail-soft isolation."""
     _ = ticker
@@ -617,6 +613,7 @@ def compute_market_analytics(
             symbol=symbol,
             ohlcv_by_tf=ohlcv_by_tf,
             derivatives=derivatives,
+            tick_size=orderbook.get("tick_size"),
         )
     except Exception as exc:
         liqmap_section = {
@@ -648,6 +645,7 @@ def compute_market_analytics(
             "error": str(exc),
         }
 
+    liqmap_section.update(compute_liqmap_orderflow_signals(liqmap_section, orderbook, derivatives))
     liq_zones = (
         liqmap_section.get("zones")
         if liqmap_section.get("status") == "OK"
@@ -659,7 +657,7 @@ def compute_market_analytics(
             ohlcv_by_tf=ohlcv_by_tf,
             derivatives=derivatives,
             liq_zones=liq_zones,
-        )
+        ) if enable_composite_signal else {"status": "DISABLED", "score": None, "components": {}, "error": None}
     except Exception as exc:
         composite_section = {
             "status": "UNAVAILABLE",
@@ -862,3 +860,25 @@ def compute_structural_levels(ohlcv_by_tf, *, spread_bps, is_sandbox=True, now_m
                 avwap_lock=avwap_lock, atr_15m_bps=atr_bps,
                 hedge_trigger_bps=compute_adaptive_hedge_trigger_bps(atr_bps,spread_bps,is_sandbox=is_sandbox)
                 if atr_bps is not None else None)
+
+
+def compute_liqmap_orderflow_signals(liqmap, orderbook, derivatives):
+    zones = liqmap.get("zones", [])
+    long = sum(z["intensity"] for z in zones if z["side"]=="LONG_LIQ" and abs(z["dist_pct"])<=2)
+    short = sum(z["intensity"] for z in zones if z["side"]=="SHORT_LIQ" and abs(z["dist_pct"])<=2)
+    flow = orderbook.get("orderflow") or orderbook
+    oi = derivatives.get("oi_delta_1h_pct")
+    swept = liqmap.get("recent_sweeps_3h") or {}
+    signal = "NONE"
+    if oi is None or oi < 0:
+        if swept.get("swept_long_intensity",0)>=.45 and (flow.get("absorption_score",0)>=.5 or flow.get("cvd_ratio_60s",0)>.15):
+            signal = "BULL_SQUEEZE_SETUP"
+        elif swept.get("swept_short_intensity",0)>=.45 and (flow.get("absorption_score",0)>=.5 or flow.get("cvd_ratio_60s",0)<-.15):
+            signal = "BEAR_SQUEEZE_SETUP"
+    levels = (orderbook.get("bids") or [])[:20] + (orderbook.get("asks") or [])[:20]
+    import statistics
+    median = statistics.median([float(q) for _,q in levels]) if levels else 0
+    price = liqmap.get("last_price",0)
+    magnet = min(zones, key=lambda z:abs(z["price"]-price)) if zones else None
+    blocked = bool(magnet and median>0 and any(min(price,magnet["price"])<float(p)<max(price,magnet["price"]) and float(q)>=3*median for p,q in levels))
+    return dict(liq_skew=round((short-long)/max(short+long,1e-9),3), path_wall_block=blocked, sweep_reclaim_signal=signal)

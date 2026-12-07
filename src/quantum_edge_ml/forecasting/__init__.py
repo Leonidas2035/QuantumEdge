@@ -6,7 +6,6 @@ from quantum_edge_ml.forecasting.pipeline import (
     ForecastBundleV1,
     ForecastPipeline,
     MultiHeadLGBMForecaster,
-    ShadowTSFMChallenger,
     compute_triple_barrier_labels,
 )
 from quantum_edge_ml.forecasting.purged_cv import (
@@ -26,18 +25,6 @@ from quantum_edge_ml.forecasting.purged_cv import (
 )
 from quantum_edge_ml.forecasting.regime_hmm import CausalRegimeOutput, StickyCausalHMM
 from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
-from quantum_edge_ml.forecasting.tsfm_shadow import (
-    Chronos2ShadowAdapter,
-    KronosSmallShadowAdapter,
-    MAX_SAFE_RTX4060_VRAM_MIB,
-    TSFMShadowManager,
-    TSFMShadowResult,
-    TimesFM25ShadowAdapter,
-    check_cuda_vram_guard,
-    compute_ensemble_disagreement,
-    evaluate_tsfm_promotion_gate,
-    evaluate_disagreement_diagnostics,
-)
 from quantum_edge_ml.forecasting.volatility_gjr import (
     StabilizedGJRGARCH,
     VolatilityForecastV1,
@@ -48,31 +35,20 @@ __all__ = [
     "CalibrationMetrics",
     "CausalHMMFilter",
     "CausalRegimeOutput",
-    "Chronos2ShadowAdapter",
     "EGARCHVolatilityModel",
     "ForecastBundleV1",
     "ForecastPipeline",
-    "KronosSmallShadowAdapter",
-    "MAX_SAFE_RTX4060_VRAM_MIB",
     "MultiHeadLGBMForecaster",
     "PurgedWalkForwardCV",
     "ScenarioEngine",
-    "ShadowTSFMChallenger",
     "StabilizedGJRGARCH",
     "StickyCausalHMM",
-    "TSFMShadowManager",
-    "TSFMShadowResult",
-    "TimesFM25ShadowAdapter",
     "VolatilityForecastV1",
     "WalkForwardFold",
     "brier_score",
-    "check_cuda_vram_guard",
     "compute_calibration_metrics",
-    "compute_ensemble_disagreement",
     "compute_triple_barrier_labels",
     "crps_from_quantiles",
-    "evaluate_tsfm_promotion_gate",
-    "evaluate_disagreement_diagnostics",
     "expected_calibration_error",
     "interval_coverage",
     "log_loss",

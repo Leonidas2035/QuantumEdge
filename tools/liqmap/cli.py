@@ -78,12 +78,12 @@ def _load_confidence(regime, distance_bucket, bucket, side):
     return None
 
 
-def build(tf="1h", limit=200, bins=140, write_html=True):
+def build(tf="1h", limit=200, bins=140, write_html=True, symbol="BTCUSDT", tick_size=None):
     ohlcv, ohlcv_src = fetch_ohlcv(timeframe=tf, limit=limit)
     oi_series, oi_src = fetch_oi_history(timeframe=tf, limit=limit)
     ctx = fetch_context()
 
-    hm = build_heatmap(ohlcv, price_bins=bins, oi_series=oi_series)
+    hm = build_heatmap(ohlcv, price_bins=bins, oi_series=oi_series, symbol=symbol, tick_size=tick_size)
     hm["meta"]["tf"] = tf
     hm["meta"]["ohlcv_src"] = ohlcv_src
     hm["meta"]["oi_src"] = oi_src or "-"

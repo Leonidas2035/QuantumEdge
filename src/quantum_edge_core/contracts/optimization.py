@@ -460,8 +460,8 @@ class ForecastBundleV1(BaseModel):
     barrier_probs: dict[str, float]  # up_first, down_first, neither
     expected_mfe_bps: dict[str, float]  # q50, q90
     expected_mae_bps: dict[str, float]  # q50, q90
-    tsfm_disagreement: float = Field(0.0, ge=0.0, le=1.0)
-    disagreement_level: Literal["LOW", "MEDIUM", "HIGH"] = "LOW"
+    tsfm_disagreement: float | None = Field(None, ge=0.0, le=1.0)
+    disagreement_level: Literal["LOW", "MEDIUM", "HIGH"] | None = None
     aci_alpha_t: float = 0.20
 
     def to_compact_prompt_str(self) -> str:
@@ -480,7 +480,7 @@ class ForecastBundleV1(BaseModel):
             f"|tb_u/n/d={bp.get('up_first', 0.0):.2f}/{bp.get('neither', 0.0):.2f}/{bp.get('down_first', 0.0):.2f}"
             f"|mfe={self.expected_mfe_bps.get('q50', 0.0):.1f}/{self.expected_mfe_bps.get('q90', 0.0):.1f}"
             f"|mae={self.expected_mae_bps.get('q50', 0.0):.1f}/{self.expected_mae_bps.get('q90', 0.0):.1f}"
-            f"|dis={self.tsfm_disagreement:.2f},{self.disagreement_level}|aci={self.aci_alpha_t:.2f}"
+            f"|aci={self.aci_alpha_t:.2f}"
         )
 
 

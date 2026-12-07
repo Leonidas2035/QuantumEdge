@@ -65,8 +65,8 @@ def test_coingecko_age_and_stale_basis_suppression():
     base=dict(source='coingecko',status='OK',fetched_ts_utc='2026-12-03T00:00:00Z',asset_snapshots={'SUIUSDT':{'bingx_basis_bps':86.12}})
     for age,status,show in [(0,'OK',True),(30,'OK',True),(30.01,'OK',False),(600,'OK',False),(0,'STALE',False),(0,'UNAVAILABLE',False)]:
         line=ExternalAdvisoryV1(**{**base,'age_sec':age,'status':status}).to_compact_prompt_line()
-        assert f'age={int(age)}s' in line
-        assert ('|basis=' in line)==show
+        assert f'age_m={int(age/60)}' in line
+        assert '|basis=' not in line
 
 
 def test_limit_cross_market_guard_and_boundary():

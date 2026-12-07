@@ -115,6 +115,9 @@ def test_shm_snapshot_store_1000_concurrent_rw_zero_corruption_and_cross_venue_g
     service._shm_bridge = HubSnapshotBridge()
     service._shm_flow = {}
     service._shm_hawkes = {}
+    service._flow_by_symbol = {}
+    service._instrument_steps = {}
+    service._derivs_by_symbol = {}
     tick = 10.0
     monkeypatch.setattr(hub, "time", SimpleNamespace(monotonic=lambda: tick, time_ns=time.time_ns))
 

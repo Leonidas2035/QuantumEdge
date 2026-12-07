@@ -19,7 +19,6 @@ from quantum_edge_ml.forecasting import (
     EGARCHVolatilityModel,
     ForecastPipeline,
     MultiHeadLGBMForecaster,
-    ShadowTSFMChallenger,
     compute_calibration_metrics,
     compute_triple_barrier_labels,
     purged_walk_forward_splits,
@@ -178,23 +177,6 @@ def test_multihead_lgbm_pipeline_anti_crossing_and_calibration_metrics() -> None
     assert cal["crps_approx"] > 0.0
 
 
-def test_shadow_tsfm_challenger_fail_soft_and_mock_disagreement() -> None:
-    df = _make_ohlcv_df(n=60, seed=9)
-    # Missing chronos/kronos packages fail-soft to 0.0 without raising
-    s_none = ShadowTSFMChallenger(backend="none")
-    assert s_none.compute_disagreement(lgbm_q50_bps=12.0, ohlcv_df=df) == 0.0
-
-    s_chronos = ShadowTSFMChallenger(backend="chronos2", device="cpu")
-    assert s_chronos.compute_disagreement(lgbm_q50_bps=12.0, ohlcv_df=df) == 0.0
-
-    # Injected mock predictor produces bounded disagreement in [0, 1]
-    last_c = float(df["close"].iloc[-1])
-    s_mock = ShadowTSFMChallenger(
-        backend="none",
-        mock_predictor_fn=lambda d, h: last_c * 1.0040,  # +40 bps vs lgbm -10 bps -> diff=50 bps
-    )
-    dis = s_mock.compute_disagreement(lgbm_q50_bps=-10.0, ohlcv_df=df, cond_vol_bps=25.0)
-    assert abs(dis - 1.0) < 1e-6
 
 
 def test_reasoning_router_hysteresis_no_flapping() -> None:

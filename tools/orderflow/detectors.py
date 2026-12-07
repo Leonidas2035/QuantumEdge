@@ -32,7 +32,7 @@ def detect_book_imbalance(book_snap: dict, depth: int = 10) -> float:
     return (sum_bids - sum_asks) / total
 
 
-def detect_icebergs(events: list[dict], threshold_ratio: float = 2.0) -> list[dict]:
+def detect_icebergs(events: list[dict], threshold_ratio: float = 2.0, tick_size: float = 0.01) -> list[dict]:
     """
     Детектує приховані ордери (Icebergs).
     Принцип: відбуваються ринкові угоди обсягом V на рівні P. 
@@ -57,13 +57,13 @@ def detect_icebergs(events: list[dict], threshold_ratio: float = 2.0) -> list[di
             book_sz = 0.0
             
             for p, s in last_book["bids"]:
-                if abs(p - trade_p) < 0.1:  # наближене порівняння ціни
+                if abs(p - trade_p) <= max(1.5 * tick_size, 1e-9):  # наближене порівняння ціни
                     side = "bids"
                     book_sz = s
                     break
             if side is None:
                 for p, s in last_book["asks"]:
-                    if abs(p - trade_p) < 0.1:
+                    if abs(p - trade_p) <= max(1.5 * tick_size, 1e-9):
                         side = "asks"
                         book_sz = s
                         break
@@ -81,11 +81,11 @@ def detect_icebergs(events: list[dict], threshold_ratio: float = 2.0) -> list[di
                 if next_book:
                     next_sz = 0.0
                     for p, s in next_book[side]:
-                        if abs(p - trade_p) < 0.1:
+                        if abs(p - trade_p) <= max(1.5 * tick_size, 1e-9):
                             next_sz = s
                             break
                     # Якщо рівень поновився після виконання
-                    if trade_sz >= book_sz * 0.8 and next_sz >= book_sz * 0.5:
+                    if trade_sz >= book_sz * threshold_ratio and next_sz >= book_sz * 0.5:
                         icebergs.append({
                             "timestamp": ev["timestamp"],
                             "price": trade_p,
@@ -97,7 +97,7 @@ def detect_icebergs(events: list[dict], threshold_ratio: float = 2.0) -> list[di
     return icebergs
 
 
-def detect_spoofing(events: list[dict], large_mult: float = 4.0, max_seconds: float = 5.0) -> list[dict]:
+def detect_spoofing(events: list[dict], large_mult: float = 4.0, max_seconds: float = 5.0, tick_size: float = 0.01) -> list[dict]:
     """
     Детектує спуфінг (фейкові стінки).
     Алгоритм:
@@ -181,7 +181,7 @@ def detect_spoofing(events: list[dict], large_mult: float = 4.0, max_seconds: fl
             # Якщо пройшла угода за ціною великої стіни — видаляємо її без спуфінгу (це реальне виконання)
             trade_p = ev["price"]
             for p in list(active_walls.keys()):
-                if abs(p - trade_p) < 0.1:
+                if abs(p - trade_p) <= max(1.5 * tick_size, 1e-9):
                     del active_walls[p]
                     
     return spoofs
@@ -233,42 +233,52 @@ def detect_trades_delta(events: list[dict], window_ms: int = 10000) -> float:
     return delta
 
 
-def detect_liquidity_grab(events: list[dict], threshold_pct: float = 0.5, window_seconds: float = 5.0) -> list[dict]:
-    """
-    Детектує Stop-Hunt / Liquidity Grab.
-    Ознаки: ціна швидко змінюється (провалюється чи злітає) на threshold_pct,
-    після чого миттєво (за window_seconds) повертається до попереднього значення,
-    залишаючи "тінь" в стакані.
-    """
-    grabs = []
-    prices = []
-    timestamps = []
-    
-    for ev in events:
-        if ev["type"] == "trade":
-            prices.append(ev["price"])
-            timestamps.append(ev["timestamp"])
-            
-            # Аналізуємо історію для детекту шпильки
-            if len(prices) >= 10:
-                p_now = ev["price"]
-                t_now = ev["timestamp"]
-                
-                # Шукаємо базову ціну window_seconds тому
-                base_p = None
-                for k in range(len(prices) - 2, -1, -1):
-                    if (t_now - timestamps[k]) / 1000.0 > window_seconds:
-                        base_p = prices[k]
-                        break
-                if base_p is None and len(prices) > 0:
-                    base_p = prices[0]
-                    
-                if base_p:
-                    dev = (p_now - base_p) / base_p * 100.0
-                    # Якщо є суттєве відхилення, дивимось чи ціна повернулась назад
-                    # (тут ми можемо шукати забігання вперед у бектесті)
-                    pass
-                    
-    # Для спрощення бектесту на оффлайн логах:
-    # Ми можемо шукати локальні екстремуми трейдингової стрічки, які швидко повертаються назад.
-    return grabs
+def detect_trades_delta_usd(events, window_ms=10000):
+    if not events: return 0.0, 0.0
+    cutoff = events[-1]["timestamp"] - window_ms
+    buys = sells = 0.0
+    for e in events:
+        if e["type"] == "trade" and e["timestamp"] >= cutoff:
+            usd = float(e["price"]) * float(e["amount"])
+            if e["side"].lower() == "buy": buys += usd
+            elif e["side"].lower() == "sell": sells += usd
+    return buys-sells, (buys-sells)/max(buys+sells, 1e-9)
+
+
+def detect_absorption(events, tick_size=0.01, min_notional_usd=15000.0):
+    groups = {}
+    results = []
+    for e in events:
+        if e["type"] != "trade": continue
+        side = e["side"].lower()
+        group = groups.setdefault(side, [])
+        group[:] = [x for x in group if e["timestamp"]-x["timestamp"] <= 10000]
+        if group and abs(e["price"]-group[0]["price"]) > 2*tick_size:
+            group.clear()
+        group.append(e)
+        usd = sum(x["price"]*x["amount"] for x in group)
+        if usd >= min_notional_usd:
+            results.append(dict(timestamp=e["timestamp"], price=e["price"], side=side, notional_usd=usd))
+            group.clear()
+    return results
+
+
+def detect_liquidity_grab(events, threshold_pct=0.35, window_seconds=5.0):
+    trades = [e for e in events if e["type"] == "trade"]
+    results = []
+    for i, current in enumerate(trades):
+        recent = [e for e in trades[:i] if current["timestamp"]-e["timestamp"] <= window_seconds*1000]
+        for j, base in enumerate(recent[:-1]):
+            path = recent[j+1:]
+            high = max(path, key=lambda e:e["price"])
+            low = min(path, key=lambda e:e["price"])
+            hit = None
+            for extreme, side in ((high,"SHORT_LIQ"),(low,"LONG_LIQ")):
+                move = extreme["price"]-base["price"]
+                if abs(move)/base["price"]*100 >= threshold_pct and (extreme["price"]-current["price"])/move >= .6:
+                    hit = dict(timestamp=current["timestamp"], price=extreme["price"], side=side)
+                    break
+            if hit:
+                results.append(hit)
+                break
+    return results

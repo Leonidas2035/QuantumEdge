@@ -44,15 +44,8 @@ from quantum_edge_core.orchestrator.prefix_context_assembler import (
 )
 from quantum_edge_ml.forecasting import (
     AdaptiveConformalCalibrator,
-    Chronos2ShadowAdapter,
-    KronosSmallShadowAdapter,
     PurgedWalkForwardCV,
     ScenarioEngine,
-    TSFMShadowManager,
-    TSFMShadowResult,
-    TimesFM25ShadowAdapter,
-    compute_ensemble_disagreement,
-    evaluate_tsfm_promotion_gate,
     interval_coverage,
 )
 from quantum_edge_ml.model_router.backends.transport import (
@@ -64,7 +57,6 @@ from quantum_edge_ml.model_router.backends.transport import (
 from quantum_edge_ml.model_router.usage_ledger import UsageLedger
 from tests.test_phase3_orchestrator import _make_4pair_bundle
 from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
-import tools.benchmark_tsfm_shadow as bench_cli
 
 
 def test_purged_walk_forward_cv_enforces_zero_horizon_overlap() -> None:
@@ -356,162 +348,3 @@ def test_orchestrator_scenario_ev_prefilter_blocks_negative_ev_stage2_and_passes
     finally:
         u_ledger.close()
         t_store.close()
-
-
-def test_tsfm_shadow_fail_soft_disagreement_vram_guard_and_promotion_gate() -> None:
-    df = bench_cli.generate_synthetic_15m_bars(n_bars=120, seed=7)
-
-    # 1. Fail-soft UNAVAILABLE when optional packages absent (default cpu)
-    c2 = Chronos2ShadowAdapter()
-    t25 = TimesFM25ShadowAdapter()
-    kr = KronosSmallShadowAdapter()
-    for ad in (c2, t25, kr):
-        res = ad.predict_quantiles_bps(df, horizon_steps=3)
-        assert res.device == "cpu"
-        assert res.status == "UNAVAILABLE"
-
-    # 2. CUDA OOM_GUARD triggers cleanly when VRAM > 7,372 MiB
-    c2_oom = Chronos2ShadowAdapter(
-        device="cuda",
-        max_vram_mib=7372,
-        vram_reader=lambda: 7950,
-        predict_override=lambda d, h: (-20.0, 10.0, 40.0),
-    )
-    res_oom = c2_oom.predict_quantiles_bps(df, horizon_steps=3)
-    assert res_oom.status == "OOM_GUARD"
-    assert res_oom.peak_vram_mib == 7950.0
-
-    # 3. compute_ensemble_disagreement marks opposite signs as HIGH (>= 0.65)
-    c2_conflict = Chronos2ShadowAdapter(
-        predict_override=lambda d, h: (-60.0, -35.0, -5.0),
-    )
-    mgr = TSFMShadowManager(adapters=[c2_conflict])
-    sh_eval = mgr.evaluate_symbol(df, lgbm_q50_bps=+28.0, lgbm_iqr_bps=22.0, horizon_steps=3)
-    assert sh_eval["disagreement_score"] >= 0.65
-    assert sh_eval["disagreement_level"] == "HIGH"
-
-    # 4. Strict Promotion Gate rejects shadow when CRPS does not improve
-    base_m = {"crps_approx": 18.5, "brier_score": 0.21}
-    bad_shadow = {"crps_approx": 19.0, "brier_score": 0.20}
-    good_shadow = {"crps_approx": 17.2, "brier_score": 0.19}
-    v_bad = evaluate_tsfm_promotion_gate(base_m, bad_shadow)
-    v_good = evaluate_tsfm_promotion_gate(base_m, good_shadow)
-    assert v_bad["promote"] is False
-    assert v_good["promote"] is True
-
-
-def test_benchmark_tsfm_shadow_synthetic_cli_runs_and_p0_p1_p2_tokens_within_budget(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    out_json = tmp_path / "bench_out.json"
-    rc = bench_cli.main(["--synthetic", "--bars", "360", "--devices", "cpu", "--out-json", str(out_json)])
-    assert rc == 0
-    stdout = capsys.readouterr().out
-    assert "BENCHMARK_BASELINE" in stdout
-    assert "PROMOTION_VERDICT" in stdout
-    payload = json.loads(out_json.read_text(encoding="utf-8"))
-    assert payload["baseline_metrics"]["crps_approx"] > 0.0
-    assert 0.0 <= payload["baseline_metrics"]["coverage_80"] <= 1.0
-
-    # Verify SCEN_V1 in P2 preserves P0 >= 4,096, P0 + P1 <= 7,500, and P2_S2 >= 2,050
-    store = ThesisMemoryStore(tmp_path / "qe07_tok.sqlite3")
-    try:
-        asm = PrefixContextAssembler(thesis_store=store, include_images=False)
-        base_bundle = _make_4pair_bundle()
-        eng = ScenarioEngine(build_venue_profile("BINGX_VST"))
-        scens = {
-            sym: SymbolScenariosV1(
-                symbol=sym,
-                long_eval=eng.evaluate(
-                    symbol=sym, direction="LONG", p_bull=0.58, p_bear=0.22, p_side=0.20,
-                    tp_bps=90.0, sl_bps=45.0, live_spread_bps=24.0,
-                ),
-                short_eval=eng.evaluate(
-                    symbol=sym, direction="SHORT", p_bull=0.58, p_bear=0.22, p_side=0.20,
-                    tp_bps=90.0, sl_bps=45.0, live_spread_bps=24.0,
-                ),
-            )
-            for sym in base_bundle.contexts_by_symbol
-        }
-        b_scen = dataclasses.replace(base_bundle, scenarios_by_symbol=scens)
-        s1 = asm.assemble_stage1(bundle=b_scen, trigger_summary="SCEN_TOK")
-        s2 = asm.assemble_stage2(
-            bundle=b_scen,
-            candidate_symbol="BTCUSDT",
-            stage1_summary={"action": "DRILL_DOWN", "candidate_symbol": "BTCUSDT"},
-        )
-        assert "SCEN_V1|BTCUSDT|" in s1.p2_dynamic
-        assert "SCEN_V1|BTCUSDT|" in s2.p2_dynamic
-
-        p0_tok = estimate_gemini_sp_tokens(s1.p0_static)
-        p1_tok = estimate_gemini_sp_tokens(s1.p1_slow)
-        p2_tok = estimate_gemini_sp_tokens(s2.p2_dynamic)
-        assert p0_tok >= 4_096
-        assert 4_096 <= (p0_tok + p1_tok) <= 7_500
-        assert p2_tok >= 2_050
-    finally:
-        store.close()
-
-
-def test_kronos_ohlcv_and_disagreement_diagnostics():
-    from quantum_edge_ml.forecasting.tsfm_shadow import (
-        KronosSmallShadowAdapter, evaluate_disagreement_diagnostics,
-    )
-
-    def predict(frame, horizon):
-        assert horizon == 3
-        assert list(frame.columns) == ["open", "high", "low", "close", "volume"]
-        return (-3, 2, 5)
-
-    adapter = KronosSmallShadowAdapter(predict_override=predict)
-    assert adapter.predict_quantiles_bps(ohlcv=np.ones((30, 5))).q50_ret_bps == 2
-    diagnostics = evaluate_disagreement_diagnostics([
-        dict(disagreement_level="HIGH", lgbm_q50_bps=10, y_true_bps=-30),
-    ])
-    assert diagnostics["HIGH"]["baseline_mae_bps"] == 40
-    assert diagnostics["LOW"]["n"] == 0
-
-
-def test_arena_cli_uses_only_closed_bars(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    import hashlib
-    import json
-    from quantum_edge_core.market_data import replay_store
-    from tools import benchmark_tsfm_shadow as bench
-
-    step = 900_000
-    t0 = 120 * step + 1
-    manifest = {"symbols": ["BTCUSDT"]}
-    manifest["dataset_sha256"] = hashlib.sha256(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
-    (tmp_path / "frozen_t0_windows.jsonl.gz").write_bytes(b"fixture")
-    df = bench.generate_synthetic_15m_bars()
-    df["ts"] = np.arange(len(df)) * step
-
-    class Store:
-        eval_end_ms = t0 + 3 * step
-
-        def __init__(self, _):
-            self.manifest = manifest
-
-        def load_frozen_windows(self, _):
-            return [SimpleNamespace(t0_ms=t0, window_id="fixture", regime_bucket="BULL")]
-
-        def slice_closed_bars(self, symbol, tf, stamp, limit):
-            return df[df.ts + step <= stamp].tail(limit)
-
-    monkeypatch.setattr(replay_store, "CausalArenaDatasetStore", Store)
-    import quantum_edge_ml.forecasting.tsfm_shadow as shadow
-    for name in ("Chronos2ShadowAdapter", "KronosSmallShadowAdapter"):
-        monkeypatch.setattr(shadow, name, lambda: shadow._BaseLazyTSFMAdapter(
-            predict_override=lambda frame, horizon: (0, 0, 0)
-        ))
-    out = tmp_path.parent / f"{tmp_path.name}_output.json"
-    assert bench.main(["--arena-dataset-dir", str(tmp_path), "--out-json", str(out)]) == 0
-    rows = json.loads(out.read_text())["records"]
-    assert [row["horizon"] for row in rows] == [1, 3]
-    for row in rows:
-        expected = (df.close.iloc[119 + row["horizon"]] / df.close.iloc[119] - 1) * 10_000
-        assert abs(row["y_true_bps"] - expected) < 1e-9

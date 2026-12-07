@@ -31,6 +31,15 @@ import numpy as np
 # Типові плечі роздрібу та їх приблизна вага (сума=1). Емпірика CoinGlass-стилю.
 LEVERAGE_MIX = {10: 0.30, 25: 0.30, 50: 0.25, 100: 0.15}
 
+ALT_LEVERAGE_MIX = {5: 0.25, 10: 0.35, 20: 0.25, 50: 0.15}
+
+def _round_zone_price(price, tick_size=None):
+    from decimal import Decimal, ROUND_HALF_UP
+    if tick_size and tick_size > 0:
+        tick = Decimal(str(tick_size))
+        return float((Decimal(str(price))/tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP)*tick)
+    return round(price, 5 if price < 1 else 4 if price < 20 else 2 if price < 500 else 1)
+
 MAINT_MARGIN = 0.005  # ~0.5% підтримуюча маржа → ліквідація трохи раніше за 1/lev
 
 
@@ -42,7 +51,7 @@ def liq_price(entry: float, lev: int, side: str) -> float:
     return entry * (1.0 + dist)
 
 
-def build_heatmap(ohlcv, price_bins=140, oi_series=None, lookback=None):
+def build_heatmap(ohlcv, price_bins=140, oi_series=None, lookback=None, tick_size=None, symbol=None):
     """
     ohlcv: список [ts, o, h, l, c, v] (за зростанням часу).
     oi_series: опційно список (ts, oi_value) для масштабування ваг.
@@ -64,24 +73,28 @@ def build_heatmap(ohlcv, price_bins=140, oi_series=None, lookback=None):
 
     # OI-масштаб: нормований множник ваги за кожну свічку
     oi_mult = np.ones(n)
-    if oi_series and len(oi_series) >= 2:
+    if oi_series is not None and len(oi_series) >= 2:
         oi_ts = np.array([x[0] for x in oi_series], dtype=float)
         oi_val = np.array([x[1] for x in oi_series], dtype=float)
-        # для кожної свічки беремо найближчий OI, нормуємо на середнє
-        base = np.nanmean(oi_val) or 1.0
+        order = np.argsort(oi_ts)
+        oi_ts, oi_val = oi_ts[order], oi_val[order]
         for i in range(n):
-            j = int(np.argmin(np.abs(oi_ts - ts[i])))
-            oi_mult[i] = (oi_val[j] / base) if base else 1.0
+            j = np.searchsorted(oi_ts, ts[i], side="right") - 1
+            if j > 0 and oi_val[j-1] > 0:
+                delta = (oi_val[j]/oi_val[j-1]-1)*100
+                oi_mult[i] = 0.25 if delta < 0 else 1 + min(1, delta/5)
 
     grid = np.zeros((price_bins, n))  # [price_bin, time]
 
+    sweeps = []
+    mix = LEVERAGE_MIX if not symbol or symbol.upper().replace("-", "") in ("BTCUSDT", "ETHUSDT") else ALT_LEVERAGE_MIX
     for i in range(n):
         entry = (o[i] + c[i]) / 2.0  # середня ціна входу на свічці
         vol = v[i] * oi_mult[i]
         if vol <= 0:
             continue
         for side in ("long", "short"):
-            for lev, w in LEVERAGE_MIX.items():
+            for lev, w in mix.items():
                 lp = liq_price(entry, lev, side)
                 if lp <= pmin or lp >= pmax:
                     continue
@@ -93,10 +106,12 @@ def build_heatmap(ohlcv, price_bins=140, oi_series=None, lookback=None):
                 sub_l = l[i+1:]
                 sub_h = h[i+1:]
                 if len(sub_l) > 0:
-                    matches = (sub_l <= lp) & (lp <= sub_h)
+                    matches = (sub_l <= lp) if side == "long" else (sub_h >= lp)
                     idx_matches = np.where(matches)[0]
                     if len(idx_matches) > 0:
                         touched_at = int(idx_matches[0] + i + 1)
+                if touched_at is not None and touched_at >= n - 3:
+                    sweeps.append((touched_at, side, lp, weight))
                 end = touched_at if touched_at is not None else n
                 # додаємо вагу в стовпці [i..end); після торкання — зона «вибита»
                 grid[bidx, i:end] += weight
@@ -110,9 +125,18 @@ def build_heatmap(ohlcv, price_bins=140, oi_series=None, lookback=None):
     # ПОТОЧНИЙ профіль магнітів = останній стовпець (актуальні незняті рівні)
     current = grid[:, -1].copy()
 
-    zones = _extract_zones(current, centers, last_price)
+    zones = _extract_zones(current, centers, last_price, tick_size=tick_size, symbol=symbol)
 
+    total = max(sum(x[3] for x in sweeps) + float(current.sum()), 1e-9)
+    latest = max(sweeps, key=lambda x:x[0]) if sweeps else None
     return {
+        "recent_sweeps_3h": {
+            "swept_long_intensity": sum(x[3] for x in sweeps if x[1]=="long")/total,
+            "swept_short_intensity": sum(x[3] for x in sweeps if x[1]=="short")/total,
+            "last_sweep_side": ("LONG_LIQ" if latest[1]=="long" else "SHORT_LIQ") if latest else None,
+            "last_sweep_price": _round_zone_price(latest[2], tick_size) if latest else None,
+            "bars_since_sweep": n-1-latest[0] if latest else None,
+        },
         "meta": {
             "n_candles": n,
             "last_price": last_price,
@@ -131,7 +155,7 @@ def build_heatmap(ohlcv, price_bins=140, oi_series=None, lookback=None):
     }
 
 
-def _extract_zones(profile, centers, last_price, top=8):
+def _extract_zones(profile, centers, last_price, top=8, tick_size=None, symbol=None):
     """Витягти найсильніші цінові скупчення (магніти) з поточного профілю."""
     if profile.max() <= 0:
         return []
@@ -159,7 +183,7 @@ def _extract_zones(profile, centers, last_price, top=8):
         side = "LONG_LIQ" if price < last_price else "SHORT_LIQ"
         dist_pct = (price - last_price) / last_price * 100.0
         zones.append({
-            "price": round(price, 2),
+            "price": _round_zone_price(price, tick_size),
             "intensity": round(float(norm[idx]), 3),
             "side": side,             # LONG_LIQ нижче ціни / SHORT_LIQ вище
             "dist_pct": round(dist_pct, 2),
@@ -170,21 +194,21 @@ def _extract_zones(profile, centers, last_price, top=8):
     return zones
 
 
-def classify_regime(ohlcv, t, window=200):
+def classify_regime(ohlcv, t, window=48, shift=12):
     """
     Класифікує режим ринку в точці t: 'bull', 'bear', або 'flat'.
     ohlcv: список [ts, o, h, l, c, v]
     t: поточний індекс
     """
-    if t < window + 24:
+    if t < window + shift:
         return 'flat'
     
-    closes = [ohlcv[i][4] for i in range(max(0, t - window - 24), t)]
+    closes = [ohlcv[i][4] for i in range(max(0, t - window - shift), t)]
     
     # Розраховуємо поточне ковзне середнє (MA)
     ma_current = sum(closes[-window:]) / window
     # Розраховуємо MA 24 години тому
-    ma_prev = sum(closes[:-24]) / window
+    ma_prev = sum(closes[:-shift]) / window
     
     # Зміна MA в % за 24 години
     ma_slope = (ma_current - ma_prev) / ma_prev * 100.0

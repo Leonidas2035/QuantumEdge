@@ -72,7 +72,6 @@ from quantum_edge_core.execution.risk_guard import (
 from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
 from quantum_edge_core.orchestrator.prompts import build_p0_static_prefix
 from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
-from quantum_edge_ml.forecasting.tsfm_shadow import TSFMShadowManager
 from quantum_edge_ml.model_router.backends.local_llamacpp import LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT, LocalLlamaCppTransport
 from quantum_edge_ml.model_router.backends.transport import (
     CodexDirectCliTransport,
@@ -1376,7 +1375,6 @@ class DeterministicTradingOrchestrator:
         order_fsm: Any | None = None,
         venue_profile: VenueProfile | None = None,
         scenario_engine: ScenarioEngine | None = None,
-        shadow_manager: TSFMShadowManager | None = None,
         enable_scenario_ev_pre_filter: bool = True,
         local_transport: LocalLlamaCppTransport | LLMTransport | None = None,
         enable_local_stage1: bool = True,
@@ -1415,7 +1413,6 @@ class DeterministicTradingOrchestrator:
         self.no_llm_loss_close = no_llm_loss_close
         self.scalp_tp_vst = scalp_tp_vst
         self.min_ev_floor_bps = min_ev_floor_bps
-        self.shadow_manager = shadow_manager
         self.enable_scenario_ev_pre_filter = bool(enable_scenario_ev_pre_filter)
         self.local_transport = local_transport
         self.enable_local_stage1 = bool(enable_local_stage1)
@@ -1912,24 +1909,6 @@ class DeterministicTradingOrchestrator:
             )
             self.ledger.record_decision_audit(audit)
             return audit
-
-        if self.shadow_manager is not None and cand_fc_dict is not None:
-            try:
-                bars_15m = (cand_ctx.get("ohlcv_by_tf") or {}).get("15m") or []
-                if len(bars_15m) >= 16:
-                    sh_df = LocalForecastProvider._bars_to_ohlcv_df(bars_15m)
-                    q_m = cand_fc_dict.get("return_quantiles_bps") or {}
-                    lgbm_q50 = float(q_m.get("q50", 0.0))
-                    lgbm_iqr = float(q_m.get("q75", 15.0)) - float(q_m.get("q25", -15.0))
-                    sh_eval = self.shadow_manager.evaluate_symbol(
-                        sh_df,
-                        lgbm_q50_bps=lgbm_q50,
-                        lgbm_iqr_bps=lgbm_iqr,
-                    )
-                    if float(sh_eval.get("disagreement_score") or 0.0) > 0.0:
-                        cand_fc_dict["tsfm_disagreement"] = float(sh_eval["disagreement_score"])
-            except Exception:
-                pass
 
         s2_model_id = self.model_id
         tier2_route_reason: str | None = None

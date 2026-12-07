@@ -162,109 +162,6 @@ class EGARCHVolatilityModel:
         )
 
 
-class ShadowTSFMChallenger:
-    """Fail-soft shadow wrapper for Chronos-2 / Kronos disagreement scoring (zero execution authority)."""
-
-    def __init__(
-        self,
-        backend: Literal["none", "chronos2", "kronos"] = "none",
-        device: str = "cpu",
-        mock_predictor_fn: Callable[[pd.DataFrame, int], float] | None = None,
-    ) -> None:
-        self.backend = backend
-        self.device = device
-        self._mock_predictor_fn = mock_predictor_fn
-        self._pipe: Any = None
-
-    def lazy_load(self) -> bool:
-        if self._mock_predictor_fn is not None:
-            return True
-        if self.backend == "none":
-            return False
-        if self._pipe is not None:
-            return True
-        try:
-            if self.backend == "chronos2":
-                from chronos import Chronos2Pipeline  # type: ignore[import-not-found]
-
-                self._pipe = Chronos2Pipeline.from_pretrained(
-                    "amazon/chronos-2", device_map=self.device
-                )
-                return True
-            if self.backend == "kronos":
-                from model import Kronos, KronosPredictor, KronosTokenizer  # type: ignore[import-not-found]
-
-                tok = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
-                mdl = Kronos.from_pretrained("NeoQuasar/Kronos-small")
-                self._pipe = KronosPredictor(mdl, tok, device=self.device)
-                return True
-        except Exception:
-            self._pipe = None
-        return False
-
-    def compute_disagreement(
-        self,
-        *,
-        lgbm_q50_bps: float,
-        ohlcv_df: pd.DataFrame,
-        horizon_steps: int = 3,
-        cond_vol_bps: float = 30.0,
-    ) -> float:
-        if not self.lazy_load() or len(ohlcv_df) < 32:
-            return 0.0
-        try:
-            last_p = float(ohlcv_df["close"].iloc[-1])
-            if self._mock_predictor_fn is not None:
-                tsfm_p50 = float(self._mock_predictor_fn(ohlcv_df, horizon_steps))
-            elif self.backend == "chronos2":
-                df = pd.DataFrame(
-                    {
-                        "item_id": "asset",
-                        "timestamp": pd.date_range(
-                            "2026-01-01", periods=len(ohlcv_df), freq="5min"
-                        ),
-                        "target": ohlcv_df["close"].values.astype(np.float64),
-                    }
-                )
-                pred = self._pipe.predict_df(
-                    df,
-                    prediction_length=horizon_steps,
-                    quantile_levels=[0.1, 0.5, 0.9],
-                    id_column="item_id",
-                    timestamp_column="timestamp",
-                    target="target",
-                )
-                tsfm_p50 = float(pred["0.5"].iloc[-1])
-            else:
-                x_ts = pd.Series(
-                    pd.date_range("2026-01-01", periods=len(ohlcv_df), freq="5min")
-                )
-                y_ts = pd.Series(
-                    pd.date_range(
-                        x_ts.iloc[-1] + pd.Timedelta(minutes=5),
-                        periods=horizon_steps,
-                        freq="5min",
-                    )
-                )
-                pred = self._pipe.predict(
-                    df=ohlcv_df[["open", "high", "low", "close", "volume"]],
-                    x_timestamp=x_ts,
-                    y_timestamp=y_ts,
-                    pred_len=horizon_steps,
-                )
-                tsfm_p50 = float(pred["close"].iloc[-1])
-            tsfm_q50_bps = (tsfm_p50 - last_p) / max(last_p, 1e-12) * 10_000.0
-            return float(
-                np.clip(
-                    abs(lgbm_q50_bps - tsfm_q50_bps) / max(2.0 * cond_vol_bps, 10.0),
-                    0.0,
-                    1.0,
-                )
-            )
-        except Exception:
-            return 0.0
-
-
 class MultiHeadLGBMForecaster:
     """Multi-head LightGBM: 7 sorted quantiles + 3-class Triple Barrier + MFE/MAE quantiles."""
 
@@ -386,13 +283,11 @@ class ForecastPipeline:
         egarch: EGARCHVolatilityModel,
         lgbm: MultiHeadLGBMForecaster,
         aci: AdaptiveConformalCalibrator,
-        shadow_tsfm: ShadowTSFMChallenger | None = None,
     ) -> None:
         self.hmm = hmm
         self.egarch = egarch
         self.lgbm = lgbm
         self.aci = aci
-        self.shadow_tsfm = shadow_tsfm or ShadowTSFMChallenger(backend="none")
 
     @staticmethod
     def build_causal_features(ohlcv_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
@@ -440,7 +335,6 @@ class ForecastPipeline:
         *,
         horizon_steps: int = 3,
         random_state: int = 42,
-        shadow_tsfm: ShadowTSFMChallenger | None = None,
     ) -> ForecastPipeline:
         """Fit a complete causal ForecastPipeline on historical OHLCV bars."""
         hmm_X, lgbm_X = cls.build_causal_features(ohlcv_df)
@@ -469,7 +363,7 @@ class ForecastPipeline:
             labels["y_mae_bps"],
         )
         aci = AdaptiveConformalCalibrator()
-        return cls(hmm=hmm, egarch=egarch, lgbm=lgbm, aci=aci, shadow_tsfm=shadow_tsfm)
+        return cls(hmm=hmm, egarch=egarch, lgbm=lgbm, aci=aci)
 
     def predict_bundle(
         self,
@@ -532,15 +426,6 @@ class ForecastPipeline:
         )
         q = {k: round(float(v), 1) for k, v in zip(q_keys, clipped_sorted)}
 
-        dis = self.shadow_tsfm.compute_disagreement(
-            lgbm_q50_bps=q["q50"],
-            ohlcv_df=ohlcv_df,
-            horizon_steps=horizon_steps,
-            cond_vol_bps=vol_bps,
-        )
-        dis_lvl: Literal["LOW", "MEDIUM", "HIGH"] = (
-            "HIGH" if dis >= 0.65 else ("MEDIUM" if dis >= 0.30 else "LOW")
-        )
         return ForecastBundleV1(
             symbol=symbol.upper(),
             horizon=horizon,
@@ -557,8 +442,6 @@ class ForecastPipeline:
             barrier_probs=pred["barrier_probs"],
             expected_mfe_bps=pred["mfe_bps"],
             expected_mae_bps=pred["mae_bps"],
-            tsfm_disagreement=round(dis, 3),
-            disagreement_level=dis_lvl,
             aci_alpha_t=round(self.aci.alpha_t, 3),
         )
 
@@ -573,7 +456,6 @@ __all__ = [
     "ForecastPipeline",
     "MultiHeadLGBMForecaster",
     "PurgedWalkForwardCV",
-    "ShadowTSFMChallenger",
     "StabilizedGJRGARCH",
     "VolatilityForecastV1",
     "WalkForwardFold",
