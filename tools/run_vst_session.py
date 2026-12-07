@@ -608,6 +608,16 @@ async def verify_exit_flat(client, symbols, execute, *, retry_delay_sec=2.0):
     return result
 
 
+def validate_shark_startup(args, symbols):
+    """Validate the scoped VST hedge universe and leg capacity before startup."""
+    allowed = set(CANONICAL_7_SYMBOLS) | {"SUIUSDT"}
+    if getattr(args, "margin_mode", "ISOLATED") != "CROSS" or not symbols or not set(symbols) <= allowed:
+        raise ValueError("Shark requires CROSS and a nonempty supported VST universe")
+    if not (0 < args.shark_margin_vst <= args.max_margin_vst and args.shark_tp_vst > 0
+            and args.auto_hedge_loss_vst >= 0 and 1 <= args.max_open_legs <= max(6, 2 * len(set(symbols)))):
+        raise ValueError("Invalid Shark sizing or protection settings")
+
+
 async def run_persistent_session(
     args: argparse.Namespace,
     *,
@@ -662,11 +672,7 @@ async def run_persistent_session(
     shark = trading_style in ("shark-cross-hedge", "shark-lock-ddn")
     margin_mode = getattr(args, "margin_mode", "ISOLATED")
     if shark:
-        if margin_mode != "CROSS" or not set(symbols) <= set(QUANTUMEDGE_DEFAULT_UNIVERSE):
-            raise ValueError("Shark requires CROSS and the configured VST altcoin universe")
-        if not (0 < args.shark_margin_vst <= args.max_margin_vst and args.shark_tp_vst > 0
-                and args.auto_hedge_loss_vst >= 0 and 1 <= args.max_open_legs <= 6):
-            raise ValueError("Invalid Shark sizing or protection settings")
+        validate_shark_startup(args, symbols)
         risk_cfg.trading_style = trading_style
         if not risk_cfg.shark_demo:
             raise ValueError("Shark requires REAL_TRADING=false")
