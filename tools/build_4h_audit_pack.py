@@ -18,7 +18,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 SYMBOLS = ('BNBUSDT', 'LINKUSDT', 'SUIUSDT')
-MAX_MD_BYTES = 45_000
+MAX_MD_BYTES = 250_000
 
 
 def epoch(value):
@@ -258,7 +258,7 @@ def cell(value, limit=100):
     return str(value if value is not None else 'NA').replace('|', '/').replace('\n', ' ')[:limit]
 
 
-def markdown(pack, label, png, text_limit=100):
+def markdown(pack, label, png, text_limit=100, max_md_bytes=MAX_MD_BYTES):
     scoped_pnl = ('NA' if any('missing closed_trades' in w for w in pack['warnings']) else
                   f"{sum(r['realized_net_pnl_vst'] for r in pack['closed']):.6f}")
     lines = ['# Four-hour independent audit pack', '', f'Model: {cell(label)}',
@@ -273,9 +273,23 @@ def markdown(pack, label, png, text_limit=100):
              '| UTC | Kind/ID | Pair/action | Entry/SL/TP/invalidation | Exit | Fees | Net VST | Exit reason | Regime / edge |',
              '|---|---|---|---|---:|---:|---:|---|---|']
     decision_map = {d.get('decision_id'): d for d in pack['decisions']}
+    routine = []
+    def flush_routine():
+        if routine:
+            ids = ', '.join(f"{utc(d['_time'])}/{cell(d.get('decision_id'),50)}" for d in routine)
+            lines.append(f"| {utc(routine[0]['_time'])} | STAGE1_FAST_HOLD x{len(routine)} | {cell(routine[0].get('symbol'))}/HOLD | {ids} | NA | NA | NA | NA | identical routine HOLD |")
+            routine.clear()
     for d in sorted(pack['decisions'], key=lambda d: d['_time'] or 0):
+        routine_hold = d.get('action') == 'HOLD' and d.get('blocker') == 'STAGE1_FAST_HOLD' and not d.get('error')
+        if routine_hold:
+            if routine and d.get('symbol') != routine[-1].get('symbol'):
+                flush_routine()
+            routine.append(d)
+            continue
+        flush_routine()
         levels = '/'.join(fmt(d.get(k)) for k in ('entry_price','sl_price','tp_price','invalidation_price'))
         lines.append(f"| {utc(d['_time'])} | decision/{cell(d.get('decision_id'),50)} | {cell(d.get('symbol'))}/{cell(d.get('action'))} | {levels} | NA | NA | NA | NA | {cell(d.get('regime_read'), text_limit)} / {cell(d.get('primary_edge'), text_limit)} |")
+    flush_routine()
     for trade in pack['closed']:
         d = decision_map.get(trade.get('decision_id'), {})
         levels = '/'.join(fmt(v) for v in (trade.get('entry_price'), d.get('sl_price'), d.get('tp_price'), d.get('invalidation_price')))
@@ -302,10 +316,10 @@ def markdown(pack, label, png, text_limit=100):
         lines += [f'### {sym}', '', '```csv', streams[sym].rstrip(), '```', '']
     lines += ['## Data limitations', '', *['- '+cell(w,300) for w in sorted(set(pack['warnings']))], '']
     result = '\n'.join(lines)
-    if len(result.encode('utf-8')) > MAX_MD_BYTES:
+    if max_md_bytes and len(result.encode('utf-8')) > max_md_bytes:
         if text_limit:
-            return markdown(pack, label, png, 40 if text_limit > 40 else 0)
-        raise ValueError('Audit exceeds 45 KB. Use session-specific inputs or a shorter period; no decisions were silently dropped.')
+            return markdown(pack, label, png, 40 if text_limit > 40 else 0, max_md_bytes)
+        raise ValueError('Audit exceeds configured byte limit. Use session-specific inputs or a shorter period; no decisions were silently dropped.')
     return result
 
 
@@ -374,6 +388,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ('model-label','event-log','replay-jsonl','ledger-db','orders-db','out-md','out-png'):
         parser.add_argument('--'+flag, required=True, type=str if flag=='model-label' else Path)
+    parser.add_argument('--max-md-bytes', type=int, default=MAX_MD_BYTES)
     parser.add_argument('--sync-gdrive', action='store_true')
     args = parser.parse_args(argv)
     inputs = [args.event_log, args.replay_jsonl, args.ledger_db, args.orders_db]
@@ -382,7 +397,7 @@ def main(argv=None):
         parser.error('output paths must differ from each other and all input paths')
     try:
         pack = load_pack(args)
-        md = markdown(pack, args.model_label, args.out_png)
+        md = markdown(pack, args.model_label, args.out_png, max_md_bytes=args.max_md_bytes)
         plot(pack, args.out_png)
         args.out_md.parent.mkdir(parents=True, exist_ok=True)
         args.out_md.write_text(md, encoding='utf-8')

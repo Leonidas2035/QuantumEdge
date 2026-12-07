@@ -110,6 +110,9 @@ def usage_panels(path, db_stamp, wal_stamp, minute, cap):
     return gauge, transports
 
 
+from .qe_tui import DEFAULT_SHM, service_health_rows
+
+
 def build(args) -> list[PanelData]:
     path = args.ledger_db or latest_db()
     session, _ = snapshot(args.shm_dir, "session_live")
@@ -118,7 +121,7 @@ def build(args) -> list[PanelData]:
                                      int(time.time() // 60), args.weekly_quota_iecu_cap)
     return [
         ("24/7 quota and cost", ("Metric", "Value"),
-         [("Session", session.get("status")), ("Ledger", path)] + gauge),
+         [("Session", session.get("status")), ("Ledger", path)] + service_health_rows(session) + gauge),
         ("Transport and cache", ("Transport", "Reqs", "IECU", "Cache read tokens", "Failure rate",
                                  "CacheTokenFraction", "CacheRequestHitRate", "Censored p95 ms"), transports),
         ("RTX hardware / VRAM", ("GPU", "Used MiB", "Total MiB", "% of 7372 MiB", "Temp °C",

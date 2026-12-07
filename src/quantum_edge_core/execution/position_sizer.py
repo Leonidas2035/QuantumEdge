@@ -14,6 +14,29 @@ def _clip01(val: float) -> float:
     return max(0.0, min(1.0, float(val)))
 
 
+def compute_r_effective_notional_cap(
+    *,
+    pair_budget_vst: float,
+    max_risk_vst: float,
+    stop_dist_frac: float,
+    round_trip_cost_frac: float = 0.0,
+    max_effective_leverage: float = 4.0,
+    max_notional_per_pair_vst: float = 50_000.0,
+) -> float:
+    """Compute normalized R-sized notional cap preventing over-leveraged entries on 50x margin."""
+    budget = max(0.0, float(pair_budget_vst))
+    risk_vst = max(0.0, float(max_risk_vst))
+    lev_cap = max(0.1, float(max_effective_leverage))
+    denom = max(float(stop_dist_frac) + max(0.0, float(round_trip_cost_frac)), 1e-4)
+    return float(
+        min(
+            budget * lev_cap,
+            risk_vst / denom,
+            float(max_notional_per_pair_vst),
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class SizingResult:
     """Result of ConvictionPositionSizer for auditability and HarnessBridge submission."""
@@ -238,6 +261,9 @@ class ConvictionPositionSizer:
         market_leader: Mapping[str, Any] | None = None,
         htf_verdict: Any | None = None,
         venue_profile: VenueProfile | None = None,
+        pair_capital_budget_vst: float | None = None,
+        max_effective_leverage_per_pair: float | None = None,
+        risk_per_trade_r_pct: float | None = None,
     ) -> SizingResult:
         """Compute risk-scaled ISOLATED margin and leverage guaranteeing SL before liquidation."""
         risk_score, components = self.compute_risk_score(
@@ -285,14 +311,64 @@ class ConvictionPositionSizer:
         cost_frac = (c_in + c_out) / 10_000.0
 
         conviction = _clip01(1.0 - risk_score)
+        eff_pair_budget = (
+            float(pair_capital_budget_vst)
+            if pair_capital_budget_vst is not None
+            else (
+                float(risk_config.pair_capital_budget_vst)
+                if getattr(risk_config, "pair_capital_budget_vst", None) is not None
+                else None
+            )
+        )
+        eff_lev_mult = float(
+            max_effective_leverage_per_pair
+            if max_effective_leverage_per_pair is not None
+            else getattr(risk_config, "max_effective_leverage_per_pair", 4.0)
+        )
+        eff_r_pct = float(
+            risk_per_trade_r_pct
+            if risk_per_trade_r_pct is not None
+            else getattr(risk_config, "risk_per_trade_r_pct", 0.02)
+        )
+        r_cap_notional: float | None = None
+        eff_max_risk_cap = float(risk_config.max_risk_per_trade_vst)
+        if eff_pair_budget is not None and eff_pair_budget > 0.0:
+            one_r_vst = eff_pair_budget * max(1e-4, eff_r_pct)
+            r_cap_notional = compute_r_effective_notional_cap(
+                pair_budget_vst=eff_pair_budget,
+                max_risk_vst=one_r_vst,
+                stop_dist_frac=sl_dist,
+                round_trip_cost_frac=cost_frac,
+                max_effective_leverage=eff_lev_mult,
+                max_notional_per_pair_vst=float(risk_config.max_notional_per_pair_vst),
+            )
+            eff_max_risk_cap = one_r_vst
+
         if risk_config.shark_demo:
             leverage = min(risk_config.max_leverage, venue.get_spec(symbol).max_leverage)
-            margin = min(risk_config.shark_margin_vst, risk_config.max_margin_vst,
-                         risk_config.max_notional_per_pair_vst / leverage)
-            notional = margin * leverage
-            return SizingResult(risk_score, conviction, components, notional, margin, leverage,
-                                sl_dist * 10000, notional * (sl_dist + cost_frac))
+            max_notional_allowed = float(risk_config.max_notional_per_pair_vst)
+            if r_cap_notional is not None:
+                max_notional_allowed = min(max_notional_allowed, r_cap_notional)
+            raw_m = min(
+                risk_config.shark_margin_vst,
+                risk_config.max_margin_vst,
+                max_notional_allowed / float(leverage),
+            )
+            margin = max(1.0, math.floor(raw_m * 100.0) / 100.0) if r_cap_notional is not None else raw_m
+            notional = round(margin * leverage, 2) if r_cap_notional is not None else margin * leverage
+            return SizingResult(
+                risk_score,
+                conviction,
+                components,
+                notional,
+                margin,
+                leverage,
+                sl_dist * 10000,
+                notional * (sl_dist + cost_frac),
+            )
         risk_budget = risk_config.min_risk_per_trade_vst + (risk_config.max_risk_per_trade_vst - risk_config.min_risk_per_trade_vst) * conviction
+        if r_cap_notional is not None:
+            risk_budget = min(risk_budget, eff_max_risk_cap)
 
         eff_max_leverage = int(risk_config.max_leverage)
         htf_size_mult = 1.0
@@ -313,23 +389,23 @@ class ConvictionPositionSizer:
         notional_liq_cap = float(risk_config.max_margin_vst) * float(safe_leverage)
         notional_stop_cap = risk_budget / max(sl_dist + cost_frac, 1e-4)
 
-        final_notional = (
-            min(
-                notional_liq_cap,
-                notional_stop_cap,
-                float(risk_config.max_notional_per_pair_vst),
-            )
-            * htf_size_mult
-        )
+        notional_candidates = [
+            notional_liq_cap,
+            notional_stop_cap,
+            float(risk_config.max_notional_per_pair_vst),
+        ]
+        if r_cap_notional is not None:
+            notional_candidates.append(r_cap_notional)
+        final_notional = min(notional_candidates) * htf_size_mult
         final_leverage = safe_leverage
         max_margin_by_notional = float(risk_config.max_notional_per_pair_vst) / float(final_leverage)
         raw_margin = min(float(risk_config.max_margin_vst), max_margin_by_notional, final_notional / float(final_leverage))
         # Floor to 2 decimals so margin * leverage never rounds above cap
         final_margin_vst = max(1.0, math.floor(raw_margin * 100.0) / 100.0)
-        while safe_leverage > 1 and final_margin_vst * safe_leverage * (sl_dist + cost_frac) > risk_config.max_risk_per_trade_vst * (1 + risk_config.risk_budget_tolerance_pct):
+        while safe_leverage > 1 and final_margin_vst * safe_leverage * (sl_dist + cost_frac) > eff_max_risk_cap * (1 + risk_config.risk_budget_tolerance_pct):
             safe_leverage -= 1
         final_leverage = safe_leverage
-        if final_margin_vst * final_leverage * (sl_dist + cost_frac) > risk_config.max_risk_per_trade_vst * (1 + risk_config.risk_budget_tolerance_pct):
+        if final_margin_vst * final_leverage * (sl_dist + cost_frac) > eff_max_risk_cap * (1 + risk_config.risk_budget_tolerance_pct):
             raise ValueError("Cannot satisfy risk budget at minimum margin and leverage")
         actual_notional = round(final_margin_vst * float(final_leverage), 2)
         est_loss_at_sl = round(actual_notional * (sl_dist + cost_frac), 2)
@@ -352,4 +428,4 @@ class ConvictionPositionSizer:
         )
 
 
-__all__ = ["ConvictionPositionSizer", "SizingResult"]
+__all__ = ["ConvictionPositionSizer", "SizingResult", "compute_r_effective_notional_cap"]

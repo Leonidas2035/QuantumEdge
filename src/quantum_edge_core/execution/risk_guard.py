@@ -11,7 +11,49 @@ from typing import Any, Literal
 from quantum_edge_core.contracts.lean import TradeDecision
 from quantum_edge_core.execution.venue_profile import VenueProfile
 
+from enum import Enum
+
 QUANTUMEDGE_DEFAULT_UNIVERSE: tuple[str, ...] = ("BNBUSDT", "LINKUSDT", "SUIUSDT")
+CANONICAL_V4_7PAIR_UNIVERSE: tuple[str, ...] = (
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "XRPUSDT",
+    "BNBUSDT",
+    "LINKUSDT",
+    "AAVEUSDT",
+)
+
+
+class OrderLifecycleState(str, Enum):
+    """Canonical 4-state high-leverage position lifecycle (Wave 3)."""
+
+    CLEAN_ENTRY = "CLEAN_ENTRY"
+    ADVERSE_DECISION = "ADVERSE_DECISION"
+    ACTIVE_LOCK = "ACTIVE_LOCK"
+    LOCK_UNWIND = "LOCK_UNWIND"
+
+
+def resolve_order_lifecycle_state(
+    *,
+    long_qty: float = 0.0,
+    short_qty: float = 0.0,
+    adverse_bps: float = 0.0,
+    atr_15m_bps: float = 40.0,
+    thesis_invalidated: bool = False,
+    adverse_decision_atr_mult: float = 1.5,
+    is_unwinding: bool = False,
+) -> OrderLifecycleState:
+    """Resolve current 4-state lifecycle phase from leg quantities and adverse excursion."""
+    has_long = float(long_qty or 0.0) > 0.0
+    has_short = float(short_qty or 0.0) > 0.0
+    if has_long and has_short:
+        return OrderLifecycleState.LOCK_UNWIND if is_unwinding else OrderLifecycleState.ACTIVE_LOCK
+    if has_long or has_short:
+        trigger_bps = max(15.0, float(adverse_decision_atr_mult) * max(10.0, float(atr_15m_bps)))
+        if thesis_invalidated or float(adverse_bps) >= trigger_bps:
+            return OrderLifecycleState.ADVERSE_DECISION
+    return OrderLifecycleState.CLEAN_ENTRY
 
 
 def align_emergency_sl_beyond_hedge_trigger(
@@ -175,15 +217,7 @@ def evaluate_htf_alignment_gate(
 
 @dataclass(slots=True)
 class RiskConfig:
-    allowed_symbols: tuple[str, ...] = (
-        "BTCUSDT",
-        "ETHUSDT",
-        "SOLUSDT",
-        "XRPUSDT",
-        "BNBUSDT",
-        "LINKUSDT",
-        "SUIUSDT",
-    )
+    allowed_symbols: tuple[str, ...] = CANONICAL_V4_7PAIR_UNIVERSE
     max_margin_vst: float = 1000.0
     max_leverage: int = 50
     max_open_positions: int = 3
@@ -202,6 +236,11 @@ class RiskConfig:
     trading_style: str = "standard"
     shark_margin_vst: float = 500.0
     enable_anti_knife_gate: bool = False
+    pair_capital_budget_vst: float | None = None
+    risk_per_trade_r_pct: float = 0.02
+    max_effective_leverage_per_pair: float = 4.0
+    catastrophe_sl_atr_mult: float = 3.25
+    adverse_decision_atr_mult: float = 1.5
 
     @property
     def shark_demo(self) -> bool:
@@ -275,6 +314,7 @@ class LeanRiskGuard:
         capital_budget_vst: float | None = None,
         projected_total_margin_vst: float | None = None,
         thesis_invalidated: bool = False,
+        adverse_decision_reached: bool = False,
         opposing_hedge_ev_bps: float | None = None,
         min_ev_floor_bps: float = 8.0,
         venue_profile: VenueProfile | None = None,
@@ -290,13 +330,18 @@ class LeanRiskGuard:
         eff_htf = htf_verdict or self._pending_htf_verdicts.pop(
             str(decision.decision_id), None
         )
-        if self.config.shark_demo and no_llm_loss_close and decision.action.startswith("CLOSE_") and (open_position_unrealized_pnl_vst or 0) < 0:
-            return False, "BLOCKED_NO_LOSS_CLOSE_SHARK"
-        if (no_llm_loss_close and decision.action in ("CLOSE_LONG", "CLOSE_SHORT")
-                and open_position_unrealized_pnl_vst is not None
-                and open_position_unrealized_pnl_vst < 0
-                and not (thesis_invalidated and (not allow_hedge or opposing_hedge_ev_bps is None
-                         or opposing_hedge_ev_bps < min_ev_floor_bps))):
+        can_exit_at_loss = thesis_invalidated or adverse_decision_reached and (
+            not allow_hedge
+            or opposing_hedge_ev_bps is None
+            or opposing_hedge_ev_bps < min_ev_floor_bps
+        )
+        if (
+            no_llm_loss_close
+            and decision.action in ("CLOSE_LONG", "CLOSE_SHORT")
+            and open_position_unrealized_pnl_vst is not None
+            and open_position_unrealized_pnl_vst < 0
+            and not can_exit_at_loss
+        ):
             return False, "HOLD_LOSING_POSITION_NO_LOSS_CLOSE"
         # Exits and HOLD are never blocked by entry limits
         if decision.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT"):
@@ -312,8 +357,8 @@ class LeanRiskGuard:
         ):
             return False, "CAPITAL_BUDGET_EXCEEDED"
 
-        # 0. Soft HTF Alignment Gate (QE-06B)
-        if not self.config.shark_demo and eff_htf is not None and eff_htf.status == "REJECT_HTF_BETA_CONFLICT":
+        # 0. Soft HTF Alignment Gate (QE-06B / Wave 3: enforced across ALL modes including shark_demo)
+        if eff_htf is not None and eff_htf.status == "REJECT_HTF_BETA_CONFLICT":
             reason_str = eff_htf.reason
             if not reason_str.startswith("REJECT_HTF_BETA_CONFLICT"):
                 reason_str = f"REJECT_HTF_BETA_CONFLICT: {reason_str}"
@@ -348,6 +393,15 @@ class LeanRiskGuard:
                 False,
                 f"MAX_NOTIONAL_EXCEEDED: notional={notional_vst:.2f} > max_notional_per_pair_vst={self.config.max_notional_per_pair_vst:.2f}",
             )
+        if self.config.pair_capital_budget_vst is not None and self.config.pair_capital_budget_vst > 0:
+            eff_lev_cap_notional = float(self.config.pair_capital_budget_vst) * float(
+                self.config.max_effective_leverage_per_pair
+            )
+            if notional_vst > eff_lev_cap_notional * (1.0 + self.config.risk_budget_tolerance_pct):
+                return (
+                    False,
+                    f"EFFECTIVE_LEVERAGE_CAP_EXCEEDED: notional={notional_vst:.2f} > cap={eff_lev_cap_notional:.2f}",
+                )
 
         # 3. Open positions cap
         if open_positions_count >= self.config.max_open_positions and not (

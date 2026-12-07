@@ -34,7 +34,7 @@ def execution(tmp_path, monkeypatch):
     orders = OrderLedger(tmp_path / "orders.sqlite3")
     locks = LockLedgerV1(orders)
     fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
-    guard = LeanRiskGuard(RiskConfig(trading_style="shark-lock-ddn", max_open_positions=6))
+    guard = LeanRiskGuard(RiskConfig(allowed_symbols=("SUIUSDT","BNBUSDT"), trading_style="shark-lock-ddn", max_open_positions=6))
     executor = LeanExecutor(client, orders, guard, order_fsm=fsm, allow_hedge=True, margin_mode="CROSS")
     return client, orders, locks, HarnessBridge(executor, tmp_path / "journal")
 
@@ -45,6 +45,7 @@ def _watcher(execution, now, provider=None):
         client, bridge, trading_style="shark-lock-ddn", margin_mode="CROSS",
         allowed_symbols=("SUIUSDT",), allow_hedge=True, order_ledger=orders, lock_ledger=locks,
         reconciliation_since_ms=now, market_data_provider=provider,
+        lock_ddn_config=__import__("quantum_edge_core.lock_bot.ddn",fromlist=["LockDDNConfig"]).LockDDNConfig(allow_blind_single_leg_auto_hedge=True),
     )
 
 

@@ -56,7 +56,7 @@ def test_scenario_engine_range_mode_unblocks_passive_limit_edge_setup():
 
 
 def test_htf_gate_and_sizer_full_risk_budget_in_range_and_hard_reject_in_btc_dump():
-    risk = RiskConfig(max_leverage=50, min_risk_per_trade_vst=25.0, max_risk_per_trade_vst=40.0)
+    risk = RiskConfig(allowed_symbols=("BTCUSDT","BNBUSDT","LINKUSDT","SUIUSDT"), max_leverage=50, min_risk_per_trade_vst=25.0, max_risk_per_trade_vst=40.0)
     venue = build_venue_profile("BINGX_VST")
     common = dict(symbol="LINKUSDT", side="LONG", live_spread_bps=25.0, session_max_leverage=risk.max_leverage)
     aligned = evaluate_htf_alignment_gate(**common, btc_4h_regime="RANGE")

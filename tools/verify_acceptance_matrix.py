@@ -41,6 +41,18 @@ from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir  # noqa: 
 from quantum_edge_ml.forecasting.pipeline import CausalHMMFilter  # noqa: E402
 from quantum_edge_ml.model_router.usage_ledger import UsageLedger  # noqa: E402
 
+CANONICAL_7_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AAVEUSDT")
+
+def verify_runtime_observability(replay):
+    p0 = replay.get("p0_prefix_hashes", replay.get("prefix_hashes", []))
+    stable = bool(p0) and len(set(p0)) == 1
+    pnl = replay.get("reconciled_pnl")
+    equity = replay.get("account_equity_delta")
+    drift = abs(float(pnl)-float(equity)) if pnl is not None and equity is not None else None
+    return dict(p0_stable=stable, p1_context_rotations=len(set(replay.get("p1_context_hashes", []))),
+                pnl_drift=drift, pnl_reconciled=drift is not None and drift <= .01,
+                symbols_ok=set(replay.get("symbols", []))==set(CANONICAL_7_SYMBOLS))
+
 FRONTIER_GEMINI4_MODELS: frozenset[str] = frozenset(
     {
         "gemini-4-carbon",
@@ -247,7 +259,11 @@ def evaluate_matrix(
         ),
     }
 
+    obs = verify_runtime_observability(replay)
+    gates["stable_p0_and_canonical_symbols"] = obs["p0_stable"] and obs["symbols_ok"]
+    gates["reconciled_pnl_matches_equity"] = obs["pnl_reconciled"]
     return {
+        "observability": obs,
         "overall_pass": all(gates.values()),
         "gates_passed": sum(1 for v in gates.values() if v),
         "gates_total": len(gates),
@@ -358,6 +374,10 @@ def _build_dry_run_fixtures(ram_dir: Path) -> tuple[Path, Path]:
         "aci_coverage": 0.802,
         "hard_risk_violations": 0,
         "orphan_orders": 0,
+        "symbols": list(CANONICAL_7_SYMBOLS),
+        "p0_prefix_hashes": ["static-p0"]*10,
+        "p1_context_hashes": ["4h-a", "4h-b"],
+        "reconciled_pnl": 0.0, "account_equity_delta": 0.0,
     }
     replay_path.write_text(json.dumps(replay_payload, indent=2), encoding="utf-8")
     return ledger_path, replay_path

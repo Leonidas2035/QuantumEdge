@@ -62,7 +62,7 @@ def test_all_7_lock_bot_audit_defects_eliminated():
 
 def test_p_controller_deadband_hysteresis_reservation_bounded_reprice():
     snap=snapshot()
-    ctrl=LockDDNController(LockDDNConfig(),build_venue_profile("BINGX_VST"))
+    ctrl=LockDDNController(LockDDNConfig(enable_autonomous_profit_trim=False),build_venue_profile("BINGX_VST"))
     for i in range(20):
         assert not tick(ctrl,replace(snap,delta_0=.11),now=1000000+i*5000)
     step=tick(ctrl,replace(snap,delta_0=.4),now=1200000)[0]
@@ -129,11 +129,12 @@ def test_watcher_legacy_45_30_market_loop_removed_in_lock_ddn_mode_and_uses_adap
     orders=OrderLedger(tmp_path/"orders")
     locks=LockLedgerV1(orders)
     fsm=OrderThesisFSMStore(tmp_path/"fsm")
-    guard=LeanRiskGuard(RiskConfig(trading_style="shark-cross-hedge",max_open_positions=6))
+    guard=LeanRiskGuard(RiskConfig(trading_style="shark-cross-hedge",max_open_positions=6,allowed_symbols=("SUIUSDT",)))
     executor=LeanExecutor(client,orders,guard,order_fsm=fsm,allow_hedge=True,margin_mode="CROSS",no_llm_loss_close=True)
     bridge=HarnessBridge(executor,tmp_path/"journal")
     watcher=PositionProtectionWatcher(client,bridge,trading_style="shark-lock-ddn",margin_mode="CROSS",allow_hedge=True,
-        order_ledger=orders,lock_ledger=locks,order_fsm=fsm,reconciliation_since_ms=now)
+        order_ledger=orders,lock_ledger=locks,order_fsm=fsm,reconciliation_since_ms=now,
+        allowed_symbols=("SUIUSDT",), lock_ddn_config=LockDDNConfig(allow_blind_single_leg_auto_hedge=True))
     primary=dict(symbol="SUIUSDT",positionSide="LONG",contracts=39032,entry_price=.6405,mark_price=.63896,leverage=50,unrealized_pnl=-60)
     market=dict(mark_price=.63896,best_bid=.6389,best_ask=.639,spread_bps=29.71,atr_15m_bps=65,ts_ms=now)
     status=dict(open_positions=[primary],open_orders=[],balance_vst={"equity":267405},market_data={"SUIUSDT":market})
@@ -143,7 +144,7 @@ def test_watcher_legacy_45_30_market_loop_removed_in_lock_ddn_mode_and_uses_adap
     market.update(mark_price=.634,best_bid=.6339,best_ask=.6341)
     primary["mark_price"]=.634
     result=asyncio.run(watcher.check_once(status))
-    assert any(tag.startswith("ADAPTIVE_HEDGE_STEP1") for tag in result["actions"])
+    assert any(tag.startswith("ADAPTIVE_HEDGE_STEP1") for tag in result["actions"]), repr(result["actions"])
     submitted=client.submitted_orders[0]
     assert submitted["type"]=="limit" and submitted["amount"]==19516
     assert submitted["params"]["postOnly"] and submitted["params"]["positionSide"]=="SHORT"
@@ -159,7 +160,7 @@ def test_watcher_legacy_45_30_market_loop_removed_in_lock_ddn_mode_and_uses_adap
     rejected_executor=SimpleNamespace(execute=lambda *a,**kw:SimpleNamespace(status="REJECTED",exchange_order_id=None,error="test"))
     rejected_bridge=SimpleNamespace(executor=rejected_executor,_append_journal=lambda *a:None)
     w=PositionProtectionWatcher(client,rejected_bridge,trading_style="shark-lock-ddn",margin_mode="CROSS",
-        allow_hedge=True,lock_ledger=l,reconciliation_since_ms=now)
+        allow_hedge=True,lock_ledger=l,reconciliation_since_ms=now,allowed_symbols=("SUIUSDT",))
     state=dict(status,open_positions=[dict(primary,mark_price=.6194),
                                     dict(primary,positionSide="SHORT",entry_price=.6311,mark_price=.6194)])
     state["market_data"]={"SUIUSDT":dict(market,mark_price=.6194,best_bid=.6193,best_ask=.6195)}

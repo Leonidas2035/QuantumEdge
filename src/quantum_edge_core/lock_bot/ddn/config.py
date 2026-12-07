@@ -82,6 +82,9 @@ class LockDDNConfig:
     alloc_alpha: float = .70
     max_trim_frac: float = .25
     exit_profit_target_vst: float = 0.
+    allow_blind_single_leg_auto_hedge: bool = False
+    enable_autonomous_profit_trim: bool = True
+    max_pair_loss_vst: float | None = None
 
     def __post_init__(self):
         if not (0 <= self.band_exit < self.band_enter and 0 < self.kp_delta <= 1

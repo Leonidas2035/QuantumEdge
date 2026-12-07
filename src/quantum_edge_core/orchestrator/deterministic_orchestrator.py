@@ -2073,15 +2073,10 @@ class DeterministicTradingOrchestrator:
         else:
             target_ctx = scoped_bundle.contexts_by_symbol[decision_v2.symbol]
             ok_val, val_reason = self._post_validate_trade(decision_v2, target_ctx, shark=shark)
-        if shark and decision_v2.action in ("CLOSE_LONG", "CLOSE_SHORT", "REDUCE"):
+        if shark and decision_v2.action == "REDUCE":
             positions = self._find_open_positions(scoped_bundle.vst_status, decision_v2.symbol)
-            if decision_v2.action == "REDUCE" and len(positions) != 1:
+            if len(positions) != 1:
                 ok_val, val_reason = False, "SHARK_REDUCE_REQUIRES_SINGLE_LEG"
-            for pos in positions:
-                side = str(pos.get("positionSide") or pos.get("side") or "").upper()
-                if decision_v2.action in ("REDUCE", f"CLOSE_{side}") and float(pos.get("unrealized_pnl") or 0) < 0:
-                    ok_val, val_reason = False, "BLOCKED_NO_LOSS_CLOSE_SHARK"
-                    break
         exec_res: dict[str, Any] | None = None
         decision_payload = dict(
             decision_v2.model_dump(mode="json"), **stage1_audit,
@@ -2229,8 +2224,6 @@ class DeterministicTradingOrchestrator:
                     "require_limit_order": htf_verdict.require_limit_order,
                     "reason": htf_verdict.reason,
                 }
-                if shark:
-                    htf_verdict = None
                 if (
                     htf_verdict is not None and htf_verdict.require_limit_order
                     and htf_verdict.status in ("ALIGNED", "COUNTER_TREND_SCALED")
@@ -2466,9 +2459,51 @@ class DeterministicTradingOrchestrator:
                     opposing_ev = None
                     if scen:
                         opposing_ev = (scen.short_eval if lean_dec.action.endswith("LONG") else scen.long_eval).best_ev_bps
-                    executor.bind_next_execution_context(lean_dec.decision_id,
-                        thesis_invalidated=(lean_dec.symbol, "LONG" if lean_dec.action.endswith("LONG") else "SHORT") in invalidated_symbols, opposing_hedge_ev_bps=opposing_ev,
-                        venue_profile=self.venue_profile, live_spread_bps=(target_ctx.get("market_snapshot") or {}).get("spread_bps"))
+                    leg_side = "LONG" if lean_dec.action.endswith("LONG") else "SHORT"
+                    sym_positions = self._find_open_positions(scoped_vst, lean_dec.symbol)
+                    adverse_bps = 0.0
+                    for p_obj in sym_positions:
+                        p_side = str(p_obj.get("positionSide") or p_obj.get("side") or "").upper()
+                        if p_side == leg_side:
+                            ep = float(p_obj.get("entry_price") or p_obj.get("entryPrice") or 0.0)
+                            mp = float(p_obj.get("mark_price") or p_obj.get("markPrice") or ref_price or 0.0)
+                            if ep > 0.0 and mp > 0.0:
+                                adverse_bps = max(
+                                    0.0,
+                                    ((ep - mp) if leg_side == "LONG" else (mp - ep)) / ep * 10_000.0,
+                                )
+                    micro_t = target_ctx.get("microstructure_and_liquidity") or {}
+                    atr_abs_t = float(((micro_t.get("composite_signal") or {}).get("components") or {}).get("atr") or 0.0)
+                    atr_bps_t = (atr_abs_t / ref_price * 10_000.0) if (ref_price > 0 and atr_abs_t > 0) else 40.0
+                    is_inv = (
+                        (lean_dec.symbol, leg_side) in invalidated_symbols
+                        or str(getattr(decision_v2, "thesis_status", "")).upper() == "INVALIDATED"
+                    )
+                    adverse_reached = adverse_bps >= max(
+                        15.0, float(risk_cfg.adverse_decision_atr_mult) * max(10.0, atr_bps_t)
+                    )
+                    from quantum_edge_core.execution.risk_guard import resolve_order_lifecycle_state
+
+                    lq = sum(float(p.get("contracts") or 0) for p in sym_positions if "LONG" in str(p.get("positionSide") or p.get("side") or "").upper())
+                    sq = sum(float(p.get("contracts") or 0) for p in sym_positions if "SHORT" in str(p.get("positionSide") or p.get("side") or "").upper())
+                    lc_state = resolve_order_lifecycle_state(
+                        long_qty=lq,
+                        short_qty=sq,
+                        adverse_bps=adverse_bps,
+                        atr_15m_bps=atr_bps_t,
+                        thesis_invalidated=is_inv,
+                        adverse_decision_atr_mult=risk_cfg.adverse_decision_atr_mult,
+                        is_unwinding=(lean_dec.action in ("CLOSE_LONG", "CLOSE_SHORT") and lq > 0 and sq > 0),
+                    )
+                    decision_payload["lifecycle_state"] = lc_state.value
+                    executor.bind_next_execution_context(
+                        lean_dec.decision_id,
+                        thesis_invalidated=is_inv,
+                        adverse_decision_reached=adverse_reached,
+                        opposing_hedge_ev_bps=opposing_ev,
+                        venue_profile=self.venue_profile,
+                        live_spread_bps=(target_ctx.get("market_snapshot") or {}).get("spread_bps"),
+                    )
                 res = self.bridge.submit_decision(
                     lean_dec,
                     current_price=ref_price,

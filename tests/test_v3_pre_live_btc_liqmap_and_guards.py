@@ -5,7 +5,7 @@ import pytest
 
 from quantum_edge_core.contracts.lean import TradeDecision
 from quantum_edge_core.contracts.optimization import ExternalAdvisoryV1
-from quantum_edge_core.execution.risk_guard import LeanRiskGuard
+from quantum_edge_core.execution.risk_guard import LeanRiskGuard, RiskConfig
 from quantum_edge_core.orchestrator.deterministic_orchestrator import (
     compute_btc_liqmap, format_btc_liqmap_line, _fetch_btc_leader_pulse,
 )
@@ -70,7 +70,7 @@ def test_coingecko_age_and_stale_basis_suppression():
 
 
 def test_limit_cross_market_guard_and_boundary():
-    guard=LeanRiskGuard()
+    guard=LeanRiskGuard(RiskConfig(allowed_symbols=("SUIUSDT",)))
     fields=dict(decision_id='d',symbol='SUIUSDT',margin_vst=10,leverage=2,order_type='LIMIT',reason='test')
     long=TradeDecision(**fields,action='OPEN_LONG',entry_price=.6839,sl_price=.655,tp_price=.7335)
     assert guard.validate(long,0,.6681)==(False,'LIMIT_BUY_ABOVE_MARKET')

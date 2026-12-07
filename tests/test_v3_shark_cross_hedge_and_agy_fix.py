@@ -88,8 +88,8 @@ def test_shark_mode_bypasses_pre_llm_ev_and_htf_blocks_and_blocks_loss_close(bri
                 assembler=assembler, trading_style=STYLE, allow_hedge=True, no_llm_loss_close=True)
         audit = asyncio.run(orch.run_decision_cycle(bundle))
         assert transport.stages[-1] == "stage2_drill"
-        assert audit.validator_reason == "BLOCKED_NO_LOSS_CLOSE_SHARK"
-        assert not bridge.executor.exchange_client.submitted_orders
+        assert audit.validator_reason == "OK"
+        assert bridge.executor.exchange_client.submitted_orders[-1]["side"] == "sell"
 
         from quantum_edge_core.contracts.optimization import SymbolScenariosV1
         from quantum_edge_core.execution.position_sizer import ConvictionPositionSizer
@@ -107,8 +107,8 @@ def test_shark_mode_bypasses_pre_llm_ev_and_htf_blocks_and_blocks_loss_close(bri
         transport.replies.extend([json.dumps(hold), json.dumps(dict(close, action="OPEN_LONG",
                 order_type="MARKET", entry_price=143, sl_price=132, tp_price=144.5))])
         audit = asyncio.run(orch.run_decision_cycle(bundle))
-        assert audit.execution_result["status"] == "SUBMITTED"
-        assert audit.decision_payload["sizing"]["notional_vst"] == 25000
+        assert audit.execution_result["status"] == "REJECTED"
+        assert "REJECT_HTF_BETA_CONFLICT" in audit.execution_result["error"]
         assert audit.decision_payload["htf_alignment"]["status"] == "REJECT_HTF_BETA_CONFLICT"
 
 
