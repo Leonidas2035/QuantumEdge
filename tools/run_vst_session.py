@@ -18,9 +18,11 @@ import asyncio
 import contextlib
 import faulthandler
 import json
+import hashlib
 import math
 import os
 import signal
+import threading
 import subprocess
 import sys
 import time
@@ -56,6 +58,8 @@ from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
 from quantum_edge_core.orchestrator.policy_bridge import DaemonPolicyBridgeServer
 from quantum_edge_core.market_data.shm_store import DEFAULT_SHM_DIR, ShmSnapshotStore
 from quantum_edge_core.orchestrator.event_loop import EventDrivenTradingLoop
+from quantum_edge_core.orchestrator.event_wakeup import admit_wakeup
+from quantum_edge_core.ops.sd_notify import sd_notify, notify_stopping, SystemdWatchdogHeartbeat
 from quantum_edge_core.market_data.replay_store import MarketSnapshotRecorder
 from quantum_edge_ml.model_router.backends.local_llamacpp import LocalLlamaCppTransport
 from quantum_edge_core.execution.harness_bridge import (
@@ -352,6 +356,10 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"CURRENT_OR_END_EQUITY_VST={cur_eq}",
         f"END_EQUITY_TOTAL_VST={summary.get('end_equity_total_vst', cur_eq)}",
         f"END_BALANCE_FREE_VST={summary.get('end_balance_free_vst')}",
+        f"PREFIX_HASH_SCOPE={summary.get('prefix_hash_scope', 'P0_STATIC')}",
+        f"P1_CONTEXT_HASHES={summary.get('p1_context_hashes', [])}",
+        f"EXIT_FLAT_VERIFIED={str((summary.get('exit_cleanup') or {}).get('exit_flat_verified', False)).lower()}",
+        f"EXIT_FLAT_RETRIES={(summary.get('exit_cleanup') or {}).get('retries', 0)}",
         f"OPEN_ORDERS_LOCKED_MARGIN_VST={summary.get('open_orders_locked_margin_vst', 0.0)}",
         f"EST_TRUE_PNL_VST={net_pnl}",
         f"NET_PNL_VST={net_pnl}",
@@ -382,7 +390,7 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"- **Mode / Transport / Model:** `{'DRY_RUN' if summary.get('dry_run') else 'LIVE_VST'}` / `{summary.get('transport')}` / `{summary.get('model')}` (reuse_session=`{summary.get('reuse_session')}`)",
         f"- Persona `{summary.get('persona', 'default')}`, stage1_effort=`{summary.get('stage1_effort')}`, stage2_effort=`{summary.get('stage2_effort')}`, cache_hit_pct=`{summary.get('cache_hit_pct')}`",
         f"- **Trading style / scalp TP:** `{summary.get('trading_style', 'standard')}` / `{summary.get('scalp_tp_vst')}` VST",
-        f"- **Universe:** `{','.join(summary.get('symbols') or [])}` | **Prefix Hash Stable:** `{summary.get('prefix_hash_stable')}` (`{summary.get('unique_prefix_hashes')}`)",
+        f"- **Universe:** `{','.join(summary.get('symbols') or [])}` | **P0 Prefix Hash Stable:** `{summary.get('prefix_hash_stable')}` (`{summary.get('unique_prefix_hashes')}`)",
     ]
     ext_adv = summary.get("external_advisory") if isinstance(summary.get("external_advisory"), dict) else None
     if ext_adv:
@@ -525,6 +533,79 @@ class _ScalpSessionBridge(HarnessBridge):
                 return result
             trade = trade.model_copy(update={"qty": qty})
         return super().submit_decision(trade, current_price, open_positions_count, position_qty, **kwargs)
+
+
+def install_submission_barrier(executor, shutdown_event):
+    """Close admission immediately, then drain in-flight executor calls before cleanup.
+
+    Cancelling asyncio.to_thread does not stop its thread. The lock is therefore
+    held by the synchronous executor, not the awaiting coroutine.
+    """
+    lock = threading.Lock()
+    execute = executor.execute
+
+    def guarded(*args, **kwargs):
+        with lock:
+            if shutdown_event.is_set():
+                raise RuntimeError("SESSION_SHUTTING_DOWN")
+            return execute(*args, **kwargs)
+
+    def drain():
+        with lock:
+            pass
+
+    executor.execute = guarded
+    return execute, drain
+
+
+async def verify_exit_flat(client, symbols, execute, *, retry_delay_sec=2.0):
+    """Three cancel/close/cancel/verify passes; never claim FLAT on an API error."""
+    result = dict(executed=True, exit_flat_verified=False, attempts=0, retries=0,
+                  closed_symbols=[], cancelled_orders={}, errors=[])
+    for attempt in range(1, 4):
+        result.update(attempts=attempt, retries=attempt - 1)
+        try:
+            for sym in symbols:
+                cancelled = await asyncio.to_thread(cancel_vst_open_orders, client, sym, entry_only=False)
+                result["cancelled_orders"][sym] = result["cancelled_orders"].get(sym, 0) + cancelled.get("cancelled_count", 0)
+            raw_status = await asyncio.to_thread(fetch_vst_status, client, fallback_symbols=symbols)
+            if raw_status.get("status_complete") is False:
+                raise RuntimeError("INCOMPLETE_EXCHANGE_STATUS")
+            status = scope_vst_status_to_symbols(raw_status, symbols)
+            for pos in status.get("open_positions") or []:
+                side = str(pos.get("positionSide") or pos.get("side") or "").upper()
+                if side not in ("LONG", "SHORT"):
+                    raise ValueError("Unknown position side during exit")
+                qty = float(pos.get("contracts") or 0)
+                if qty <= 0:
+                    continue
+                dec = TradeDecision(decision_id="sess-exit-" + uuid.uuid4().hex,
+                    symbol=pos["symbol"], action="CLOSE_" + side, order_type="MARKET",
+                    qty=qty, reason="Session shutdown cleanup")
+                await asyncio.to_thread(execute, dec,
+                    current_price=float(pos.get("mark_price") or pos.get("entry_price") or 0),
+                    open_positions_count=len(status.get("open_positions") or []),
+                    position_qty=qty, open_positions=status.get("open_positions", []),
+                    open_orders=status.get("open_orders", []), protective_close=True)
+                result["closed_symbols"].append(pos["symbol"])
+            for sym in symbols:
+                await asyncio.to_thread(cancel_vst_open_orders, client, sym, entry_only=False)
+            raw_status = await asyncio.to_thread(fetch_vst_status, client, fallback_symbols=symbols)
+            if raw_status.get("status_complete") is False:
+                raise RuntimeError("INCOMPLETE_EXCHANGE_STATUS")
+            status = scope_vst_status_to_symbols(raw_status, symbols)
+            margin = _compute_equity_breakdown(status, default_leverage=1)["open_orders_est_margin_vst"]
+            result.update(open_positions_count=len(status.get("open_positions") or []),
+                          open_orders_count=len(status.get("open_orders") or []),
+                          open_orders_locked_margin_vst=margin)
+            if not result["open_positions_count"] and not result["open_orders_count"] and margin == 0:
+                result["exit_flat_verified"] = True
+                break
+        except Exception as exc:
+            result["errors"].append(type(exc).__name__)
+        if attempt < 3:
+            await asyncio.sleep(retry_delay_sec)
+    return result
 
 
 async def run_persistent_session(
@@ -865,14 +946,22 @@ async def run_persistent_session(
     )
 
     stop_requested = asyncio.Event()
-    old_handlers: dict[int, Any] = {}
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            old_handlers[sig] = signal.getsignal(sig)
-            signal.signal(sig, lambda _s, _f: stop_requested.set())
-        except (ValueError, RuntimeError):
-            pass
+    shutdown_admission = threading.Event()
+    cleanup_execute, drain_submissions = install_submission_barrier(executor, shutdown_admission)
+    main_task = asyncio.current_task()
+    shutdown_started = False
 
+    def request_shutdown(_sig=None, _frame=None):
+        nonlocal shutdown_started
+        shutdown_admission.set()
+        stop_requested.set()
+        watcher.stop()
+        notify_stopping()
+        if not shutdown_started:
+            shutdown_started = True
+            main_task.cancel()
+
+    old_handlers: dict[int, Any] = {}
     init_status = await asyncio.to_thread(
         fetch_vst_status,
         ex_client,
@@ -922,11 +1011,13 @@ async def run_persistent_session(
                 })
 
     async def _watcher_loop() -> None:
+        nonlocal last_completed_tick
         while not watcher._stop.is_set():
             tick_started = time.monotonic()
             try:
                 prior_reconcile_errors = watcher.reconcile_errors
                 res = await watcher.check_once()
+                last_completed_tick = time.monotonic()
                 if watcher.reconcile_errors != prior_reconcile_errors:
                     record_watcher_error("reconcile")
                 watcher.touch_feed_heartbeat()
@@ -959,7 +1050,9 @@ async def run_persistent_session(
             except asyncio.TimeoutError:
                 continue
 
+    last_completed_tick = time.monotonic()
     watcher_task = None
+    watchdog_task = None
     cycles: list[dict[str, Any]] = []
     errors_log: list[dict[str, Any]] = []
     fatal_traceback: str | None = None
@@ -999,6 +1092,7 @@ async def run_persistent_session(
             shadow_mode=getattr(args, "wakeup_shadow_mode", False),
             fallback_poll_interval_sec=float(args.cycle_interval_sec), dry_run=dry_run,
         )
+    wakeup_admission: dict[str, Any] = {}
     seq = 0
     cycle_errors_count = 0
     quota_stopped = False
@@ -1038,7 +1132,7 @@ async def run_persistent_session(
                 pos["p_liq"] = pos["p_liq"] or synthetic
                 pos["d_guard"] = min(watcher.max_liq_distance_pct, guard)
             protected_positions.append(pos)
-        ph_list = [c["prefix_hash"] for c in cycles if c.get("prefix_hash")]
+        ph_list = [c["p0_prefix_hash"] for c in cycles if c.get("p0_prefix_hash")]
         return {
             "status": sess_status,
             "session_status": sess_status,
@@ -1073,6 +1167,9 @@ async def run_persistent_session(
             "unhandled_crash": unhandled_crash,
             "prefix_hash_stable": len(set(ph_list)) <= 1 if ph_list else False,
             "unique_prefix_hashes": sorted(set(ph_list)),
+            "prefix_hash_scope": "P0_STATIC",
+            "p1_context_hashes": sorted({c["p1_context_hash"] for c in cycles if c.get("p1_context_hash")}),
+            "combined_prefix_hashes": sorted({c["prefix_hash"] for c in cycles if c.get("prefix_hash")}),
             "cycles": list(cycles),
             "errors": list(errors_log),
             "fatal_traceback": fatal_traceback,
@@ -1118,16 +1215,30 @@ async def run_persistent_session(
                             check=False,
                         )
 
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            old_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, request_shutdown)
+        except (ValueError, RuntimeError):
+            pass
+
     try:
         if policy_bridge is not None:
             await policy_bridge.start()
         watcher_task = asyncio.create_task(_watcher_loop())
+        watchdog_task = asyncio.create_task(SystemdWatchdogHeartbeat().run_async(
+            stop_requested, lambda: watcher.ticks_completed > 0 and
+            not watcher_task.done() and time.monotonic() - last_completed_tick < 60))
+        sd_notify("READY=1\nSTATUS=QE VST session running")
         while not stop_requested.is_set():
             trigger = None
             if dispatcher is not None:
                 if time.monotonic() >= deadline:
                     break
                 trigger = await dispatcher.poll_trigger()
+                if trigger and not admit_wakeup(trigger, wakeup_admission, now=time.time(),
+                        min_wakeup_interval_sec=getattr(args, "min_wakeup_interval_sec", 180.0)):
+                    trigger = None
                 if trigger is None:
                     try:
                         await asyncio.wait_for(stop_requested.wait(), min(dispatcher.next_delay(), max(0, deadline - time.monotonic())))
@@ -1341,6 +1452,8 @@ async def run_persistent_session(
                     "decision_id": audit.decision_id,
                     "snapshot_id": audit.snapshot_id,
                     "prefix_hash": audit.prefix_hash,
+                    "p0_prefix_hash": hashlib.sha256(assembler.p0_static.encode()).hexdigest()[:16],
+                    "p1_context_hash": (assembler.snapshot_store.current.base_hash if assembler.snapshot_store.current else ""),
                     "context_hash": audit.context_hash,
                     "resync_mode": resync_mode_val,
                     "btc_pulse": btc_pulse_str,
@@ -1502,6 +1615,9 @@ async def run_persistent_session(
                 if len(cycles) == 1 and float(args.duration_minutes) > 0:
                     continue
                 break
+    except asyncio.CancelledError:
+        if not shutdown_started:
+            raise
     except KeyboardInterrupt:
         stop_requested.set()
     except BaseException:
@@ -1514,22 +1630,22 @@ async def run_persistent_session(
         )
         raise
     finally:
+        exit_was_requested = stop_requested.is_set()
+        shutdown_admission.set()
+        stop_requested.set()
+        shutdown_started = True
+        notify_stopping()
+        watcher.stop()
         if policy_bridge is not None:
             await policy_bridge.stop_accepting()
-        for sig, prev in old_handlers.items():
-            with contextlib.suppress(Exception):
-                signal.signal(sig, prev)
-
+        # Do not cancel a to_thread writer: wait until it physically completes.
+        if watcher_task is not None:
+            await asyncio.gather(watcher_task, return_exceptions=True)
+        await asyncio.to_thread(drain_submissions)
+        if watchdog_task is not None:
+            await watchdog_task
         if dispatcher is not None:
             dispatcher.gate.shadow_logger.close()
-        watcher.stop()
-        if watcher_task is not None:
-            try:
-                await asyncio.wait_for(watcher_task, timeout=2.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                watcher_task.cancel()
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await watcher_task
 
         if hub_bridge is not None:
             with contextlib.suppress(Exception):
@@ -1552,47 +1668,8 @@ async def run_persistent_session(
             )
 
         if should_close_on_exit:
-            exit_cleanup["executed"] = True
-            raw_status = await asyncio.to_thread(
-                fetch_vst_status, ex_client, fallback_symbols=symbols
-            )
-            scoped = scope_vst_status_to_symbols(raw_status, symbols)
-            unresolved_exits = set()
-            for pos in scoped.get("open_positions") or []:
-                sym = str(pos.get("symbol") or "").upper()
-                side_raw = str(pos.get("positionSide") or pos.get("side") or "").upper()
-                qty = float(pos.get("contracts") or 0.0)
-                if sym in symbols and qty > 0:
-                    close_action = "CLOSE_LONG" if "LONG" in side_raw else "CLOSE_SHORT"
-                    mark = float(pos.get("mark_price") or pos.get("entry_price") or 0.0)
-                    dec = TradeDecision.model_validate(
-                        {
-                            "decision_id": f"sess-exit-{sym.lower()}-{uuid.uuid4().hex[:6]}",
-                            "symbol": sym,
-                            "action": close_action,
-                            "order_type": "MARKET",
-                            "qty": qty,
-                            "reason": "Persistent session close_on_exit cleanup",
-                        }
-                    )
-                    close_result = await asyncio.to_thread(
-                        bridge.submit_decision,
-                        dec,
-                        current_price=mark,
-                        open_positions_count=int(scoped.get("open_positions_count") or 0),
-                        position_qty=qty,
-                        **(dict(open_positions=scoped["open_positions"], open_orders=scoped.get("open_orders", []),
-                                protective_close=True) if shark else {}),
-                    )
-                    if shark and close_result.status != "FILLED":
-                        unresolved_exits.add(sym)
-                        continue
-                    exit_cleanup["closed_symbols"].append(sym)
-            for sym in symbols:
-                c_res = await asyncio.to_thread(
-                    cancel_vst_open_orders, ex_client, sym, entry_only=sym in unresolved_exits
-                )
-                exit_cleanup["cancelled_orders"][sym] = c_res.get("cancelled_count", 0)
+            exit_cleanup.update(await verify_exit_flat(ex_client, symbols, cleanup_execute))
+            _append_durable_event(event_log_path, "EXIT_FLAT_VERIFICATION", exit_cleanup)
 
         if not dry_run:
             try:
@@ -1620,16 +1697,21 @@ async def run_persistent_session(
         usage_ledger.close()
         if policy_bridge is not None:
             await policy_bridge.close()
+        for sig, prev in old_handlers.items():
+            with contextlib.suppress(Exception):
+                signal.signal(sig, prev)
 
-    prefix_hashes = [c["prefix_hash"] for c in cycles if c.get("prefix_hash")]
+    prefix_hashes = [c["p0_prefix_hash"] for c in cycles if c.get("p0_prefix_hash")]
     prefix_hash_stable = len(set(prefix_hashes)) <= 1 if prefix_hashes else False
     final_api_stats = session_api_stats.snapshot()
 
-    if unhandled_crash:
+    if exit_cleanup.get("executed") and not exit_cleanup.get("exit_flat_verified"):
+        final_session_status = "EXIT_NOT_FLAT"
+    elif unhandled_crash:
         final_session_status = "CRASHED"
     elif quota_stopped:
         final_session_status = "STOPPED_BY_QUOTA"
-    elif stop_requested.is_set():
+    elif exit_was_requested:
         final_session_status = "STOPPED_BY_SIGNAL"
     else:
         final_session_status = "COMPLETED"
@@ -1735,6 +1817,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--duration-minutes", type=float, default=15.0, help="Session duration in minutes (default: 15.0)")
     parser.add_argument("--cycle-interval-sec", type=float, default=180.0, help="Seconds between decision cycles (default: 180.0)")
     parser.add_argument("--protection-interval-sec", type=float, default=5.0, help="PositionProtectionWatcher active interval in seconds (default: 5.0)")
+    parser.add_argument("--min-wakeup-interval-sec", type=float, default=180.0)
     parser.add_argument("--protection-idle-interval-sec", type=float, default=25.0, help="PositionProtectionWatcher FLAT idle interval in seconds (default: 25.0)")
     parser.add_argument("--symbols", default=",".join(QUANTUMEDGE_DEFAULT_UNIVERSE), help="Comma-separated symbols (default: BNBUSDT,LINKUSDT,SUIUSDT)")
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
@@ -1818,7 +1901,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     summary = asyncio.run(run_persistent_session(args))
     print(json.dumps(summary, ensure_ascii=False), flush=True)
-    return 0
+    return 2 if summary.get("session_status") == "EXIT_NOT_FLAT" else 0
 
 
 if __name__ == "__main__":

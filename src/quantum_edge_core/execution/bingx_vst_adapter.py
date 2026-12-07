@@ -414,12 +414,19 @@ class OiRamHistoryBuffer:
 GLOBAL_OI_RAM_BUFFER = OiRamHistoryBuffer()
 
 
+_VST_STATUS_CACHE: dict[int, tuple[Any, float, tuple[str, ...], dict[str, Any]]] = {}
+_VST_STATUS_CACHE_LOCK = threading.RLock()
 _VST_POS_ORD_CACHE_LOCK = threading.Lock()
 _VST_POS_ORD_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
 
 
 def invalidate_vst_status_cache(client: Any | None = None) -> None:
     """Invalidate RAM positions/orders snapshot cache on order mutation."""
+    with _VST_STATUS_CACHE_LOCK:
+        if client is None:
+            _VST_STATUS_CACHE.clear()
+        else:
+            _VST_STATUS_CACHE.pop(id(client), None)
     with _VST_POS_ORD_CACHE_LOCK:
         if client is None:
             _VST_POS_ORD_CACHE.clear()
@@ -676,7 +683,7 @@ def cancel_vst_open_orders(
     compact_sym = normalize_compact_symbol(symbol) if (symbol and symbol.upper() != "ALL") else "ALL"
     if compact_sym != "ALL":
         ccxt_sym = to_ccxt_swap_symbol(compact_sym)
-        open_orders = list(client.fetch_open_orders(ccxt_sym) or [])
+        open_orders = list(_exec_rest_call(client, client.fetch_open_orders, ccxt_sym) or [])
     else:
         status_info = fetch_vst_status(client)
         open_orders = [
@@ -808,6 +815,7 @@ def _fetch_raw_positions_and_orders(
             )
 
     open_orders_raw: list[dict[str, Any]] = []
+    status_complete = True
     try:
         open_orders_raw = list(
             _exec_rest_call(
@@ -838,6 +846,7 @@ def _fetch_raw_positions_and_orders(
                         seen_ids.add(oid)
                         open_orders_raw.append(o)
             except Exception:
+                status_complete = False
                 continue
 
     open_orders: list[dict[str, Any]] = []
@@ -892,6 +901,7 @@ def _fetch_raw_positions_and_orders(
         )
 
     snap = {
+        "status_complete": status_complete,
         "open_positions_count": len(active_positions),
         "open_positions_symbols": sorted(pos_symbols),
         "open_positions": active_positions,
@@ -979,47 +989,59 @@ def fetch_vst_status(
     fallback_symbols: Sequence[str] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"),
     rate_limiter: BingXRestRateLimiter | None = None,
     stats: ApiBudgetStats | None = None,
+    cache_ttl_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Read-only fetch of VST balance, active positions, and open orders on BingX sandbox."""
-    balance_raw = _exec_rest_call(
-        client, client.fetch_balance, rate_limiter=rate_limiter, stats=stats
-    )
-    vst_bucket = (
-        balance_raw.get("VST")
-        if isinstance(balance_raw, dict) and isinstance(balance_raw.get("VST"), dict)
-        else (balance_raw.get("USDT", {}) if isinstance(balance_raw, dict) else {})
-    )
-    free_vst = _opt_float(vst_bucket.get("free"))
-    total_vst = _opt_float(vst_bucket.get("total"))
-    used_vst = _opt_float(vst_bucket.get("used"))
-    balance_rows = (balance_raw.get("info") or {}).get("data") if isinstance(balance_raw, dict) else None
-    equity_vst = None
-    if isinstance(balance_rows, list):
-        equity_vst = next((_opt_float(row["equity"]) for row in balance_rows if isinstance(row, dict)
-                           and row.get("asset") in ("VST", "USDT") and row.get("equity") is not None), None)
+    scope = tuple(sorted(fallback_symbols))
+    with _VST_STATUS_CACHE_LOCK:
+        cached = _VST_STATUS_CACHE.get(id(client))
+        if (cache_ttl_sec > 0 and cached and cached[0] is client and cached[2] == scope
+                and time.monotonic() - cached[1] <= cache_ttl_sec):
+            (stats or DEFAULT_BINGX_RATE_LIMITER.stats).inc_cache_hit()
+            return dict(cached[3])
+        balance_raw = _exec_rest_call(
+            client, client.fetch_balance, rate_limiter=rate_limiter, stats=stats
+        )
+        vst_bucket = (
+            balance_raw.get("VST")
+            if isinstance(balance_raw, dict) and isinstance(balance_raw.get("VST"), dict)
+            else (balance_raw.get("USDT", {}) if isinstance(balance_raw, dict) else {})
+        )
+        free_vst = _opt_float(vst_bucket.get("free"))
+        total_vst = _opt_float(vst_bucket.get("total"))
+        used_vst = _opt_float(vst_bucket.get("used"))
+        balance_rows = (balance_raw.get("info") or {}).get("data") if isinstance(balance_raw, dict) else None
+        equity_vst = None
+        if isinstance(balance_rows, list):
+            equity_vst = next((_opt_float(row["equity"]) for row in balance_rows if isinstance(row, dict)
+                               and row.get("asset") in ("VST", "USDT") and row.get("equity") is not None), None)
 
-    po = _fetch_raw_positions_and_orders(
-        client,
-        fallback_symbols=fallback_symbols,
-        rate_limiter=rate_limiter,
-        stats=stats,
-    )
-    return {
-        "sandbox": True,
-        "balance_vst": {
-            "free": free_vst,
-            "total": total_vst,
-            **({"equity": equity_vst} if equity_vst is not None else {}),
-            "used": used_vst,
-        },
-        "open_positions_count": po["open_positions_count"],
-        "open_positions_symbols": po["open_positions_symbols"],
-        "open_positions": po["open_positions"],
-        "open_orders_count": po["open_orders_count"],
-        "open_orders_symbols": po["open_orders_symbols"],
-        "open_orders": po["open_orders"],
-        "provider_gets": 1 + int(po["provider_gets"]),
-    }
+        po = _fetch_raw_positions_and_orders(
+            client,
+            fallback_symbols=fallback_symbols,
+            rate_limiter=rate_limiter,
+            stats=stats,
+        )
+        result = {
+            "sandbox": True,
+            "status_complete": po.get("status_complete", True),
+            "balance_vst": {
+                "free": free_vst,
+                "total": total_vst,
+                **({"equity": equity_vst} if equity_vst is not None else {}),
+                "used": used_vst,
+            },
+            "open_positions_count": po["open_positions_count"],
+            "open_positions_symbols": po["open_positions_symbols"],
+            "open_positions": po["open_positions"],
+            "open_orders_count": po["open_orders_count"],
+            "open_orders_symbols": po["open_orders_symbols"],
+            "open_orders": po["open_orders"],
+            "provider_gets": 1 + int(po["provider_gets"]),
+        }
+
+        _VST_STATUS_CACHE[id(client)] = (client, time.monotonic(), scope, result)
+        return result
 
 
 def apply_ws_signal_preserving_vst_spread(

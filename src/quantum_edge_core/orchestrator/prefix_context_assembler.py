@@ -435,6 +435,8 @@ class AssembledPrompt:
     images: list[ImageAttachment] = field(default_factory=list)
     prefix_hash: str = ""
     context_hash: str = ""
+    p0_prefix_hash: str = ""
+    p1_context_hash: str = ""
     resync_mode: ResyncMode = ResyncMode.RESYNC
     estimated_p2_tokens: int = 0
 
@@ -469,6 +471,8 @@ class PrefixContextAssembler:
         self.trading_style = trading_style
         self.persona = persona
         self._session_tag = ""
+        self._macro_bucket: int | None = None
+        self._macro_text = ""
         self.last_resync_mode: ResyncMode | None = None
         self.p0_static = build_p0_static_prefix(
             extra_reference_playbook=extra_reference_playbook, persona=persona
@@ -485,20 +489,34 @@ class PrefixContextAssembler:
             for sym in sorted(bundle.contexts_by_symbol)
         )
 
-    def _build_p1_slow(self, contexts_by_symbol: dict[str, dict[str, Any]]) -> str:
-        parts: list[str] = ["=== P1_HOURLY_MACRO_LAYER ==="]
+    def _build_p1_slow(self, contexts_by_symbol: dict[str, dict[str, Any]], *, cutoff_ms: float | None = None) -> str:
+        from quantum_edge_core.execution.analytics_enricher import closed_analytics_bars
+        parts: list[str] = [
+            "=== P1_4H_MACRO_LAYER ===",
+            # Retain the wire namespace in the prefix as a stable schema only.
+            # Live nearest zones must be read from the matching P2 records.
+            "MACRO_LIQ|schema=near_L,near_S,strong|values=P2|refresh=EVERY_CYCLE",
+        ]
         for sym in sorted(contexts_by_symbol.keys()):
             ctx = contexts_by_symbol[sym]
             ohlcv = ctx.get("ohlcv_by_tf") or {}
             strat_tfs, _ = resolve_tf_hierarchy(ohlcv)
             for tf in strat_tfs:
-                bars = ohlcv.get(tf) or []
+                if tf not in ("4h", "1d", "1w"):
+                    continue
+                bars = closed_analytics_bars(ohlcv.get(tf) or [], {"4h": 14400000, "1d": 86400000, "1w": 604800000}[tf], now_ms=cutoff_ms)
                 if bars:
                     prof = self.serializer.build_structural_profile(tf, bars)
                     parts.append(
                         f"MACRO|{sym}|{tf}|"
                         + self.serializer.encode_structural_profile_wire(prof)
                     )
+        return "\n".join(parts)
+
+    def _dynamic_macro_context(self, contexts_by_symbol: dict[str, dict[str, Any]]) -> str:
+        parts: list[str] = []
+        for sym in sorted(contexts_by_symbol):
+            ctx = contexts_by_symbol[sym]
             liq = (ctx.get("microstructure_and_liquidity") or {}).get("liqmap") or {}
             if liq.get("status") == "OK":
                 top_liq = {
@@ -513,7 +531,7 @@ class PrefixContextAssembler:
                     f"MACRO_LIQ|{sym}|"
                     + json.dumps(top_liq, separators=(",", ":"), sort_keys=True)
                 )
-        parts.append("=== P1_APPEND_ONLY_THESIS_MEMORY ===")
+        parts.append("=== P2_THESIS_MEMORY ===")
         parts.append(self.thesis_store.render_append_only_block())
         return "\n".join(parts)
 
@@ -538,7 +556,11 @@ class PrefixContextAssembler:
                 if hasattr(self.thesis_store, "max_rowid")
                 else 0
             )
-            p1_text = self._build_p1_slow(bundle.contexts_by_symbol)
+            bucket = int(ts_val // 14400)
+            if self._macro_bucket != bucket:
+                self._macro_text = self._build_p1_slow(bundle.contexts_by_symbol, cutoff_ms=bucket * 14400000)
+                self._macro_bucket = bucket
+            p1_text = self._macro_text
             self.snapshot_store.commit_checkpoint(
                 snapshot_id=bundle.snapshot_id,
                 now_ts=ts_val,
@@ -597,6 +619,7 @@ class PrefixContextAssembler:
                 sort_keys=True,
             ),
         ]
+        p2_parts.append(self._dynamic_macro_context(bundle.contexts_by_symbol))
         if self.trading_style in ("shark-cross-hedge", "shark-lock-ddn"):
             p2_parts.append(self._leg_status_line(bundle))
         acc_risk = account_risk_ctx if account_risk_ctx is not None else getattr(bundle, "account_risk_ctx", None)
@@ -719,6 +742,7 @@ class PrefixContextAssembler:
             p2_parts.append('EXEC_PROFILE_V1|style=ARENA_STANDARD|risk_budget_vst=25..40|no_loss_close=NO|invalidation_exit=REQUIRED|prefer_limit=YES|note=Close or reduce IMMEDIATELY upon invalidation_price breach; never wait passively for exchange STOP_MARKET.')
         if self.trading_style == 'scalp-hedge':
             p2_parts.append('EXEC_PROFILE_V1|style=SCALP_HEDGE|target_net_tp_vst=30..50|no_loss_close=CONDITIONAL|invalidation_escape=YES|hedge_on_setup_flip=YES|prefer_limit=YES|note=Harvest 30-50 VST profits quickly; Close invalidated legs if no positive EV hedge exists; open opposing hedge leg when setup flips.')
+        p2_parts.append(self._dynamic_macro_context(bundle.contexts_by_symbol))
         if self.trading_style in ("shark-cross-hedge", "shark-lock-ddn"):
             p2_parts.append(self._leg_status_line(bundle))
         acc_risk = account_risk_ctx if account_risk_ctx is not None else getattr(bundle, "account_risk_ctx", None)
@@ -827,6 +851,8 @@ class PrefixContextAssembler:
             p2_dynamic=p2_dynamic,
             images=images,
             prefix_hash=prefix_hash,
+            p0_prefix_hash=hashlib.sha256(self.p0_static.encode("utf-8")).hexdigest()[:16],
+            p1_context_hash=hashlib.sha256(p1_slow.encode("utf-8")).hexdigest()[:16],
             context_hash=context_hash,
             resync_mode=resync_mode,
             estimated_p2_tokens=est_p2_toks,

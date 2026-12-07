@@ -1,0 +1,44 @@
+[Unit]
+Description=QuantumEdge VST event-driven soak (manual start after audit)
+After=qe-local-llm.service qe-market-hub.service
+Requires=qe-local-llm.service qe-market-hub.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=90s
+TimeoutStartSec=180s
+TimeoutStopSec=45s
+KillSignal=SIGTERM
+WorkingDirectory=%h/QuantumEdge
+Environment=PYTHONPATH=src:.
+Environment=REAL_TRADING=false
+Environment=QE_VENUE_ID=BINGX_VST
+ExecStartPre=/usr/bin/mkdir -p /dev/shm/quantumedge/qe12_systemd
+ExecStart=%h/QuantumEdge/.venv/bin/python -u -m tools.run_vst_session \
+ --live-vst --mode event-driven --trading-style shark-lock-ddn --margin-mode CROSS \
+ --symbols BNBUSDT,LINKUSDT,SUIUSDT --fail-on-foreign-positions \
+ --duration-minutes 2880 --cycle-interval-sec 180 --min-wakeup-interval-sec 180 \
+ --protection-interval-sec 5 --protection-idle-interval-sec 20 \
+ --max-leverage 25 --shark-margin-vst 400 --max-margin-vst 400 --max-notional-vst 10000 --max-open-legs 6 \
+ --persona hermes --hermes-token-diet --transport agy-direct \
+ --local-llm-url http://127.0.0.1:8081/v1 --enable-local-critic \
+ --tier2-model gemini-4-hydrogen-medium --tier2-escalation-model gemini-4-carbon \
+ --deep-lock-escalation-vst 150 --hedge-trigger-atr-mult 1.25 --hedge-trigger-spread-mult 3.0 \
+ --lock-scalp-chunk-pct 0.25 --lock-trim-alloc 0.70 --lock-exit-target-vst 25 --lock-order-tif PostOnly \
+ --enable-coingecko --hub-zmq-endpoint tcp://127.0.0.1:5555 --shm-dir /dev/shm/quantum_edge \
+ --record-replay /dev/shm/quantumedge/qe12_systemd/replay.jsonl \
+ --event-log-path /dev/shm/quantumedge/qe12_systemd/events.jsonl \
+ --ledger-db /dev/shm/quantumedge/qe12_systemd/usage.sqlite3 \
+ --order-ledger-db /dev/shm/quantumedge/qe12_systemd/orders.sqlite3 \
+ --thesis-db /dev/shm/quantumedge/qe12_systemd/theses.sqlite3 \
+ --report-out %h/QuantumEdge/reports/soak_48h/qe12_systemd_session.md \
+ --close-on-exit --close-on-crash --sync-gdrive
+# A failed cleanup requires inspection, not an automatic new trading session.
+Restart=no
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

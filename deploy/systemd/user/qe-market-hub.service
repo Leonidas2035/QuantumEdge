@@ -1,0 +1,24 @@
+[Unit]
+Description=QuantumEdge public market data hub (rootless)
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/QuantumEdge
+Environment=PYTHONPATH=src:.
+Environment=REAL_TRADING=false
+Environment=QE_VENUE_ID=BINGX_VST
+Environment=MARKET_DATA_SYMBOLS=BNBUSDT,LINKUSDT,SUIUSDT,BTCUSDT
+Environment=MARKET_DATA_ORDERBOOK_SYMBOLS=BNBUSDT,LINKUSDT,SUIUSDT
+Environment=MARKET_HUB_LOG_LEVEL=WARNING
+Environment=MARKET_HUB_LOG_PATH=/dev/shm/quantumedge/market_hub.log
+ExecStartPre=/usr/bin/mkdir -p /dev/shm/quantumedge
+ExecStart=%h/QuantumEdge/.venv/bin/python -m quantum_edge_core.market_data.hub run
+Restart=on-failure
+RestartSec=5s
+MemoryMax=1G
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

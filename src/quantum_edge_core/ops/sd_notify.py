@@ -54,7 +54,7 @@ class SystemdWatchdogHeartbeat:
             owner = int(os.environ.get("WATCHDOG_PID", str(os.getpid())))
         except ValueError:
             timeout, owner = 0, 0
-        self.interval_sec = timeout / 3 if (
+        self.interval_sec = min(20.0, timeout / 3) if (
             owner == os.getpid() and math.isfinite(timeout) and timeout > 0
         ) else 0.0
 

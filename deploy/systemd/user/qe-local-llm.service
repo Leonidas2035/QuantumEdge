@@ -1,0 +1,18 @@
+[Unit]
+Description=QuantumEdge local Qwen inference (rootless)
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/QuantumEdge
+ExecStart=/bin/bash %h/QuantumEdge/deploy/scripts/start_local_llm.sh
+ExecStartPost=/bin/bash -c 'for i in {1..60}; do /usr/bin/curl --max-time 1 -sf http://127.0.0.1:8081/health >/dev/null && exit 0; sleep 0.5; done; exit 1'
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=65s
+TimeoutStopSec=20s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

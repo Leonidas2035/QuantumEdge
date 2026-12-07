@@ -181,6 +181,8 @@ class PositionProtectionWatcher:
         self.last_mode: Literal["ACTIVE", "IDLE"] = "IDLE"
         self.next_sleep_sec: float = self.interval_sec
         self._stop = asyncio.Event()
+        self._last_periodic_reconcile = -float("inf")
+        self._last_reconcile_exposure = None
 
     def _ddn_working(self, symbol):
         with self.lock_ledger.transaction() as conn:
@@ -398,8 +400,8 @@ class PositionProtectionWatcher:
             for plan in plans:
                 actions.append(await self._submit_lock_plan(plan,mark=mark,positions=positions,orders=orders,
                                                            now_ms=now_ms))
-        self.last_mode="ACTIVE" if positions else "IDLE"
-        self.next_sleep_sec=self.interval_sec if positions else self.idle_interval_sec
+        self.last_mode="ACTIVE" if positions or orders else "IDLE"
+        self.next_sleep_sec=self.interval_sec if positions or orders else self.idle_interval_sec
         return {"actions":actions,"watcher_mode":self.last_mode,"open_positions":len(positions),
                 "open_orders":len(orders),"cross_risk_pct":cross_risk,"market_lag_ms":market_lags}
 
@@ -608,7 +610,7 @@ class PositionProtectionWatcher:
             if fetch_vst_status is not _ORIG_FETCH_VST_STATUS:
                 status = await asyncio.to_thread(fetch_vst_status, self.client)
             elif self.margin_mode == "CROSS":
-                status = await asyncio.to_thread(fetch_vst_status, self.client, fallback_symbols=tuple(sorted(self.allowed_symbols)))
+                status = await asyncio.to_thread(fetch_vst_status, self.client, fallback_symbols=tuple(sorted(self.allowed_symbols)), cache_ttl_sec=3.0)
             else:
                 status = await asyncio.to_thread(
                     fetch_vst_positions_and_orders,
@@ -636,7 +638,16 @@ class PositionProtectionWatcher:
             entry = position.get("entry_price") or position.get("entryPrice")
             if entry:
                 self._entry_by_symbol.setdefault(position["symbol"], {})[side] = float(entry)
-        if self.lock_ledger is not None and not self.dry_run:
+        exposure = tuple(sorted((str(p.get("symbol")), str(p.get("positionSide") or p.get("side")),
+                                 float(p.get("contracts") or 0)) for p in positions))
+        # Account/position protection stays at 5s. Historical fills/income need not
+        # be downloaded each tick: reconcile immediately on exposure change and
+        # at least once a minute, plus the unconditional final reconciliation.
+        reconcile_due = (exposure != self._last_reconcile_exposure or
+                         time.monotonic() - self._last_periodic_reconcile >= 60.0)
+        if self.lock_ledger is not None and not self.dry_run and reconcile_due:
+            self._last_periodic_reconcile = time.monotonic()
+            self._last_reconcile_exposure = exposure
             try:
                 await self.reconcile_all_pending_fills()
             except Exception as exc:
