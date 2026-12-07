@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Sequence
 import hashlib
 import json
 import sqlite3
@@ -158,17 +160,24 @@ class ThesisMemoryStore:
     """Append-only SQLite WAL store for active trading theses (<= 800 tokens in P1)."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
+        is_mem = str(db_path) == ":memory:"
         self.db_path = (
-            Path(db_path)
-            if db_path is not None
-            else CANONICAL_SSD_DURABLE_PATHS["thesis_memory"]
+            Path(":memory:")
+            if is_mem
+            else (
+                Path(db_path)
+                if db_path is not None
+                else CANONICAL_SSD_DURABLE_PATHS["thesis_memory"]
+            )
         )
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not is_mem:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(":memory:" if is_mem else str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
-            apply_sqlite_wal_pragmas(self._conn)
+            if not is_mem:
+                apply_sqlite_wal_pragmas(self._conn)
             self._conn.executescript(THESIS_SCHEMA_SQL)
             self._conn.commit()
 
@@ -181,6 +190,44 @@ class ThesisMemoryStore:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    def _close_active_locked(
+        self,
+        symbol: str,
+        side: str | None = None,
+        *,
+        new_state: str = "CLOSED",
+        exclude_thesis_id: str | None = None,
+    ) -> int:
+        sym = str(symbol or "").strip().upper()
+        side_norm = str(side).strip().upper() if side else None
+        state_norm = str(new_state or "CLOSED").strip().upper()
+        clauses = ["position_state = 'ACTIVE'", "symbol = ?"]
+        params: list[Any] = [state_norm, sym]
+        if side_norm and side_norm in ("LONG", "SHORT"):
+            clauses.append("direction = ?")
+            params.append(side_norm)
+        if exclude_thesis_id:
+            clauses.append("thesis_id != ?")
+            params.append(str(exclude_thesis_id))
+        cur = self._conn.execute(
+            f"UPDATE theses SET position_state = ? WHERE {' AND '.join(clauses)}",
+            params,
+        )
+        return int(cur.rowcount)
+
+    def close_active_for_leg(
+        self,
+        symbol: str,
+        side: str | None = None,
+        *,
+        new_state: str = "CLOSED",
+    ) -> int:
+        """Close/invalidate all prior ACTIVE theses for ``(symbol, side)`` to prevent phantom ACTIVE leaks."""
+        with self._lock:
+            updated = self._close_active_locked(symbol, side, new_state=new_state)
+            self._conn.commit()
+            return updated
 
     def upsert_from_decision(
         self,
@@ -195,16 +242,33 @@ class ThesisMemoryStore:
         now = datetime.now(timezone.utc)
         expires = now + timedelta(hours=ttl_hours)
         state = "ACTIVE"
-        if decision.action in ("CLOSE_LONG", "CLOSE_SHORT"):
+        t_status_u = str(getattr(decision, "thesis_status", "") or "").upper()
+        if decision.action in ("CLOSE_LONG", "CLOSE_SHORT") or t_status_u == "CLOSED":
             state = "CLOSED"
-        elif decision.thesis_status == "INVALIDATED":
+        elif t_status_u == "INVALIDATED":
             state = "INVALIDATED"
         direction = (
             "LONG"
             if "LONG" in decision.action
             else ("SHORT" if "SHORT" in decision.action else "FLAT")
         )
+        sym_norm = str(decision.symbol or "").strip().upper()
+        leg_side = direction if direction in ("LONG", "SHORT") else None
         with self._lock:
+            if state in ("CLOSED", "INVALIDATED"):
+                self._close_active_locked(
+                    sym_norm,
+                    leg_side,
+                    new_state=state,
+                    exclude_thesis_id=decision_id,
+                )
+            elif decision.action in ("OPEN_LONG", "OPEN_SHORT") and leg_side is not None:
+                self._close_active_locked(
+                    sym_norm,
+                    leg_side,
+                    new_state="CLOSED",
+                    exclude_thesis_id=decision_id,
+                )
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO theses (
@@ -215,7 +279,7 @@ class ThesisMemoryStore:
                 """,
                 (
                     decision_id,
-                    decision.symbol,
+                    sym_norm,
                     direction,
                     now.isoformat(),
                     json.dumps(decision.evidence_refs, sort_keys=True),
@@ -425,6 +489,151 @@ class SnapshotStore:
         return self._checkpoint
 
 
+_SP_TOKEN_ESTIMATOR: Any = None
+
+
+def _estimate_sp_tokens_cached(text: str) -> int:
+    """Module-level cached Gemini SentencePiece token estimator (avoids hot-path import lock)."""
+    global _SP_TOKEN_ESTIMATOR
+    if _SP_TOKEN_ESTIMATOR is None:
+        try:
+            from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
+
+            _SP_TOKEN_ESTIMATOR = estimate_gemini_sp_tokens
+        except Exception:
+            _SP_TOKEN_ESTIMATOR = lambda s: max(1, len(s) // 4) if s else 0
+    return int(_SP_TOKEN_ESTIMATOR(text))
+
+
+@dataclass(frozen=True, slots=True)
+class RecentCycleRecord:
+    """Compact RAM entry for intra-session decision continuity when reuse_session=False."""
+
+    ts_epoch: float
+    symbol: str
+    action: str
+    rsi_15m: float | None = None
+    ev_bps: float | None = None
+    blocker: str | None = None
+
+
+class RecentDecisionMemory:
+    """Thread-safe RAM ring buffer of the last 3-5 orchestrator cycles rendered strictly in P2."""
+
+    def __init__(self, maxlen: int = 5) -> None:
+        self.maxlen = max(1, int(maxlen))
+        self._records: deque[RecentCycleRecord] = deque(maxlen=self.maxlen)
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._records)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._records.clear()
+
+    def record(
+        self,
+        *,
+        symbol: str,
+        action: str,
+        rsi_15m: float | None = None,
+        ev_bps: float | None = None,
+        blocker: str | None = None,
+        ts_epoch: float | None = None,
+    ) -> None:
+        now_e = float(time.time() if ts_epoch is None else ts_epoch)
+        rec = RecentCycleRecord(
+            ts_epoch=now_e,
+            symbol=str(symbol or "NONE").strip().upper(),
+            action=str(action or "HOLD").strip().upper(),
+            rsi_15m=float(rsi_15m) if rsi_15m is not None else None,
+            ev_bps=float(ev_bps) if ev_bps is not None else None,
+            blocker=str(blocker).strip().upper() if blocker else None,
+        )
+        with self._lock:
+            self._records.append(rec)
+
+    def to_p2_block(self, now_ts: float | None = None) -> str:
+        with self._lock:
+            items = list(self._records)
+        if not items:
+            return ""
+        ref_ts = float(time.time() if now_ts is None else now_ts)
+        lines = ["RECENT_CYCLES:"]
+        for it in items:
+            dt_sec = max(0.0, ref_ts - it.ts_epoch)
+            age_s = (
+                f"-{max(1, int(round(dt_sec / 60.0)))}m"
+                if dt_sec >= 60.0
+                else f"-{int(round(dt_sec))}s"
+            )
+            parts: list[str] = []
+            if it.rsi_15m is not None:
+                parts.append(f"rsi={it.rsi_15m:.1f}")
+            if it.ev_bps is not None:
+                parts.append(f"ev={it.ev_bps:+.1f}bps")
+            if it.blocker and it.blocker != "NONE":
+                parts.append(f"blocker={it.blocker}")
+            detail = f" ({', '.join(parts)})" if parts else ""
+            lines.append(f"{age_s} {it.symbol}: {it.action}{detail}")
+        return "\n".join(lines)
+
+
+def _compute_last_rsi_steps_from_bars(bars: Sequence[Any], steps: int = 3, period: int = 14) -> list[float]:
+    closes: list[float] = []
+    for b in bars:
+        if isinstance(b, Mapping) and b.get("close") is not None:
+            closes.append(float(b["close"]))
+        elif isinstance(b, (list, tuple)) and len(b) >= 5:
+            closes.append(float(b[4]))
+    if len(closes) < period + 1:
+        return []
+    alpha = 1.0 / float(period)
+    avg_g = 0.0
+    avg_l = 0.0
+    rsi_series: list[float] = []
+    for idx in range(1, len(closes)):
+        diff = closes[idx] - closes[idx - 1]
+        g = diff if diff > 0.0 else 0.0
+        l_val = -diff if diff < 0.0 else 0.0
+        if idx == 1:
+            avg_g, avg_l = g, l_val
+        else:
+            avg_g = (1.0 - alpha) * avg_g + alpha * g
+            avg_l = (1.0 - alpha) * avg_l + alpha * l_val
+        den = avg_g + avg_l
+        rsi_series.append(50.0 if den <= 1e-12 else 100.0 * (avg_g / den))
+    return rsi_series[-steps:]
+
+
+def format_trajectory_v1_line(
+    symbol: str,
+    *,
+    rsi_steps: Sequence[float] = (),
+    cvd_steps: Sequence[float] = (),
+    oi4h_steps: Sequence[float] = (),
+) -> str:
+    """Render compact ~15-20 SP-token 3-step trajectory line for P2."""
+    sym_u = str(symbol or "").strip().upper()
+    if not sym_u or (not rsi_steps and not cvd_steps and not oi4h_steps):
+        return ""
+    chunks = [f"TRAJ_V1|{sym_u}"]
+    if rsi_steps:
+        r_ints = [int(round(float(x))) for x in rsi_steps[-3:]]
+        delta = r_ints[-1] - r_ints[0]
+        delta_sfx = f"({delta:+d})" if len(r_ints) >= 2 else ""
+        chunks.append(f"rsi15={'->'.join(str(v) for v in r_ints)}{delta_sfx}")
+    if cvd_steps:
+        c_vals = [float(x) for x in cvd_steps[-3:]]
+        chunks.append(f"cvd60={'->'.join(f'{v:+.2f}' for v in c_vals)}")
+    if oi4h_steps:
+        o_vals = [float(x) for x in oi4h_steps[-3:]]
+        chunks.append(f"oi4h={'->'.join(f'{v:+.1f}%' for v in o_vals)}")
+    return "|".join(chunks) if len(chunks) > 1 else ""
+
+
 @dataclass(slots=True)
 class AssembledPrompt:
     """3-layer assembled prompt with byte-stable P0+P1 prefix hashes."""
@@ -462,6 +671,7 @@ class PrefixContextAssembler:
         no_llm_loss_close: bool = False,
         scalp_tp_vst: float | None = None,
         min_ev_floor_bps: float = 8.0,
+        recent_memory: RecentDecisionMemory | None = None,
     ) -> None:
         self.serializer = serializer or MarketContextSerializer()
         self.thesis_store = thesis_store or ThesisMemoryStore()
@@ -470,6 +680,9 @@ class PrefixContextAssembler:
         self.risk_limits = risk_limits
         self.trading_style = trading_style
         self.persona = persona
+        self.recent_memory = recent_memory
+        self._traj_history: dict[str, deque[dict[str, float | None]]] = {}
+        self._traj_last_snap_by_sym: dict[str, str] = {}
         self._session_tag = ""
         self._macro_bucket: int | None = None
         self._macro_text = ""
@@ -574,6 +787,66 @@ class PrefixContextAssembler:
             self.snapshot_store.advance_seq(current_seq)
         return self.snapshot_store.current.p1_text, mode
 
+    def _record_and_format_trajectory(
+        self,
+        symbol: str,
+        ctx: Mapping[str, Any],
+        feat_obj: Any | None,
+        *,
+        snapshot_id: str,
+    ) -> str:
+        sym_u = str(symbol or "").strip().upper()
+        ohlcv = ctx.get("ohlcv_by_tf") or {}
+        bars_15m = ohlcv.get("15m") or []
+        bar_rsis = _compute_last_rsi_steps_from_bars(bars_15m, steps=3, period=14)
+        cur_rsi: float | None = bar_rsis[-1] if bar_rsis else None
+        if cur_rsi is None:
+            ind = ctx.get("indicators") or (ctx.get("market_snapshot") or {}).get("indicators") or {}
+            if ind.get("rsi_15m") is not None:
+                cur_rsi = float(ind["rsi_15m"])
+
+        micro = ctx.get("microstructure_and_liquidity") or {}
+        of_sec = micro.get("orderflow") or {}
+        of_metrics = of_sec.get("metrics") or {}
+        raw_cvd = (
+            of_metrics.get("cvd_ratio_60s")
+            if of_metrics.get("cvd_ratio_60s") is not None
+            else (
+                of_sec.get("imbalance")
+                if of_sec.get("imbalance") is not None
+                else of_sec.get("cvd_or_delta")
+            )
+        )
+        cur_cvd: float | None = float(raw_cvd) if raw_cvd is not None else None
+
+        raw_oi4h: Any = None
+        if feat_obj is not None:
+            raw_oi4h = (
+                feat_obj.get("oi_delta_4h_pct")
+                if isinstance(feat_obj, Mapping)
+                else getattr(feat_obj, "oi_delta_4h_pct", None)
+            )
+        if raw_oi4h is None:
+            mf_dict = micro.get("market_features") or {}
+            raw_oi4h = mf_dict.get("oi_delta_4h_pct")
+        cur_oi4h: float | None = float(raw_oi4h) if raw_oi4h is not None else None
+
+        buf = self._traj_history.setdefault(sym_u, deque(maxlen=3))
+        if self._traj_last_snap_by_sym.get(sym_u) != str(snapshot_id):
+            buf.append({"rsi15": cur_rsi, "cvd60": cur_cvd, "oi4h": cur_oi4h})
+            self._traj_last_snap_by_sym[sym_u] = str(snapshot_id)
+
+        hist_rsis = [float(x["rsi15"]) for x in buf if x.get("rsi15") is not None]
+        rsi_steps = hist_rsis if len(hist_rsis) >= len(bar_rsis) and len(hist_rsis) >= 2 else (bar_rsis or hist_rsis)
+        cvd_steps = [float(x["cvd60"]) for x in buf if x.get("cvd60") is not None]
+        oi4h_steps = [float(x["oi4h"]) for x in buf if x.get("oi4h") is not None]
+        return format_trajectory_v1_line(
+            sym_u,
+            rsi_steps=rsi_steps,
+            cvd_steps=cvd_steps,
+            oi4h_steps=oi4h_steps,
+        )
+
     def _intra_hour_thesis_delta(self) -> str:
         cp = self.snapshot_store.current
         if cp is None or not hasattr(self.thesis_store, "render_intra_hour_delta_block"):
@@ -593,6 +866,7 @@ class PrefixContextAssembler:
         now_ts: float | None = None,
         lock_snapshots: Mapping[str, Any] | None = None,
         account_risk_ctx: Mapping[str, Any] | None = None,
+        recent_memory: RecentDecisionMemory | None = None,
     ) -> AssembledPrompt:
         p1_slow, resync_mode = self._ensure_p1(
             bundle,
@@ -639,6 +913,11 @@ class PrefixContextAssembler:
         intra_delta = self._intra_hour_thesis_delta()
         if intra_delta:
             p2_parts.append(intra_delta)
+        eff_recent = recent_memory if recent_memory is not None else self.recent_memory
+        if eff_recent is not None:
+            recent_blk = eff_recent.to_p2_block(now_ts=now_ts)
+            if recent_blk:
+                p2_parts.append(recent_blk)
         btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
         if btc_line:
             p2_parts.append(btc_line)
@@ -670,9 +949,8 @@ class PrefixContextAssembler:
             )
             if isinstance(fc_fmt, str):
                 p2_parts.append(fc_fmt)
-            feat_line = format_market_feature_line(
-                (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
-            )
+            feat_obj = (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
+            feat_line = format_market_feature_line(feat_obj)
             if feat_line:
                 p2_parts.append(feat_line)
             scen_line = format_scenario_line(
@@ -680,6 +958,11 @@ class PrefixContextAssembler:
             )
             if scen_line:
                 p2_parts.append(scen_line)
+            traj_line = self._record_and_format_trajectory(
+                sym, ctx, feat_obj, snapshot_id=bundle.snapshot_id
+            )
+            if traj_line:
+                p2_parts.append(traj_line)
             tac_line = format_tactical_indicators_line(self.serializer, sym, ctx)
             if tac_line:
                 p2_parts.append(tac_line)
@@ -705,6 +988,8 @@ class PrefixContextAssembler:
         forecast: dict[str, Any] | ForecastBundleV1 | None = None,
         lock_snapshots: Mapping[str, Any] | None = None,
         account_risk_ctx: Mapping[str, Any] | None = None,
+        recent_memory: RecentDecisionMemory | None = None,
+        now_ts: float | None = None,
     ) -> AssembledPrompt:
         p1_slow = (
             self.snapshot_store.current.p1_text
@@ -759,6 +1044,11 @@ class PrefixContextAssembler:
         intra_delta = self._intra_hour_thesis_delta()
         if intra_delta:
             p2_parts.append(intra_delta)
+        eff_recent = recent_memory if recent_memory is not None else self.recent_memory
+        if eff_recent is not None:
+            recent_blk = eff_recent.to_p2_block(now_ts=now_ts)
+            if recent_blk:
+                p2_parts.append(recent_blk)
         btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
         if btc_line:
             p2_parts.append(btc_line)
@@ -770,9 +1060,8 @@ class PrefixContextAssembler:
             p2_parts.append(ext_line)
         if isinstance(fc_fmt, str):
             p2_parts.append(fc_fmt)
-        feat_line = format_market_feature_line(
-            (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
-        )
+        feat_obj = (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
+        feat_line = format_market_feature_line(feat_obj)
         if feat_line:
             p2_parts.append(feat_line)
         scen_line = format_scenario_line(
@@ -780,6 +1069,11 @@ class PrefixContextAssembler:
         )
         if scen_line:
             p2_parts.append(scen_line)
+        traj_line = self._record_and_format_trajectory(
+            sym, cand_ctx, feat_obj, snapshot_id=bundle.snapshot_id
+        )
+        if traj_line:
+            p2_parts.append(traj_line)
         liq = (cand_ctx.get("microstructure_and_liquidity") or {}).get("liqmap") or {}
         if liq.get("source_type"):
             tiers = ",".join(f"{key}={(liq.get(key) or {}).get('pava_tier','UNAVAILABLE')}"
@@ -825,14 +1119,13 @@ class PrefixContextAssembler:
         resync_mode: ResyncMode,
     ) -> AssembledPrompt:
         if self.persona == "hermes":
-            from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
-            remaining = 7500 - estimate_gemini_sp_tokens(self.p0_static + "\n")
+            remaining = 7500 - _estimate_sp_tokens_cached(self.p0_static + "\n")
             if remaining < 0:
                 raise ValueError("Hermes P0 exceeds the 7500-token prefix budget")
             # Keep complete macro/thesis lines. Overflow stays visible in the dynamic tail.
             lines = p1_slow.splitlines(keepends=True)
             for index, line in enumerate(lines):
-                remaining -= estimate_gemini_sp_tokens(line)
+                remaining -= _estimate_sp_tokens_cached(line)
                 if remaining < 0:
                     p1_slow = "".join(lines[:index]).rstrip("\n")
                     p2_dynamic = "".join(lines[index:]) + "\n" + p2_dynamic
@@ -867,10 +1160,13 @@ __all__ = [
     "CheckpointState",
     "PrefixContextAssembler",
     "PrefixPromptAssembler",
+    "RecentCycleRecord",
+    "RecentDecisionMemory",
     "ResyncMode",
     "SnapshotStore",
     "THESIS_SCHEMA_SQL",
     "ThesisMemoryStore",
     "format_acc_risk_wire",
     "format_lock_state_wire",
+    "format_trajectory_v1_line",
 ]

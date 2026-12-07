@@ -414,14 +414,26 @@ class OiRamHistoryBuffer:
 GLOBAL_OI_RAM_BUFFER = OiRamHistoryBuffer()
 
 
+CANONICAL_7_SYMBOLS: tuple[str, ...] = (
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "XRPUSDT",
+    "BNBUSDT",
+    "LINKUSDT",
+    "AAVEUSDT",
+)
+
 _VST_STATUS_CACHE: dict[int, tuple[Any, float, tuple[str, ...], dict[str, Any]]] = {}
 _VST_STATUS_CACHE_LOCK = threading.RLock()
 _VST_POS_ORD_CACHE_LOCK = threading.Lock()
 _VST_POS_ORD_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_VST_WATCHER_BBO_LOCK = threading.Lock()
+_VST_WATCHER_BBO_CACHE: dict[tuple[int, str], tuple[Any, float, dict[str, Any]]] = {}
 
 
 def invalidate_vst_status_cache(client: Any | None = None) -> None:
-    """Invalidate RAM positions/orders snapshot cache on order mutation."""
+    """Invalidate RAM positions/orders and watcher BBO snapshot caches on order mutation."""
     with _VST_STATUS_CACHE_LOCK:
         if client is None:
             _VST_STATUS_CACHE.clear()
@@ -432,6 +444,13 @@ def invalidate_vst_status_cache(client: Any | None = None) -> None:
             _VST_POS_ORD_CACHE.clear()
         else:
             _VST_POS_ORD_CACHE.pop(id(client), None)
+    with _VST_WATCHER_BBO_LOCK:
+        if client is None:
+            _VST_WATCHER_BBO_CACHE.clear()
+        else:
+            cid = id(client)
+            for key in [k for k in _VST_WATCHER_BBO_CACHE if k[0] == cid]:
+                _VST_WATCHER_BBO_CACHE.pop(key, None)
 
 
 def extract_instrument_specs(client_or_markets: Any) -> dict[str, tuple[Decimal, Decimal]]:
@@ -443,14 +462,19 @@ def extract_instrument_specs(client_or_markets: Any) -> dict[str, tuple[Decimal,
     from quantum_edge_core.execution.market_context_serializer import DEFAULT_INSTRUMENT_SPECS
 
     specs: dict[str, tuple[Decimal, Decimal]] = dict(DEFAULT_INSTRUMENT_SPECS)
+    specs.setdefault("AAVEUSDT", (Decimal("0.01"), Decimal("0.01")))
     if isinstance(client_or_markets, Mapping):
-        markets = client_or_markets
-        precision_mode = ccxt.TICK_SIZE
+        markets: Any = client_or_markets
+        precision_mode: Any = ccxt.TICK_SIZE
     else:
-        markets = getattr(client_or_markets, "markets", None) or {}
+        raw_markets = getattr(client_or_markets, "markets", None)
+        markets = raw_markets if isinstance(raw_markets, Mapping) else {}
         precision_mode = getattr(client_or_markets, "precisionMode", ccxt.TICK_SIZE)
 
-    is_tick_mode = int(precision_mode) == int(ccxt.TICK_SIZE)
+    try:
+        is_tick_mode = int(precision_mode) == int(ccxt.TICK_SIZE)
+    except (TypeError, ValueError):
+        is_tick_mode = True
     for m in markets.values():
         if not isinstance(m, Mapping):
             continue
@@ -620,16 +644,32 @@ def ensure_isolated_margin_and_leverage(
         mm_status = ensure_vst_margin_mode(client, symbol, margin_mode)["status"]
 
     if callable(set_lev):
-        try:
-            set_lev(int(leverage), ccxt_sym, params={"side": side_upper})
-            lev_status = "applied"
-        except Exception as exc:
-            if _is_harmless_setup_error(exc):
-                lev_status = "already_set"
-            else:
-                raise RuntimeError(
-                    f"set_leverage({int(leverage)}, {ccxt_sym}, side={side_upper}) failed: {exc}"
-                ) from exc
+        target_lev = int(leverage)
+        with _margin_mode_lock:
+            raw_lev_cache = getattr(client, "_qe_leverages", None)
+            lev_cache = raw_lev_cache if isinstance(raw_lev_cache, dict) else {}
+            cached_lev = lev_cache.get((ccxt_sym, side_upper))
+        if cached_lev == target_lev:
+            lev_status = "cached"
+        else:
+            try:
+                set_lev(target_lev, ccxt_sym, params={"side": side_upper})
+                lev_status = "applied"
+            except Exception as exc:
+                if _is_harmless_setup_error(exc):
+                    lev_status = "already_set"
+                else:
+                    raise RuntimeError(
+                        f"set_leverage({target_lev}, {ccxt_sym}, side={side_upper}) failed: {exc}"
+                    ) from exc
+            with _margin_mode_lock:
+                raw_lev_cache = getattr(client, "_qe_leverages", None)
+                lev_cache = raw_lev_cache if isinstance(raw_lev_cache, dict) else {}
+                lev_cache[(ccxt_sym, side_upper)] = target_lev
+                try:
+                    client._qe_leverages = lev_cache
+                except Exception:
+                    pass
 
     return {
         "applied": True,
@@ -774,7 +814,7 @@ def cancel_vst_order_by_id(
 def _fetch_raw_positions_and_orders(
     client: Any,
     *,
-    fallback_symbols: Sequence[str] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"),
+    fallback_symbols: Sequence[str] = CANONICAL_7_SYMBOLS,
     rate_limiter: BingXRestRateLimiter | None = None,
     stats: ApiBudgetStats | None = None,
 ) -> dict[str, Any]:
@@ -918,7 +958,7 @@ def _fetch_raw_positions_and_orders(
 def fetch_vst_positions_and_orders(
     client: Any,
     *,
-    fallback_symbols: Sequence[str] = ("BNBUSDT", "LINKUSDT", "SUIUSDT"),
+    fallback_symbols: Sequence[str] = CANONICAL_7_SYMBOLS,
     allowed_symbols: Sequence[str] | None = None,
     cache_ttl_sec: float = 3.0,
     rate_limiter: BingXRestRateLimiter | None = None,
@@ -986,62 +1026,78 @@ def fetch_vst_positions_and_orders(
 def fetch_vst_status(
     client: Any,
     *,
-    fallback_symbols: Sequence[str] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"),
+    fallback_symbols: Sequence[str] = CANONICAL_7_SYMBOLS,
     rate_limiter: BingXRestRateLimiter | None = None,
     stats: ApiBudgetStats | None = None,
     cache_ttl_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Read-only fetch of VST balance, active positions, and open orders on BingX sandbox."""
     scope = tuple(sorted(fallback_symbols))
+    if cache_ttl_sec > 0:
+        with _VST_STATUS_CACHE_LOCK:
+            cached = _VST_STATUS_CACHE.get(id(client))
+            if (
+                cached
+                and cached[0] is client
+                and cached[2] == scope
+                and time.monotonic() - cached[1] <= cache_ttl_sec
+            ):
+                (stats or DEFAULT_BINGX_RATE_LIMITER.stats).inc_cache_hit()
+                return dict(cached[3])
+
+    # Perform REST calls outside _VST_STATUS_CACHE_LOCK so concurrent callers never block up to 30s
+    balance_raw = _exec_rest_call(
+        client, client.fetch_balance, rate_limiter=rate_limiter, stats=stats
+    )
+    vst_bucket = (
+        balance_raw.get("VST")
+        if isinstance(balance_raw, dict) and isinstance(balance_raw.get("VST"), dict)
+        else (balance_raw.get("USDT", {}) if isinstance(balance_raw, dict) else {})
+    )
+    free_vst = _opt_float(vst_bucket.get("free"))
+    total_vst = _opt_float(vst_bucket.get("total"))
+    used_vst = _opt_float(vst_bucket.get("used"))
+    balance_rows = (balance_raw.get("info") or {}).get("data") if isinstance(balance_raw, dict) else None
+    equity_vst = None
+    if isinstance(balance_rows, list):
+        equity_vst = next(
+            (
+                _opt_float(row["equity"])
+                for row in balance_rows
+                if isinstance(row, dict)
+                and row.get("asset") in ("VST", "USDT")
+                and row.get("equity") is not None
+            ),
+            None,
+        )
+
+    po = _fetch_raw_positions_and_orders(
+        client,
+        fallback_symbols=fallback_symbols,
+        rate_limiter=rate_limiter,
+        stats=stats,
+    )
+    result = {
+        "sandbox": True,
+        "status_complete": po.get("status_complete", True),
+        "balance_vst": {
+            "free": free_vst,
+            "total": total_vst,
+            **({"equity": equity_vst} if equity_vst is not None else {}),
+            "used": used_vst,
+        },
+        "open_positions_count": po["open_positions_count"],
+        "open_positions_symbols": po["open_positions_symbols"],
+        "open_positions": po["open_positions"],
+        "open_orders_count": po["open_orders_count"],
+        "open_orders_symbols": po["open_orders_symbols"],
+        "open_orders": po["open_orders"],
+        "provider_gets": 1 + int(po["provider_gets"]),
+    }
+
     with _VST_STATUS_CACHE_LOCK:
-        cached = _VST_STATUS_CACHE.get(id(client))
-        if (cache_ttl_sec > 0 and cached and cached[0] is client and cached[2] == scope
-                and time.monotonic() - cached[1] <= cache_ttl_sec):
-            (stats or DEFAULT_BINGX_RATE_LIMITER.stats).inc_cache_hit()
-            return dict(cached[3])
-        balance_raw = _exec_rest_call(
-            client, client.fetch_balance, rate_limiter=rate_limiter, stats=stats
-        )
-        vst_bucket = (
-            balance_raw.get("VST")
-            if isinstance(balance_raw, dict) and isinstance(balance_raw.get("VST"), dict)
-            else (balance_raw.get("USDT", {}) if isinstance(balance_raw, dict) else {})
-        )
-        free_vst = _opt_float(vst_bucket.get("free"))
-        total_vst = _opt_float(vst_bucket.get("total"))
-        used_vst = _opt_float(vst_bucket.get("used"))
-        balance_rows = (balance_raw.get("info") or {}).get("data") if isinstance(balance_raw, dict) else None
-        equity_vst = None
-        if isinstance(balance_rows, list):
-            equity_vst = next((_opt_float(row["equity"]) for row in balance_rows if isinstance(row, dict)
-                               and row.get("asset") in ("VST", "USDT") and row.get("equity") is not None), None)
-
-        po = _fetch_raw_positions_and_orders(
-            client,
-            fallback_symbols=fallback_symbols,
-            rate_limiter=rate_limiter,
-            stats=stats,
-        )
-        result = {
-            "sandbox": True,
-            "status_complete": po.get("status_complete", True),
-            "balance_vst": {
-                "free": free_vst,
-                "total": total_vst,
-                **({"equity": equity_vst} if equity_vst is not None else {}),
-                "used": used_vst,
-            },
-            "open_positions_count": po["open_positions_count"],
-            "open_positions_symbols": po["open_positions_symbols"],
-            "open_positions": po["open_positions"],
-            "open_orders_count": po["open_orders_count"],
-            "open_orders_symbols": po["open_orders_symbols"],
-            "open_orders": po["open_orders"],
-            "provider_gets": 1 + int(po["provider_gets"]),
-        }
-
         _VST_STATUS_CACHE[id(client)] = (client, time.monotonic(), scope, result)
-        return result
+    return result
 
 
 def apply_ws_signal_preserving_vst_spread(
@@ -1282,7 +1338,29 @@ def fetch_full_vst_context(
         "index_price": None,
         "long_short_ratio": None,
     }
-    if hasattr(client, "fetch_funding_rate"):
+    ws_derivs: Mapping[str, Any] = {}
+    if isinstance(ws_snap, Mapping):
+        cand_d = ws_snap.get("derivs") or ws_snap.get("derivatives")
+        if isinstance(cand_d, Mapping) and cand_d:
+            ws_derivs = cand_d
+
+    shm_has_funding = False
+    if ws_derivs:
+        fr_shm = _opt_float(ws_derivs.get("funding_rate", ws_derivs.get("fundingRate")))
+        mp_shm = _opt_float(ws_derivs.get("mark_price", ws_derivs.get("markPrice")))
+        ip_shm = _opt_float(ws_derivs.get("index_price", ws_derivs.get("indexPrice")))
+        nft_shm = ws_derivs.get("next_funding_time", ws_derivs.get("nextFundingTime"))
+        if fr_shm is not None:
+            derivatives["funding_rate"] = fr_shm
+            derivatives["next_funding_time"] = nft_shm
+            if mp_shm is not None:
+                derivatives["mark_price"] = mp_shm
+            if ip_shm is not None:
+                derivatives["index_price"] = ip_shm
+            shm_has_funding = True
+            target_stats.inc_cache_hit(1)
+
+    if not shm_has_funding and hasattr(client, "fetch_funding_rate"):
         try:
             fr = _exec_rest_call(
                 client,
@@ -1309,7 +1387,27 @@ def fetch_full_vst_context(
         except Exception:
             pass
 
-    if hasattr(client, "fetch_open_interest"):
+    shm_has_oi = False
+    if ws_derivs:
+        oi_shm = _opt_float(
+            ws_derivs.get(
+                "open_interest",
+                ws_derivs.get("openInterestAmount", ws_derivs.get("openInterest")),
+            )
+        )
+        if oi_shm is not None and oi_shm > 0:
+            derivatives["open_interest"] = oi_shm
+            oi_ts_ms = int(
+                _opt_float(ws_derivs.get("timestamp") or (ws_snap.get("timestamp") if isinstance(ws_snap, Mapping) else None))
+                or (time.time() * 1000.0)
+            )
+            target_oi_buf = oi_buffer if oi_buffer is not None else GLOBAL_OI_RAM_BUFFER
+            target_oi_buf.record(compact_symbol, oi_ts_ms, float(oi_shm))
+            derivatives["oi_history"] = target_oi_buf.get_history(compact_symbol)
+            shm_has_oi = True
+            target_stats.inc_cache_hit(1)
+
+    if not shm_has_oi and hasattr(client, "fetch_open_interest"):
         try:
             oi = _exec_rest_call(
                 client,
@@ -1399,8 +1497,17 @@ def fetch_full_vst_context(
         )
         provider_gets += int(status_info.get("provider_gets", 0))
 
+    has_active_sym_exposure = any(
+        (normalize_compact_symbol(str(p.get("symbol") or "")) or str(p.get("symbol") or "").upper()) == compact_symbol
+        and float(p.get("contracts") or 0.0) > 0.0
+        for p in (status_info.get("open_positions") or [])
+    ) or any(
+        (normalize_compact_symbol(str(o.get("symbol") or "")) or str(o.get("symbol") or "").upper()) == compact_symbol
+        for o in (status_info.get("open_orders") or [])
+    )
+
     recent_trades: list[dict[str, Any]] = []
-    if hasattr(client, "fetch_my_trades"):
+    if has_active_sym_exposure and hasattr(client, "fetch_my_trades"):
         try:
             raw_my_trades = (
                 _exec_rest_call(
@@ -1632,20 +1739,52 @@ def normalize_vst_trade_fill(fill: Mapping[str, Any]) -> dict[str, Any]:
                 side=side, amount=qty, price=price)
 
 
-def fetch_vst_watcher_bbo(client, symbol, *, rate_limiter=None, stats=None):
-    """Read the execution venue touch through the existing sandbox rate limiter."""
+def fetch_vst_watcher_bbo(
+    client,
+    symbol,
+    *,
+    rate_limiter=None,
+    stats=None,
+    cache_ttl_sec: float = 2.5,
+):
+    """Read the execution venue touch through the existing sandbox rate limiter with 2.5s TTL RAM cache."""
     if not is_vst_sandbox_client(client) or not callable(getattr(client, "fetch_order_book", None)):
         return {}
+    compact_sym = normalize_compact_symbol(symbol) or str(symbol).strip().upper()
+    cache_key = (id(client), compact_sym)
+    target_stats = stats or GLOBAL_API_BUDGET_STATS
+    if cache_ttl_sec > 0:
+        now_m = time.monotonic()
+        with _VST_WATCHER_BBO_LOCK:
+            cached = _VST_WATCHER_BBO_CACHE.get(cache_key)
+            if cached is not None and cached[0] is client and (now_m - cached[1]) <= float(cache_ttl_sec):
+                target_stats.inc_cache_hit(1)
+                return dict(cached[2])
+
     requested_at_ms = int(time.time() * 1000)
-    book = _exec_rest_call(client, client.fetch_order_book, to_ccxt_swap_symbol(symbol),
-                           limit=5, rate_limiter=rate_limiter, stats=stats)
+    book = _exec_rest_call(
+        client,
+        client.fetch_order_book,
+        to_ccxt_swap_symbol(compact_sym),
+        limit=5,
+        rate_limiter=rate_limiter,
+        stats=stats,
+    )
     if not book.get("bids") or not book.get("asks"):
         return {}
     bid, ask = float(book["bids"][0][0]), float(book["asks"][0][0])
     if not 0 < bid < ask:
         return {}
-    return dict(best_bid=bid, best_ask=ask, spread_bps=(ask-bid)/((bid+ask)/2)*10000,
-                timestamp_ms=int(book.get("timestamp") or requested_at_ms))
+    out = dict(
+        best_bid=bid,
+        best_ask=ask,
+        spread_bps=(ask - bid) / ((bid + ask) / 2) * 10000,
+        timestamp_ms=int(book.get("timestamp") or requested_at_ms),
+    )
+    if cache_ttl_sec > 0:
+        with _VST_WATCHER_BBO_LOCK:
+            _VST_WATCHER_BBO_CACHE[cache_key] = (client, time.monotonic(), dict(out))
+    return out
 
 
 def fetch_vst_trade_fills(client, symbol, *, since_ms=None, limit=50):
@@ -1676,9 +1815,11 @@ def fetch_vst_income_history(client, symbol, *, since_ms=None, limit=50):
     method = getattr(client, "swapV2PrivateGetUserIncome", None)
     if not callable(method):
         return []
+    compact = normalize_compact_symbol(symbol) or str(symbol).strip().upper()
+    bingx_sym = f"{compact[:-4]}-USDT" if compact.endswith("USDT") and len(compact) > 4 else compact
     rows, cursor = {}, since_ms
     while True:
-        params = {"symbol": symbol.replace("USDT", "-USDT"), "limit": limit}
+        params = {"symbol": bingx_sym, "limit": limit}
         if cursor is not None:
             params["startTime"] = cursor
         result = _exec_rest_call(client, method, params)

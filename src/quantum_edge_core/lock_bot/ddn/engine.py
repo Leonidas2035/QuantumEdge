@@ -538,12 +538,18 @@ class LockPolicyValidator:
     @staticmethod
     def evaluate_kill_switches(*, is_sandbox, cross_risk_pct=0., min_liq_distance_pct=None,
                                velocity_bps_per_sec=0., market_lag_ms=0,
-                               funding_burn_24h_pct_eq=0., lock_age_hours=0.):
-        values = [cross_risk_pct,velocity_bps_per_sec,market_lag_ms,funding_burn_24h_pct_eq,lock_age_hours]
+                               funding_burn_24h_pct_eq=0., lock_age_hours=0.,
+                               pair_net_loss_vst: float = 0.0,
+                               max_pair_loss_vst: float | None = None):
+        values = [cross_risk_pct,velocity_bps_per_sec,market_lag_ms,funding_burn_24h_pct_eq,lock_age_hours,pair_net_loss_vst]
         if min_liq_distance_pct is not None:
             values.append(min_liq_distance_pct)
+        if max_pair_loss_vst is not None:
+            values.append(max_pair_loss_vst)
         if not all(math.isfinite(float(v)) for v in values):
             return "PANIC_LOCK"
+        if max_pair_loss_vst is not None and float(max_pair_loss_vst) > 0.0 and float(pair_net_loss_vst) <= -float(max_pair_loss_vst):
+            return "FORCE_EXIT"
         if funding_burn_24h_pct_eq>.35 or lock_age_hours>(24 if is_sandbox else 12):
             return "FORCE_EXIT"
         if (cross_risk_pct >= (45 if is_sandbox else 30)
@@ -638,6 +644,9 @@ class LockDDNController:
 
     def evaluate_single_leg_adaptive_hedge(self,snap,*,mark_price,best_bid,best_ask,atr_15m_bps,
                                           spread_bps,now_ms,working_orders=0,group=None):
+        if not self.config.allow_blind_single_leg_auto_hedge and not (group or {}).get("policy_json"):
+            self.last_reason = "BLIND_SINGLE_LEG_HEDGE_DISABLED"
+            return []
         from quantum_edge_core.execution.risk_guard import compute_adaptive_hedge_trigger_bps
         if bool(snap.long_qty)==bool(snap.short_qty) or working_orders or not self._normal_ready(snap,now_ms,working_orders):
             return []
@@ -657,19 +666,28 @@ class LockDDNController:
     def evaluate_symbol_tick(self,snap,*,mark_price,best_bid,best_ask,now_ms,spread_bps,
                              pending_working_delta_0=0.,working_orders=0,policy=None,group=None,
                              cross_risk_pct=0.,min_liq_distance_pct=None,market_lag_ms=0,
-                             velocity_bps_per_sec=0.,funding_burn_24h_pct_eq=0.,lock_age_hours=0.,normal_enabled=True):
+                             velocity_bps_per_sec=0.,funding_burn_24h_pct_eq=0.,lock_age_hours=0.,
+                             normal_enabled=True,pair_net_loss_vst: float | None = None,
+                             max_pair_loss_vst: float | None = None):
         from quantum_edge_core.execution.order_ledger import LockLedgerV1
         previous=self.price_history.get(snap.symbol)
         if previous and now_ms>previous[1]:
             velocity_bps_per_sec=max(velocity_bps_per_sec,abs(mark_price/previous[0]-1)*10000/((now_ms-previous[1])/1000))
         self.price_history[snap.symbol]=(mark_price,now_ms)
+        eff_pair_loss = float(snap.p_liq_vst if pair_net_loss_vst is None else pair_net_loss_vst)
+        eff_max_pair_loss = (
+            max_pair_loss_vst
+            if max_pair_loss_vst is not None
+            else getattr(self.config, "max_pair_loss_vst", None)
+        )
         kill=LockPolicyValidator.evaluate_kill_switches(is_sandbox=self.venue.is_sandbox,
             cross_risk_pct=cross_risk_pct,min_liq_distance_pct=min_liq_distance_pct,
             market_lag_ms=market_lag_ms,velocity_bps_per_sec=velocity_bps_per_sec,
-            funding_burn_24h_pct_eq=funding_burn_24h_pct_eq,lock_age_hours=lock_age_hours)
+            funding_burn_24h_pct_eq=funding_burn_24h_pct_eq,lock_age_hours=lock_age_hours,
+            pair_net_loss_vst=eff_pair_loss,max_pair_loss_vst=eff_max_pair_loss)
         group=group or {}
         if kill=="FORCE_EXIT":
-            return [plan for side,qty in (("LONG",snap.long_qty),("SHORT",snap.short_qty))
+            return [plan for side,qty in (("LONG",snap.long_qty),("SHORT",snap.short_qty)) if qty > 0
                     for plan in self._plan(snap,"CLOSE_"+side,qty,mark_price,best_bid,best_ask,kill,spread_bps,group,now_ms,market=True)]
         if kill=="PANIC_LOCK":
             if now_ms-self.last_panic.get(snap.symbol,-10**15)<self.config.panic_cooldown_ms:
@@ -680,6 +698,7 @@ class LockDDNController:
             self.last_panic[snap.symbol]=now_ms
             return self._plan(snap,"OPEN_SHORT" if delta_qty>0 else "OPEN_LONG",abs(delta_qty),
                               mark_price,best_bid,best_ask,kill,spread_bps,group,now_ms,market=True)
+        has_explicit_policy = bool(policy)
         if policy:
             ok,reason=LockPolicyValidator.validate_policy(policy,snap,now_ms=now_ms,
                 last_policy_seq=max(0,snap.policy_seq-1) if policy.get("sequence")==snap.policy_seq else snap.policy_seq)
@@ -698,13 +717,25 @@ class LockDDNController:
         if not self._normal_ready(snap,now_ms,working_orders):
             return []
         policy=policy or {}
-        if policy.get("mode")=="CLOSE_LOCK_PROFIT" and snap.p_liq_vst>=max(self.config.exit_profit_target_vst,float(policy.get("exit_profit_target_vst",0))):
+        auto_trim_on = bool(getattr(self.config, "enable_autonomous_profit_trim", True)) and not has_explicit_policy
+        is_dual_leg = snap.long_qty > 0 and snap.short_qty > 0
+        want_clean_exit = (
+            policy.get("mode")=="CLOSE_LOCK_PROFIT"
+            and snap.p_liq_vst>=max(self.config.exit_profit_target_vst,float(policy.get("exit_profit_target_vst",0)))
+        ) or (
+            auto_trim_on and is_dual_leg and snap.p_liq_vst >= max(self.config.exit_profit_target_vst, 10.0)
+        )
+        if want_clean_exit:
             count=int(snap.long_qty>0)+int(snap.short_qty>0)
             if len(self.actions)+count>self.config.max_steps_per_minute or working_orders+count>self.config.max_working_orders:
                 self.last_reason="EXIT_CAPACITY_WAIT"
                 return []
-            return [plan for side,qty in (("LONG",snap.long_qty),("SHORT",snap.short_qty))
+            return [plan for side,qty in (("LONG",snap.long_qty),("SHORT",snap.short_qty)) if qty > 0
                     for plan in self._plan(snap,"CLOSE_"+side,qty,mark_price,best_bid,best_ask,"CLEAN_PROFIT_EXIT",spread_bps,group,now_ms)]
+        min_bank = self.config.min_bank_vst if self.venue.is_sandbox else self.config.min_bank_mainnet
+        if auto_trim_on and is_dual_leg and snap.realized_bank_avail_vst >= min_bank and min(snap.long_upnl,snap.short_upnl)<0:
+            policy = dict(trim_losing_leg_pct=min(.25,self.config.max_trim_frac),
+                          budget_from_realized_bank_vst=snap.realized_bank_avail_vst)
         if policy.get("trim_losing_leg_pct",0)>0:
             if now_ms-self.last_trim.get(snap.symbol,-10**15)<self.config.trim_cooldown_ms:
                 self.last_reason="TRIM_COOLDOWN"
@@ -730,6 +761,45 @@ class LockDDNController:
             active=False
         self.rebal_active[snap.symbol]=active
         if not active:
+            min_bank = self.config.min_bank_vst if self.venue.is_sandbox else self.config.min_bank_mainnet
+            if (
+                auto_trim_on
+                and is_dual_leg
+                and snap.realized_bank_avail_vst >= min_bank
+                and min(snap.long_upnl, snap.short_upnl) < 0
+                and (now_ms - self.last_trim.get(snap.symbol, -10**15) >= self.config.trim_cooldown_ms)
+            ):
+                side = "LONG" if snap.long_upnl < snap.short_upnl else "SHORT"
+                qty_l = snap.long_qty if side == "LONG" else snap.short_qty
+                avg_l = snap.long_avg if side == "LONG" else snap.short_avg
+                q_auto = LockLedgerV1.compute_profit_funded_trim_qty(
+                    losing_leg_qty=qty_l,
+                    entry_price=avg_l,
+                    mark_price=mark_price,
+                    bank_avail_vst=snap.realized_bank_avail_vst,
+                    side=side,
+                    qty_step=float(self.venue.get_spec(snap.symbol).qty_step),
+                    min_bank_vst=min_bank,
+                    alloc_alpha=self.config.alloc_alpha,
+                    max_trim_frac=min(0.25, self.config.max_trim_frac),
+                    maker_fee_bps=self.venue.maker_fee_bps,
+                )
+                if q_auto > 0:
+                    trim_plans = self._plan(
+                        snap,
+                        "CLOSE_" + side,
+                        q_auto,
+                        mark_price,
+                        best_bid,
+                        best_ask,
+                        "PROFIT_FUNDED_TRIM",
+                        spread_bps,
+                        group,
+                        now_ms,
+                        trim=True,
+                    )
+                    if trim_plans:
+                        return trim_plans
             self.last_reason="DEADBAND_OK"
             return []
         frac=min(self.config.max_step_frac,max(self.config.min_step_frac,

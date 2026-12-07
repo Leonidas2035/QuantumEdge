@@ -309,3 +309,22 @@ def test_run_vst_session_cli_parses_external_tui_and_policy_bridge_flags(tmp_pat
     assert result["cycles_count"] >= 1 and result["cycle_errors_count"] == 0
     assert result["usage_summary"]["total_requests"] == 0
     assert os.environ["REAL_TRADING"] == "false"
+
+
+@pytest.fixture(autouse=True)
+def portable_director_launcher(tmp_path, monkeypatch):
+    # Execute the identical launcher with this test interpreter in isolated worktrees.
+    import subprocess, asyncio, sys, shlex
+    source = Path("tools/run_hermes_tui_director.sh").read_text().splitlines()
+    source[3] = "repo=" + shlex.quote(str(Path.cwd()))
+    source[4] = "python_bin=" + shlex.quote(sys.executable)
+    launcher = tmp_path / "director.sh"
+    launcher.write_text("\n".join(source)+"\n")
+    original_run = subprocess.run
+    original_exec = asyncio.create_subprocess_exec
+    def rewrite(args):
+        return [str(launcher) if str(a)=="tools/run_hermes_tui_director.sh" else a for a in args]
+    def run(args, *a, **kw): return original_run(rewrite(args), *a, **kw)
+    async def execute(*args, **kw): return await original_exec(*rewrite(args), **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", execute)

@@ -48,7 +48,7 @@ DEFAULT_ALLOWED_SYMBOLS: tuple[str, ...] = (
     "XRPUSDT",
     "BNBUSDT",
     "LINKUSDT",
-    "SUIUSDT",
+    "AAVEUSDT",
 )
 
 
@@ -90,6 +90,7 @@ class PositionProtectionWatcher:
         lock_ddn_config: LockDDNConfig | None = None,
         market_data_provider: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None,
         max_market_lag_ms: int = 5000,
+        lock_reject_cooldown_sec: float = 60.0,
     ) -> None:
         self.market_data_provider = market_data_provider
         self.active_market_symbols: tuple[str, ...] = ()
@@ -183,6 +184,9 @@ class PositionProtectionWatcher:
         self._stop = asyncio.Event()
         self._last_periodic_reconcile = -float("inf")
         self._last_reconcile_exposure = None
+        self.lock_reject_cooldown_ms = int(max(0.0, float(lock_reject_cooldown_sec)) * 1000)
+        self._lock_reject_cooldown_until_ms: dict[tuple[str, str], int] = {}
+        self._prev_dual_leg_symbols: set[str] = set()
 
     def _ddn_working(self, symbol):
         with self.lock_ledger.transaction() as conn:
@@ -193,6 +197,10 @@ class PositionProtectionWatcher:
     async def _submit_lock_plan(self, plan, *, mark, positions, orders, now_ms, created_ms=None, reprice_count=0):
         if self.dry_run:
             return f"DRY_{plan.reason}:{plan.symbol}:{plan.action}"
+        if plan.reason not in ("PANIC_LOCK", "FORCE_EXIT"):
+            cd_until = self._lock_reject_cooldown_until_ms.get((plan.symbol, plan.action), 0)
+            if now_ms < cd_until:
+                return f"LOCK_REJECT_COOLDOWN:{plan.symbol}:{plan.action}"
         ledger = self.lock_ledger
         with ledger.transaction() as conn:
             if conn.execute("""SELECT 1 FROM lock_working_orders WHERE symbol=? AND status IN
@@ -218,10 +226,12 @@ class PositionProtectionWatcher:
                                 if p.get("symbol")==plan.symbol),1))
         sign = 1 if side=="LONG" else -1
         ref = plan.limit_price or mark
+        is_open_leg = plan.action in ("OPEN_LONG", "OPEN_SHORT")
+        cat_sl = ref * (1 - sign * 0.12) if is_open_leg else None
         decision = TradeDecision(decision_id=decision_id,symbol=plan.symbol,action=plan.action,
             qty=plan.qty,order_type=plan.order_type,entry_price=plan.limit_price,leverage=leverage,
-            margin_vst=plan.qty*ref/leverage,sl_price=ref*(1-sign*.08),
-            tp_price=ref*(1+sign*.01),reason=plan.reason)
+            margin_vst=plan.qty*ref/leverage,sl_price=cat_sl,
+            tp_price=None,reason=plan.reason)
         executor = self.bridge.executor
         # Existing HarnessBridge lacks a post_only argument. Use its canonical executor and journal.
         try:
@@ -238,8 +248,11 @@ class PositionProtectionWatcher:
             state = "REJECTED" if result.status in ("REJECTED","SKIPPED_HOLD") else "SUBMITTED" if result.status=="FILLED" else result.status
             conn.execute("UPDATE lock_working_orders SET status=?,order_id=? WHERE decision_id=?",
                          (state,result.exchange_order_id,decision_id))
-        if state=="REJECTED" and plan.bank_reserve_vst:
-            ledger.release_bank(plan.symbol,plan.bank_reserve_vst)
+        if state=="REJECTED":
+            if plan.bank_reserve_vst:
+                ledger.release_bank(plan.symbol,plan.bank_reserve_vst)
+            if self.lock_reject_cooldown_ms > 0:
+                self._lock_reject_cooldown_until_ms[(plan.symbol, plan.action)] = int(now_ms) + self.lock_reject_cooldown_ms
         self.bridge._append_journal(decision,result)
         if state=="REJECTED":
             return f"LOCK_ORDER_REJECTED:{plan.symbol}:{result.error}"
@@ -389,7 +402,20 @@ class PositionProtectionWatcher:
                 min_liq_distance_pct=min(liq_distances) if liq_distances else None,
                 market_lag_ms=controller_lag,funding_burn_24h_pct_eq=funding_burn,
                 lock_age_hours=lock_age,normal_enabled=book_ok)
-            if book_ok and controller.last_reason=="SINGLE_LEG":
+            dual = snap.long_qty > 0 and snap.short_qty > 0
+            seen = getattr(self, "_dual_lock_symbols", set())
+            if dual:
+                seen.add(symbol)
+            elif symbol in seen:
+                seen.discard(symbol)
+                ledger = self.lock_ledger
+                with ledger.transaction() as conn:
+                    conn.execute("UPDATE lock_groups SET state='SINGLE_LEG' WHERE symbol=?", (symbol,))
+                self._orphan_symbols = getattr(self, "_orphan_symbols", set()) | {symbol}
+                actions.append(f"ORPHAN_HEDGE_DETECTED:{symbol}")
+                plans = []
+            self._dual_lock_symbols = seen
+            if book_ok and controller.last_reason=="SINGLE_LEG" and symbol not in getattr(self, "_orphan_symbols", set()):
                 plans=controller.evaluate_single_leg_adaptive_hedge(snap,mark_price=mark,best_bid=bid,
                     best_ask=ask,atr_15m_bps=float(atr),spread_bps=spread,now_ms=now_ms,
                     working_orders=len(working),group=group)
@@ -668,8 +694,7 @@ class PositionProtectionWatcher:
                     logger.warning("Watcher market data refresh failed (%s)", type(exc).__name__)
             for symbol, snapshot in (status.get("market_data") or {}).items():
                 self.update_market_data(symbol, snapshot)
-            return await self._check_lock_ddn(
-                dict(status, market_data=self._market_data_cache), positions, all_orders)
+            # Run shared TTL/orphan/FSM/BE maintenance before submitting DDN plans.
 
         # Prune closed positions from RAM BE-SL tracker so new future entries get BE protection
         active_pos_keys = {
@@ -682,7 +707,7 @@ class PositionProtectionWatcher:
             for p in positions
             if str(p.get("symbol") or "").strip() and float(p.get("contracts") or 0.0) > 0
         }
-        if self.order_ledger is not None and not self.dry_run:
+        if self.order_ledger is not None and not self.dry_run and self.lock_ddn_controller is None:
             for key in self._tracked_legs.keys() - active_pos_keys:
                 self._pending_closed[key] = self._tracked_legs[key]
             for key, tracked in list(self._pending_closed.items()):
@@ -695,7 +720,7 @@ class PositionProtectionWatcher:
                 key = (str(p.get("symbol")), str(p.get("positionSide") or p.get("side")).upper())
                 old = self._tracked_legs.get(key)
                 record = self.order_fsm.get_record(*key) if self.order_fsm else None
-                if old or record:
+                if old or (record and record.get("decision_id")):
                     current[key] = dict(old) if old else dict(decision_id=record["decision_id"], opened_at_utc=record["opened_at_utc"])
                     previous = current[key].get("position") or {}
                     # Retain original whole-leg quantity across partial closes.
@@ -1011,6 +1036,8 @@ class PositionProtectionWatcher:
                     actions_taken.append(f'SCALP_TP_HARVEST_{pos_side}:{sym}')
                 continue
 
+            if self.lock_ddn_controller is not None and sum(p.get("symbol")==sym for p in positions)>1:
+                continue
             if not (self.enable_breakeven_sl and qty > 0 and mark > 0):
                 continue
             entry = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
@@ -1031,7 +1058,8 @@ class PositionProtectionWatcher:
                 if is_long
                 else (entry - mark) / entry * 100.0
             )
-            if fav_move_pct < self.breakeven_trigger_pct:
+            orphan_profit = sym in getattr(self, "_dual_lock_symbols", set()) and fav_move_pct > 0
+            if fav_move_pct < self.breakeven_trigger_pct and not orphan_profit:
                 continue
 
             raw_target_be = (
@@ -1176,7 +1204,16 @@ class PositionProtectionWatcher:
             self.last_mode = "IDLE"
             self.next_sleep_sec = self.idle_interval_sec
 
+        if self.lock_ddn_controller is not None:
+            remaining_orders = [o for o in all_orders if str(o.get("id") or "") not in expired_limit_ids
+                                and o not in reduce_only_orphans]
+            ddn = await self._check_lock_ddn(dict(status, market_data=self._market_data_cache), positions, remaining_orders)
+            actions_taken.extend(ddn["actions"])
+        else:
+            ddn = {}
+
         return {
+            "market_lag_ms": ddn.get("market_lag_ms", {}),
             "dry_run": self.dry_run,
             "allowed_symbols": sorted(self.allowed_symbols),
             "open_positions": len(positions),
@@ -1216,6 +1253,17 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
             logger.warning("Quarantined reconciliation row for %s (%s)", symbol, reason)
         return new
 
+    income_by_order = {}
+    qty_by_order = {}
+    for row in income_rows:
+        info = row.get("info") or {}
+        kind = row.get("incomeType") or info.get("incomeType")
+        oid = str(row.get("orderId") or info.get("orderId") or "")
+        if kind == "REALIZED_PNL" and oid:
+            income_by_order[oid] = income_by_order.get(oid, 0.0) + float(row.get("income", info.get("income", 0)))
+    for fill in normalized:
+        oid = str(fill.get("order") or "")
+        qty_by_order[oid] = qty_by_order.get(oid, 0.0) + float(fill.get("amount") or 0)
     for fill in sorted(normalized, key=lambda f: _event_timestamp(f["timestamp"])):
         ts = _event_timestamp(fill["timestamp"])
         if 0 < ts < session_start_ms:
@@ -1263,6 +1311,8 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
             gross_raw = info.get("realizedPNL")
             if gross_raw in (None, ""):
                 gross_raw = info.get("realizedPnl")
+            if order_id in income_by_order and qty_by_order.get(order_id, 0) > 0:
+                gross_raw = income_by_order[order_id] * qty / qty_by_order[order_id]
             entry = avg_entry_by_side.get(side)
             if close and gross_raw in (None, ""):
                 if entry is None or not math.isfinite(float(entry)) or float(entry) <= 0:

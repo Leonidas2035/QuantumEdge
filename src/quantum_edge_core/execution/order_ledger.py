@@ -600,6 +600,40 @@ class OrderThesisFSMStore:
                 WHERE symbol=? AND direction=?
             """, (_utc_now_iso(), _norm_symbol(symbol), side))
 
+    def attach_order_id(
+        self,
+        symbol: str,
+        side: str | None,
+        entry_order_id: str | None,
+        *,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Persist exchange entry_order_id onto an active FSM leg (including PENDING_LIMIT)."""
+        if not entry_order_id:
+            return False
+        sym = _norm_symbol(symbol)
+        now_iso = _utc_now_iso(now_utc)
+        with self._lock, self._conn:
+            if side is not None:
+                cur = self._conn.execute(
+                    """
+                    UPDATE order_thesis_fsm
+                    SET entry_order_id = ?, updated_at_utc = ?
+                    WHERE symbol = ? AND direction = ?
+                    """,
+                    (str(entry_order_id), now_iso, sym, side.upper()),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE order_thesis_fsm
+                    SET entry_order_id = ?, updated_at_utc = ?
+                    WHERE symbol = ? AND state != 'FLAT'
+                    """,
+                    (str(entry_order_id), now_iso, sym),
+                )
+            return cur.rowcount > 0
+
     def transition(
         self,
         symbol: str,
@@ -1011,12 +1045,16 @@ class LockLedgerV1:
             gross = gross_pnl_vst if event_kind == "FILL_CLOSE" else 0
             net = gross - abs(fee_vst)
             bank_delta = net if event_kind == "FILL_CLOSE" and (net > 0 or is_losing_leg_trim) else 0
+            avwap_num_delta = (float(qty) * float(price)) if (event_kind == "FILL_OPEN" and qty > 0 and price > 0) else 0.0
+            avwap_den_delta = float(qty) if (event_kind == "FILL_OPEN" and qty > 0 and price > 0) else 0.0
             conn.execute("""UPDATE lock_groups SET realized_gross_vst=realized_gross_vst+?,
                 cumulative_fees_vst=cumulative_fees_vst+?,
                 cumulative_funding_signed_vst=cumulative_funding_signed_vst+?,
                 realized_bank_vst=MAX(0,realized_bank_vst+?),
+                avwap_lock_num=avwap_lock_num+?,
+                avwap_lock_den=avwap_lock_den+?,
                 last_reconciled_ts_ms=MAX(last_reconciled_ts_ms,?), updated_at_utc=? WHERE symbol=?""",
-                (gross, abs(fee_vst), funding_signed_vst, bank_delta, ts_ms, _utc_now_iso(), symbol))
+                (gross, abs(fee_vst), funding_signed_vst, bank_delta, avwap_num_delta, avwap_den_delta, ts_ms, _utc_now_iso(), symbol))
             if is_losing_leg_trim:
                 conn.execute("""UPDATE lock_groups SET last_trim_side=?,last_trim_price=?,last_trim_ts_ms=?
                     WHERE symbol=?""", (side, price, ts_ms, symbol))

@@ -56,6 +56,7 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
 )
 from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
 from quantum_edge_core.orchestrator.policy_bridge import DaemonPolicyBridgeServer
+from quantum_edge_core.market_data.config import CANONICAL_7_SYMBOLS
 from quantum_edge_core.market_data.shm_store import DEFAULT_SHM_DIR, ShmSnapshotStore
 from quantum_edge_core.orchestrator.event_loop import EventDrivenTradingLoop
 from quantum_edge_core.ops.sd_notify import sd_notify, notify_stopping, SystemdWatchdogHeartbeat
@@ -673,6 +674,9 @@ async def run_persistent_session(
         risk_cfg.max_open_positions = args.max_open_legs
     risk_cfg.min_risk_per_trade_vst = args.min_risk_vst
     risk_cfg.max_risk_per_trade_vst = args.max_risk_vst
+    risk_cfg.pair_capital_budget_vst = getattr(args, "pair_capital_budget_vst", None)
+    risk_cfg.risk_per_trade_r_pct = getattr(args, "risk_per_trade_r_pct", .02)
+    risk_cfg.max_effective_leverage_per_pair = getattr(args, "max_effective_leverage_per_pair", 4.)
     risk_guard = LeanRiskGuard(risk_cfg)
 
     thesis_db_path = args.thesis_db
@@ -793,6 +797,9 @@ async def run_persistent_session(
         from quantum_edge_core.lock_bot.ddn import LockDDNConfig
 
         lock_ddn_cfg = LockDDNConfig(
+            allow_blind_single_leg_auto_hedge=False,
+            enable_autonomous_profit_trim=True,
+            max_pair_loss_vst=getattr(args, "max_pair_loss_vst", None),
             max_step_frac=min(0.25, max(0.10, float(getattr(args, "lock_scalp_chunk_pct", 0.25)))),
             alloc_alpha=float(getattr(args, "lock_trim_alloc", 0.70)),
             exit_profit_target_vst=float(getattr(args, "lock_exit_target_vst", 25.0)),
@@ -1816,7 +1823,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--protection-interval-sec", type=float, default=5.0, help="PositionProtectionWatcher active interval in seconds (default: 5.0)")
     parser.add_argument("--min-wakeup-interval-sec", type=float, default=180.0)
     parser.add_argument("--protection-idle-interval-sec", type=float, default=25.0, help="PositionProtectionWatcher FLAT idle interval in seconds (default: 25.0)")
-    parser.add_argument("--symbols", default=",".join(QUANTUMEDGE_DEFAULT_UNIVERSE), help="Comma-separated symbols (default: BNBUSDT,LINKUSDT,SUIUSDT)")
+    parser.add_argument("--pair-capital-budget-vst", type=float, default=None)
+    parser.add_argument("--risk-per-trade-r-pct", type=float, default=.02)
+    parser.add_argument("--max-effective-leverage-per-pair", type=float, default=4.)
+    parser.add_argument("--max-pair-loss-vst", type=float, default=None)
+    parser.add_argument("--symbols", default=",".join(CANONICAL_7_SYMBOLS), help="Comma-separated canonical seven-pair universe")
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
     parser.add_argument("--stage1-model", default=None, help="Optional separate screening model (defaults to --model)")
     parser.add_argument("--tier2-model", default=None, help="Optional Tier-2 default model (defaults to --model / gemini-4-carbon)")

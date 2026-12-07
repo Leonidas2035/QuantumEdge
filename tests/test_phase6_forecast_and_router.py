@@ -233,8 +233,8 @@ def test_verify_acceptance_matrix_bootstrap_hold_quality_and_dry_run_cli(
     assert rc == 0
     report = json.loads(capsys.readouterr().out.strip())
     assert report["overall_pass"] is True
-    assert report["gates_passed"] == 12
-    assert report["gates_total"] == 12
+    assert report["gates_passed"] == 14
+    assert report["gates_total"] == 14
     assert all(report["gates"].values())
     assert "/dev/shm/quantumedge" in report["ram_dir"] or "quantumedge" in report["ram_dir"]
 

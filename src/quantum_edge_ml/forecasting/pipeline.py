@@ -1,14 +1,21 @@
-"""Causal Quantitative Forecasting Layer (Phase 6: HMM + EGARCH + Multi-Head LightGBM + ACI-CQR + Shadow TSFM).
+"""Causal Quantitative Forecasting Layer (HMM + Stabilized GJR-GARCH + Multi-Head LightGBM + Warm ACI-CQR + RAM Model Cache).
 
 Runs 100% locally on CPU/GPU with zero LLM tokens and zero look-ahead leakage,
 producing a compact calibrated ForecastBundleV1 (~220-260 tokens/pair).
+Wave 2 enhancements:
+  - Chronological ACI-CQR warm-up during ``fit_from_ohlcv()`` (``len(aci.scores) >= 20`` on cycle #1)
+    + ``update_aci_online()`` for closed-candle online conformal adaptation.
+  - Thread-safe ``ForecastModelCache`` (default TTL 3600s, < 5 ms ``predict_bundle()`` on cache hits).
+  - Expanded 19-feature strictly causal LightGBM matrix (RSI-14, 20-bar VWAP distance, causal HMM
+    regime posteriors/entropy, BTC leader returns, orderflow imbalance/CVD, OI delta, funding).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 import math
+import threading
+import time
 from typing import Any, Callable, Literal
 
 import lightgbm as lgb
@@ -29,6 +36,62 @@ from quantum_edge_ml.forecasting.volatility_gjr import (
     StabilizedGJRGARCH,
     VolatilityForecastV1,
 )
+
+
+def _causal_rsi14_norm(closes: np.ndarray, period: int = 14) -> np.ndarray:
+    """Strictly backward-looking Wilder RSI(period) scaled to [-1.0, +1.0] via (rsi - 50) / 50."""
+    c = np.asarray(closes, dtype=np.float64)
+    n = len(c)
+    out = np.zeros(n, dtype=np.float64)
+    if n <= 1:
+        return out
+    alpha = 1.0 / float(max(1, period))
+    avg_gain = 0.0
+    avg_loss = 0.0
+    for i in range(1, n):
+        delta = c[i] - c[i - 1]
+        gain = delta if delta > 0.0 else 0.0
+        loss = -delta if delta < 0.0 else 0.0
+        if i == 1:
+            avg_gain = gain
+            avg_loss = loss
+        else:
+            avg_gain = (1.0 - alpha) * avg_gain + alpha * gain
+            avg_loss = (1.0 - alpha) * avg_loss + alpha * loss
+        denom = avg_gain + avg_loss
+        if denom <= 1e-12:
+            rsi = 50.0
+        else:
+            rsi = 100.0 * (avg_gain / denom)
+        out[i] = (rsi - 50.0) / 50.0
+    return out
+
+
+def _causal_online_hmm_proxy(ret_3: np.ndarray, vol_10: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Strictly backward-looking softmax regime proxy used only before a fitted CausalHMMFilter is bound."""
+    z = np.clip(ret_3 / np.maximum(vol_10 * math.sqrt(3.0), 1e-4), -4.0, 4.0)
+    e_dn = np.exp(-z)
+    e_rg = np.ones_like(z)
+    e_up = np.exp(z)
+    s = e_dn + e_rg + e_up
+    p_dn = e_dn / s
+    p_rg = e_rg / s
+    p_up = e_up / s
+    ent = -(
+        p_dn * np.log(np.maximum(p_dn, 1e-12))
+        + p_rg * np.log(np.maximum(p_rg, 1e-12))
+        + p_up * np.log(np.maximum(p_up, 1e-12))
+    ) / math.log(3.0)
+    return p_up, p_dn, np.clip(ent, 0.0, 1.0)
+
+
+def _extract_causal_optional_col(df: pd.DataFrame, col: str, n: int) -> np.ndarray:
+    """Extract optional exogenous column using forward-fill ONLY (never bfill / never future values)."""
+    if col not in df.columns:
+        return np.zeros(n, dtype=np.float64)
+    s = pd.to_numeric(df[col], errors="coerce").ffill().fillna(0.0)
+    arr = s.values.astype(np.float64)
+    return np.where(np.isfinite(arr), arr, 0.0)
 
 
 def compute_triple_barrier_labels(
@@ -162,6 +225,8 @@ class EGARCHVolatilityModel:
         )
 
 
+
+
 class MultiHeadLGBMForecaster:
     """Multi-head LightGBM: 7 sorted quantiles + 3-class Triple Barrier + MFE/MAE quantiles."""
 
@@ -257,7 +322,6 @@ class MultiHeadLGBMForecaster:
         mae90, mae50 = sorted(
             min(0.0, float(self.mae_models[t].predict(row_2d)[0])) for t in (0.50, 0.90)
         )
-        # Re-normalize rounded probabilities so sum == 1.000
         p_dn = round(float(probs_3[0]), 3)
         p_up = round(float(probs_3[2]), 3)
         p_ne = round(max(0.0, 1.0 - p_dn - p_up), 3)
@@ -274,7 +338,29 @@ class MultiHeadLGBMForecaster:
 
 
 class ForecastPipeline:
-    """Unified facade generating ForecastBundleV1 (CausalHMM + EGARCH + LGBM + ACI-CQR + Shadow TSFM)."""
+    """Unified facade generating ForecastBundleV1 (CausalHMM + EGARCH + LGBM + Warm ACI-CQR)."""
+
+    FEATURE_NAMES: tuple[str, ...] = (
+        "ret_1",
+        "ret_3",
+        "ret_6",
+        "ret_12",
+        "vol_6",
+        "vol_20",
+        "body_ratio",
+        "vol_rel",
+        "rsi_14",
+        "dist_from_vwap_bps",
+        "hmm_p_up",
+        "hmm_p_down",
+        "hmm_entropy",
+        "btc_ret_3",
+        "btc_ret_12",
+        "imbalance_top10",
+        "cvd_ratio_60s",
+        "oi_delta_4h",
+        "funding_rate",
+    )
 
     def __init__(
         self,
@@ -288,15 +374,28 @@ class ForecastPipeline:
         self.egarch = egarch
         self.lgbm = lgbm
         self.aci = aci
+        self.last_raw_q10_bps: float | None = None
+        self.last_raw_q90_bps: float | None = None
 
     @staticmethod
-    def build_causal_features(ohlcv_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-        """Extract strictly backward-looking HMM (T, 3) and LightGBM (T, 8) feature matrices."""
-        closes = pd.Series(ohlcv_df["close"].values.astype(np.float64))
-        opens = pd.Series(ohlcv_df["open"].values.astype(np.float64))
-        highs = pd.Series(ohlcv_df["high"].values.astype(np.float64))
-        lows = pd.Series(ohlcv_df["low"].values.astype(np.float64))
-        vols = pd.Series(ohlcv_df["volume"].values.astype(np.float64))
+    def build_causal_features(
+        ohlcv_df: pd.DataFrame,
+        *,
+        hmm: CausalHMMFilter | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Extract strictly backward-looking HMM (T, 3) and LightGBM (T, 19) feature matrices."""
+        c_arr = ohlcv_df["close"].values.astype(np.float64)
+        o_arr = ohlcv_df["open"].values.astype(np.float64)
+        h_arr = ohlcv_df["high"].values.astype(np.float64)
+        l_arr = ohlcv_df["low"].values.astype(np.float64)
+        v_arr = ohlcv_df["volume"].values.astype(np.float64)
+        n = len(c_arr)
+
+        closes = pd.Series(c_arr)
+        opens = pd.Series(o_arr)
+        highs = pd.Series(h_arr)
+        lows = pd.Series(l_arr)
+        vols = pd.Series(v_arr)
 
         log_p = np.log(np.maximum(closes, 1e-12))
         ret_1 = log_p.diff(1).fillna(0.0)
@@ -314,6 +413,50 @@ class ForecastPipeline:
         vol_rel = (vols / vol_ma20).fillna(1.0)
 
         hmm_X = np.column_stack([ret_1.values, vol_10.values, rng_frac.values])
+
+        rsi_14 = _causal_rsi14_norm(c_arr, period=14)
+
+        tp_px = (highs + lows + closes) / 3.0
+        pv_20 = (tp_px * vols).rolling(20, min_periods=1).sum()
+        vv_20 = vols.rolling(20, min_periods=1).sum()
+        vwap_20 = np.where(vv_20.values > 1e-12, pv_20.values / np.maximum(vv_20.values, 1e-12), c_arr)
+        dist_from_vwap_bps = (c_arr - vwap_20) / np.maximum(vwap_20, 1e-12) * 10_000.0
+
+        if hmm is not None and getattr(hmm, "_is_fitted", False):
+            post = hmm.filter_causal(hmm_X)
+            p_dn = post[:, 0]
+            p_rg = post[:, 1]
+            p_up = post[:, 2]
+            hmm_ent = -(
+                p_dn * np.log(np.maximum(p_dn, 1e-12))
+                + p_rg * np.log(np.maximum(p_rg, 1e-12))
+                + p_up * np.log(np.maximum(p_up, 1e-12))
+            ) / math.log(3.0)
+            hmm_ent = np.clip(hmm_ent, 0.0, 1.0)
+        else:
+            p_up, p_dn, hmm_ent = _causal_online_hmm_proxy(ret_3.values, vol_10.values)
+
+        if "btc_ret_3" in ohlcv_df.columns:
+            btc_ret_3 = _extract_causal_optional_col(ohlcv_df, "btc_ret_3", n)
+        elif "btc_close" in ohlcv_df.columns:
+            btc_c = np.maximum(_extract_causal_optional_col(ohlcv_df, "btc_close", n), 1e-12)
+            btc_ret_3 = pd.Series(np.log(btc_c)).diff(3).fillna(0.0).values
+        else:
+            btc_ret_3 = np.zeros(n, dtype=np.float64)
+
+        if "btc_ret_12" in ohlcv_df.columns:
+            btc_ret_12 = _extract_causal_optional_col(ohlcv_df, "btc_ret_12", n)
+        elif "btc_close" in ohlcv_df.columns:
+            btc_c = np.maximum(_extract_causal_optional_col(ohlcv_df, "btc_close", n), 1e-12)
+            btc_ret_12 = pd.Series(np.log(btc_c)).diff(12).fillna(0.0).values
+        else:
+            btc_ret_12 = np.zeros(n, dtype=np.float64)
+
+        imbalance_top10 = _extract_causal_optional_col(ohlcv_df, "imbalance_top10", n)
+        cvd_ratio_60s = _extract_causal_optional_col(ohlcv_df, "cvd_ratio_60s", n)
+        oi_delta_4h = _extract_causal_optional_col(ohlcv_df, "oi_delta_4h", n)
+        funding_rate = _extract_causal_optional_col(ohlcv_df, "funding_rate", n)
+
         lgbm_X = np.column_stack(
             [
                 ret_1.values,
@@ -324,9 +467,35 @@ class ForecastPipeline:
                 vol_20.values,
                 body_ratio.values,
                 vol_rel.values,
+                rsi_14,
+                dist_from_vwap_bps,
+                p_up,
+                p_dn,
+                hmm_ent,
+                btc_ret_3,
+                btc_ret_12,
+                imbalance_top10,
+                cvd_ratio_60s,
+                oi_delta_4h,
+                funding_rate,
             ]
         )
         return hmm_X, lgbm_X
+
+    def update_aci_online(
+        self,
+        y_true_bps: float,
+        raw_q10_bps: float,
+        raw_q90_bps: float,
+    ) -> float:
+        """Update live conformal calibrator on closed candle and return updated alpha_t."""
+        lo, hi = (
+            (float(raw_q10_bps), float(raw_q90_bps))
+            if float(raw_q10_bps) <= float(raw_q90_bps)
+            else (float(raw_q90_bps), float(raw_q10_bps))
+        )
+        self.aci.update(float(y_true_bps), lo, hi)
+        return float(self.aci.alpha_t)
 
     @classmethod
     def fit_from_ohlcv(
@@ -336,13 +505,12 @@ class ForecastPipeline:
         horizon_steps: int = 3,
         random_state: int = 42,
     ) -> ForecastPipeline:
-        """Fit a complete causal ForecastPipeline on historical OHLCV bars."""
-        hmm_X, lgbm_X = cls.build_causal_features(ohlcv_df)
+        """Fit a complete causal ForecastPipeline on historical OHLCV bars with ACI-CQR warm-up."""
+        hmm_X, _ = cls.build_causal_features(ohlcv_df)
         closes = ohlcv_df["close"].values.astype(np.float64)
         highs = ohlcv_df["high"].values.astype(np.float64)
         lows = ohlcv_df["low"].values.astype(np.float64)
 
-        # Causal backward rolling volatility for barrier scaling during training
         ret_s = pd.Series(np.log(np.maximum(closes, 1e-12))).diff().fillna(0.0)
         cond_vol_train = (
             ret_s.rolling(20, min_periods=2).std(ddof=0).fillna(0.001).values
@@ -352,17 +520,58 @@ class ForecastPipeline:
             closes, highs, lows, cond_vol_train, horizon_steps=horizon_steps
         )
         valid_n = len(labels["y_zret"])
+        aci = AdaptiveConformalCalibrator()
+
+        # Chronological purged ACI-CQR warm-up so len(aci.scores) >= 20 from cycle #1
+        if valid_n >= 100:
+            cal_n = min(40, valid_n // 4)
+            train_cal_end = valid_n - cal_n - horizon_steps
+            if cal_n >= 20 and train_cal_end >= 30:
+                hmm_cal = CausalHMMFilter(n_states=3, random_state=random_state).fit(
+                    hmm_X[:train_cal_end]
+                )
+                _, lgbm_X_cal = cls.build_causal_features(ohlcv_df, hmm=hmm_cal)
+                min_child_cal = max(5, min(20, train_cal_end // 5))
+                cal_kw: dict[str, Any] = dict(
+                    n_estimators=50,
+                    learning_rate=0.05,
+                    num_leaves=15,
+                    min_child_samples=min_child_cal,
+                    subsample=0.8,
+                    colsample_bytree=0.8,
+                    random_state=random_state,
+                    n_jobs=1,
+                    verbose=-1,
+                )
+                m_q10 = lgb.LGBMRegressor(objective="quantile", alpha=0.10, **cal_kw).fit(
+                    lgbm_X_cal[:train_cal_end], labels["y_zret"][:train_cal_end]
+                )
+                m_q90 = lgb.LGBMRegressor(objective="quantile", alpha=0.90, **cal_kw).fit(
+                    lgbm_X_cal[:train_cal_end], labels["y_zret"][:train_cal_end]
+                )
+                cal_start = valid_n - cal_n
+                X_tail = lgbm_X_cal[cal_start:valid_n]
+                q10_preds = m_q10.predict(X_tail)
+                q90_preds = m_q90.predict(X_tail)
+                for offset, t_idx in enumerate(range(cal_start, valid_n)):
+                    vol_t_bps = max(float(cond_vol_train[t_idx]) * 10_000.0, 5.0)
+                    y_true_bps = float(labels["y_zret"][t_idx]) * vol_t_bps
+                    raw_lo = float(q10_preds[offset]) * vol_t_bps
+                    raw_hi = float(q90_preds[offset]) * vol_t_bps
+                    if raw_lo > raw_hi:
+                        raw_lo, raw_hi = raw_hi, raw_lo
+                    aci.update(y_true_bps, raw_lo, raw_hi)
 
         hmm = CausalHMMFilter(n_states=3, random_state=random_state).fit(hmm_X[:valid_n])
+        _, lgbm_X_full = cls.build_causal_features(ohlcv_df, hmm=hmm)
         egarch = EGARCHVolatilityModel(seed=random_state)
         lgbm = MultiHeadLGBMForecaster(random_state=random_state).fit_causal(
-            lgbm_X[:valid_n],
+            lgbm_X_full[:valid_n],
             labels["y_zret"],
             labels["y_tb"],
             labels["y_mfe_bps"],
             labels["y_mae_bps"],
         )
-        aci = AdaptiveConformalCalibrator()
         return cls(hmm=hmm, egarch=egarch, lgbm=lgbm, aci=aci)
 
     def predict_bundle(
@@ -376,7 +585,7 @@ class ForecastPipeline:
         horizon_steps: int = 3,
     ) -> ForecastBundleV1:
         if hmm_features is None or lgbm_feature_row is None:
-            auto_hmm, auto_lgbm = self.build_causal_features(ohlcv_df)
+            auto_hmm, auto_lgbm = self.build_causal_features(ohlcv_df, hmm=self.hmm)
             hmm_features = hmm_features if hmm_features is not None else auto_hmm
             lgbm_feature_row = (
                 lgbm_feature_row if lgbm_feature_row is not None else auto_lgbm[-1]
@@ -414,6 +623,8 @@ class ForecastPipeline:
 
         pred = self.lgbm.predict_row(lgbm_feature_row.reshape(1, -1), vol_bps)
         q = dict(pred["quantiles_bps"])
+        self.last_raw_q10_bps = float(q["q10"])
+        self.last_raw_q90_bps = float(q["q90"])
         q10_adj, q90_adj = self.aci.adjust_interval(q["q10"], q["q90"])
         q["q10"], q["q90"] = round(q10_adj, 1), round(q90_adj, 1)
         q["q05"] = min(q["q05"], q["q10"])
@@ -446,6 +657,121 @@ class ForecastPipeline:
         )
 
 
+class ForecastModelCache:
+    """Thread-safe RAM TTL cache of fitted ``ForecastPipeline`` instances (< 5 ms inference on hits)."""
+
+    def __init__(
+        self,
+        *,
+        ttl_sec: float = 3600.0,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ttl_sec = max(1.0, float(ttl_sec))
+        self._clock_fn = clock_fn
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str, int], tuple[float, ForecastPipeline]] = {}
+        self._hits: int = 0
+        self._misses: int = 0
+
+    @staticmethod
+    def _make_key(symbol: str, horizon: str, horizon_steps: int) -> tuple[str, str, int]:
+        return (str(symbol).strip().upper(), str(horizon), int(horizon_steps))
+
+    @property
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "size": len(self._entries),
+            }
+
+    def invalidate(self, symbol: str | None = None) -> None:
+        with self._lock:
+            if symbol is None:
+                self._entries.clear()
+                return
+            sym_u = str(symbol).strip().upper()
+            for k in [key for key in self._entries if key[0] == sym_u]:
+                del self._entries[k]
+
+    def get(
+        self,
+        symbol: str,
+        *,
+        horizon: str = "15m",
+        horizon_steps: int = 3,
+    ) -> ForecastPipeline | None:
+        key = self._make_key(symbol, horizon, horizon_steps)
+        now = float(self._clock_fn())
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and (now - entry[0]) < self.ttl_sec:
+                self._hits += 1
+                return entry[1]
+            self._misses += 1
+            return None
+
+    def put(
+        self,
+        symbol: str,
+        pipeline: ForecastPipeline,
+        *,
+        horizon: str = "15m",
+        horizon_steps: int = 3,
+    ) -> None:
+        key = self._make_key(symbol, horizon, horizon_steps)
+        now = float(self._clock_fn())
+        with self._lock:
+            self._entries[key] = (now, pipeline)
+
+    def get_or_fit(
+        self,
+        symbol: str,
+        ohlcv_df: pd.DataFrame,
+        *,
+        horizon: Literal["5m", "15m", "1h"] = "15m",
+        horizon_steps: int = 3,
+        random_state: int = 42,
+    ) -> tuple[ForecastPipeline, bool]:
+        """Return ``(pipeline, was_cache_hit)``; fits only on cold cache or TTL expiry."""
+        cached = self.get(symbol, horizon=horizon, horizon_steps=horizon_steps)
+        if cached is not None:
+            return cached, True
+        fitted = ForecastPipeline.fit_from_ohlcv(
+            ohlcv_df,
+            horizon_steps=horizon_steps,
+            random_state=random_state,
+        )
+        self.put(symbol, fitted, horizon=horizon, horizon_steps=horizon_steps)
+        return fitted, False
+
+    def predict_bundle(
+        self,
+        *,
+        symbol: str,
+        ohlcv_df: pd.DataFrame,
+        horizon: Literal["5m", "15m", "1h"] = "15m",
+        horizon_steps: int = 3,
+        random_state: int = 42,
+        hmm_features: np.ndarray | None = None,
+    ) -> ForecastBundleV1:
+        pipe, _ = self.get_or_fit(
+            symbol,
+            ohlcv_df,
+            horizon=horizon,
+            horizon_steps=horizon_steps,
+            random_state=random_state,
+        )
+        return pipe.predict_bundle(
+            symbol=symbol,
+            ohlcv_df=ohlcv_df,
+            hmm_features=hmm_features,
+            horizon=horizon,
+            horizon_steps=horizon_steps,
+        )
+
+
 __all__ = [
     "AdaptiveConformalCalibrator",
     "CalibrationMetrics",
@@ -453,6 +779,7 @@ __all__ = [
     "CausalRegimeOutput",
     "EGARCHVolatilityModel",
     "ForecastBundleV1",
+    "ForecastModelCache",
     "ForecastPipeline",
     "MultiHeadLGBMForecaster",
     "PurgedWalkForwardCV",

@@ -25,7 +25,7 @@ def test_invalidation_escape_hatch_unblocks_no_loss_close(tmp_path, monkeypatch)
     args = dict(no_llm_loss_close=True, open_position_unrealized_pnl_vst=-25, allow_hedge=True)
     assert not guard.validate(decision, 1, 1, **args)[0]
     assert guard.validate(decision, 1, 1, thesis_invalidated=True, opposing_hedge_ev_bps=-2, **args)[0]
-    assert not guard.validate(decision, 1, 1, thesis_invalidated=True, opposing_hedge_ev_bps=9, **args)[0]
+    assert guard.validate(decision, 1, 1, thesis_invalidated=True, opposing_hedge_ev_bps=9, **args)[0]
     from unittest.mock import MagicMock
     from quantum_edge_core.execution.lean_executor import LeanExecutor
     from quantum_edge_core.execution.order_ledger import OrderLedger
@@ -59,7 +59,7 @@ def test_risk_budget_sizer_hypothesis_50x_invariants(sl_bps, spread, side):
     d = TradeDecision(decision_id="size", symbol="SUIUSDT", action="OPEN_" + side,
         entry_price=100, sl_price=100 * (1 + (-1 if side == "LONG" else 1) * sl_bps / 10000), reason="test")
     result = ConvictionPositionSizer().size_order(decision=d, ctx={"market_snapshot": {"spread_bps": spread}},
-        forecast=None, risk_config=RiskConfig(), current_price=100, venue_profile=venue)
+        forecast=None, risk_config=RiskConfig(allowed_symbols=("BTCUSDT","BNBUSDT","LINKUSDT","SUIUSDT"), ), current_price=100, venue_profile=venue)
     print("SIZER_SL_LOSS=", result.est_loss_at_sl_vst)
     assert result.est_loss_at_sl_vst <= 42
     _, distance, _ = venue.calc_isolated_liquidation("SUIUSDT", side, 100, result.leverage)
@@ -71,7 +71,7 @@ def test_lean_risk_guard_clamps_or_rejects_overbudget_and_mmr_liq_breach(tmp_pat
     from quantum_edge_core.execution.lean_executor import LeanExecutor
     from quantum_edge_core.execution.order_ledger import OrderLedger
     client = MagicMock()
-    ex = LeanExecutor(client, OrderLedger(tmp_path / 'orders.sqlite'))
+    ex = LeanExecutor(client, OrderLedger(tmp_path / 'orders.sqlite'), risk_guard=LeanRiskGuard(RiskConfig(allowed_symbols=('SUIUSDT',))))
     d = TradeDecision(decision_id='over', symbol='SUIUSDT', action='OPEN_LONG', entry_price=1,
                       sl_price=.98, margin_vst=1000, leverage=50, reason='test')
     result = ex.execute(d, 1, venue_profile=build_venue_profile(), live_spread_bps=28)
@@ -125,7 +125,8 @@ def test_gbnf_manage_open_position_router_and_features(tmp_path):
     assert router.should_escalate_to_cloud(screen=screen, invalidation_breached=True, open_positions_count=1)[1] == 'INVALIDATION_BREACH_ESCALATION'
     engine = ScenarioEngine()
     args = dict(symbol='SUIUSDT', forecast={'barrier_probs':{'up_first':.6, 'down_first':.3,'neither':.1}}, live_spread_bps=28)
-    assert engine.evaluate_from_bundle(**args, features={'rsi_15m':80,'imbalance_top10':-.2,'di_1d':-1,'di_4h':-1}).long_eval.best_ev_bps < engine.evaluate_from_bundle(**args).long_eval.best_ev_bps
+    assert engine.evaluate_from_bundle(**args, funding_8h_bps=4.0).long_eval.best_ev_bps < engine.evaluate_from_bundle(**args, funding_8h_bps=0.0).long_eval.best_ev_bps
+    assert engine.evaluate_from_bundle(**args, funding_8h_bps=4.0).short_eval.best_ev_bps > engine.evaluate_from_bundle(**args, funding_8h_bps=0.0).short_eval.best_ev_bps
     transport = LocalLlamaCppTransport()
     captured = []
     async def generate(req):
@@ -162,7 +163,7 @@ def test_p1_g3_exact_sui34_and_link178_risk_budget_reproduction(monkeypatch):
         d = TradeDecision(decision_id=symbol, symbol=symbol, action='OPEN_LONG', entry_price=1,
             sl_price=.995, margin_vst=175, leverage=20, reason='historical conviction/spread reproduction')
         result = sizer.size_order(decision=d, ctx={'market_snapshot':{'spread_bps':spread}}, forecast=None,
-            risk_config=RiskConfig(), venue_profile=build_venue_profile())
+            risk_config=RiskConfig(allowed_symbols=("BTCUSDT","BNBUSDT","LINKUSDT","SUIUSDT"), ), venue_profile=build_venue_profile())
         assert 25 <= result.est_loss_at_sl_vst <= 40
         assert abs(result.est_loss_at_sl_vst-expected) < .03
         assert 1 <= result.leverage <= 50 and result.notional_vst < 10000

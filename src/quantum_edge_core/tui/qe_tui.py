@@ -7,6 +7,27 @@ from pathlib import Path
 from . import DEFAULT_SHM, PanelData, display, json_object, read_rows, snapshot
 
 
+DEFAULT_SHM = Path("/dev/shm/quantum_edge") if not Path("/dev/shm/quantumedge").exists() and Path("/dev/shm/quantum_edge").exists() else Path("/dev/shm/quantumedge")
+_UNIT_STATE = {}
+_UNIT_PROBE_AT = 0.0
+
+def service_health_rows(session):
+    import time, threading, subprocess
+    global _UNIT_PROBE_AT
+    units = ("qe-local-llm.service", "qe-market-hub.service", "qe-vst-soak.service")
+    def refresh():
+        for unit in units:
+            try:
+                out = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, timeout=.5)
+                _UNIT_STATE[unit] = out.stdout.strip() or "N/A"
+            except (OSError, subprocess.TimeoutExpired):
+                _UNIT_STATE[unit] = "N/A"
+    if time.monotonic()-_UNIT_PROBE_AT>10:
+        _UNIT_PROBE_AT=time.monotonic()
+        threading.Thread(target=refresh, daemon=True).start()
+    breaker = session.get("local_4b_circuit_open", session.get("circuit_open", False))
+    return [(u, _UNIT_STATE.get(u, "N/A")) for u in units] + [("4B breaker", "CIRCUIT_OPEN" if breaker else "OK")]
+
 def build(args) -> list[PanelData]:
     shm = args.shm_dir
     session, session_age = snapshot(shm, "session_live")
@@ -28,8 +49,9 @@ def build(args) -> list[PanelData]:
         ("Start equity", session.get("start_equity_vst")), ("End equity", session.get("end_equity_vst")),
         ("uPnL", session.get("unrealized_pnl_vst")),
     ]
+    headers.extend(service_health_rows(session))
     pairs = []
-    for sym in ("BNBUSDT", "LINKUSDT", "SUIUSDT", "BTCUSDT"):
+    for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AAVEUSDT"):
         market, market_age = snapshot(shm, "market_" + sym)
         state = dict((session.get("pairs") or {}).get(sym, {}))
         if sym == "BTCUSDT":

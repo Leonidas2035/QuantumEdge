@@ -3,6 +3,7 @@
 from __future__ import annotations
 from quantum_edge_core.execution.bingx_intent import _build_safe_bingx_wire_params
 
+from decimal import Decimal, ROUND_FLOOR
 from typing import Any, Literal
 import logging
 import math
@@ -10,7 +11,10 @@ import math
 from quantum_edge_core.contracts.lean import OrderResult, TradeDecision
 from quantum_edge_core.execution.bingx_intent import build_bingx_order_params
 from quantum_edge_core.execution.bingx_vst_adapter import (
-    cancel_vst_order_by_id, ensure_isolated_margin_and_leverage,
+    cancel_vst_order_by_id,
+    ensure_isolated_margin_and_leverage,
+    extract_instrument_specs,
+    quantize_price_for_symbol,
 )
 from quantum_edge_core.execution.order_ledger import (
     OrderLedger,
@@ -69,7 +73,7 @@ class LeanExecutor:
         self.order_fsm = order_fsm
         self.limit_order_ttl_sec = float(limit_order_ttl_sec)
         self.allow_hedge = allow_hedge
-        self.no_llm_loss_close = no_llm_loss_close or getattr(cfg, "shark_demo", False)
+        self.no_llm_loss_close = bool(no_llm_loss_close)
         if allow_same_side_dca and (
             not allow_hedge or order_fsm is None or capital_budget_vst is None
             or not math.isfinite(capital_budget_vst) or capital_budget_vst <= 0
@@ -95,16 +99,25 @@ class LeanExecutor:
             return decision
         sl = abs(price - decision.sl_price) / price
         side = "LONG" if decision.action == "OPEN_LONG" else "SHORT"
-        lev = min(decision.leverage or 1, venue_profile.max_safe_leverage_for_sl(decision.symbol, side, sl,
-                    safety_factor=cfg.liquidation_safety_factor, max_leverage_cap=cfg.max_leverage))
+        if self.margin_mode == "CROSS":
+            lev = min(decision.leverage or 1, cfg.max_leverage)
+        else:
+            lev = min(decision.leverage or 1, venue_profile.max_safe_leverage_for_sl(decision.symbol, side, sl,
+                        safety_factor=cfg.liquidation_safety_factor, max_leverage_cap=cfg.max_leverage))
         spread = max(float(live_spread_bps or 0), venue_profile.get_spec(decision.symbol).typical_spread_bps)
         out = .5 * spread + venue_profile.taker_fee_bps + (3 if venue_profile.is_sandbox else 2)
         cost = (out + (venue_profile.maker_fee_bps if decision.order_type == "LIMIT" else out)) / 10000
-        cap = min(cfg.max_risk_per_trade_vst / max(sl + cost, 1e-4), cfg.max_notional_per_pair_vst)
+        eff_max_risk = float(cfg.max_risk_per_trade_vst)
+        pair_budget = getattr(cfg, "pair_capital_budget_vst", None)
+        eff_lev_cap = float(cfg.max_notional_per_pair_vst)
+        if pair_budget is not None and float(pair_budget) > 0:
+            eff_max_risk = min(eff_max_risk, float(pair_budget) * float(getattr(cfg, "risk_per_trade_r_pct", 0.02)))
+            eff_lev_cap = min(eff_lev_cap, float(pair_budget) * float(getattr(cfg, "max_effective_leverage_per_pair", 4.0)))
+        cap = min(eff_max_risk / max(sl + cost, 1e-4), eff_lev_cap, cfg.max_notional_per_pair_vst)
         margin = min(decision.margin_vst, cfg.max_margin_vst, cap / lev)
-        margin = math.floor(margin * 100) / 100
+        margin = max(0.01, math.floor(margin * 100) / 100)
         qty = None if decision.qty is None else min(decision.qty, margin * lev / price)
-        return decision.model_copy(update={"margin_vst":margin, "leverage":lev, "qty":qty})
+        return decision.model_copy(update={"margin_vst": margin, "leverage": lev, "qty": qty})
 
     def execute(
         self,
@@ -126,10 +139,11 @@ class LeanExecutor:
     ) -> OrderResult:
         context = self._pending_v3_context.pop(decision.decision_id, {})
         thesis_invalidated = context.get("thesis_invalidated", thesis_invalidated)
+        adverse_decision_reached = bool(context.get("adverse_decision_reached", False))
         opposing_hedge_ev_bps = context.get("opposing_hedge_ev_bps", opposing_hedge_ev_bps)
         venue_profile = context.get("venue_profile", venue_profile)
         live_spread_bps = context.get("live_spread_bps", live_spread_bps)
-        if venue_profile is not None and not self.risk_guard.config.shark_demo and decision.action in ("OPEN_LONG", "OPEN_SHORT"):
+        if venue_profile is not None and decision.action in ("OPEN_LONG", "OPEN_SHORT"):
             clamp = getattr(self.risk_guard, "clamp_decision_to_risk_budget", self._clamp_decision_to_risk_budget)
             decision = clamp(decision, current_price=current_price, venue_profile=venue_profile, live_spread_bps=live_spread_bps)
         self.last_executed_decision = decision
@@ -224,8 +238,17 @@ class LeanExecutor:
                 'same_side_position_exists': bool(matched) if dca else duplicate}
                if self.allow_hedge or self.no_llm_loss_close else {}),
             **dca_validation,
-            **(dict(thesis_invalidated=thesis_invalidated, opposing_hedge_ev_bps=opposing_hedge_ev_bps,
-                    venue_profile=venue_profile, live_spread_bps=live_spread_bps) if venue_profile is not None or thesis_invalidated else {}),
+            **(
+                dict(
+                    thesis_invalidated=thesis_invalidated,
+                    adverse_decision_reached=adverse_decision_reached,
+                    opposing_hedge_ev_bps=opposing_hedge_ev_bps,
+                    venue_profile=venue_profile,
+                    live_spread_bps=live_spread_bps,
+                )
+                if (venue_profile is not None or thesis_invalidated or adverse_decision_reached)
+                else {}
+            ),
         )
         if not allowed:
             return OrderResult(
@@ -313,6 +336,13 @@ class LeanExecutor:
             else float(current_price)
         )
         limit_price = ref_price if order_type == "limit" else None
+        if limit_price is not None and limit_price > 0:
+            limit_price = quantize_price_for_symbol(
+                decision.symbol,
+                limit_price,
+                client=self.exchange_client,
+                position_side="SHORT" if mapped["side"] == "buy" else "LONG",
+            )
 
         if decision.qty is not None and decision.qty > 0:
             amount = float(decision.qty)
@@ -320,11 +350,25 @@ class LeanExecutor:
             amount = float(position_qty)
         elif decision.margin_vst > 0 and ref_price > 0:
             lev = decision.leverage if decision.leverage is not None else 1
-            amount = round((decision.margin_vst * lev) / ref_price, 6)
+            amount = float((decision.margin_vst * lev) / ref_price)
         else:
             amount = 0.0
         if matched and decision.action in ('CLOSE_LONG', 'CLOSE_SHORT'):
             amount = min(amount, float(matched[0]['contracts']))
+
+        specs = extract_instrument_specs(self.exchange_client)
+        sym_norm = str(decision.symbol or "").upper().replace("/", "").replace("-", "").split(":")[0]
+        _, qty_step = specs.get(sym_norm, (Decimal("0.0001"), Decimal("0.000001")))
+        if amount > 0 and qty_step > 0:
+            d_amt = (Decimal(f"{float(amount):.10f}") / qty_step).to_integral_value(rounding=ROUND_FLOOR) * qty_step
+            amount = float(d_amt)
+        if amount <= 0:
+            self.ledger.update_status(coid, status="REJECTED", error="QTY_BELOW_MIN_STEP")
+            if dca and self.order_fsm is not None:
+                self.order_fsm.settle_dca_entry(coid, terminal=True)
+            elif self.allow_hedge and is_open and self.order_fsm is not None:
+                self.order_fsm.transition(decision.symbol, OrderThesisState.FLAT, side=side, reason="QTY_BELOW_MIN_STEP")
+            return reject("QTY_BELOW_MIN_STEP")
 
         ccxt_symbol = _to_ccxt_swap_symbol(decision.symbol)
 
@@ -406,7 +450,8 @@ class LeanExecutor:
             coid,
             status=final_status,
             exchange_order_id=ex_id,
-            **(dict(filled_qty=filled_qty, avg_price=avg_price) if self.allow_same_side_dca and final_status == "FILLED" else {}),
+            filled_qty=filled_qty,
+            avg_price=avg_price,
         )
         if self.order_fsm is not None:
             try:
@@ -424,6 +469,8 @@ class LeanExecutor:
                     else:
                         init_st = OrderThesisState.OPEN_UNPROTECTED
                     if self.allow_hedge:
+                        if ex_id:
+                            self.order_fsm.attach_order_id(decision.symbol, side, ex_id)
                         if init_st != OrderThesisState.PENDING_LIMIT:
                             self.order_fsm.transition(decision.symbol, init_st, side=side, reason='EXECUTOR_OPEN', entry_order_id=ex_id)
                     else:

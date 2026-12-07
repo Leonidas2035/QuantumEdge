@@ -108,3 +108,15 @@ def test_audit_rejects_output_input_collision(session_pack):
         main(['--model-label','m','--event-log',str(a.event_log),'--replay-jsonl',str(a.replay_jsonl),
               '--ledger-db',str(a.ledger_db),'--orders-db',str(a.orders_db),
               '--out-md',str(a.event_log),'--out-png',str(a.out_png)])
+
+
+def test_large_audit_limit_is_configurable_without_losing_decisions(session_pack):
+    from tools.build_4h_audit_pack import load_pack,markdown
+    pack=load_pack(session_pack)
+    template=pack['decisions'][0]
+    pack['decisions']=[dict(template,decision_id=f'unique-{i}',primary_edge='x'*90) for i in range(700)]
+    text=markdown(pack,'Large',session_pack.out_png,max_md_bytes=0)
+    assert len(text.encode())>45000
+    assert 'unique-0' in text and 'unique-699' in text
+    with pytest.raises(ValueError,match='configured byte limit'):
+        markdown(pack,'Large',session_pack.out_png,max_md_bytes=100)
