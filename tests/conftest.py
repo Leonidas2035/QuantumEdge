@@ -6,13 +6,14 @@ import pytest
 from unittest.mock import MagicMock
 
 ROOT = Path(__file__).resolve().parents[1]
+tests_path = ROOT / "tests"
+if str(tests_path) not in sys.path:
+    sys.path.insert(0, str(tests_path))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 src_path = ROOT / "src"
 if str(src_path) not in sys.path:
     sys.path.insert(0, str(src_path))
-if "/home/layman/QuantumEdge/src" not in sys.path:
-    sys.path.insert(0, "/home/layman/QuantumEdge/src")
 
 BOT_ROOT = ROOT / "ai_scalper_bot"
 if BOT_ROOT.exists() and str(BOT_ROOT) not in sys.path:

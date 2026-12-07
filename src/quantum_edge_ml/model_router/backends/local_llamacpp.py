@@ -1,17 +1,21 @@
-"""Local llama-server OpenAI-compatible GBNF transport for RTX 4060 8 GB (QE-09).
+"""Local llama-server OpenAI-compatible GBNF transport for RTX 4060 8 GB (QE-09 / Wave 2).
 
 Provides zero-cloud-quota (``iecu = 0.0``) local inference for Stage-1 cross-asset
 screening and post-Stage-2 Adversarial Critic validation with:
   - Strict GBNF ``response_format={"type": "json_schema", ...}`` enforcement
   - ``chat_template_kwargs={"enable_thinking": False}`` to prevent Qwen3.5 ``<think>`` leaks
   - ``cache_prompt=True`` + ``timings.cache_n`` KV-cache telemetry into ``UsageLedger``
-  - Pre-flight RTX 4060 8 GB VRAM headroom guard (``<= 7,372 MiB``)
-  - First-class ``httpx.AsyncBaseTransport`` injection for 100% offline testing
+  - Non-blocking ``asyncio.to_thread`` RTX 4060 8 GB VRAM headroom guard with 30s TTL cache
+  - 3-strike / 30s cooldown Circuit Breaker (``LOCAL_LLM_CIRCUIT_OPEN``) preventing connection-storm loops
+  - First-class ``httpx.AsyncBaseTransport`` and ``clock_fn`` injection for 100% offline testing
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+from pathlib import Path
 import re
 import subprocess
 import time
@@ -38,6 +42,8 @@ from quantum_edge_ml.model_router.backends.transport import (
 
 if TYPE_CHECKING:
     from quantum_edge_ml.model_router.usage_ledger import UsageLedger
+
+logger = logging.getLogger("quantum_edge_ml.model_router.backends.local_llamacpp")
 
 LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT = """Screen every pair, both LONG and SHORT. Output one JSON object.
 DRILL_DOWN if any side qualifies: net EV >= 8 bps or favorable triple-barrier probability >= 0.58;
@@ -74,8 +80,11 @@ class LocalLlamaCppTransport(LLMTransport):
         vram_reader: Callable[[], int] | None = None,
         seed: int | None = None,
         temperature: float = 0.1,
+        cb_failure_threshold: int = 3,
+        cb_cooldown_sec: float = 30.0,
+        vram_cache_ttl_sec: float = 30.0,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
-        # Support positional ledger call style if first arg is a UsageLedger instance
         if hasattr(base_url, "record_usage") and usage_ledger is None and ledger is None:
             eff_ledger: Any = base_url
             eff_base_url = "http://127.0.0.1:8081/v1"
@@ -92,6 +101,19 @@ class LocalLlamaCppTransport(LLMTransport):
         self._vram_reader = vram_reader
         self.seed = seed
         self.temperature = float(temperature)
+        self.cb_failure_threshold = max(1, int(cb_failure_threshold))
+        self.cb_cooldown_sec = max(0.0, float(cb_cooldown_sec))
+        self.vram_cache_ttl_sec = max(0.0, float(vram_cache_ttl_sec))
+        self._clock_fn = clock_fn
+
+        self._consecutive_failures: int = 0
+        self._cb_open_until: float = 0.0
+        self._cb_half_open: bool = False
+
+        self._vram_cached_value: tuple[int, bool] | None = None
+        self._vram_cached_at: float = -1e12
+        self.vram_probe_calls: int = 0
+
         self._http = httpx.AsyncClient(
             transport=http_transport,
             timeout=httpx.Timeout(self.timeout_sec, connect=min(2.0, self.timeout_sec)),
@@ -99,13 +121,32 @@ class LocalLlamaCppTransport(LLMTransport):
         self.last_had_think_tags: bool = False
         self.think_tag_leaks_count: int = 0
 
-    def bind_arena_session(self, expected_dir, session_salt):
-        from pathlib import Path
+    @property
+    def consecutive_failures(self) -> int:
+        return self._consecutive_failures
+
+    @property
+    def is_circuit_open(self) -> bool:
+        return bool(self._cb_open_until > 0.0 and float(self._clock_fn()) < self._cb_open_until)
+
+    @property
+    def circuit_state(self) -> Literal["CLOSED", "OPEN", "HALF_OPEN"]:
+        if self._cb_open_until > 0.0:
+            if float(self._clock_fn()) < self._cb_open_until:
+                return "OPEN"
+            return "HALF_OPEN"
+        return "HALF_OPEN" if self._cb_half_open else "CLOSED"
+
+    def reset_circuit_breaker(self) -> None:
+        self._consecutive_failures = 0
+        self._cb_open_until = 0.0
+        self._cb_half_open = False
+
+    def bind_arena_session(self, expected_dir: Path | str, session_salt: str) -> None:
         self.workdir = Path(expected_dir).resolve()
         self.session_salt = session_salt
 
-    def assert_isolated_cwd(self, expected_dir):
-        from pathlib import Path
+    def assert_isolated_cwd(self, expected_dir: Path | str) -> None:
         if getattr(self, "workdir", None) != Path(expected_dir).resolve():
             raise RuntimeError("ARENA_ISOLATION_FAILED: local transport directory")
 
@@ -132,7 +173,11 @@ class LocalLlamaCppTransport(LLMTransport):
                 sid = slot.get("id") if isinstance(slot, dict) else slot
                 if not isinstance(sid, int) or sid < 0:
                     return erased, "FAILED"
-                result = await self._http.post(f"{self._root_url}/slots/{sid}", params={"action": "erase"}, timeout=timeout_sec)
+                result = await self._http.post(
+                    f"{self._root_url}/slots/{sid}",
+                    params={"action": "erase"},
+                    timeout=timeout_sec,
+                )
                 if result.status_code != 200:
                     return erased, "FAILED"
                 erased += 1
@@ -140,8 +185,8 @@ class LocalLlamaCppTransport(LLMTransport):
         except Exception:
             return erased, "FAILED"
 
-    def check_vram_headroom_mib(self) -> tuple[int, bool]:
-        """Query GPU memory used in MiB via ``nvidia-smi``; fail-soft ``(-1, True)`` without GPU."""
+    def _probe_vram_sync(self) -> tuple[int, bool]:
+        self.vram_probe_calls += 1
         if self._vram_reader is not None:
             try:
                 used = int(self._vram_reader())
@@ -168,6 +213,37 @@ class LocalLlamaCppTransport(LLMTransport):
         except Exception:
             return -1, True
 
+    def check_vram_headroom_mib(self) -> tuple[int, bool]:
+        """Query GPU memory used in MiB (cached for ``vram_cache_ttl_sec``); fail-soft ``(-1, True)``."""
+        now = float(self._clock_fn())
+        if (
+            self._vram_cached_value is not None
+            and self.vram_cache_ttl_sec > 0.0
+            and (now - self._vram_cached_at) < self.vram_cache_ttl_sec
+        ):
+            return self._vram_cached_value
+        res = self._probe_vram_sync()
+        self._vram_cached_value = res
+        self._vram_cached_at = now
+        return res
+
+    async def check_vram_headroom_mib_async(self) -> tuple[int, bool]:
+        """Non-blocking async VRAM probe backed by ``asyncio.to_thread`` and 30s TTL cache."""
+        now = float(self._clock_fn())
+        if (
+            self._vram_cached_value is not None
+            and self.vram_cache_ttl_sec > 0.0
+            and (now - self._vram_cached_at) < self.vram_cache_ttl_sec
+        ):
+            return self._vram_cached_value
+        if self._vram_reader is not None:
+            res = self._probe_vram_sync()
+        else:
+            res = await asyncio.to_thread(self._probe_vram_sync)
+        self._vram_cached_value = res
+        self._vram_cached_at = float(self._clock_fn())
+        return res
+
     async def health_check(self, timeout_sec: float = 1.5) -> bool:
         """Probe ``llama-server`` ``/health`` endpoint without raising exceptions."""
         for url in (f"{self._root_url}/health", f"{self.base_url}/health"):
@@ -191,6 +267,37 @@ class LocalLlamaCppTransport(LLMTransport):
             self.ledger.record_usage(rec)
 
     @staticmethod
+    def _is_circuit_trip_error(exc: Exception) -> bool:
+        if isinstance(
+            exc,
+            (
+                httpx.ConnectError,
+                httpx.TimeoutException,
+                httpx.TransportError,
+                ConnectionError,
+                TimeoutError,
+                asyncio.TimeoutError,
+                OSError,
+            ),
+        ):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500:
+            return True
+        return False
+
+    def _record_circuit_failure(self, exc: Exception, *, was_half_open: bool) -> None:
+        self._consecutive_failures += 1
+        if was_half_open or self._consecutive_failures >= self.cb_failure_threshold:
+            self._cb_open_until = float(self._clock_fn()) + self.cb_cooldown_sec
+            self._cb_half_open = False
+            logger.warning(
+                "LocalLlamaCppTransport circuit breaker OPEN for %.1fs after %d consecutive failures (%s)",
+                self.cb_cooldown_sec,
+                self._consecutive_failures,
+                exc,
+            )
+
+    @staticmethod
     def _strip_and_inspect_think_tags(raw_text: str) -> tuple[str, bool]:
         had_think = ("<think>" in raw_text.lower()) or ("</think>" in raw_text.lower())
         if not had_think:
@@ -202,18 +309,26 @@ class LocalLlamaCppTransport(LLMTransport):
         return cleaned.strip(), True
 
     async def generate(self, req: LLMRequest) -> LLMResponse:
+        now_mono = float(self._clock_fn())
+        half_open_probe = False
+        if self._cb_open_until > 0.0:
+            if now_mono < self._cb_open_until:
+                raise RuntimeError("LOCAL_LLM_CIRCUIT_OPEN")
+            self._cb_half_open = True
+            half_open_probe = True
+
         rec_id = f"lcpp-{uuid.uuid4().hex[:16]}"
         effective_model = self.model_name or req.model
         effective_timeout = (
             float(req.timeout_sec)
-            if req.timeout_sec and req.timeout_sec != 90.0
+            if (req.timeout_sec is not None and float(req.timeout_sec) > 0.0)
             else self.timeout_sec
         )
         t0 = time.perf_counter()
         user_text = req.combined_user_text
         input_chars = len(req.system_instruction) + len(user_text)
 
-        used_vram, vram_ok = self.check_vram_headroom_mib()
+        used_vram, vram_ok = await self.check_vram_headroom_mib_async()
         if not vram_ok:
             err_code = f"VRAM_GUARD_EXCEEDED:{used_vram}>{self.max_vram_mib}"
             self._record_usage_safe(
@@ -238,7 +353,10 @@ class LocalLlamaCppTransport(LLMTransport):
             )
             raise RuntimeError(err_code)
 
-        max_tok = min(max(512 if req.stage == "stage2_drill" else 64, int(req.max_output_tokens or 512)), 2048)
+        max_tok = min(
+            max(512 if req.stage == "stage2_drill" else 64, int(req.max_output_tokens or 512)),
+            2048,
+        )
         system_instruction = req.system_instruction
         if req.stage == "stage2_drill":
             system_instruction += (
@@ -340,6 +458,8 @@ class LocalLlamaCppTransport(LLMTransport):
             else:
                 tot_tok = None
 
+            self.reset_circuit_breaker()
+
             usage = UsageRecordV1(
                 record_id=rec_id,
                 decision_id=req.decision_id,
@@ -386,6 +506,7 @@ class LocalLlamaCppTransport(LLMTransport):
                     snapshot_id=req.snapshot_id,
                 )
             )
+            self._record_circuit_failure(exc, was_half_open=half_open_probe)
             raise
         except Exception as exc:
             self._record_usage_safe(
@@ -408,6 +529,8 @@ class LocalLlamaCppTransport(LLMTransport):
                     snapshot_id=req.snapshot_id,
                 )
             )
+            if self._is_circuit_trip_error(exc):
+                self._record_circuit_failure(exc, was_half_open=half_open_probe)
             raise
 
     async def infer_structured(
@@ -434,7 +557,9 @@ class LocalLlamaCppTransport(LLMTransport):
         if isinstance(user_payload, BaseModel):
             user_str = user_payload.model_dump_json()
         elif isinstance(user_payload, Mapping):
-            user_str = json.dumps(dict(user_payload), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            user_str = json.dumps(
+                dict(user_payload), ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            )
         else:
             user_str = str(user_payload)
 
@@ -447,8 +572,13 @@ class LocalLlamaCppTransport(LLMTransport):
             p2_dynamic_tail=user_str,
             thinking_level=ThinkingLevel.LOW,
             max_output_tokens=min(192, max_tokens) if local_screen else max_tokens,
-            response_schema=(ScreeningDecisionV1.gbnf_json_schema(allowed_symbols, open_position_symbols=open_position_symbols) if local_screen
-                             else response_model.model_json_schema()),
+            response_schema=(
+                ScreeningDecisionV1.gbnf_json_schema(
+                    allowed_symbols, open_position_symbols=open_position_symbols
+                )
+                if local_screen
+                else response_model.model_json_schema()
+            ),
             timeout_sec=self.timeout_sec,
             snapshot_id=snapshot_id,
         )
@@ -475,4 +605,4 @@ class LocalLlamaCppTransport(LLMTransport):
         await self._http.aclose()
 
 
-__all__ = ["LocalLlamaCppTransport"]
+__all__ = ["LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT", "LocalLlamaCppTransport"]

@@ -1,8 +1,20 @@
-"""Deterministic ScenarioEngine computing net-of-cost EV_net_bps using VenueProfile (QE-07)."""
+"""Deterministic ScenarioEngine v2 computing phantom-free net-of-cost EV_net_bps (Wave 2).
+
+Key guarantees:
+  1. Zero phantom EV on symmetric zero-mean random walks regardless of 2:1 TP/SL asymmetry
+     via trapezoidal 7-quantile expected return + Brownian martingale barrier win probability.
+  2. Direction-aware excursions: LONG uses upside MFE for TP / downside |MAE| for SL;
+     SHORT uses downside |MAE| for TP / upside MFE for SL.
+  3. Signed funding rate: positive 8h funding penalizes LONG (+cost) and credits SHORT (-cost / rebate);
+     negative 8h funding credits LONG and penalizes SHORT.
+  4. Passive maker TP exit weighting (``maker_tp_exit=True`` default; ``False`` preserves legacy taker-both-sides).
+  5. Zero ad-hoc probability distortion (no manual ``adjusted()`` shifts).
+"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 from typing import Any, Literal
 
 from quantum_edge_core.contracts.optimization import (
@@ -11,6 +23,50 @@ from quantum_edge_core.contracts.optimization import (
     SymbolScenariosV1,
 )
 from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
+
+_QUANTILE_KEYS: tuple[str, ...] = ("q05", "q10", "q25", "q50", "q75", "q90", "q95")
+_QUANTILE_WEIGHTS: tuple[float, ...] = (0.075, 0.10, 0.20, 0.25, 0.20, 0.10, 0.075)
+
+
+def _quantile_expected_return_bps(
+    return_quantiles_bps: Mapping[str, Any] | None,
+    direction: Literal["LONG", "SHORT"],
+) -> float | None:
+    """Compute symmetric trapezoidal expected directional return (bps) from 7 calibrated quantiles."""
+    if not return_quantiles_bps:
+        return None
+    if not all(
+        k in return_quantiles_bps and return_quantiles_bps[k] is not None
+        for k in _QUANTILE_KEYS
+    ):
+        return None
+    raw = [float(return_quantiles_bps[k]) for k in _QUANTILE_KEYS]
+    dir_quantiles = raw if str(direction).upper() == "LONG" else [-x for x in reversed(raw)]
+    return float(sum(w * x for w, x in zip(_QUANTILE_WEIGHTS, dir_quantiles)))
+
+
+def _martingale_barrier_win_prob(
+    mu_bps: float,
+    sigma_bps: float,
+    tp_bps: float,
+    sl_bps: float,
+) -> float:
+    """Barrier hit probability P(hit +TP before -SL) for Brownian motion with drift.
+
+    Satisfies p_hit * TP - (1 - p_hit) * SL == 0 when mu_bps == 0.
+    """
+    tp = max(1.0, float(tp_bps))
+    sl = max(1.0, float(sl_bps))
+    if abs(mu_bps) < 1e-6:
+        return sl / (tp + sl)
+    theta = 2.0 * float(mu_bps) / max(float(sigma_bps) * float(sigma_bps), 25.0)
+    a = max(-20.0, min(20.0, theta * sl))
+    b = max(-20.0, min(20.0, -theta * tp))
+    num = math.expm1(a)
+    den = math.exp(a) - math.exp(b)
+    if abs(den) < 1e-12:
+        return sl / (tp + sl)
+    return max(0.01, min(0.99, num / den))
 
 
 class ScenarioEngine:
@@ -44,32 +100,57 @@ class ScenarioEngine:
         limit_fill_prob: float = 0.72,
         range_mode: bool = False,
         range_edge_bps: float = 0.0,
+        maker_tp_exit: bool = True,
+        ev_gross_override_bps: float | None = None,
+        p_hit_tp: float | None = None,
     ) -> ScenarioEvalV1:
         sym = str(symbol or "").strip().upper()
         dir_u: Literal["LONG", "SHORT"] = "LONG" if str(direction).upper() == "LONG" else "SHORT"
         tp = max(1.0, float(tp_bps))
         sl = max(1.0, float(sl_bps))
 
-        p_win = max(0.0, min(1.0, float(p_bull if dir_u == "LONG" else p_bear)))
-        p_loss = max(0.0, min(1.0, float(p_bear if dir_u == "LONG" else p_bull)))
+        if p_hit_tp is not None:
+            p_win = max(0.0, min(1.0, float(p_hit_tp)))
+            p_loss = 1.0 - p_win
+        else:
+            p_win = max(0.0, min(1.0, float(p_bull if dir_u == "LONG" else p_bear)))
+            p_loss = max(0.0, min(1.0, float(p_bear if dir_u == "LONG" else p_bull)))
         p_sd = max(0.0, min(1.0, float(p_side)))
-        ev_gross_bps = p_win * tp - p_loss * sl + p_sd * float(side_drift_bps)
+
+        if ev_gross_override_bps is not None:
+            ev_gross_bps = float(ev_gross_override_bps)
+        else:
+            ev_gross_bps = p_win * tp - p_loss * sl + p_sd * float(side_drift_bps)
 
         spr = max(0.0, float(live_spread_bps))
         maker = float(self.venue.maker_fee_bps)
         taker = float(self.venue.taker_fee_bps)
         slip = float(self.market_slippage_bps)
 
-        c_out = 0.5 * spr + taker + slip
-        c_in_mkt = c_out
+        c_out_sl = 0.5 * spr + taker + slip
+        c_out_tp = maker
+        p_tp_weight = max(0.0, min(1.0, float(p_hit_tp))) if p_hit_tp is not None else p_win
+        c_out = (
+            (p_tp_weight * c_out_tp + (1.0 - p_tp_weight) * c_out_sl)
+            if maker_tp_exit
+            else c_out_sl
+        )
+        c_in_mkt = c_out_sl
         c_in_lmt = maker
 
         rt_cost_market = c_in_mkt + c_out
         rt_cost_limit = c_in_lmt + c_out
-        funding_cost = max(0.0, float(funding_8h_bps)) * (max(0.0, float(hold_hours)) / 8.0)
+
+        # funding_8h_bps > 0 -> LONG pays (+cost), SHORT receives (-cost / rebate)
+        signed_funding = float(funding_8h_bps) if dir_u == "LONG" else -float(funding_8h_bps)
+        funding_cost = signed_funding * (max(0.0, float(hold_hours)) / 8.0)
 
         ev_mkt = ev_gross_bps - rt_cost_market - funding_cost
-        range_drift = min(range_edge_bps, tp * 0.65) if range_mode and side_drift_bps == 0 and range_edge_bps > 0 else 0.0
+        range_drift = (
+            min(range_edge_bps, tp * 0.65)
+            if range_mode and side_drift_bps == 0 and range_edge_bps > 0
+            else 0.0
+        )
         ev_lmt_filled = ev_gross_bps + p_sd * range_drift - rt_cost_limit - funding_cost
         p_fill = max(0.0, min(1.0, float(limit_fill_prob)))
         ev_lmt_uncond = p_fill * ev_lmt_filled
@@ -114,8 +195,10 @@ class ScenarioEngine:
         features: Mapping[str, Any] | None = None,
         range_long_edge_bps: float = 0.0,
         range_short_edge_bps: float = 0.0,
+        maker_tp_exit: bool = True,
     ) -> SymbolScenariosV1:
         """Deterministically derive LONG and SHORT ScenarioEvalV1 from a ForecastBundleV1."""
+        _ = features  # Calibrated probabilities are never manually distorted here (moved to LGBM features)
         fc = (
             forecast.model_dump()
             if isinstance(forecast, ForecastBundleV1)
@@ -125,6 +208,7 @@ class ScenarioEngine:
         rp = fc.get("regime_probs") or {}
         mfe = fc.get("expected_mfe_bps") or {}
         mae = fc.get("expected_mae_bps") or {}
+        q_map = fc.get("return_quantiles_bps") or {}
 
         p_up_tb = float(bp.get("up_first", rp.get("UP", 0.33)))
         p_dn_tb = float(bp.get("down_first", rp.get("DOWN", 0.33)))
@@ -140,54 +224,68 @@ class ScenarioEngine:
         mae_75 = 0.5 * (mae_50 + mae_90)
 
         min_tp = 70.0 if spr >= 15.0 else 30.0
-        tp_bps = max(mfe_75, 1.8 * atr, min_tp)
-        sl_bps = max(mae_75, 0.9 * atr, 20.0)
+        # LONG profit excursion = upside MFE; LONG stop excursion = downside |MAE|
+        tp_long_bps = max(mfe_75, 1.8 * atr, min_tp)
+        sl_long_bps = max(mae_75, 0.9 * atr, 20.0)
+        # SHORT profit excursion = downside |MAE|; SHORT stop excursion = upside MFE
+        tp_short_bps = max(mae_75, 1.8 * atr, min_tp)
+        sl_short_bps = max(mfe_75, 0.9 * atr, 20.0)
 
-        f = features or {}
-        def adjusted(long):
-            r15, r5 = float(f.get("rsi_15m", 50)), float(f.get("rsi_5m", 50))
-            imb = float(f.get("imbalance_top10") or 0)
-            d1, d4 = float(f.get("di_1d") or 0), float(f.get("di_4h") or 0)
-            exh = min(.20, (.08 if ((r15 > 70 or r5 > 72) if long else (r15 < 30 or r5 < 28)) else 0)
-                + (.06 if (imb < -.10 if long else imb > .10) else 0)
-                + (.06 if (d1 < 0 and d4 < 0 if long else d1 > 0 and d4 > 0) else 0))
-            if not exh:
-                return p_up_tb, p_dn_tb, p_ne
-            up = max(.05, p_up_tb - exh) if long else min(.90, p_up_tb + .5 * exh)
-            down = min(.90, p_dn_tb + .5 * exh) if long else max(.05, p_dn_tb - exh)
-            total = max(1., up + down)
-            return up / total, down / total, max(0., 1 - up / total - down / total)
-        lu, ld, ls = adjusted(True)
-        su, sd, ss = adjusted(False)
+        sigma_bps = max(5.0, float(fc.get("cond_vol_bps") or atr))
+        mu_long = _quantile_expected_return_bps(q_map, "LONG")
+        mu_short = _quantile_expected_return_bps(q_map, "SHORT")
+
+        long_override: float | None = None
+        long_p_hit: float | None = None
+        if mu_long is not None:
+            long_override = max(-sl_long_bps, min(tp_long_bps, mu_long))
+            long_p_hit = _martingale_barrier_win_prob(
+                mu_long, sigma_bps, tp_long_bps, sl_long_bps
+            )
+
+        short_override: float | None = None
+        short_p_hit: float | None = None
+        if mu_short is not None:
+            short_override = max(-sl_short_bps, min(tp_short_bps, mu_short))
+            short_p_hit = _martingale_barrier_win_prob(
+                mu_short, sigma_bps, tp_short_bps, sl_short_bps
+            )
+
         long_eval = self.evaluate(
             symbol=symbol,
             direction="LONG",
-            p_bull=lu,
-            p_bear=ld,
-            p_side=ls,
-            tp_bps=tp_bps,
-            sl_bps=sl_bps,
+            p_bull=p_up_tb,
+            p_bear=p_dn_tb,
+            p_side=p_ne,
+            tp_bps=tp_long_bps,
+            sl_bps=sl_long_bps,
             live_spread_bps=spr,
             funding_8h_bps=funding_8h_bps,
             hold_hours=hold_hours,
             limit_fill_prob=limit_fill_prob,
             range_mode=range_long_edge_bps > 0,
             range_edge_bps=range_long_edge_bps,
+            maker_tp_exit=maker_tp_exit,
+            ev_gross_override_bps=long_override,
+            p_hit_tp=long_p_hit,
         )
         short_eval = self.evaluate(
             symbol=symbol,
             direction="SHORT",
-            p_bull=su,
-            p_bear=sd,
-            p_side=ss,
-            tp_bps=tp_bps,
-            sl_bps=sl_bps,
+            p_bull=p_up_tb,
+            p_bear=p_dn_tb,
+            p_side=p_ne,
+            tp_bps=tp_short_bps,
+            sl_bps=sl_short_bps,
             live_spread_bps=spr,
             funding_8h_bps=funding_8h_bps,
             hold_hours=hold_hours,
             limit_fill_prob=limit_fill_prob,
             range_mode=range_short_edge_bps > 0,
             range_edge_bps=range_short_edge_bps,
+            maker_tp_exit=maker_tp_exit,
+            ev_gross_override_bps=short_override,
+            p_hit_tp=short_p_hit,
         )
         return SymbolScenariosV1(
             symbol=str(symbol or "").strip().upper(),
@@ -196,4 +294,8 @@ class ScenarioEngine:
         )
 
 
-__all__ = ["ScenarioEngine"]
+__all__ = [
+    "ScenarioEngine",
+    "_martingale_barrier_win_prob",
+    "_quantile_expected_return_bps",
+]

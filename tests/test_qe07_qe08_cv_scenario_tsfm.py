@@ -134,6 +134,7 @@ def test_scenario_engine_exact_vst_vs_mainnet_ev_and_limit_switch() -> None:
         funding_8h_bps=1.0,
         hold_hours=1.0,
         limit_fill_prob=0.72,
+        maker_tp_exit=False,
     )
     assert vst_eval.ev_net_market_bps == pytest.approx(6.32, abs=0.05)
     assert vst_eval.ev_net_limit_filled_bps == pytest.approx(23.82, abs=0.05)
@@ -154,6 +155,7 @@ def test_scenario_engine_exact_vst_vs_mainnet_ev_and_limit_switch() -> None:
         funding_8h_bps=1.0,
         hold_hours=1.0,
         limit_fill_prob=0.72,
+        maker_tp_exit=False,
     )
     assert mn_eval.ev_net_market_bps == pytest.approx(30.98, abs=0.05)
     assert mn_eval.ev_net_limit_filled_bps == pytest.approx(36.15, abs=0.05)
@@ -289,8 +291,8 @@ def test_orchestrator_scenario_ev_prefilter_blocks_negative_ev_stage2_and_passes
             cond_vol_bps=24.0,
             vol_zscore=0.3,
             return_quantiles_bps={
-                "q05": -35.0, "q10": -18.0, "q25": 4.0, "q50": 22.0,
-                "q75": 42.0, "q90": 68.0, "q95": 95.0,
+                "q05": -20.0, "q10": -5.0, "q25": 25.0, "q50": 52.0,
+                "q75": 80.0, "q90": 110.0, "q95": 140.0,
             },
             barrier_probs={"up_first": 0.74, "down_first": 0.10, "neither": 0.16},
             expected_mfe_bps={"q50": 75.0, "q90": 125.0},

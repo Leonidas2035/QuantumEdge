@@ -140,20 +140,24 @@ class LocalForecastProvider:
         horizon: Literal["5m", "15m", "1h"] = "15m",
         timeframe: str = "15m",
         horizon_steps: int = 3,
-        refit_interval_sec: float = 900.0,
+        refit_interval_sec: float = 3600.0,
         random_state: int = 42,
     ) -> None:
+        from quantum_edge_ml.forecasting.pipeline import ForecastModelCache
+
         self.horizon = horizon
         self.timeframe = timeframe
         self.horizon_steps = int(horizon_steps)
         self.refit_interval_sec = float(refit_interval_sec)
         self.random_state = int(random_state)
+        self.model_cache = ForecastModelCache(ttl_sec=self.refit_interval_sec)
         self._pipelines: dict[str, tuple[float, Any]] = {}
         self._hmm_1h: dict[str, tuple[float, Any]] = {}
         self.last_used_tf_by_symbol: dict[str, str] = {}
         self.last_hmm_tf_by_symbol: dict[str, str] = {}
 
     def reset_ram_caches(self) -> None:
+        self.model_cache.invalidate()
         self._pipelines.clear()
         self._hmm_1h.clear()
         self.last_used_tf_by_symbol.clear()
@@ -220,6 +224,29 @@ class LocalForecastProvider:
                 df = self._bars_to_ohlcv_df(bars)
                 if len(df) < 40 or df["close"].nunique() < 5:
                     continue
+                micro = (ctx or {}).get("microstructure_and_liquidity") or {}
+                of_sec = micro.get("orderflow") or {}
+                of_m = of_sec.get("metrics") or {}
+                feat_sym = (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
+                df["imbalance_top10"] = float(
+                    of_m.get("imbalance_top10", of_sec.get("imbalance", 0.0)) or 0.0
+                )
+                df["cvd_ratio_60s"] = float(
+                    of_m.get("cvd_ratio_60s", of_sec.get("cvd_ratio_60s", 0.0)) or 0.0
+                )
+                df["oi_delta_4h"] = float(
+                    (getattr(feat_sym, "oi_delta_4h_pct", None) if feat_sym is not None else None) or 0.0
+                )
+                df["funding_rate"] = float(
+                    ((ctx or {}).get("derivatives") or {}).get("funding_rate", 0.0) or 0.0
+                )
+                btc_ctx = bundle.contexts_by_symbol.get("BTCUSDT") or {}
+                btc_bars = ((btc_ctx.get("ohlcv_by_tf") or {}).get(chosen_tf)) or []
+                if len(btc_bars) >= len(df):
+                    btc_df = self._bars_to_ohlcv_df(btc_bars)
+                    if len(btc_df) >= len(df):
+                        df["btc_close"] = btc_df["close"].values[-len(df) :]
+
                 cached = self._pipelines.get(sym)
                 if cached is None or (now - cached[0]) >= self.refit_interval_sec:
                     pipe = ForecastPipeline.fit_from_ohlcv(
@@ -228,6 +255,9 @@ class LocalForecastProvider:
                         random_state=self.random_state,
                     )
                     self._pipelines[sym] = (now, pipe)
+                    self.model_cache.put(
+                        sym, pipe, horizon=self.horizon, horizon_steps=self.horizon_steps
+                    )
                 else:
                     pipe = cached[1]
 
@@ -1030,8 +1060,37 @@ class PreFetchCoordinator:
         return bundle
 
 
+class _NullThesisMemoryStore:
+    """Zero-SQLite stateless thesis stub enabling StatelessStagePromptAssembler delegation."""
+
+    def compact_expired(self, now_utc: Any = None) -> int:
+        _ = now_utc
+        return 0
+
+    def max_rowid(self) -> int:
+        return 0
+
+    def render_append_only_block(self, max_active: int = 4, max_closed: int = 3) -> str:
+        _ = (max_active, max_closed)
+        return "THESIS_MEMORY_V1:EMPTY"
+
+    def render_intra_hour_delta_block(self, *, since_rowid: int, max_rows: int = 12) -> str:
+        _ = (since_rowid, max_rows)
+        return ""
+
+    def get_active_invalidation(self, symbol: str, side: str | None = None) -> float | None:
+        _ = (symbol, side)
+        return None
+
+    def upsert_from_decision(self, **kwargs: Any) -> None:
+        _ = kwargs
+
+    def close(self) -> None:
+        return None
+
+
 class StatelessStagePromptAssembler:
-    """Phase 3 prompt assembler supporting both text-only OAuth proxy and multimodal WebP."""
+    """Stateless wrapper delegating prompt construction directly to canonical PrefixContextAssembler."""
 
     def __init__(
         self,
@@ -1041,51 +1100,27 @@ class StatelessStagePromptAssembler:
         extra_reference_playbook: str = "",
         risk_limits: RiskConfig | Mapping[str, Any] | None = None,
     ) -> None:
+        from quantum_edge_core.orchestrator.prefix_context_assembler import PrefixContextAssembler
+
         self.serializer = serializer or MarketContextSerializer()
         self.include_images = include_images
         self.risk_limits = risk_limits
-        self.p0_static = build_p0_static_prefix(
-            extra_reference_playbook=extra_reference_playbook
+        self._delegate = PrefixContextAssembler(
+            serializer=self.serializer,
+            thesis_store=_NullThesisMemoryStore(),  # type: ignore[arg-type]
+            include_images=include_images,
+            extra_reference_playbook=extra_reference_playbook,
+            risk_limits=risk_limits,
         )
-        self._last_p1_by_snapshot: dict[str, str] = {}
+        self.p0_static = self._delegate.p0_static
 
-    def _build_p1_slow(self, contexts_by_symbol: dict[str, dict[str, Any]]) -> str:
-        parts: list[str] = ["=== P1_MACRO_STRUCTURE ==="]
-        for sym in sorted(contexts_by_symbol.keys()):
-            ctx = contexts_by_symbol[sym]
-            ohlcv = ctx.get("ohlcv_by_tf") or {}
-            strat_tfs, _ = resolve_tf_hierarchy(ohlcv)
-            for tf in strat_tfs:
-                bars = ohlcv.get(tf) or []
-                if bars:
-                    prof = self.serializer.build_structural_profile(tf, bars)
-                    parts.append(
-                        f"MACRO|{sym}|{tf}|"
-                        + self.serializer.encode_structural_profile_wire(prof)
-                    )
-            liq = (ctx.get("microstructure_and_liquidity") or {}).get("liqmap") or {}
-            if liq.get("status") == "OK":
-                top_liq = {
-                    "near_L": liq.get("nearest_long_liq"),
-                    "near_S": liq.get("nearest_short_liq"),
-                    "strong": liq.get("strongest_zone"),
-                }
-                parts.append(
-                    f"MACRO_LIQ|{sym}|"
-                    + json.dumps(top_liq, separators=(",", ":"), sort_keys=True)
-                )
-        return "\n".join(parts)
+    @property
+    def recent_memory(self) -> Any:
+        return self._delegate.recent_memory
 
-    def _get_p1_for_bundle(self, bundle: PreFetchedBundle) -> str:
-        cached = self._last_p1_by_snapshot.get(bundle.snapshot_id)
-        if cached is not None:
-            return cached
-        p1 = self._build_p1_slow(bundle.contexts_by_symbol)
-        # Keep bounded in RAM (at most 4 recent snapshot prefixes)
-        if len(self._last_p1_by_snapshot) >= 4:
-            self._last_p1_by_snapshot.clear()
-        self._last_p1_by_snapshot[bundle.snapshot_id] = p1
-        return p1
+    @recent_memory.setter
+    def recent_memory(self, value: Any) -> None:
+        self._delegate.recent_memory = value
 
     def assemble_stage1(
         self,
@@ -1096,81 +1131,21 @@ class StatelessStagePromptAssembler:
         current_seq: int = 0,
         regime_signature: str = "DEFAULT",
     ) -> AssembledStagePrompt:
-        _ = (current_seq, regime_signature)
-        p1_slow = self._get_p1_for_bundle(bundle)
-        p2_parts: list[str] = [
-            "=== P2_STAGE1_SCREENING ===",
-            json.dumps(
-                {
-                    "snapshot_id": bundle.snapshot_id,
-                    "trigger": trigger_summary,
-                    "account": {
-                        "free_vst": (bundle.vst_status.get("balance_vst") or {}).get("free"),
-                        "open_pos": bundle.vst_status.get("open_positions", []),
-                        "open_ord_cnt": bundle.vst_status.get("open_orders_count", 0),
-                        "risk_limits": extract_account_risk_limits(bundle, self.risk_limits),
-                    },
-                },
-                separators=(",", ":"),
-                sort_keys=True,
-            ),
-        ]
-        btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
-        if btc_line:
-            p2_parts.append(btc_line)
-        btc_liqmap_line = format_btc_liqmap_line(getattr(bundle, "market_leader", None))
-        if btc_liqmap_line:
-            p2_parts.append(btc_liqmap_line)
-        ext_line = format_external_advisory_line(getattr(bundle, "external_advisory", None))
-        if ext_line:
-            p2_parts.append(ext_line)
-        for sym in sorted(bundle.contexts_by_symbol.keys()):
-            ctx = bundle.contexts_by_symbol[sym]
-            snap = ctx.get("market_snapshot") or {}
-            micro = ctx.get("microstructure_and_liquidity") or {}
-            fc_fmt = format_forecast_for_prompt((forecasts_by_symbol or {}).get(sym))
-            row: dict[str, Any] = {
-                "sym": sym,
-                "last": snap.get("last_price"),
-                "spr_bps": snap.get("spread_bps"),
-                "of_imb10": (micro.get("orderflow") or {}).get("imbalance"),
-                "cvd": (micro.get("orderflow") or {}).get("cvd_or_delta"),
-                "comp_sig": (micro.get("composite_signal") or {}).get("signal"),
-                "comp_score": (micro.get("composite_signal") or {}).get("score"),
-                "funding": (ctx.get("derivatives") or {}).get("funding_rate"),
-            }
-            if not isinstance(fc_fmt, str):
-                row["forecast"] = fc_fmt
-            p2_parts.append(
-                "PAIR_SUM|" + json.dumps(row, separators=(",", ":"), sort_keys=True)
-            )
-            if isinstance(fc_fmt, str):
-                p2_parts.append(fc_fmt)
-            feat_line = format_market_feature_line(
-                (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
-            )
-            if feat_line:
-                p2_parts.append(feat_line)
-            scen_line = format_scenario_line(
-                (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)
-            )
-            if scen_line:
-                p2_parts.append(scen_line)
-            tac_line = format_tactical_indicators_line(self.serializer, sym, ctx)
-            if tac_line:
-                p2_parts.append(tac_line)
-            bars_5m = (ctx.get("ohlcv_by_tf") or {}).get("5m") or []
-            if bars_5m:
-                p2_parts.append(
-                    self.serializer.encode_ohlcv_delta_bps(sym, "5m", bars_5m, tail=10)
-                )
-        p2_parts.append("OUTPUT_CONTRACT: Return ONLY valid JSON matching STAGE1_SCHEMA.")
-        images = (
-            [self.serializer.render_screening_grid_webp(bundle.contexts_by_symbol, tf="15m")]
-            if self.include_images
-            else []
+        out = self._delegate.assemble_stage1(
+            bundle=bundle,
+            trigger_summary=trigger_summary,
+            forecasts_by_symbol=forecasts_by_symbol,
+            current_seq=current_seq,
+            regime_signature=regime_signature,
         )
-        return self._finalize(p1_slow, "\n".join(p2_parts), images)
+        return AssembledStagePrompt(
+            p0_static=out.p0_static,
+            p1_slow=out.p1_slow,
+            p2_dynamic=out.p2_dynamic,
+            images=out.images,
+            prefix_hash=out.prefix_hash,
+            context_hash=out.context_hash,
+        )
 
     def assemble_stage2(
         self,
@@ -1180,61 +1155,22 @@ class StatelessStagePromptAssembler:
         stage1_summary: dict[str, Any],
         forecast: dict[str, Any] | ForecastBundleV1 | None = None,
     ) -> AssembledStagePrompt:
-        p1_slow = self._get_p1_for_bundle(bundle)
-        sym = candidate_symbol.upper()
-        cand_ctx = bundle.contexts_by_symbol[sym]
-        cand_text, images = serialize_stage2_candidate(
-            self.serializer,
-            cand_ctx,
-            include_images=self.include_images,
-            ohlcv_tail=25,
+        out = self._delegate.assemble_stage2(
+            bundle=bundle,
+            candidate_symbol=candidate_symbol,
+            stage1_summary=stage1_summary,
+            forecast=forecast,
         )
-        fc_fmt = format_forecast_for_prompt(forecast)
-        s2_header: dict[str, Any] = {
-            "snapshot_id": bundle.snapshot_id,
-            "candidate": sym,
-            "stage1": stage1_summary,
-            "account": {
-                "free_vst": (bundle.vst_status.get("balance_vst") or {}).get("free"),
-                "open_pos": bundle.vst_status.get("open_positions", []),
-                "open_orders": bundle.vst_status.get("open_orders", []),
-                "risk_limits": extract_account_risk_limits(bundle, self.risk_limits),
-            },
-        }
-        if not isinstance(fc_fmt, str):
-            s2_header["forecast"] = fc_fmt
-
-        p2_parts = [
-            "=== P2_STAGE2_DEEP_DRILLDOWN ===",
-            json.dumps(s2_header, separators=(",", ":"), sort_keys=True),
-        ]
-        btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
-        if btc_line:
-            p2_parts.append(btc_line)
-        btc_liqmap_line = format_btc_liqmap_line(getattr(bundle, "market_leader", None))
-        if btc_liqmap_line:
-            p2_parts.append(btc_liqmap_line)
-        ext_line = format_external_advisory_line(getattr(bundle, "external_advisory", None))
-        if ext_line:
-            p2_parts.append(ext_line)
-        if isinstance(fc_fmt, str):
-            p2_parts.append(fc_fmt)
-        feat_line = format_market_feature_line(
-            (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
+        return AssembledStagePrompt(
+            p0_static=out.p0_static,
+            p1_slow=out.p1_slow,
+            p2_dynamic=out.p2_dynamic,
+            images=out.images,
+            prefix_hash=out.prefix_hash,
+            context_hash=out.context_hash,
         )
-        if feat_line:
-            p2_parts.append(feat_line)
-        scen_line = format_scenario_line(
-            (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)
-        )
-        if scen_line:
-            p2_parts.append(scen_line)
-        p2_parts.append(cand_text)
-        p2_parts.append("OUTPUT_CONTRACT: Return ONLY valid JSON matching STAGE2_SCHEMA.")
-        return self._finalize(p1_slow, "\n".join(p2_parts), images)
 
     def observe_cache_result(self, cache_read_tokens: int | None) -> bool:
-        """No-op hook in Phase 3; overridden/delegated in Phase 4 SnapshotStore."""
         _ = cache_read_tokens
         return False
 
@@ -1245,29 +1181,7 @@ class StatelessStagePromptAssembler:
         decision: TradeDecisionV2,
         snapshot_id: str,
     ) -> None:
-        """No-op hook in Phase 3; overridden/delegated in Phase 4 ThesisMemoryStore."""
         _ = (decision_id, decision, snapshot_id)
-
-    def _finalize(
-        self,
-        p1_slow: str,
-        p2_dynamic: str,
-        images: list[ImageAttachment],
-    ) -> AssembledStagePrompt:
-        prefix_hash = hashlib.sha256(
-            (self.p0_static + "\n" + p1_slow).encode("utf-8")
-        ).hexdigest()[:16]
-        context_hash = hashlib.sha256(
-            (prefix_hash + "\n" + p2_dynamic).encode("utf-8")
-        ).hexdigest()[:16]
-        return AssembledStagePrompt(
-            p0_static=self.p0_static,
-            p1_slow=p1_slow,
-            p2_dynamic=p2_dynamic,
-            images=images,
-            prefix_hash=prefix_hash,
-            context_hash=context_hash,
-        )
 
 
 def parse_structured_model_json(raw_text: str, model_cls: type[ModelT]) -> ModelT:
@@ -1387,7 +1301,12 @@ class DeterministicTradingOrchestrator:
         stage2_thinking_override: ThinkingLevel | None = None,
         hermes_token_diet: bool = False,
         stage1_timeout_sec: float = 90.0,
+        local_stage1_timeout_sec: float = 12.0,
         stage2_timeout_sec: float = 150.0,
+        forbid_stage1_cloud_fallback: bool = False,
+        stage1_cloud_fallback_min_interval_sec: float = 600.0,
+        recent_decision_memory: Any | None = None,
+        clock_fn: Any = time.monotonic,
         trading_style: Literal['standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge', 'shark-lock-ddn'] = 'standard',
         allow_hedge: bool = False,
         no_llm_loss_close: bool = False,
@@ -1401,6 +1320,8 @@ class DeterministicTradingOrchestrator:
         lock_audit_debt_trigger_vst: float = 100.0,
         lock_escalation_cooldown_ms: int = 300_000,
     ) -> None:
+        from quantum_edge_core.orchestrator.prefix_context_assembler import RecentDecisionMemory
+
         self.transport = transport
         self.ledger = ledger
         self.assembler = assembler or StatelessStagePromptAssembler(include_images=False)
@@ -1426,7 +1347,22 @@ class DeterministicTradingOrchestrator:
         self.stage2_thinking_override = stage2_thinking_override
         self.hermes_token_diet = hermes_token_diet
         self.stage1_timeout_sec = float(stage1_timeout_sec)
+        self.local_stage1_timeout_sec = float(local_stage1_timeout_sec)
         self.stage2_timeout_sec = float(stage2_timeout_sec)
+        self.forbid_stage1_cloud_fallback = bool(forbid_stage1_cloud_fallback)
+        self.stage1_cloud_fallback_min_interval_sec = max(0.0, float(stage1_cloud_fallback_min_interval_sec))
+        self._clock_fn = clock_fn
+        self._last_stage1_cloud_fallback_mono: float | None = None
+        self.recent_decision_memory = (
+            recent_decision_memory
+            if recent_decision_memory is not None
+            else (
+                getattr(self.assembler, "recent_memory", None)
+                or RecentDecisionMemory(maxlen=5)
+            )
+        )
+        if hasattr(self.assembler, "recent_memory") and getattr(self.assembler, "recent_memory", None) is None:
+            self.assembler.recent_memory = self.recent_decision_memory
         self.lock_ledger = lock_ledger
         self.lock_ddn_controller = lock_ddn_controller
         self.tier2_escalation_model_id = tier2_escalation_model_id or "gemini-4-neon"
@@ -1451,7 +1387,7 @@ class DeterministicTradingOrchestrator:
         context = bundle.contexts_by_symbol[symbol]
         snapshot = context.get("market_snapshot") or {}
         spread = float(snapshot.get("spread_bps") or self.venue_profile.get_spec(symbol).typical_spread_bps)
-        funding = abs(float((context.get("derivatives") or {}).get("funding_rate", 0.0001) or 0.0)) * 10_000
+        funding = float((context.get("derivatives") or {}).get("funding_rate", 0.0001) or 0.0) * 10_000.0
         micro = context.get("microstructure_and_liquidity") or {}
         components = (micro.get("composite_signal") or {}).get("components") or {}
         price = float(snapshot.get("last_price") or 0.0)
@@ -1496,6 +1432,40 @@ class DeterministicTradingOrchestrator:
             )
         elif hasattr(self.assembler, "observe_cache_result"):
             self.assembler.observe_cache_result(cache_read_tokens)
+
+    def _record_recent_cycle_memory(
+        self,
+        bundle: PreFetchedBundle,
+        *,
+        symbol: str,
+        action: str,
+        blocker: str | None = None,
+    ) -> None:
+        if self.recent_decision_memory is None:
+            return
+        sym_u = str(symbol or "").strip().upper()
+        rsi_val: float | None = None
+        ev_val: float | None = None
+        ctx = bundle.contexts_by_symbol.get(sym_u)
+        if isinstance(ctx, Mapping):
+            bars_15m = (ctx.get("ohlcv_by_tf") or {}).get("15m") or []
+            if len(bars_15m) >= 15:
+                try:
+                    prof = self.assembler.serializer.build_structural_profile("15m", bars_15m)
+                    if prof.get("rsi14") is not None:
+                        rsi_val = float(prof["rsi14"])
+                except Exception:
+                    rsi_val = None
+        scen = (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym_u)
+        if scen is not None and hasattr(scen, "best_direction"):
+            ev_val = float(scen.best_direction().best_ev_bps)
+        self.recent_decision_memory.record(
+            symbol=sym_u or "NONE",
+            action=action,
+            rsi_15m=rsi_val,
+            ev_bps=ev_val,
+            blocker=blocker,
+        )
 
     def _notify_thesis_upsert(
         self,
@@ -1636,14 +1606,71 @@ class DeterministicTradingOrchestrator:
                 local_instruction = LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT
                 if self.trading_style == 'scalp-hedge':
                     local_instruction += ' DRILL_DOWN for EV >= 1.5 bps, or directional HMM >= 0.75 and ADX >= 18, or an underwater position when the setup reverses.'
-                local_req = replace(s1_req, system_instruction=local_instruction,
-                                    max_output_tokens=192, response_schema=ScreeningDecisionV1.gbnf_json_schema(symbols, open_position_symbols=open_position_symbols))
+                local_req = replace(
+                    s1_req,
+                    system_instruction=local_instruction,
+                    max_output_tokens=192,
+                    timeout_sec=self.local_stage1_timeout_sec,
+                    response_schema=ScreeningDecisionV1.gbnf_json_schema(
+                        symbols, open_position_symbols=open_position_symbols
+                    ),
+                )
                 s1_local_resp = await self.local_transport.generate(local_req)
                 usage_ids.append(s1_local_resp.usage.record_id)
                 screen = parse_structured_model_json(s1_local_resp.text, ScreeningDecisionV1)
                 stage1_backend = "local_llamacpp"
                 local_stage1_used = True
             except Exception as local_exc:
+                now_fb = float(self._clock_fn())
+                fallback_allowed = (
+                    not self.forbid_stage1_cloud_fallback
+                    and (
+                        self._last_stage1_cloud_fallback_mono is None
+                        or (now_fb - self._last_stage1_cloud_fallback_mono)
+                        >= self.stage1_cloud_fallback_min_interval_sec
+                    )
+                )
+                if not fallback_allowed:
+                    fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
+                    throttled_dec = TradeDecisionV2(
+                        regime_read="Local Stage-1 unavailable; cloud fallback throttled to protect quota.",
+                        primary_edge="Zero cloud escalation during local LLM outage cooldown.",
+                        counter_thesis="Resume screening once local llama-server recovers or fallback interval elapses.",
+                        action="HOLD",
+                        symbol=fallback_sym,
+                        hold_blocker_code=HoldBlockerCode.NO_LIQ_ASYMMETRY,
+                        thesis_status="CONFIRMED",
+                        confidence=0.80,
+                    )
+                    thr_payload = throttled_dec.model_dump(mode="json")
+                    thr_payload["stage1_backend"] = "local_unavailable_throttled"
+                    thr_payload["local_error"] = str(local_exc)[:160]
+                    local_model_id = getattr(self.local_transport, "model_name", self.model_id)
+                    audit = DecisionAuditV1(
+                        decision_id=decision_id,
+                        snapshot_id=scoped_bundle.snapshot_id,
+                        context_hash=s1_prompt.context_hash,
+                        prefix_hash=s1_prompt.prefix_hash,
+                        model_provider_id=str(local_model_id),
+                        thinking_level=ThinkingLevel.LOW,
+                        usage_record_ids=usage_ids,
+                        decision_payload=thr_payload,
+                        validator_passed=True,
+                        validator_reason="LOCAL_STAGE1_UNAVAILABLE_FALLBACK_THROTTLED",
+                        execution_result={
+                            "status": "SKIPPED_HOLD",
+                            "reason": "LOCAL_STAGE1_UNAVAILABLE_FALLBACK_THROTTLED",
+                        },
+                    )
+                    self.ledger.record_decision_audit(audit)
+                    self._record_recent_cycle_memory(
+                        scoped_bundle,
+                        symbol=fallback_sym,
+                        action="HOLD",
+                        blocker="LOCAL_STAGE1_UNAVAILABLE_FALLBACK_THROTTLED",
+                    )
+                    return audit
+                self._last_stage1_cloud_fallback_mono = now_fb
                 logger.warning(
                     "Local Stage-1 failed (%s); falling back fail-soft to cloud transport.",
                     local_exc,
@@ -1717,15 +1744,19 @@ class DeterministicTradingOrchestrator:
                 else ReasoningEffortRouter(model_id=self.model_id)
             )
             open_pos_cnt = int(scoped_bundle.vst_status.get("open_positions_count") or 0)
+            has_underwater_pos = any(
+                p.get("unrealized_pnl") is not None and float(p["unrealized_pnl"]) < 0.0
+                for p in scoped_vst.get("open_positions", [])
+            )
             should_escalate, escalation_reason = esc_router.should_escalate_to_cloud(  # type: ignore[attr-defined]
                 screen=screen,
                 scenarios_by_symbol=scoped_bundle.scenarios_by_symbol,
                 open_positions_count=open_pos_cnt,
                 force_macro_sync=force_macro_sync,
                 invalidation_breached=bool(invalidated_symbols),
-                **({'scalp_hedge_mode': True, 'min_ev_escalate_bps': self.min_ev_floor_bps,
-                    'has_underwater_position': any(p.get('unrealized_pnl') is not None and float(p['unrealized_pnl']) < 0 for p in scoped_vst.get('open_positions', []))}
-                   if self.trading_style == 'scalp-hedge' else {}),
+                scalp_hedge_mode=(self.trading_style == "scalp-hedge"),
+                min_ev_escalate_bps=self.min_ev_floor_bps,
+                has_underwater_position=has_underwater_pos,
             )
             if (respect_hold or not should_escalate or (lock_ddn_mode and screen.action == "MANAGE_LOCK")) and not shark_drill and not lock_stage2_forced:
                 fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
@@ -1773,6 +1804,12 @@ class DeterministicTradingOrchestrator:
                     execution_result={"status": "SKIPPED_HOLD"},
                 )
                 self.ledger.record_decision_audit(audit)
+                self._record_recent_cycle_memory(
+                    scoped_bundle,
+                    symbol=primary_sym,
+                    action="HOLD",
+                    blocker=hold_blocker.value,
+                )
                 return audit
         elif (screen.action == "HOLD" and not shark_drill or
               lock_ddn_mode and screen.action == "MANAGE_LOCK") and not lock_stage2_forced:
@@ -1815,6 +1852,12 @@ class DeterministicTradingOrchestrator:
                 execution_result={"status": "SKIPPED_HOLD"},
             )
             self.ledger.record_decision_audit(audit)
+            self._record_recent_cycle_memory(
+                scoped_bundle,
+                symbol=primary_sym,
+                action="HOLD",
+                blocker=screen.hold_blocker_code.value,
+            )
             return audit
 
         # === STAGE 2: Candidate Deep Drill-Down ===
@@ -1857,6 +1900,12 @@ class DeterministicTradingOrchestrator:
                 execution_result={"status": "REJECTED", "reason": oos_reason},
             )
             self.ledger.record_decision_audit(audit)
+            self._record_recent_cycle_memory(
+                scoped_bundle,
+                symbol=cand_sym,
+                action="HOLD",
+                blocker=oos_reason,
+            )
             return audit
 
         cand_ctx = scoped_bundle.contexts_by_symbol[cand_sym]
@@ -1911,6 +1960,12 @@ class DeterministicTradingOrchestrator:
                 execution_result={"status": "SKIPPED_HOLD"},
             )
             self.ledger.record_decision_audit(audit)
+            self._record_recent_cycle_memory(
+                scoped_bundle,
+                symbol=cand_sym,
+                action="HOLD",
+                blocker=HoldBlockerCode.NEGATIVE_EV_NET.value,
+            )
             return audit
 
         if self.shadow_manager is not None and cand_fc_dict is not None:
@@ -1934,12 +1989,24 @@ class DeterministicTradingOrchestrator:
         s2_model_id = self.model_id
         tier2_route_reason: str | None = None
         if self.effort_router is not None:
+            cand_lock_for_router = (
+                (lock_snapshots_map or {}).get(cand_sym)
+                if isinstance(lock_snapshots_map, Mapping)
+                else None
+            )
+            router_kw: dict[str, Any] = {}
+            if isinstance(self.effort_router, ReasoningEffortRouter):
+                router_kw = {
+                    "lock_snapshot": cand_lock_for_router,
+                    "account_risk_ctx": getattr(scoped_bundle, "account_risk_ctx", None),
+                }
             complexity_score, s2_level = self.effort_router.select_level(
                 symbol=cand_sym,
                 ctx=cand_ctx,
                 forecast=cand_fc_dict,
                 vst_status=scoped_bundle.vst_status,
                 stage=2,
+                **router_kw,
             )
         else:
             complexity_score, s2_level = None, ThinkingLevel.MEDIUM
@@ -2441,6 +2508,12 @@ class DeterministicTradingOrchestrator:
             execution_result=exec_res,
         )
         self.ledger.record_decision_audit(audit)
+        self._record_recent_cycle_memory(
+            scoped_bundle,
+            symbol=decision_v2.symbol,
+            action=decision_v2.action,
+            blocker=decision_v2.hold_blocker_code.value if decision_v2.action == "HOLD" else None,
+        )
         return audit
 
     @staticmethod

@@ -627,6 +627,8 @@ class AgyDirectCliTransport(LLMTransport):
         preserve_explicit_model_alias: bool = False,
         max_transient_retries: int = 2,
         retry_backoff_sec: tuple[float, ...] = (2.0, 5.0),
+        empty_conv_id_backoff_sec: tuple[float, ...] = (1.5, 3.0),
+        sleep_fn: Callable[[float], Any] | None = None,
         max_resume_turns: int = 4,
         session_salt: str | None = None,
     ) -> None:
@@ -648,6 +650,12 @@ class AgyDirectCliTransport(LLMTransport):
             if retry_backoff_sec
             else (2.0, 5.0)
         )
+        self.empty_conv_id_backoff_sec = (
+            tuple(float(x) for x in empty_conv_id_backoff_sec)
+            if empty_conv_id_backoff_sec
+            else (1.5, 3.0)
+        )
+        self._sleep_fn = sleep_fn or asyncio.sleep
         self.max_resume_turns = max(1, int(max_resume_turns))
         self._last_session_by_model: dict[str, str] = {}
         self._session_turns_by_model: dict[str, int] = {}
@@ -699,6 +707,18 @@ class AgyDirectCliTransport(LLMTransport):
         if AgyDirectCliTransport._is_quota_error(exc):
             return False
         return bool(re.search(r"429|rate[ _-]?limit|resource_exhausted|burst|too many requests", str(exc).lower()))
+
+    @staticmethod
+    def _is_empty_conversation_id_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "empty conversation id" in msg or "failed to start conversation" in msg
+
+    async def _sleep(self, seconds: float) -> None:
+        if seconds <= 0.0:
+            return
+        res = self._sleep_fn(seconds)
+        if inspect.isawaitable(res):
+            await res
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
@@ -849,8 +869,9 @@ class AgyDirectCliTransport(LLMTransport):
         first_record_id: str | None = None
         parent_retry_of = req.retry_of
         max_attempts = 1 + self.max_transient_retries
+        attempt = 1
 
-        for attempt in range(1, max_attempts + 1):
+        while attempt <= max_attempts:
             rec_id = f"agydir-{uuid.uuid4().hex[:14]}"
             if first_record_id is None:
                 first_record_id = rec_id
@@ -865,6 +886,7 @@ class AgyDirectCliTransport(LLMTransport):
                 if self._session_model_by_decision.get(req.decision_id) == model_key:
                     resume_id = self._session_ids_by_decision.get(req.decision_id) or resume_id
 
+            was_fresh_call = resume_id is None
             cmd = self.build_command(
                 agy_alias=agy_alias,
                 timeout_sec=req.timeout_sec,
@@ -962,10 +984,13 @@ class AgyDirectCliTransport(LLMTransport):
                     )
                 self.reset_session(model=model_key)
                 if attempt < max_attempts:
-                    backoff = ((15.0, 30.0)[min(attempt - 1, 1)] if self._is_burst_error(exc)
-                               else self.retry_backoff_sec[min(attempt - 1, len(self.retry_backoff_sec) - 1)])
-                    if backoff > 0:
-                        await asyncio.sleep(backoff)
+                    backoff = (
+                        (15.0, 30.0)[min(attempt - 1, 1)]
+                        if self._is_burst_error(exc)
+                        else self.retry_backoff_sec[min(attempt - 1, len(self.retry_backoff_sec) - 1)]
+                    )
+                    await self._sleep(backoff)
+                    attempt += 1
                     continue
                 raise
             except Exception as exc:
@@ -994,11 +1019,22 @@ class AgyDirectCliTransport(LLMTransport):
                         )
                     )
                 self.reset_session(model=model_key)
-                if not is_quota and self._is_transient_error(exc) and attempt < max_attempts:
-                    backoff = ((15.0, 30.0)[min(attempt - 1, 1)] if self._is_burst_error(exc)
-                               else self.retry_backoff_sec[min(attempt - 1, len(self.retry_backoff_sec) - 1)])
-                    if backoff > 0:
-                        await asyncio.sleep(backoff)
+                is_fresh_empty_conv = was_fresh_call and self._is_empty_conversation_id_error(exc)
+                if is_fresh_empty_conv:
+                    max_attempts = max(max_attempts, 1 + len(self.empty_conv_id_backoff_sec))
+                if not is_quota and (is_fresh_empty_conv or self._is_transient_error(exc)) and attempt < max_attempts:
+                    if is_fresh_empty_conv:
+                        backoff = self.empty_conv_id_backoff_sec[
+                            min(attempt - 1, len(self.empty_conv_id_backoff_sec) - 1)
+                        ]
+                    elif self._is_burst_error(exc):
+                        backoff = (15.0, 30.0)[min(attempt - 1, 1)]
+                    else:
+                        backoff = self.retry_backoff_sec[
+                            min(attempt - 1, len(self.retry_backoff_sec) - 1)
+                        ]
+                    await self._sleep(backoff)
+                    attempt += 1
                     continue
                 raise
 

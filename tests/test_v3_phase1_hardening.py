@@ -125,7 +125,8 @@ def test_gbnf_manage_open_position_router_and_features(tmp_path):
     assert router.should_escalate_to_cloud(screen=screen, invalidation_breached=True, open_positions_count=1)[1] == 'INVALIDATION_BREACH_ESCALATION'
     engine = ScenarioEngine()
     args = dict(symbol='SUIUSDT', forecast={'barrier_probs':{'up_first':.6, 'down_first':.3,'neither':.1}}, live_spread_bps=28)
-    assert engine.evaluate_from_bundle(**args, features={'rsi_15m':80,'imbalance_top10':-.2,'di_1d':-1,'di_4h':-1}).long_eval.best_ev_bps < engine.evaluate_from_bundle(**args).long_eval.best_ev_bps
+    assert engine.evaluate_from_bundle(**args, funding_8h_bps=4.0).long_eval.best_ev_bps < engine.evaluate_from_bundle(**args, funding_8h_bps=0.0).long_eval.best_ev_bps
+    assert engine.evaluate_from_bundle(**args, funding_8h_bps=4.0).short_eval.best_ev_bps > engine.evaluate_from_bundle(**args, funding_8h_bps=0.0).short_eval.best_ev_bps
     transport = LocalLlamaCppTransport()
     captured = []
     async def generate(req):
