@@ -310,7 +310,7 @@ def _session_model_fields(args: argparse.Namespace, local_model: str | None = No
         "model": tier2,
         "stage1_model": getattr(args, "stage1_model", None) or local_model or tier2,
         "tier2_model": tier2,
-        "tier2_escalation_model": getattr(args, "tier2_escalation_model", None) or "gemini-4-neon",
+        "tier2_escalation_model": getattr(args, "tier2_escalation_model", None) or (args.model if getattr(args, "transport", None) == "codex-direct" else "gemini-4-neon"),
         "effective_models": [],
     }
 
@@ -1798,6 +1798,8 @@ class _SessionParser(argparse.ArgumentParser):
             values.limit_order_ttl_min = 6.0 if shark else 20.0
         if getattr(values, "tier2_model", None) is None:
             values.tier2_model = values.model or "gemini-4-carbon"
+        if getattr(values, "tier2_escalation_model", None) is None:
+            values.tier2_escalation_model = values.model if values.transport == "codex-direct" else "gemini-4-neon"
         return values
 
 
@@ -1837,7 +1839,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", default="gemini-4-carbon", help="Canonical Gemini 4 model (default: gemini-4-carbon)")
     parser.add_argument("--stage1-model", default=None, help="Optional separate screening model (defaults to --model)")
     parser.add_argument("--tier2-model", default=None, help="Optional Tier-2 default model (defaults to --model / gemini-4-carbon)")
-    parser.add_argument("--tier2-escalation-model", default="gemini-4-neon", help="Tier-2 escalation model for deep locks/conflicts (default: gemini-4-neon)")
+    parser.add_argument("--tier2-escalation-model", default=None, help="Tier-2 escalation model (codex: --model; otherwise gemini-4-neon)")
     parser.add_argument("--deep-lock-escalation-vst", type=float, default=150.0, help="LockDebt VST threshold for Tier-2 Neon High escalation (default: 150.0)")
     parser.add_argument("--hedge-trigger-atr-mult", type=float, default=1.25, help="Adaptive hedge trigger ATR multiplier (default: 1.25)")
     parser.add_argument("--hedge-trigger-spread-mult", type=float, default=3.0, help="Adaptive hedge trigger spread multiplier (default: 3.0)")

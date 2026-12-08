@@ -33,7 +33,7 @@ CMD=(
     --model "${QE_LOCAL_GGUF}"
     --alias "${QE_LOCAL_ALIAS}"
     --n-gpu-layers 99
-    --ctx-size 8192
+    --ctx-size 16384
     --parallel 1
     --flash-attn on
     --cache-type-k q8_0
