@@ -55,24 +55,89 @@ class BtcBetaMetrics:
     sample_bars: int = 0
 
 
+def _extract_ts_close_pairs(
+    series: Sequence[Any] | np.ndarray,
+    timestamps: Sequence[Any] | np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Extract aligned (timestamps, closes, has_timestamps) from raw closes or OHLCV rows."""
+    if timestamps is not None:
+        ts_arr = np.asarray(timestamps, dtype=np.int64)
+        cl_arr = np.asarray(series, dtype=np.float64)
+        n = min(len(ts_arr), len(cl_arr))
+        ts_arr = ts_arr[:n]
+        cl_arr = cl_arr[:n]
+        mask = np.isfinite(cl_arr) & (cl_arr > 0)
+        return ts_arr[mask], cl_arr[mask], True
+
+    if isinstance(series, Sequence) and len(series) > 0:
+        first = series[0]
+        if isinstance(first, Mapping) and ("close" in first):
+            ts_list: list[int] = []
+            cl_list: list[float] = []
+            for row in series:
+                if not isinstance(row, Mapping):
+                    continue
+                t_raw = row.get("ts") if row.get("ts") is not None else row.get("timestamp")
+                c_raw = row.get("close")
+                if t_raw is None or c_raw is None:
+                    continue
+                c_val = float(c_raw)
+                if math.isfinite(c_val) and c_val > 0:
+                    ts_list.append(int(t_raw))
+                    cl_list.append(c_val)
+            return np.asarray(ts_list, dtype=np.int64), np.asarray(cl_list, dtype=np.float64), True
+        if isinstance(first, (list, tuple)) and len(first) >= 5:
+            ts_list = []
+            cl_list = []
+            for row in series:
+                if not isinstance(row, (list, tuple)) or len(row) < 5:
+                    continue
+                c_val = float(row[4])
+                if math.isfinite(c_val) and c_val > 0:
+                    ts_list.append(int(row[0]))
+                    cl_list.append(c_val)
+            return np.asarray(ts_list, dtype=np.int64), np.asarray(cl_list, dtype=np.float64), True
+
+    cl_arr = np.asarray(series, dtype=np.float64)
+    cl_arr = cl_arr[np.isfinite(cl_arr) & (cl_arr > 0)]
+    return np.arange(len(cl_arr), dtype=np.int64), cl_arr, False
+
+
 def compute_btc_beta(
-    asset_closes: Sequence[float] | np.ndarray,
-    btc_closes: Sequence[float] | np.ndarray,
+    asset_closes: Sequence[Any] | np.ndarray,
+    btc_closes: Sequence[Any] | np.ndarray,
     *,
     window: int = 96,
     bars_4h: int = 16,
+    asset_timestamps: Sequence[Any] | np.ndarray | None = None,
+    btc_timestamps: Sequence[Any] | np.ndarray | None = None,
 ) -> BtcBetaMetrics:
-    """Compute causal rolling beta, correlation, 1-bar residual alpha, and 4h residual alpha (bps)."""
-    a = np.asarray(asset_closes, dtype=np.float64)
-    b = np.asarray(btc_closes, dtype=np.float64)
-    a = a[np.isfinite(a) & (a > 0)]
-    b = b[np.isfinite(b) & (b > 0)]
-    m = min(len(a), len(b))
-    if m < 10:
-        return BtcBetaMetrics()
+    """Compute causal rolling beta, correlation, 1-bar & 4h residual alpha (bps).
 
-    r_a = np.diff(np.log(np.maximum(a[-m:], 1e-12)))
-    r_b = np.diff(np.log(np.maximum(b[-m:], 1e-12)))
+    When timestamped OHLCV rows or explicit timestamp arrays are supplied, executes a
+    strict timestamp inner-join (`int(ts)`) so missing bars in either series never
+    corrupt covariance or residual alpha.
+    """
+    ts_a, a_vals, has_ts_a = _extract_ts_close_pairs(asset_closes, asset_timestamps)
+    ts_b, b_vals, has_ts_b = _extract_ts_close_pairs(btc_closes, btc_timestamps)
+
+    if has_ts_a and has_ts_b:
+        map_a = {int(t): float(c) for t, c in zip(ts_a, a_vals)}
+        map_b = {int(t): float(c) for t, c in zip(ts_b, b_vals)}
+        common_ts = sorted(set(map_a.keys()).intersection(map_b.keys()))
+        if len(common_ts) < 10:
+            return BtcBetaMetrics()
+        a_aligned = np.asarray([map_a[t] for t in common_ts], dtype=np.float64)
+        b_aligned = np.asarray([map_b[t] for t in common_ts], dtype=np.float64)
+    else:
+        m = min(len(a_vals), len(b_vals))
+        if m < 10:
+            return BtcBetaMetrics()
+        a_aligned = a_vals[-m:]
+        b_aligned = b_vals[-m:]
+
+    r_a = np.diff(np.log(np.maximum(a_aligned, 1e-12)))
+    r_b = np.diff(np.log(np.maximum(b_aligned, 1e-12)))
     w = min(len(r_a), max(8, int(window)))
     ra_w = r_a[-w:]
     rb_w = r_b[-w:]
@@ -473,33 +538,63 @@ def _compute_orderflow_section(
         except Exception:
             trade_events = []
 
+    window_coverage_sec = 0.0
+    cvd_windows: dict[str, float | None] = {"5m": None, "15m": None, "1h": None}
+    z_cvd_5m: float | None = None
+    delta_short_proxy: float = 0.0
+
     if trade_events:
-        last_ts = trade_events[-1]["timestamp"] or book_ts
+        first_ts = int(trade_events[0]["timestamp"] or 0)
+        last_ts = int(trade_events[-1]["timestamp"] or book_ts or 0)
+        if first_ts > 0 and last_ts >= first_ts:
+            window_coverage_sec = round((last_ts - first_ts) / 1000.0, 2)
         if book_snap["timestamp"] <= 0:
-            book_snap["timestamp"] = trade_events[0]["timestamp"]
+            book_snap["timestamp"] = first_ts
         events = [book_snap, *trade_events]
-        cvd_val = float(detect_trades_delta(events, window_ms=600_000))
+        signed_vols = [
+            float(t["amount"]) * (1.0 if t["side"] == "buy" else -1.0)
+            for t in trade_events
+        ]
+        delta_short_proxy = float(sum(signed_vols))
+        # Honest timestamp-windowed CVD only when coverage meets each horizon threshold
+        for w_label, w_ms, min_cov_s in (("5m", 300_000, 240.0), ("15m", 900_000, 720.0), ("1h", 3_600_000, 2700.0)):
+            if window_coverage_sec >= min_cov_s and last_ts > 0:
+                w_val = float(detect_trades_delta(events, window_ms=w_ms))
+                cvd_windows[w_label] = round(w_val, 6)
+        if cvd_windows["5m"] is not None:
+            tot_v_5m = sum(
+                float(t["amount"])
+                for t in trade_events
+                if last_ts - int(t["timestamp"] or 0) <= 300_000
+            )
+            z_cvd_5m = round(cvd_windows["5m"] / max(tot_v_5m, 1e-9) * 3.0, 4)
+            cvd_val = float(cvd_windows["5m"])
+            delta_source = "trades_tape_windowed"
+        else:
+            cvd_val = delta_short_proxy
+            delta_source = "trades_tape_short_sample"
         icebergs = detect_icebergs(events)
         spoofing = detect_spoofing(events)
         grabs = detect_liquidity_grab(events)
-        delta_source = "trades_tape"
-        _ = last_ts
     else:
-        _, fast_rows = _select_timeframe(
+        tf_fast, fast_rows = _select_timeframe(
             ohlcv_by_tf,
             preferred=("1m", "5m", "15m", "1h", "4h"),
             min_bars=1,
         )
+        if fast_rows and len(fast_rows) >= 2:
+            window_coverage_sec = round(max(0.0, (float(fast_rows[-1][0]) - float(fast_rows[0][0])) / 1000.0), 2)
         cvd_val = float(_compute_ohlcv_intrabar_delta(fast_rows, lookback=20)) if fast_rows else 0.0
+        delta_short_proxy = cvd_val
         icebergs = []
         spoofing = []
         grabs = []
-        delta_source = "ohlcv_intrabar_proxy"
+        delta_source = f"ohlcv_{tf_fast or 'na'}_clv_proxy"
 
     bias = "BID_DOMINANT" if imb_top10 > 0.1 else ("ASK_DOMINANT" if imb_top10 < -0.1 else "BALANCED")
     summary = (
         f"{bias}: imbalance_top10={imb_top10:+.4f}, imbalance_full={imb_full:+.4f}, "
-        f"cvd_or_delta={cvd_val:+.4f} ({delta_source}), "
+        f"cvd_or_delta={cvd_val:+.4f} ({delta_source}, cov={window_coverage_sec:.0f}s), "
         f"layers(bid={layering['bids_layers']}, ask={layering['asks_layers']})."
     )
 
@@ -521,9 +616,16 @@ def _compute_orderflow_section(
                 "liquidity_grabs": grabs,
                 "trades_sampled": len(trade_events),
                 "delta_source": delta_source,
+                "cvd_source": delta_source,
+                "window_coverage_sec": window_coverage_sec,
+                "cvd_windows": cvd_windows,
+                "z_cvd_5m": z_cvd_5m,
+                "delta_short_proxy": round(delta_short_proxy, 6),
             },
             "imbalance": round(imb_top10, 6),
             "cvd_or_delta": round(cvd_val, 6),
+            "cvd_source": delta_source,
+            "window_coverage_sec": window_coverage_sec,
             "summary": summary,
             "error": None,
         },
@@ -563,7 +665,7 @@ def _compute_composite_section(
         liq_zones=liq_zones,
     )
     score = int(res["score"])
-    signal = "LONG" if score > 10 else ("SHORT" if score < -10 else "NEUTRAL")
+    signal = "LONG" if score >= 40 else ("SHORT" if score <= -40 else "NEUTRAL")
     regime = classify_regime(ohlcv_rows, len(ohlcv_rows))
     bucket = _score_bucket(score)
     confidence = _load_composite_confidence(regime, bucket, signal) if signal != "NEUTRAL" else None
@@ -681,10 +783,7 @@ def compute_market_analytics(
         _, asset_15m = _select_timeframe(ohlcv_by_tf, preferred=("15m", "1h", "5m"), min_bars=10)
         btc_rows = _normalize_ohlcv_bars(btc_ohlcv_15m)
         if len(asset_15m) >= 10 and len(btc_rows) >= 10:
-            beta_metrics = compute_btc_beta(
-                [r[4] for r in asset_15m],
-                [r[4] for r in btc_rows],
-            )
+            beta_metrics = compute_btc_beta(asset_15m, btc_rows)
 
     market_features = {
         "symbol": symbol.strip().upper(),

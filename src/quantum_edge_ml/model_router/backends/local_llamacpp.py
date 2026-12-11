@@ -61,6 +61,21 @@ Examples (symbols illustrative):
 TModel = TypeVar("TModel", bound=BaseModel)
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_MULTI_THINK_BLOCK_RE = re.compile(
+    r"(?:<think>(?P<qwen>.*?)</think>"
+    r"|\[THINK\](?P<ministral>.*?)\[/THINK\]"
+    r"|<\|channel>thought(?P<gemma_ch>.*?)<channel\|>"
+    r"|<\|thought\|>(?P<gemma_th>.*?)<\|/thought\|>)",
+    re.DOTALL | re.IGNORECASE,
+)
+_MULTI_THINK_OPEN_RE = re.compile(
+    r"(?:<think>|\[THINK\]|<\|channel>thought|<\|thought\|>)",
+    re.IGNORECASE,
+)
+_MULTI_THINK_ANY_RE = re.compile(
+    r"(?:</?think>|\[/?THINK\]|<\|channel>thought|<channel\|>|<\|/?thought\|>)",
+    re.IGNORECASE,
+)
 
 
 class LocalLlamaCppTransport(LLMTransport):
@@ -120,6 +135,8 @@ class LocalLlamaCppTransport(LLMTransport):
         )
         self.last_had_think_tags: bool = False
         self.think_tag_leaks_count: int = 0
+        self.last_timings: dict[str, Any] = {}
+        self.last_reasoning_content: str | None = None
 
     @property
     def consecutive_failures(self) -> int:
@@ -244,6 +261,15 @@ class LocalLlamaCppTransport(LLMTransport):
         self._vram_cached_at = float(self._clock_fn())
         return res
 
+    def check_vram_guard(self, *, force_refresh: bool = False) -> int:
+        """Enforce hard VRAM ceiling (<= max_vram_mib); raise RuntimeError('VRAM_GUARD_EXCEEDED:...') on breach."""
+        if force_refresh:
+            self._vram_cached_value = None
+        used_vram, vram_ok = self.check_vram_headroom_mib()
+        if not vram_ok:
+            raise RuntimeError(f"VRAM_GUARD_EXCEEDED:{used_vram}>{self.max_vram_mib}")
+        return used_vram
+
     async def health_check(self, timeout_sec: float = 1.5) -> bool:
         """Probe ``llama-server`` ``/health`` endpoint without raising exceptions."""
         for url in (f"{self._root_url}/health", f"{self.base_url}/health"):
@@ -298,14 +324,31 @@ class LocalLlamaCppTransport(LLMTransport):
             )
 
     @staticmethod
+    def _extract_reasoning_blocks(raw_text: str) -> str | None:
+        parts: list[str] = []
+        for match in _MULTI_THINK_BLOCK_RE.finditer(raw_text):
+            for grp in ("qwen", "ministral", "gemma_ch", "gemma_th"):
+                val = match.group(grp)
+                if val is not None and val.strip():
+                    parts.append(val.strip())
+        remainder = _MULTI_THINK_BLOCK_RE.sub("", raw_text)
+        open_match = _MULTI_THINK_OPEN_RE.search(remainder)
+        if open_match is not None:
+            tail = remainder[open_match.end():].strip()
+            if tail:
+                parts.append(tail)
+        return "\n".join(parts) if parts else None
+
+    @staticmethod
     def _strip_and_inspect_think_tags(raw_text: str) -> tuple[str, bool]:
-        had_think = ("<think>" in raw_text.lower()) or ("</think>" in raw_text.lower())
+        had_think = bool(_MULTI_THINK_ANY_RE.search(raw_text))
         if not had_think:
             return raw_text, False
-        cleaned = _THINK_BLOCK_RE.sub("", raw_text)
-        idx_open = cleaned.lower().find("<think>")
-        if idx_open != -1:
-            cleaned = cleaned[:idx_open]
+        cleaned = _MULTI_THINK_BLOCK_RE.sub("", raw_text)
+        open_match = _MULTI_THINK_OPEN_RE.search(cleaned)
+        if open_match is not None:
+            cleaned = cleaned[: open_match.start()]
+        cleaned = _MULTI_THINK_ANY_RE.sub("", cleaned)
         return cleaned.strip(), True
 
     async def generate(self, req: LLMRequest) -> LLMResponse:
@@ -365,21 +408,53 @@ class LocalLlamaCppTransport(LLMTransport):
                 "tp_price < entry_price < sl_price. For HOLD provide a non-NONE "
                 "hold_blocker_code. Use the input prices and explicit numeric levels."
             )
+        if req.images:
+            user_content: Any = [{"type": "text", "text": user_text}]
+            for img in req.images:
+                user_content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{img.mime_type};base64,{img.to_b64()}"
+                        },
+                    }
+                )
+        else:
+            user_content = user_text
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": user_content},
+        ]
+        if req.extra_messages:
+            messages.extend(dict(m) for m in req.extra_messages)
+
+        DETERMINISTIC_STAGES = ("stage1_screen", "adversarial_critic")
+        if req.stage in DETERMINISTIC_STAGES:
+            eff_temperature = 0.0 if req.temperature is None else float(req.temperature)
+            eff_seed = (42 if self.seed is None else int(self.seed)) if req.seed is None else int(req.seed)
+        else:
+            eff_temperature = self.temperature if req.temperature is None else float(req.temperature)
+            eff_seed = self.seed if req.seed is None else int(req.seed)
+
         payload: dict[str, Any] = {
             "model": effective_model,
-            "messages": [
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": user_text},
-            ],
-            "temperature": self.temperature,
+            "messages": messages,
+            "temperature": eff_temperature,
             "top_p": 0.9,
             "max_tokens": max_tok,
             "stream": False,
-            "cache_prompt": True,
+            "cache_prompt": bool(req.cache_prompt),
             "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
         }
-        if self.seed is not None:
-            payload["seed"] = int(self.seed)
+        if eff_seed is not None:
+            payload["seed"] = int(eff_seed)
+        if req.tools:
+            payload["tools"] = list(req.tools)
+            payload["tool_choice"] = (
+                req.tool_choice if req.tool_choice is not None else "auto"
+            )
+            payload["parallel_tool_calls"] = False
         if req.response_schema is not None:
             raw_title = str(req.response_schema.get("title") or f"{req.stage}_schema")
             safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", raw_title)[:64] or "structured_output"
@@ -398,20 +473,45 @@ class LocalLlamaCppTransport(LLMTransport):
                 json=payload,
                 timeout=effective_timeout,
             )
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                body_excerpt = (resp.text or "").strip()[:500]
+                err_msg = (
+                    f"HTTP {resp.status_code} from {self._chat_completions_url}: "
+                    f"{body_excerpt or resp.reason_phrase}"
+                )
+                raise httpx.HTTPStatusError(err_msg, request=resp.request, response=resp)
             data = resp.json()
-            raw_text = str(data["choices"][0]["message"].get("content") or "")
+            msg = data["choices"][0]["message"]
+            raw_text = str(msg.get("content") or "")
+            raw_reasoning = msg.get("reasoning_content")
+            reasoning_text: str | None = (
+                str(raw_reasoning) if raw_reasoning is not None else None
+            )
+            raw_tool_calls = msg.get("tool_calls")
+            parsed_tool_calls: list[dict[str, Any]] = (
+                [dict(tc) for tc in raw_tool_calls if isinstance(tc, dict)]
+                if isinstance(raw_tool_calls, list)
+                else []
+            )
 
+            stripped_text, had_think = self._strip_and_inspect_think_tags(raw_text)
             if not self.enable_thinking:
-                cleaned_text, had_think = self._strip_and_inspect_think_tags(raw_text)
+                cleaned_text = stripped_text
                 self.last_had_think_tags = had_think
                 if had_think:
                     self.think_tag_leaks_count += 1
             else:
-                cleaned_text = raw_text
-                self.last_had_think_tags = "<think>" in raw_text.lower()
+                self.last_had_think_tags = had_think
+                if had_think:
+                    self.think_tag_leaks_count += 1
+                    if reasoning_text is None:
+                        reasoning_text = self._extract_reasoning_blocks(raw_text)
+                    cleaned_text = stripped_text if req.response_schema is not None else raw_text
+                else:
+                    cleaned_text = raw_text
+            self.last_reasoning_content = reasoning_text
 
-            if req.response_schema is not None:
+            if req.response_schema is not None and not parsed_tool_calls:
                 try:
                     json.loads(cleaned_text)
                 except Exception as json_exc:
@@ -483,8 +583,29 @@ class LocalLlamaCppTransport(LLMTransport):
                 context_hash=req.context_hash,
                 snapshot_id=req.snapshot_id,
             )
+            timings_summary: dict[str, Any] = {}
+            for _tk in (
+                "prompt_n",
+                "prompt_ms",
+                "prompt_per_second",
+                "predicted_n",
+                "predicted_ms",
+                "predicted_per_second",
+                "cache_n",
+            ):
+                if _tk in timings and timings[_tk] is not None:
+                    timings_summary[_tk] = timings[_tk]
+            self.last_timings = timings_summary
+
             self._record_usage_safe(usage)
-            return LLMResponse(text=cleaned_text, usage=usage)
+            return LLMResponse(
+                text=cleaned_text,
+                usage=usage,
+                reasoning_content=reasoning_text,
+                tool_calls=parsed_tool_calls,
+                timings=timings_summary,
+                had_think_tags=self.last_had_think_tags,
+            )
         except httpx.TimeoutException as exc:
             self._record_usage_safe(
                 UsageRecordV1(
@@ -518,7 +639,7 @@ class LocalLlamaCppTransport(LLMTransport):
                     model_provider_id=effective_model,
                     thinking_level=ThinkingLevel.LOW,
                     request_status=RequestStatus.ERROR,
-                    error_code=str(exc)[:180],
+                    error_code=str(exc)[:500],
                     retry_of=req.retry_of,
                     input_chars=input_chars,
                     latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -545,6 +666,7 @@ class LocalLlamaCppTransport(LLMTransport):
             "single_shot",
             "shadow_ab",
             "proxy_legacy",
+            "local_arena_eval",
         ],
         system_prompt: str,
         user_payload: str | Mapping[str, Any] | BaseModel,
@@ -552,6 +674,9 @@ class LocalLlamaCppTransport(LLMTransport):
         max_tokens: int = 512,
         allowed_symbols: Sequence[str] | None = None,
         open_position_symbols: Sequence[str] | None = None,
+        images: list[ImageAttachment] | None = None,
+        temperature: float | None = None,
+        seed: int | None = None,
     ) -> tuple[TModel, LLMResponse]:
         """Typed structured inference helper using GBNF ``json_schema`` decoding."""
         if isinstance(user_payload, BaseModel):
@@ -579,6 +704,9 @@ class LocalLlamaCppTransport(LLMTransport):
                 if local_screen
                 else response_model.model_json_schema()
             ),
+            images=list(images) if images else [],
+            temperature=temperature,
+            seed=seed,
             timeout_sec=self.timeout_sec,
             snapshot_id=snapshot_id,
         )

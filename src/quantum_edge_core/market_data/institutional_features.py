@@ -1,0 +1,931 @@
+"""18 Causal Institutional Market Microstructure & Regime Physics Indicators (DR v2.0).
+
+Design invariants:
+  - 100% causal (0.00e+00 look-ahead leakage: every output at index `t` depends strictly
+    on observations `<= t`).
+  - Pure NumPy + stdlib on the Fast Path (`< 25 ms` total across 7 pairs on CPU).
+  - Robust 30-day non-stationarity normalization via median + `1.4826 * MAD` + `floor_std`.
+  - Zero exchange mutations, zero `ccxt.bingx` imports, zero `*RiskGuard`/`*Executor` classes.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Literal, Mapping, Sequence
+
+import numpy as np
+
+
+def _to_float_array(values: Sequence[float] | np.ndarray) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.ndim != 1:
+        arr = arr.ravel()
+    return arr[np.isfinite(arr)]
+
+
+def robust_zscore(
+    value: float,
+    history: Sequence[float] | np.ndarray,
+    *,
+    floor_std: float = 1e-6,
+    clip: float = 12.0,
+) -> float:
+    """Flash-crash-resistant z-score using median and `1.4826 * MAD` with floor guard."""
+    val = float(value)
+    if not math.isfinite(val):
+        return 0.0
+    hist = _to_float_array(history)
+    if len(hist) < 3:
+        return 0.0
+    med = float(np.median(hist))
+    mad = float(np.median(np.abs(hist - med)))
+    scale = max(1.4826 * mad, float(floor_std))
+    if scale <= 0.0 or not math.isfinite(scale):
+        return 0.0
+    z = (val - med) / scale
+    return round(float(np.clip(z, -abs(clip), abs(clip))), 6)
+
+
+# ==============================================================================
+# FAST PATH (5s Watcher — target < 25 ms across 7 pairs)
+# ==============================================================================
+
+
+def compute_mlofi_step(
+    prev_bids: Sequence[Sequence[float]],
+    curr_bids: Sequence[Sequence[float]],
+    prev_asks: Sequence[Sequence[float]],
+    curr_asks: Sequence[Sequence[float]],
+    *,
+    levels: int = 5,
+) -> dict[str, Any]:
+    """Multi-Level Order Flow Imbalance (Cont-Kukanov-Stoikov 2014 / Cont-Cucuringu-Zhang 2023).
+
+    Exact spoof-immune cancellation property: adding +Q at level k on step 1 and
+    removing -Q at level k on step 2 sums to exactly `0.0`.
+    """
+    k_max = max(1, int(levels))
+    per_level: list[float] = []
+    weights: list[float] = []
+    weighted_sum = 0.0
+
+    for k in range(k_max):
+        w = 1.0 / float(k + 1)
+        weights.append(w)
+
+        if k < len(prev_bids) and k < len(curr_bids):
+            pb0, qb0 = float(prev_bids[k][0]), float(prev_bids[k][1])
+            pb1, qb1 = float(curr_bids[k][0]), float(curr_bids[k][1])
+            if pb1 > pb0:
+                d_bid = qb1
+            elif pb1 == pb0:
+                d_bid = qb1 - qb0
+            else:
+                d_bid = -qb0
+        else:
+            d_bid = 0.0
+
+        if k < len(prev_asks) and k < len(curr_asks):
+            pa0, qa0 = float(prev_asks[k][0]), float(prev_asks[k][1])
+            pa1, qa1 = float(curr_asks[k][0]), float(curr_asks[k][1])
+            if pa1 < pa0:
+                d_ask = qa1
+            elif pa1 == pa0:
+                d_ask = qa1 - qa0
+            else:
+                d_ask = -qa0
+        else:
+            d_ask = 0.0
+
+        ofi_k = d_bid - d_ask
+        per_level.append(round(ofi_k, 8))
+        weighted_sum += w * ofi_k
+
+    norm_w = sum(weights) or 1.0
+    mlofi = weighted_sum / norm_w
+    return {
+        "mlofi": round(mlofi, 8),
+        "ofi_l1": per_level[0] if per_level else 0.0,
+        "per_level": per_level,
+        "levels": k_max,
+    }
+
+
+def compute_stoikov_microprice_drift(
+    best_bid: float,
+    bid_qty: float,
+    best_ask: float,
+    ask_qty: float,
+) -> dict[str, float]:
+    """Stoikov (2018) microprice and short-horizon drift in bps from mid-price."""
+    bid = float(best_bid)
+    ask = float(best_ask)
+    bq = max(0.0, float(bid_qty))
+    aq = max(0.0, float(ask_qty))
+    if bid <= 0.0 or ask <= 0.0 or ask < bid:
+        return {"mid": 0.0, "microprice": 0.0, "imbalance": 0.0, "drift_bps": 0.0}
+    mid = 0.5 * (bid + ask)
+    tot = bq + aq
+    if tot <= 1e-12:
+        return {"mid": mid, "microprice": mid, "imbalance": 0.0, "drift_bps": 0.0}
+    micro = (bid * aq + ask * bq) / tot
+    imb = (bq - aq) / tot
+    drift_bps = (micro - mid) / mid * 10_000.0
+    return {
+        "mid": round(mid, 8),
+        "microprice": round(micro, 8),
+        "imbalance": round(imb, 6),
+        "drift_bps": round(drift_bps, 4),
+    }
+
+
+def detect_orderbook_absorption(
+    z_cvd_5m: float,
+    price_move_bps: float,
+    atr_5m_bps: float,
+    wall_persistence_sec: float,
+) -> dict[str, Any]:
+    """Detect resting-wall orderbook absorption (high directional flow + stalled price)."""
+    z = float(z_cvd_5m)
+    move = float(price_move_bps)
+    atr = max(float(atr_5m_bps), 4.0)
+    persist = max(0.0, float(wall_persistence_sec))
+
+    stalled = abs(move) <= 0.35 * atr
+    if persist >= 15.0 and stalled and z >= 1.5:
+        tag: Literal["ASK_ABSORPTION", "BID_ABSORPTION", "NONE"] = "ASK_ABSORPTION"
+        strength = min(1.0, (z / 3.0) * min(1.0, persist / 45.0))
+    elif persist >= 15.0 and stalled and z <= -1.5:
+        tag = "BID_ABSORPTION"
+        strength = min(1.0, (abs(z) / 3.0) * min(1.0, persist / 45.0))
+    else:
+        tag = "NONE"
+        strength = 0.0
+
+    return {
+        "absorption_tag": tag,
+        "absorption_strength": round(strength, 4),
+        "price_to_atr_ratio": round(abs(move) / atr, 4),
+        "wall_persistence_sec": round(persist, 2),
+    }
+
+
+def _extract_ohlcv_arrays(
+    ohlcv: Sequence[Any] | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return (open, high, low, close, volume) float64 1D arrays from dicts or sequences."""
+    if isinstance(ohlcv, np.ndarray) and ohlcv.ndim == 2 and ohlcv.shape[1] >= 6:
+        arr = ohlcv.astype(np.float64, copy=False)
+        return arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4], arr[:, 5]
+    n = len(ohlcv)
+    if n == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty, empty, empty, empty
+    first = ohlcv[0]
+    if isinstance(first, Mapping):
+        o = np.fromiter((float(r.get("open", r["close"])) for r in ohlcv), dtype=np.float64, count=n)
+        h = np.fromiter((float(r["high"]) for r in ohlcv), dtype=np.float64, count=n)
+        l = np.fromiter((float(r["low"]) for r in ohlcv), dtype=np.float64, count=n)
+        c = np.fromiter((float(r["close"]) for r in ohlcv), dtype=np.float64, count=n)
+        v = np.fromiter((float(r.get("volume", 0.0)) for r in ohlcv), dtype=np.float64, count=n)
+        return o, h, l, c, v
+    arr = np.asarray(ohlcv, dtype=np.float64)
+    if arr.ndim == 2 and arr.shape[1] >= 6:
+        return arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4], arr[:, 5]
+    if arr.ndim == 2 and arr.shape[1] == 5:
+        return arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
+    raise ValueError("Unsupported OHLCV shape for institutional indicator calculation")
+
+
+def compute_kyle_lambda_and_vpin_proxy(
+    ohlcv_1m: Sequence[Any] | np.ndarray,
+    *,
+    vpin_window: int = 50,
+    lam_window: int = 30,
+) -> dict[str, float]:
+    """Causal Kyle's Lambda (price impact per unit signed flow) and BVC VPIN proxy."""
+    o, h, l, c, v = _extract_ohlcv_arrays(ohlcv_1m)
+    n = len(c)
+    if n < 5:
+        return {
+            "kyle_lambda_bps": 0.0,
+            "kyle_lambda_z": 0.0,
+            "vpin_proxy": 0.0,
+            "toxicity_flag": 0.0,
+        }
+
+    span = h - l
+    clv = np.where(
+        span > 1e-12,
+        (2.0 * c - h - l) / np.where(span > 1e-12, span, 1.0),
+        np.where(c >= o, 1.0, -1.0),
+    )
+    buy_frac = np.clip(0.5 * (clv + 1.0), 0.0, 1.0)
+    v_buy = v * buy_frac
+    v_sell = v - v_buy
+    v_signed = v_buy - v_sell
+
+    # BVC VPIN proxy over last `vpin_window` bars
+    vw = min(n, max(5, int(vpin_window)))
+    tot_vol = float(np.sum(v[-vw:]))
+    vpin = float(np.sum(np.abs(v_signed[-vw:])) / max(tot_vol, 1e-12))
+    vpin = float(np.clip(vpin, 0.0, 1.0))
+
+    # Kyle's Lambda (bps return per normalized median-bar signed volume unit)
+    lw = min(n - 1, max(5, int(lam_window)))
+    rets_bps = np.diff(np.log(np.maximum(c, 1e-12))) * 10_000.0
+    r_win = rets_bps[-lw:]
+    f_raw = v_signed[1:][-lw:]
+    med_v = max(float(np.median(v[-lw:])), 1e-9)
+    f_norm = f_raw / med_v
+
+    denom = float(np.dot(f_norm, f_norm))
+    if denom > 1e-12:
+        lam_bps = max(0.0, float(np.dot(r_win, f_norm) / denom))
+    else:
+        lam_bps = 0.0
+
+    # Causal rolling z-score of per-bar impact intensity `|r_t| / (|f_norm| + 0.1)`
+    impact_series = np.abs(rets_bps) / (np.abs(v_signed[1:] / med_v) + 0.1)
+    lam_z = robust_zscore(
+        float(impact_series[-1]),
+        impact_series[max(0, len(impact_series) - max(lw * 2, 60)) :],
+        floor_std=0.25,
+    )
+
+    return {
+        "kyle_lambda_bps": round(lam_bps, 4),
+        "kyle_lambda_z": round(lam_z, 4),
+        "vpin_proxy": round(vpin, 6),
+        "toxicity_flag": 1.0 if (vpin >= 0.72 or lam_z >= 2.5) else 0.0,
+    }
+
+
+def compute_vpin_from_trades(
+    trades: Sequence[Mapping[str, Any]],
+    *,
+    bucket_volume: float | None = None,
+    n_buckets: int = 50,
+) -> dict[str, float]:
+    """Exact equal-volume-bucket VPIN from signed trade prints."""
+    if not trades:
+        return {"vpin": 0.0, "buckets_filled": 0.0, "bucket_volume": 0.0}
+    vols = [max(0.0, float(t.get("amount") or t.get("qty") or 0.0)) for t in trades]
+    tot_vol = sum(vols)
+    if tot_vol <= 1e-12:
+        return {"vpin": 0.0, "buckets_filled": 0.0, "bucket_volume": 0.0}
+
+    target_buckets = max(1, int(n_buckets))
+    bv = float(bucket_volume) if (bucket_volume is not None and bucket_volume > 0) else (tot_vol / max(10, min(target_buckets, len(trades) // 2 or 1)))
+    bv = max(bv, 1e-9)
+
+    bucket_imbs: list[float] = []
+    cur_buy = 0.0
+    cur_sell = 0.0
+    cur_fill = 0.0
+
+    for t, qty in zip(trades, vols):
+        if qty <= 0.0:
+            continue
+        is_buy = str(t.get("side") or "").lower() in ("buy", "b", "long", "1", "+1")
+        rem = qty
+        while rem > 1e-12:
+            take = min(rem, bv - cur_fill)
+            if is_buy:
+                cur_buy += take
+            else:
+                cur_sell += take
+            cur_fill += take
+            rem -= take
+            if cur_fill >= bv - 1e-12:
+                bucket_imbs.append(abs(cur_buy - cur_sell) / bv)
+                cur_buy = 0.0
+                cur_sell = 0.0
+                cur_fill = 0.0
+
+    if not bucket_imbs:
+        vpin = abs(cur_buy - cur_sell) / max(cur_fill, 1e-12)
+        return {"vpin": round(float(np.clip(vpin, 0.0, 1.0)), 6), "buckets_filled": 0.0, "bucket_volume": round(bv, 6)}
+
+    tail = bucket_imbs[-target_buckets:]
+    vpin = float(np.mean(tail))
+    return {
+        "vpin": round(float(np.clip(vpin, 0.0, 1.0)), 6),
+        "buckets_filled": float(len(tail)),
+        "bucket_volume": round(bv, 6),
+    }
+
+
+def compute_hawkes_intensity_ratio(
+    trade_timestamps_sec: Sequence[float] | np.ndarray,
+    now_sec: float,
+    *,
+    mu: float = 1.0,
+    alpha: float = 0.5,
+    beta: float = 1.0,
+    max_lookback_sec: float = 2.0,
+) -> dict[str, Any]:
+    """Self-exciting Hawkes intensity ratio with WS-reconnect stale filter & branching cap."""
+    b_val = max(1e-6, float(beta))
+    a_val = min(max(0.0, float(alpha)), 0.90 * b_val)  # Cap branching ratio alpha/beta <= 0.90
+    mu_val = max(1e-6, float(mu))
+    now_s = float(now_sec)
+
+    ts = _to_float_array(trade_timestamps_sec)
+    # Filter stale reconnect packets older than `now - max_lookback_sec` (default 2s) and future timestamps
+    recent = ts[(ts >= now_s - float(max_lookback_sec)) & (ts <= now_s)]
+    if len(recent) == 0:
+        return {
+            "intensity": round(mu_val, 6),
+            "intensity_ratio": 1.0,
+            "branching_ratio": round(a_val / b_val, 4),
+            "events_used": 0,
+            "is_cascade": False,
+        }
+
+    dt = now_s - recent
+    lam = mu_val + float(np.sum(a_val * np.exp(-b_val * dt)))
+    ratio = lam / mu_val
+    return {
+        "intensity": round(lam, 6),
+        "intensity_ratio": round(ratio, 4),
+        "branching_ratio": round(a_val / b_val, 4),
+        "events_used": int(len(recent)),
+        "is_cascade": bool(ratio >= 2.5),
+    }
+
+
+def compute_orderbook_slope_and_depletion(
+    bids: Sequence[Sequence[float]],
+    asks: Sequence[Sequence[float]],
+    *,
+    exec_vol_at_level: float = 0.0,
+    dropped_qty_at_level: float = 0.0,
+    depth: int = 10,
+) -> dict[str, Any]:
+    """L2 book slope + Level-Depletion vs Trade-Volume proxy (spoof pull vs real sweep)."""
+    k = max(1, int(depth))
+    b_slice = bids[:k]
+    a_slice = asks[:k]
+
+    def _side_slope(levels: Sequence[Sequence[float]]) -> float:
+        if len(levels) < 2:
+            return 0.0
+        p0 = float(levels[0][0])
+        if p0 <= 0.0:
+            return 0.0
+        cum_q = 0.0
+        slopes: list[float] = []
+        for p_raw, q_raw in levels:
+            p, q = float(p_raw), max(0.0, float(q_raw))
+            cum_q += q
+            dist_bps = abs(p - p0) / p0 * 10_000.0
+            if dist_bps > 1e-6:
+                slopes.append(cum_q / dist_bps)
+        return float(np.mean(slopes)) if slopes else 0.0
+
+    bid_slope = _side_slope(b_slice)
+    ask_slope = _side_slope(a_slice)
+    slope_imb = (bid_slope - ask_slope) / max(bid_slope + ask_slope, 1e-9)
+
+    exec_v = max(0.0, float(exec_vol_at_level))
+    drop_q = max(0.0, float(dropped_qty_at_level))
+    if drop_q <= 1e-12:
+        depletion_ratio = 1.0 if exec_v > 0 else 0.0
+        depletion_tag: Literal["REAL_SWEEP", "MIXED", "SPOOF_PULL", "IDLE"] = (
+            "REAL_SWEEP" if exec_v > 0 else "IDLE"
+        )
+    else:
+        depletion_ratio = min(2.0, exec_v / drop_q)
+        if depletion_ratio >= 0.60:
+            depletion_tag = "REAL_SWEEP"
+        elif depletion_ratio <= 0.25:
+            depletion_tag = "SPOOF_PULL"
+        else:
+            depletion_tag = "MIXED"
+
+    return {
+        "bid_slope": round(bid_slope, 4),
+        "ask_slope": round(ask_slope, 4),
+        "slope_imbalance": round(slope_imb, 6),
+        "depletion_ratio": round(depletion_ratio, 4),
+        "depletion_tag": depletion_tag,
+    }
+
+
+def compute_cross_exchange_lead_lag(
+    leader_mid: float | None,
+    bingx_mid: float | None,
+    median_basis_24h_bps: float = 0.0,
+) -> dict[str, Any]:
+    """Cross-exchange lead-lag basis excess (fail-soft `LEAD_LAG=NA` when unavailable)."""
+    if (
+        leader_mid is None
+        or bingx_mid is None
+        or not math.isfinite(float(leader_mid))
+        or not math.isfinite(float(bingx_mid))
+        or float(leader_mid) <= 0.0
+        or float(bingx_mid) <= 0.0
+    ):
+        return {
+            "status": "LEAD_LAG=NA",
+            "raw_basis_bps": None,
+            "lead_lag_bps": None,
+            "direction": "NA",
+        }
+    raw_bps = (float(leader_mid) - float(bingx_mid)) / float(bingx_mid) * 10_000.0
+    excess = raw_bps - float(median_basis_24h_bps)
+    direction = "LEADER_ABOVE" if excess >= 2.0 else ("LEADER_BELOW" if excess <= -2.0 else "ALIGNED")
+    return {
+        "status": "OK",
+        "raw_basis_bps": round(raw_bps, 4),
+        "lead_lag_bps": round(excess, 4),
+        "direction": direction,
+    }
+
+
+def compute_cusum_bar_trigger(
+    returns_bps: Sequence[float] | np.ndarray,
+    threshold_bps: float = 35.0,
+) -> dict[str, Any]:
+    """Symmetric information-driven CUSUM filter (López de Prado) for Alarm wakeups."""
+    rets = _to_float_array(returns_bps)
+    h = max(1e-6, float(threshold_bps))
+    s_pos = 0.0
+    s_neg = 0.0
+    triggers = 0
+    last_signal = 0
+    for r in rets:
+        s_pos = max(0.0, s_pos + float(r))
+        s_neg = min(0.0, s_neg + float(r))
+        if s_pos >= h:
+            triggers += 1
+            last_signal = 1
+            s_pos = 0.0
+            s_neg = 0.0
+        elif s_neg <= -h:
+            triggers += 1
+            last_signal = -1
+            s_pos = 0.0
+            s_neg = 0.0
+        else:
+            last_signal = 0
+
+    return {
+        "triggered": bool(last_signal != 0),
+        "signal": int(last_signal),
+        "s_pos_bps": round(s_pos, 4),
+        "s_neg_bps": round(s_neg, 4),
+        "total_triggers": triggers,
+    }
+
+
+# ==============================================================================
+# SLOW PATH (P1/P2 Hermes Snapshot — Regime Physics, Volatility, Derivatives)
+# ==============================================================================
+
+
+def _hurst_dfa1(log_rets: np.ndarray) -> float:
+    n = len(log_rets)
+    if n < 24:
+        return 0.5
+    y = np.cumsum(log_rets - np.mean(log_rets))
+    scales = [s for s in (4, 8, 16, 32, 64) if s * 2 <= n]
+    if len(scales) < 2:
+        return 0.5
+    log_s: list[float] = []
+    log_f: list[float] = []
+    for s in scales:
+        m = n // s
+        seg = y[: m * s].reshape(m, s)
+        x = np.arange(s, dtype=np.float64)
+        xm = x - np.mean(x)
+        x_var = float(np.dot(xm, xm))
+        ym = seg - np.mean(seg, axis=1, keepdims=True)
+        slope = (ym @ xm) / max(x_var, 1e-12)
+        trend = np.mean(seg, axis=1, keepdims=True) + slope[:, None] * xm[None, :]
+        rms = float(np.sqrt(np.mean((seg - trend) ** 2)))
+        if rms > 1e-12:
+            log_s.append(math.log(float(s)))
+            log_f.append(math.log(rms))
+    if len(log_s) < 2:
+        return 0.5
+    ls = np.asarray(log_s, dtype=np.float64)
+    lf = np.asarray(log_f, dtype=np.float64)
+    ls_c = ls - np.mean(ls)
+    denom = float(np.dot(ls_c, ls_c))
+    if denom <= 1e-12:
+        return 0.5
+    h = float(np.dot(ls_c, lf - np.mean(lf)) / denom)
+    return float(np.clip(h, 0.05, 0.98))
+
+
+def _permutation_entropy_m3(values: np.ndarray) -> float:
+    n = len(values)
+    if n < 6:
+        return 1.0
+    a = values[:-2]
+    b = values[1:-1]
+    c = values[2:]
+    # 6 ordinal patterns for m=3
+    p0 = (a <= b) & (b <= c)
+    p1 = (a <= c) & (c < b)
+    p2 = (b < a) & (a <= c)
+    p3 = (b <= c) & (c < a)
+    p4 = (c < a) & (a <= b)
+    p5 = (c < b) & (b < a)
+    counts = np.array(
+        [np.sum(p0), np.sum(p1), np.sum(p2), np.sum(p3), np.sum(p4), np.sum(p5)],
+        dtype=np.float64,
+    )
+    tot = float(np.sum(counts))
+    if tot <= 0.0:
+        return 1.0
+    probs = counts[counts > 0] / tot
+    ent = -float(np.sum(probs * np.log(probs)))
+    return float(np.clip(ent / math.log(6.0), 0.0, 1.0))
+
+
+def compute_regime_physics(closes: Sequence[float] | np.ndarray) -> dict[str, Any]:
+    """Regime Physics triad: DFA-1 Hurst + Lo-MacKinlay VR(4) + Bandt-Pompe PE(3) + KER(20)."""
+    c = _to_float_array(closes)
+    c = c[c > 0.0]
+    n = len(c)
+    if n < 24:
+        return {
+            "hurst_dfa": 0.5,
+            "vr4": 1.0,
+            "pe3": 1.0,
+            "ker20": 0.0,
+            "regime": "TRANSITION",
+        }
+
+    log_c = np.log(c)
+    r1 = np.diff(log_c)
+    hurst = _hurst_dfa1(r1)
+
+    var1 = float(np.var(r1, ddof=1)) if len(r1) > 2 else 0.0
+    r4 = log_c[4:] - log_c[:-4]
+    var4 = float(np.var(r4, ddof=1)) if len(r4) > 2 else 0.0
+    vr4 = float(np.clip(var4 / max(4.0 * var1, 1e-12), 0.05, 4.0)) if var1 > 1e-12 else 1.0
+
+    pe3 = _permutation_entropy_m3(c[-min(n, 120) :])
+
+    k_win = min(n - 1, 20)
+    net_disp = abs(float(c[-1] - c[-1 - k_win]))
+    path_len = float(np.sum(np.abs(np.diff(c[-1 - k_win :]))))
+    ker20 = float(np.clip(net_disp / max(path_len, 1e-12), 0.0, 1.0))
+    slope_sign = 1 if float(c[-1] - c[-1 - k_win]) >= 0.0 else -1
+
+    if ((hurst >= 0.58 and vr4 >= 1.10) or ker20 >= 0.45) and pe3 <= 0.93:
+        regime: Literal["TREND_UP", "TREND_DN", "RANGE", "NOISE", "TRANSITION"] = (
+            "TREND_UP" if slope_sign > 0 else "TREND_DN"
+        )
+    elif hurst <= 0.44 and vr4 <= 0.90:
+        regime = "RANGE"
+    elif pe3 >= 0.94 and ker20 <= 0.30:
+        regime = "NOISE"
+    else:
+        regime = "TRANSITION"
+
+    return {
+        "hurst_dfa": round(hurst, 4),
+        "vr4": round(vr4, 4),
+        "pe3": round(pe3, 4),
+        "ker20": round(ker20, 4),
+        "regime": regime,
+    }
+
+
+def compute_bns_semivariance_and_jump(
+    closes_1m: Sequence[float] | np.ndarray,
+    *,
+    window: int = 60,
+) -> dict[str, float]:
+    """Barndorff-Nielsen & Shephard realized semivariance and jump-ratio test."""
+    c = _to_float_array(closes_1m)
+    c = c[c > 0.0]
+    if len(c) < 6:
+        return {
+            "rv_bps2": 0.0,
+            "bv_bps2": 0.0,
+            "jump_ratio": 0.0,
+            "signed_jump_ratio": 0.0,
+            "rs_plus_bps2": 0.0,
+            "rs_minus_bps2": 0.0,
+        }
+    tail = c[-min(len(c), max(6, int(window) + 1)) :]
+    r_bps = np.diff(np.log(tail)) * 10_000.0
+    rv = float(np.sum(r_bps * r_bps))
+    bv = float((math.pi / 2.0) * np.sum(np.abs(r_bps[1:]) * np.abs(r_bps[:-1])))
+    jump_var = max(0.0, rv - bv)
+    jump_ratio = float(np.clip(jump_var / max(rv, 1e-12), 0.0, 1.0)) if rv > 1e-12 else 0.0
+
+    rs_plus = float(np.sum(r_bps[r_bps > 0.0] ** 2))
+    rs_minus = float(np.sum(r_bps[r_bps < 0.0] ** 2))
+    signed_jump = float(np.clip((rs_plus - rs_minus) / max(rv, 1e-12), -1.0, 1.0)) if rv > 1e-12 else 0.0
+
+    return {
+        "rv_bps2": round(rv, 4),
+        "bv_bps2": round(bv, 4),
+        "jump_ratio": round(jump_ratio, 6),
+        "signed_jump_ratio": round(signed_jump, 6),
+        "rs_plus_bps2": round(rs_plus, 4),
+        "rs_minus_bps2": round(rs_minus, 4),
+    }
+
+
+def compute_oi_price_quadrant(
+    price_chg_pct: float,
+    oi_chg_pct: float,
+    *,
+    min_oi_pct: float = 0.25,
+) -> Literal["LONG_BUILD", "SHORT_COVER", "SHORT_BUILD", "LONG_CAP", "NEUTRAL"]:
+    """4-Quadrant OI-Price positioning taxonomy."""
+    p = float(price_chg_pct)
+    oi = float(oi_chg_pct)
+    if not (math.isfinite(p) and math.isfinite(oi)) or abs(oi) < float(min_oi_pct) or abs(p) < 1e-9:
+        return "NEUTRAL"
+    if p > 0.0 and oi > 0.0:
+        return "LONG_BUILD"
+    if p > 0.0 and oi < 0.0:
+        return "SHORT_COVER"
+    if p < 0.0 and oi > 0.0:
+        return "SHORT_BUILD"
+    return "LONG_CAP"
+
+
+def compute_perp_spot_divergence(
+    perp_px: float,
+    spot_px: float,
+    cvd_perp_z: float,
+    cvd_spot_z: float,
+) -> dict[str, Any]:
+    """Perp-vs-Spot basis and orderflow divergence detector."""
+    pp = float(perp_px)
+    sp = float(spot_px)
+    if pp <= 0.0 or sp <= 0.0 or not (math.isfinite(pp) and math.isfinite(sp)):
+        return {"basis_bps": 0.0, "ps_div": 0.0, "tag": "NEUTRAL"}
+    basis_bps = (pp - sp) / sp * 10_000.0
+    ps_div = float(cvd_perp_z) - float(cvd_spot_z)
+    if abs(ps_div) >= 1.5 and abs(basis_bps) >= 4.0:
+        tag: Literal["PERP_LED_SQUEEZE", "SPOT_CONFIRMED", "NEUTRAL"] = "PERP_LED_SQUEEZE"
+    elif float(cvd_perp_z) * float(cvd_spot_z) > 0.0 and abs(float(cvd_spot_z)) >= 0.8:
+        tag = "SPOT_CONFIRMED"
+    else:
+        tag = "NEUTRAL"
+    return {
+        "basis_bps": round(basis_bps, 4),
+        "ps_div": round(ps_div, 4),
+        "tag": tag,
+    }
+
+
+def compute_bb_kc_squeeze(
+    ohlcv_15m: Sequence[Any] | np.ndarray,
+    *,
+    bb_period: int = 20,
+    bb_mult: float = 2.0,
+    kc_mult: float = 1.5,
+) -> dict[str, Any]:
+    """TTM Bollinger-inside-Keltner Volatility Squeeze + realized volatility ratio."""
+    _, h, l, c, _ = _extract_ohlcv_arrays(ohlcv_15m)
+    n = len(c)
+    p = max(5, int(bb_period))
+    if n < p + 2:
+        return {"state": "OFF", "rv_ratio": 1.0, "bb_width_bps": 0.0, "kc_width_bps": 0.0}
+
+    prev_c = np.concatenate(([c[0]], c[:-1]))
+    tr = np.maximum.reduce([h - l, np.abs(h - prev_c), np.abs(l - prev_c)])
+
+    def _band_widths_at(idx: int) -> tuple[float, float, float]:
+        seg_c = c[idx - p + 1 : idx + 1]
+        seg_tr = tr[idx - p + 1 : idx + 1]
+        mid = float(np.mean(seg_c))
+        std = float(np.std(seg_c))
+        atr = float(np.mean(seg_tr))
+        bb_half = bb_mult * std
+        kc_half = kc_mult * atr
+        return bb_half, kc_half, mid
+
+    bb_now, kc_now, mid_now = _band_widths_at(n - 1)
+    bb_prev, kc_prev, _ = _band_widths_at(n - 2)
+    sq_now = bb_now < kc_now
+    sq_prev = bb_prev < kc_prev
+
+    if sq_now:
+        state: Literal["ON", "FIRE_UP", "FIRE_DN", "OFF"] = "ON"
+    elif sq_prev and not sq_now:
+        state = "FIRE_UP" if float(c[-1]) >= mid_now else "FIRE_DN"
+    else:
+        state = "OFF"
+
+    rets = np.diff(np.log(np.maximum(c, 1e-12)))
+    rv_short = float(np.std(rets[-min(len(rets), 12) :]))
+    rv_long = float(np.std(rets[-min(len(rets), 96) :]))
+    rv_ratio = float(rv_short / max(rv_long, 1e-12)) if rv_long > 1e-12 else 1.0
+
+    return {
+        "state": state,
+        "rv_ratio": round(rv_ratio, 4),
+        "bb_width_bps": round((2.0 * bb_now) / max(mid_now, 1e-9) * 10_000.0, 2),
+        "kc_width_bps": round((2.0 * kc_now) / max(mid_now, 1e-9) * 10_000.0, 2),
+    }
+
+
+def compute_cross_sectional_funding_z(
+    funding_history_by_symbol: Mapping[str, Sequence[float] | np.ndarray],
+    *,
+    floor_std: float = 0.00005,
+) -> dict[str, dict[str, float]]:
+    """30d robust funding z-score and cross-sectional dispersion `Z_i - median_all(Z)`."""
+    raw_z: dict[str, float] = {}
+    cur_vals: dict[str, float] = {}
+    for sym, series in funding_history_by_symbol.items():
+        arr = _to_float_array(series)
+        if len(arr) == 0:
+            raw_z[sym] = 0.0
+            cur_vals[sym] = 0.0
+            continue
+        cur = float(arr[-1])
+        cur_vals[sym] = cur
+        raw_z[sym] = robust_zscore(cur, arr, floor_std=floor_std)
+
+    if not raw_z:
+        return {}
+    med_z = float(np.median(list(raw_z.values())))
+    return {
+        sym: {
+            "funding_rate": round(cur_vals[sym], 8),
+            "funding_z_30d": round(raw_z[sym], 4),
+            "cs_funding_z": round(raw_z[sym] - med_z, 4),
+        }
+        for sym in raw_z
+    }
+
+
+def compute_funding_window_state(
+    utc_timestamp_sec: float,
+    funding_8h_bps: float,
+) -> dict[str, Any]:
+    """8h funding settlement window detector around 00:00 / 08:00 / 16:00 UTC."""
+    sec_in_window = int(float(utc_timestamp_sec)) % 28_800
+    sec_to_next = 28_800 - sec_in_window
+    f_bps = float(funding_8h_bps)
+
+    if sec_to_next <= 2700 and abs(f_bps) >= 3.0:
+        state: Literal["PRE_FUND_EXPENSIVE", "POST_FUND_DRIFT", "NORM"] = "PRE_FUND_EXPENSIVE"
+    elif sec_in_window <= 1800 and abs(f_bps) >= 2.0:
+        state = "POST_FUND_DRIFT"
+    else:
+        state = "NORM"
+
+    return {
+        "state": state,
+        "mins_to_settlement": round(sec_to_next / 60.0, 2),
+        "mins_since_settlement": round(sec_in_window / 60.0, 2),
+        "funding_8h_bps": round(f_bps, 4),
+    }
+
+
+def compute_trade_sign_ac1(
+    trade_sides: Sequence[Any],
+    *,
+    lookback: int = 150,
+    bin_ms: int = 100,
+) -> dict[str, Any]:
+    """Lillo-Mike-Farmer lag-1 trade-sign persistence (supports raw signs or 100ms-binned trades)."""
+    if not trade_sides:
+        return {"ac1": 0.0, "samples": 0, "is_persistent": False}
+
+    first = trade_sides[0]
+    if isinstance(first, Mapping) and ("timestamp" in first or "ts" in first):
+        buckets: dict[int, float] = {}
+        for item in trade_sides:
+            ts = int(item.get("timestamp") or item.get("ts") or 0)
+            b_idx = ts // max(1, int(bin_ms))
+            s_raw = item.get("side")
+            sign = 1.0 if str(s_raw).lower() in ("buy", "b", "long", "1", "+1") else -1.0
+            buckets[b_idx] = buckets.get(b_idx, 0.0) + sign
+        ordered = [np.sign(buckets[k]) for k in sorted(buckets.keys()) if buckets[k] != 0.0]
+        arr = np.asarray(ordered[-int(lookback) :], dtype=np.float64)
+    else:
+        vals: list[float] = []
+        for s in trade_sides[-int(lookback) :]:
+            if isinstance(s, (int, float)):
+                if s != 0:
+                    vals.append(1.0 if s > 0 else -1.0)
+            else:
+                st = str(s).strip().lower()
+                if st in ("buy", "b", "long", "+1", "1"):
+                    vals.append(1.0)
+                elif st in ("sell", "s", "short", "-1"):
+                    vals.append(-1.0)
+        arr = np.asarray(vals, dtype=np.float64)
+
+    if len(arr) < 4:
+        return {"ac1": 0.0, "samples": int(len(arr)), "is_persistent": False}
+
+    x = arr[:-1] - np.mean(arr[:-1])
+    y = arr[1:] - np.mean(arr[1:])
+    denom = float(np.sqrt(np.dot(x, x) * np.dot(y, y)))
+    ac1 = float(np.clip(np.dot(x, y) / denom, -1.0, 1.0)) if denom > 1e-12 else 0.0
+    return {
+        "ac1": round(ac1, 4),
+        "samples": int(len(arr)),
+        "is_persistent": bool(ac1 >= 0.20),
+    }
+
+
+def compute_oi_to_depth2_fragility(
+    oi_usd: float,
+    bid_depth_2pct_usd: float,
+    ask_depth_2pct_usd: float,
+    history_30d: Sequence[float] | np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Liquidation fragility ratio: Open Interest USD / total +-2% orderbook depth USD."""
+    oi = max(0.0, float(oi_usd))
+    tot_depth = max(0.0, float(bid_depth_2pct_usd)) + max(0.0, float(ask_depth_2pct_usd))
+    if tot_depth <= 1e-9:
+        return {"fragility_ratio": 0.0, "fragility_z": 0.0, "is_fragile": False}
+    ratio = oi / tot_depth
+    z = (
+        robust_zscore(ratio, history_30d, floor_std=0.25)
+        if history_30d is not None and len(history_30d) >= 3
+        else 0.0
+    )
+    return {
+        "fragility_ratio": round(ratio, 4),
+        "fragility_z": round(z, 4),
+        "is_fragile": bool(z >= 2.0 or ratio >= 25.0),
+    }
+
+
+def classify_anti_retail_interaction(
+    *,
+    regime: str,
+    jump_ratio: float = 0.0,
+    oi_quadrant: str = "NEUTRAL",
+    absorption_tag: str = "NONE",
+    vpin: float = 0.0,
+    kyle_lambda_z: float = 0.0,
+    squeeze_state: str = "OFF",
+) -> dict[str, Any]:
+    """Formal anti-retail decision tree: TREND_FOLLOW | SWEEP_AND_RECLAIM | STRICT_HOLD."""
+    reg = str(regime or "TRANSITION").upper()
+    oi_q = str(oi_quadrant or "NEUTRAL").upper()
+    abs_tag = str(absorption_tag or "NONE").upper()
+    sq = str(squeeze_state or "OFF").upper()
+
+    if float(vpin) >= 0.78 or float(jump_ratio) >= 0.70 or float(kyle_lambda_z) >= 3.5 or reg == "NOISE":
+        return {
+            "mode": "STRICT_HOLD",
+            "reason": f"TOXIC_OR_NOISE(reg={reg},vpin={vpin:.2f},jump={jump_ratio:.2f},lam_z={kyle_lambda_z:.2f})",
+        }
+
+    if reg == "RANGE" and (abs_tag != "NONE" or oi_q in ("SHORT_COVER", "LONG_CAP")):
+        return {
+            "mode": "SWEEP_AND_RECLAIM",
+            "reason": f"RANGE_ABSORPTION_RECLAIM(abs={abs_tag},oi={oi_q})",
+        }
+
+    if reg in ("TREND_UP", "TREND_DN") and oi_q in ("LONG_BUILD", "SHORT_BUILD", "NEUTRAL"):
+        return {
+            "mode": "TREND_FOLLOW",
+            "reason": f"HEALTHY_TREND_FLOW(reg={reg},oi={oi_q},sq={sq})",
+        }
+
+    if sq in ("FIRE_UP", "FIRE_DN") and float(vpin) < 0.68:
+        return {
+            "mode": "TREND_FOLLOW",
+            "reason": f"VOLATILITY_SQUEEZE_FIRE(sq={sq},oi={oi_q})",
+        }
+
+    return {
+        "mode": "STRICT_HOLD",
+        "reason": f"UNCONFIRMED_INTERACTION(reg={reg},oi={oi_q},abs={abs_tag})",
+    }
+
+
+__all__ = [
+    "classify_anti_retail_interaction",
+    "compute_bb_kc_squeeze",
+    "compute_bns_semivariance_and_jump",
+    "compute_cross_exchange_lead_lag",
+    "compute_cross_sectional_funding_z",
+    "compute_cusum_bar_trigger",
+    "compute_funding_window_state",
+    "compute_hawkes_intensity_ratio",
+    "compute_kyle_lambda_and_vpin_proxy",
+    "compute_mlofi_step",
+    "compute_oi_price_quadrant",
+    "compute_oi_to_depth2_fragility",
+    "compute_orderbook_slope_and_depletion",
+    "compute_perp_spot_divergence",
+    "compute_regime_physics",
+    "compute_stoikov_microprice_drift",
+    "compute_trade_sign_ac1",
+    "compute_vpin_from_trades",
+    "detect_orderbook_absorption",
+    "robust_zscore",
+]
