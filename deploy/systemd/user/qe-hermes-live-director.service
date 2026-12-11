@@ -8,6 +8,7 @@ StartLimitBurst=3
 [Service]
 Type=simple
 WorkingDirectory=%h/QuantumEdge
+Environment="PATH=/home/layman/.local/bin:/usr/local/bin:/usr/bin:/bin"
 Environment=PYTHONPATH=src:.
 Environment=REAL_TRADING=false
 Environment=HERMES_HOME=%h/QuantumEdge/runtime/hermes_live_director_home
@@ -15,6 +16,7 @@ Environment=QE_LLM_CLOUD_MODEL=gemini-4-hydrogen-medium
 Environment=QE_POLICY_BRIDGE_URL=http://127.0.0.1:8765
 Environment=QE_POLICY_BRIDGE_TOKEN_FILE=/dev/shm/quantumedge/policy_bridge.token
 ExecStartPre=/usr/bin/mkdir -p /dev/shm/quantumedge/qe_hermes_live %h/QuantumEdge/runtime/hermes_live_director_home
+ExecStartPre=/usr/bin/chmod 700 %h/QuantumEdge/runtime/hermes_live_director_home
 ExecStart=%h/QuantumEdge/.venv/bin/python -u -m tools.run_hermes_live_director \
  --hermes-home %h/QuantumEdge/runtime/hermes_live_director_home \
  --model gemini-4-hydrogen-medium \

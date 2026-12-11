@@ -299,6 +299,7 @@ class HermesLiveDirectorOrchestrator:
     max_tokens_before_compact: int = 75_000
     poll_interval_sec: float = 2.0
     turn_timeout_sec: float = 240.0
+    bridge_timeout_sec: float = 15.0
     backup_reports_dir: Path | None = REPO_ROOT / "reports" / "hermes_journal_backups"
     turn_runner: Callable[[str, str, Path], tuple[int, int]] | None = None
 
@@ -306,6 +307,9 @@ class HermesLiveDirectorOrchestrator:
     wakeups_in_epoch: int = 0
     cumulative_tokens_in_epoch: int = 0
     total_wakeups: int = 0
+    session_established_in_epoch: bool = False
+    active_resume_session_id: str | None = None
+    last_stderr: str = ""
     compaction_checkpoints: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -364,33 +368,60 @@ class HermesLiveDirectorOrchestrator:
         self.epoch = next_epoch
         self.wakeups_in_epoch = 0
         self.cumulative_tokens_in_epoch = 0
+        self.session_established_in_epoch = False
+        self.active_resume_session_id = None
         return ckpt
 
-    def _invoke_hermes_cli(self, session_id: str, prompt: str, ram_dir: Path) -> tuple[int, int]:
-        query_file = ram_dir / f"wakeup_query_{session_id}.txt"
-        usage_file = ram_dir / f"wakeup_usage_{session_id}.json"
-        query_file.write_text(prompt, encoding="utf-8")
-        if usage_file.exists():
-            usage_file.unlink()
+    def _rotate_clean_epoch_on_resume_error(self, reason: str) -> None:
+        """Recover from broken/missing resume session by rotating to a clean new epoch."""
+        self.epoch += 1
+        self.wakeups_in_epoch = 0
+        self.cumulative_tokens_in_epoch = 0
+        self.session_established_in_epoch = False
+        self.active_resume_session_id = None
+        print(
+            f"[HERMES_DIRECTOR] resume recovery -> rotated to clean epoch={self.epoch} "
+            f"session={self.current_session_id} reason={reason[:120]}",
+            flush=True,
+        )
 
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "LANG": os.environ.get("LANG", "C.UTF-8"),
-            "REAL_TRADING": "false",
-            "HERMES_HOME": str(self.hermes_home),
-            "HOME": str(self.hermes_home),
-            "XDG_CONFIG_HOME": str(self.hermes_home / "config"),
-            "XDG_DATA_HOME": str(self.hermes_home / "share"),
-            "XDG_CACHE_HOME": str(self.hermes_home / "cache"),
-            "QE_POLICY_BRIDGE_URL": f"http://127.0.0.1:{int(self.bridge_port)}",
-            "QE_POLICY_BRIDGE_TOKEN_FILE": str(self.token_file),
-        }
-        if self.provider == "custom":
-            env["OPENAI_API_KEY"] = self.proxy_key
-            env["OPENAI_BASE_URL"] = self.base_url.rstrip("/")
-            env["HERMES_API_TIMEOUT"] = "180"
+    @staticmethod
+    def _extract_session_id_from_output(output: str) -> str | None:
+        for pat in (
+            r"(?:session[_\s-]*id|resume[_\s-]*id)\s*[:=]\s*([A-Za-z0-9_.:-]{4,80})",
+            r"--resume\s+([A-Za-z0-9_.:-]{4,80})",
+            r"\bSession\s*:\s*([A-Za-z0-9_.:-]{4,80})",
+        ):
+            m = re.search(pat, output or "", flags=re.IGNORECASE)
+            if m:
+                return m.group(1).strip()
+        return None
 
-        cmd = [
+    def build_hermes_cli_command(
+        self,
+        session_id: str,
+        *,
+        query_file: Path,
+        usage_file: Path,
+        is_resume: bool,
+    ) -> list[str]:
+        """Build hermes CLI command: creation flags ONLY on turn #1; zero overrides on resume."""
+        if is_resume:
+            if self.active_resume_session_id:
+                resume_flags = ["--resume", self.active_resume_session_id]
+            else:
+                resume_flags = ["--continue", session_id]
+            return [
+                str(self.hermes_bin),
+                "--usage-file",
+                str(usage_file),
+                "chat",
+                *resume_flags,
+                "--query-file",
+                str(query_file),
+                "--oneshot",
+            ]
+        return [
             str(self.hermes_bin),
             "--usage-file",
             str(usage_file),
@@ -408,13 +439,67 @@ class HermesLiveDirectorOrchestrator:
             str(query_file),
             "--oneshot",
         ]
+
+    def _invoke_hermes_cli(self, session_id: str, prompt: str, ram_dir: Path) -> tuple[int, int]:
+        query_file = ram_dir / f"wakeup_query_{session_id}.txt"
+        usage_file = ram_dir / f"wakeup_usage_{session_id}.json"
+        query_file.write_text(prompt, encoding="utf-8")
+        if usage_file.exists():
+            usage_file.unlink()
+
+        env = {
+            "PATH": os.environ.get("PATH", "/home/layman/.local/bin:/usr/local/bin:/usr/bin:/bin"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "REAL_TRADING": "false",
+            "HERMES_HOME": str(self.hermes_home),
+            "HOME": str(self.hermes_home),
+            "XDG_CONFIG_HOME": str(self.hermes_home / "config"),
+            "XDG_DATA_HOME": str(self.hermes_home / "share"),
+            "XDG_CACHE_HOME": str(self.hermes_home / "cache"),
+            "QE_POLICY_BRIDGE_URL": f"http://127.0.0.1:{int(self.bridge_port)}",
+            "QE_POLICY_BRIDGE_TOKEN_FILE": str(self.token_file),
+            "QE_POLICY_BRIDGE_TIMEOUT_SEC": str(self.bridge_timeout_sec),
+        }
+        if self.provider == "custom":
+            env["OPENAI_API_KEY"] = self.proxy_key
+            env["OPENAI_BASE_URL"] = self.base_url.rstrip("/")
+            env["HERMES_API_TIMEOUT"] = "180"
+
+        is_resume = bool(self.session_established_in_epoch)
+        cmd = self.build_hermes_cli_command(
+            session_id,
+            query_file=query_file,
+            usage_file=usage_file,
+            is_resume=is_resume,
+        )
         proc = subprocess.run(
             cmd,
             cwd=str(self.hermes_home),
             env=env,
             timeout=self.turn_timeout_sec,
+            capture_output=True,
+            text=True,
             check=False,
         )
+        stdout_txt = proc.stdout or ""
+        stderr_txt = proc.stderr or ""
+        self.last_stderr = stderr_txt
+        if stdout_txt.strip():
+            print(stdout_txt.rstrip(), flush=True)
+        if proc.returncode != 0:
+            safe_cmd = " ".join(cmd)
+            print(
+                f"[HERMES_DIRECTOR_ERR] rc={proc.returncode} is_resume={is_resume} "
+                f"cmd={safe_cmd!r} stderr={stderr_txt.strip()[:400]!r}",
+                flush=True,
+            )
+            return int(proc.returncode), 0
+
+        if not is_resume:
+            extracted = self._extract_session_id_from_output(stdout_txt + "\n" + stderr_txt)
+            if extracted:
+                self.active_resume_session_id = extracted
+
         used_tokens = estimate_gemini_sp_tokens(prompt) + 350
         if usage_file.is_file():
             try:
@@ -428,22 +513,38 @@ class HermesLiveDirectorOrchestrator:
                         used_tokens = int(t_val)
             except Exception:
                 pass
-        return int(proc.returncode), int(used_tokens)
+        return 0, int(used_tokens)
 
     def run_single_wakeup_turn(self, wake_reason: str) -> HermesTurnResult:
         ckpt = self.maybe_compact_context()
-        is_fresh = (self.wakeups_in_epoch == 0)
+        is_fresh = not self.session_established_in_epoch
         prompt = self.build_wakeup_prompt(wake_reason, is_fresh_epoch=is_fresh)
         ram_dir = get_ram_tmp_dir("hermes_director")
         runner = self.turn_runner or self._invoke_hermes_cli
-        rc, tokens_used = runner(self.current_session_id, prompt, ram_dir)
-        self.wakeups_in_epoch += 1
+        sid_used = self.current_session_id
+        self.last_stderr = ""
+        rc, tokens_used = runner(sid_used, prompt, ram_dir)
         self.total_wakeups += 1
-        self.cumulative_tokens_in_epoch += max(0, int(tokens_used))
+        if rc == 0:
+            self.session_established_in_epoch = True
+            self.wakeups_in_epoch += 1
+            self.cumulative_tokens_in_epoch += max(0, int(tokens_used))
+            reported_tokens = max(0, int(tokens_used))
+        else:
+            reported_tokens = 0
+            err_low = self.last_stderr.lower()
+            if not is_fresh and (
+                rc == 2
+                or "not found" in err_low
+                or "no session" in err_low
+                or "resume" in err_low
+                or "creation overrides" in err_low
+            ):
+                self._rotate_clean_epoch_on_resume_error(self.last_stderr or f"rc={rc}")
         return HermesTurnResult(
             return_code=rc,
-            total_tokens_used=tokens_used,
-            session_id=self.current_session_id,
+            total_tokens_used=reported_tokens,
+            session_id=sid_used,
             wake_reason=wake_reason,
             compacted_before_turn=(ckpt is not None),
         )
@@ -498,7 +599,7 @@ class HermesLiveDirectorOrchestrator:
         wake_reason = "INITIAL_SESSION_START"
 
         def _fetch_snap() -> dict[str, Any]:
-            return bridge_call("/v1/snapshot")
+            return bridge_call("/v1/snapshot", timeout=self.bridge_timeout_sec)
 
         while time.monotonic() < deadline:
             try:
@@ -509,6 +610,7 @@ class HermesLiveDirectorOrchestrator:
                         "wake_reason": wake_reason,
                         "reason": f"ACTIVE_TURN:{wake_reason}",
                     },
+                    timeout=self.bridge_timeout_sec,
                 )
             except Exception:
                 pass

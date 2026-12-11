@@ -87,7 +87,7 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def bridge_call(route, payload=None):
+def bridge_call(route, payload=None, *, timeout=None):
     """Send bounded, nonredirecting requests to the configured loopback endpoint."""
     if route not in ("/v1/health", "/v1/snapshot", "/v1/policy", "/v1/journal", "/v1/wakeup"):
         raise ValueError("Invalid bridge route")
@@ -111,8 +111,9 @@ def bridge_call(route, payload=None):
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
     opener = build_opener(ProxyHandler({}), _NoRedirect())
+    eff_timeout = float(timeout) if timeout is not None else float(os.environ.get("QE_POLICY_BRIDGE_TIMEOUT_SEC", "15.0"))
     try:
-        response = opener.open(request, timeout=3)
+        response = opener.open(request, timeout=eff_timeout)
     except HTTPError as exc:
         response = exc
     with response:

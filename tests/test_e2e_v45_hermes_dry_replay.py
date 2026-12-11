@@ -467,6 +467,8 @@ def test_systemd_user_units_syntax_and_safety_invariants() -> None:
     assert "runtime/hermes_live_director_home" in dir_txt
     assert "/.hermes" not in dir_txt
     assert "Restart=no" in dir_txt
+    assert 'Environment="PATH=/home/layman/.local/bin:' in dir_txt
+    assert "ExecStartPre=/usr/bin/chmod 700 %h/QuantumEdge/runtime/hermes_live_director_home" in dir_txt
 
     if shutil.which("systemd-analyze"):
         proc = subprocess.run(
@@ -476,3 +478,67 @@ def test_systemd_user_units_syntax_and_safety_invariants() -> None:
             check=False,
         )
         assert proc.returncode == 0, f"systemd-analyze verify failed: {proc.stderr}"
+
+
+def test_hermes_live_director_resume_cli_flags_and_rc2_recovery(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from tools.run_hermes_live_director import HermesLiveDirectorOrchestrator
+
+    hermes_home = tmp_path / "hermes_live_director_home"
+    hermes_home.mkdir(mode=0o700)
+    journal = TradingJournal(ram_dir=tmp_path / "journal")
+    orch = HermesLiveDirectorOrchestrator(
+        hermes_home=hermes_home,
+        journal=journal,
+        backup_reports_dir=tmp_path / "backups",
+        bridge_timeout_sec=15.0,
+    )
+
+    recorded_cmds: list[list[str]] = []
+    responses = [
+        # Turn 1: fresh epoch creation succeeds and emits real session_id
+        SimpleNamespace(returncode=0, stdout="OK\nSession: real-sess-abc123\n", stderr=""),
+        # Turn 2: resume succeeds with zero creation overrides
+        SimpleNamespace(returncode=0, stdout="OK resumed\n", stderr=""),
+        # Turn 3: resume fails with rc=2 (missing session) -> must NOT inflate tokens and must rotate epoch
+        SimpleNamespace(returncode=2, stdout="", stderr="Error: session not found on resume"),
+    ]
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        recorded_cmds.append(list(cmd))
+        return responses.pop(0)
+
+    monkeypatch.setattr("tools.run_hermes_live_director.subprocess.run", _fake_run)
+
+    # Turn 1 (creation)
+    r1 = orch.run_single_wakeup_turn("INITIAL_SESSION_START")
+    assert r1.return_code == 0
+    assert r1.total_tokens_used > 0
+    assert orch.session_established_in_epoch is True
+    assert orch.active_resume_session_id == "real-sess-abc123"
+    cmd1 = recorded_cmds[0]
+    assert "--model" in cmd1
+    assert "--provider" in cmd1
+    assert "--toolsets" in cmd1
+    assert "--create-if-missing" in cmd1
+
+    # Turn 2 (resume): MUST NOT include any creation overrides
+    tokens_after_t1 = orch.cumulative_tokens_in_epoch
+    r2 = orch.run_single_wakeup_turn("TIMER_EXPIRED:180s")
+    assert r2.return_code == 0
+    assert orch.cumulative_tokens_in_epoch > tokens_after_t1
+    cmd2 = recorded_cmds[1]
+    assert "--resume" in cmd2
+    assert "real-sess-abc123" in cmd2
+    for forbidden in ("-m", "--model", "--provider", "-t", "--toolsets", "--create-if-missing"):
+        assert forbidden not in cmd2
+
+    # Turn 3 (rc=2 on resume): zero token inflation + clean epoch rotation
+    r3 = orch.run_single_wakeup_turn("TIMER_EXPIRED:180s")
+    assert r3.return_code == 2
+    assert r3.total_tokens_used == 0
+    assert orch.epoch == 2
+    assert orch.session_established_in_epoch is False
+    assert orch.active_resume_session_id is None
+    assert orch.cumulative_tokens_in_epoch == 0
