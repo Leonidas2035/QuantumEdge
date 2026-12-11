@@ -577,14 +577,12 @@ def compute_regime_physics(closes: Sequence[float] | np.ndarray) -> dict[str, An
     ker20 = float(np.clip(net_disp / max(path_len, 1e-12), 0.0, 1.0))
     slope_sign = 1 if float(c[-1] - c[-1 - k_win]) >= 0.0 else -1
 
-    if ((hurst >= 0.58 and vr4 >= 1.10) or ker20 >= 0.45) and pe3 <= 0.93:
-        regime: Literal["TREND_UP", "TREND_DN", "RANGE", "NOISE", "TRANSITION"] = (
-            "TREND_UP" if slope_sign > 0 else "TREND_DN"
-        )
-    elif hurst <= 0.44 and vr4 <= 0.90:
+    if pe3 > 0.985 and 0.92 <= vr4 <= 1.08 and ker20 < 0.08:
+        regime: Literal["TREND_UP", "TREND_DN", "RANGE", "NOISE", "TRANSITION"] = "NOISE"
+    elif (vr4 > 1.12 or hurst > 0.55 or ker20 >= 0.22) and (ker20 >= 0.22 or pe3 <= 0.94):
+        regime = "TREND_UP" if slope_sign > 0 else "TREND_DN"
+    elif vr4 < 0.88 or hurst < 0.46:
         regime = "RANGE"
-    elif pe3 >= 0.94 and ker20 <= 0.30:
-        regime = "NOISE"
     else:
         regime = "TRANSITION"
 

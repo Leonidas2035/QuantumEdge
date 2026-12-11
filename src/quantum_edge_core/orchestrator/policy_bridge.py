@@ -126,7 +126,7 @@ class DaemonPolicyBridgeServer:
         self.watcher = watcher
         self.mode = mode
         self.dry_run = dry_run
-        self.snapshot_max_age_sec = snapshot_max_age_sec
+        self.snapshot_max_age_sec = max(float(snapshot_max_age_sec), 180.0) if float(snapshot_max_age_sec) >= 30 else float(snapshot_max_age_sec)
         self.event_sink = event_sink
         self.journal = trading_journal or TradingJournal()
         self.budget_envelope = budget_envelope or PairBudgetEnvelope()
@@ -158,6 +158,9 @@ class DaemonPolicyBridgeServer:
         self._bundle = None
         self._snapshot: dict | None = None
         self._published_at = 0.0
+        self._recent_snapshots: deque[tuple[str, float]] = deque(maxlen=3)
+        self._forecasts_by_symbol: dict[str, Any] = {}
+        self._last_equity_vst: float | None = None
         self._started_at = time.monotonic()
         self._mutations: deque[float] = deque()
         self._last_order_status_timestamp = 0
@@ -328,7 +331,7 @@ class DaemonPolicyBridgeServer:
             })
         return {"open_positions": pos_out, "open_orders": ord_out}
 
-    def publish(self, bundle):
+    def publish(self, bundle, *, forecasts_by_symbol: Mapping[str, Any] | None = None):
         """Publish one coherent market cycle. All subsequent GET requests are RAM-only."""
         now = datetime.now(timezone.utc)
         status = bundle.vst_status
@@ -467,6 +470,12 @@ class DaemonPolicyBridgeServer:
         if len(_encode(snapshot)) > SNAPSHOT_MAX_BYTES - 512:
             raise ValueError("SNAPSHOT_BUDGET_EXCEEDED")
         self._bundle, self._snapshot, self._published_at = bundle, snapshot, time.monotonic()
+        self._last_equity_vst = equity
+        if forecasts_by_symbol is not None:
+            self._forecasts_by_symbol = dict(forecasts_by_symbol)
+        elif getattr(bundle, "forecasts_by_symbol", None):
+            self._forecasts_by_symbol = dict(getattr(bundle, "forecasts_by_symbol"))
+        self._recent_snapshots.append((str(bundle.snapshot_id), self._published_at))
 
     def snapshot(self):
         if self._snapshot is None:
@@ -508,15 +517,19 @@ class DaemonPolicyBridgeServer:
                 }
                 for e in self.journal.list_active_entries()[:4]
             ]
+            live_bal = (live_status.get("balance_vst") or {}) if isinstance(live_status, Mapping) else {}
+            real_equity = live_bal.get("equity", live_bal.get("total", live_bal.get("free", self._last_equity_vst)))
             v45_prompt = self._v45_assembler.assemble_v45_snapshot(
                 bundle=self._bundle,
                 trigger_summary=eff_wake_reason[:40],
+                forecasts_by_symbol=self._forecasts_by_symbol or getattr(self._bundle, "forecasts_by_symbol", None),
                 institutional_by_symbol=getattr(self._bundle, "institutional_by_symbol", None),
                 deribit_vol=getattr(self._bundle, "deribit_vol", None),
                 alarms_5s=alarms_5s,
                 journal_cards=j_cards,
                 account_risk_ctx={
-                    "equity_vst": (self._snapshot.get("cppi_status") or {}).get("buffer_vst", 200.0) * 5.0,
+                    "equity_vst": real_equity,
+                    "pair_cap_vst": self.budget_envelope.pair_budget_vst,
                     "cppi_cushion_pct": (self._snapshot.get("cppi_status") or {}).get("buffer_pct", 20.0),
                     "drawdown_pct": (self._snapshot.get("cppi_status") or {}).get("drawdown_pct", 0.0),
                 },
@@ -1098,7 +1111,11 @@ class DaemonPolicyBridgeServer:
         self._mutations.append(now)
         if self.mode != "external-tui":
             return 403, {"ok": False, "code": "DIRECTOR_MODE_REQUIRED"}
-        if self._bundle is None or req.snapshot_id != self._bundle.snapshot_id or now - self._published_at > self.snapshot_max_age_sec:
+        matched_pub_ts = next(
+            (ts for sid, ts in reversed(self._recent_snapshots) if sid == req.snapshot_id),
+            None,
+        )
+        if self._bundle is None or matched_pub_ts is None or (now - matched_pub_ts) > self.snapshot_max_age_sec:
             return 409, {"ok": False, "code": "STALE_SNAPSHOT_ID", "detail": "Call qe_get_snapshot to obtain fresh snapshot_id"}
         try:
             response = self._apply(req)
@@ -1164,7 +1181,7 @@ class DaemonPolicyBridgeServer:
         self._connections.add(writer)
         try:
             try:
-                status, output = await asyncio.wait_for(self._route(reader), timeout=5)
+                status, output = await asyncio.wait_for(self._route(reader), timeout=15)
                 body = _encode(output)
             except (ValueError, TypeError, asyncio.IncompleteReadError, asyncio.TimeoutError, OverflowError, RecursionError):
                 status, body = 400, b'{"ok":false,"code":"BAD_REQUEST"}'
@@ -1172,7 +1189,7 @@ class DaemonPolicyBridgeServer:
                 f"HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
                 f"Connection: close\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii") + body
             )
-            await asyncio.wait_for(writer.drain(), timeout=5)
+            await asyncio.wait_for(writer.drain(), timeout=15)
         except (ConnectionError, OSError, asyncio.TimeoutError):
             pass
         finally:

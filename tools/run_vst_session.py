@@ -631,6 +631,9 @@ def validate_shark_startup(args, symbols):
         raise ValueError("Invalid Shark sizing or protection settings")
 
 
+_EXT_SIGNAL_ERR_LOGGED = False
+
+
 def _enrich_bundle_v45_signals(
     bundle: Any,
     *,
@@ -642,6 +645,7 @@ def _enrich_bundle_v45_signals(
     Strictly preserves execution-venue VST `spread_bps` (Signal Feed != Execution Feed).
     Returns `drift_alert_active` bool.
     """
+    global _EXT_SIGNAL_ERR_LOGGED
     from quantum_edge_core.market_data.institutional_features import (
         classify_anti_retail_interaction,
         compute_bb_kc_squeeze,
@@ -651,6 +655,7 @@ def _enrich_bundle_v45_signals(
         compute_funding_window_state,
         compute_kyle_lambda_and_vpin_proxy,
         compute_oi_price_quadrant,
+        compute_perp_spot_divergence,
         compute_regime_physics,
     )
 
@@ -660,11 +665,8 @@ def _enrich_bundle_v45_signals(
         fr = (ctx.get("derivatives") or {}).get("funding_rate")
         if isinstance(fr, (int, float)):
             funding_map[sym] = float(fr)
-    cs_fz_map = compute_cross_sectional_funding_z(funding_map) if funding_map else {}
-    try:
-        fwin = compute_funding_window_state(int(time.time() * 1000), 0.0)
-    except Exception:
-        fwin = {"phase": "NA"}
+    cs_fz_map = compute_cross_sectional_funding_z(funding_map) if len(funding_map) >= 2 else {}
+    now_sec = time.time()
 
     deribit_vol: dict[str, Any] | None = None
     if signal_client is not None:
@@ -672,9 +674,13 @@ def _enrich_bundle_v45_signals(
             dv = signal_client.fetch_deribit_forward_signals("BTC")
             if dv is not None:
                 deribit_vol = dv.to_dict() if hasattr(dv, "to_dict") else dict(dv.__dict__)
-        except Exception:
+        except Exception as exc:
+            if not _EXT_SIGNAL_ERR_LOGGED:
+                _EXT_SIGNAL_ERR_LOGGED = True
+                print(f"[SIGNAL_FEED_WARN] PublicSignalFeedClient Deribit failed: {type(exc).__name__}: {exc}", flush=True)
             deribit_vol = None
 
+    feats_map = getattr(bundle, "features_by_symbol", None) or {}
     drift_active = False
     for sym, ctx in (bundle.contexts_by_symbol or {}).items():
         bars_15m = (ctx.get("ohlcv_by_tf") or {}).get("15m") or []
@@ -683,9 +689,18 @@ def _enrich_bundle_v45_signals(
             for b in bars_15m
             if (isinstance(b, dict) and b.get("close") is not None) or (isinstance(b, (list, tuple)) and len(b) >= 5)
         ]
+        fr_raw = funding_map.get(sym)
+        funding_8h_bps = float(fr_raw) * 10_000.0 if fr_raw is not None else 0.0
+        try:
+            fwin = compute_funding_window_state(now_sec, funding_8h_bps)
+        except Exception:
+            fwin = {"state": "NORM"}
+        mf = feats_map.get(sym)
         row: dict[str, Any] = {
-            "cs_funding_z": cs_fz_map.get(sym),
-            "fund_win": fwin.get("phase") if isinstance(fwin, dict) else "NA",
+            "cs_funding_z": cs_fz_map.get(sym, round(funding_8h_bps, 2) if fr_raw is not None else None),
+            "fund_win": fwin.get("state", "NORM") if isinstance(fwin, dict) else "NORM",
+            "beta_to_btc": (getattr(mf, "beta_to_btc", None) if mf is not None else (1.0 if sym == "BTCUSDT" else None)),
+            "resid_alpha_4h_bps": (getattr(mf, "resid_alpha_4h_bps", None) if mf is not None else (0.0 if sym == "BTCUSDT" else None)),
         }
         if len(closes) >= 20:
             try:
@@ -705,8 +720,12 @@ def _enrich_bundle_v45_signals(
             except Exception:
                 pass
             try:
-                cus = compute_cusum_bar_trigger(closes)
-                row["cusum_signal"] = cus.get("cusum_signal")
+                rets_bps = [
+                    (closes[i] - closes[i - 1]) / max(closes[i - 1], 1e-9) * 10_000.0
+                    for i in range(1, len(closes))
+                ]
+                cus = compute_cusum_bar_trigger(rets_bps)
+                row["cusum_signal"] = cus.get("signal", 0)
             except Exception:
                 pass
         if len(bars_15m) >= 20:
@@ -717,7 +736,7 @@ def _enrich_bundle_v45_signals(
                 pass
             try:
                 sqz = compute_bb_kc_squeeze(bars_15m)
-                row["bb_kc_squeeze_rv"] = sqz.get("bb_kc_squeeze_rv")
+                row["bb_kc_squeeze_rv"] = sqz.get("rv_ratio")
             except Exception:
                 pass
         if signal_client is not None:
@@ -731,11 +750,29 @@ def _enrich_bundle_v45_signals(
                     )
                     px_delta_pct = (closes[-1] - closes[-2]) / max(closes[-2], 1e-9) * 100.0
                     row["oi_quad"] = compute_oi_price_quadrant(px_delta_pct, oi_delta_pct)
+            except Exception as exc:
+                if not _EXT_SIGNAL_ERR_LOGGED:
+                    _EXT_SIGNAL_ERR_LOGGED = True
+                    print(f"[SIGNAL_FEED_WARN] PublicSignalFeedClient OI({sym}) failed: {type(exc).__name__}: {exc}", flush=True)
+            try:
+                spot_q = signal_client.fetch_spot_price(sym)
+                last_p = (ctx.get("market_snapshot") or {}).get("last_price")
+                if spot_q is not None and last_p:
+                    sp_px = float(getattr(spot_q, "price", 0.0) or 0.0)
+                    if sp_px > 0.0:
+                        psd = compute_perp_spot_divergence(float(last_p), sp_px)
+                        row["ps_div"] = psd.get("basis_bps") if isinstance(psd, dict) else psd
+            except Exception:
+                pass
+        if "oi_quad" not in row and mf is not None and getattr(mf, "oi_delta_1h_pct", None) is not None and len(closes) >= 5:
+            try:
+                px_1h_pct = (closes[-1] - closes[-5]) / max(closes[-5], 1e-9) * 100.0
+                row["oi_quad"] = compute_oi_price_quadrant(px_1h_pct, float(mf.oi_delta_1h_pct))
             except Exception:
                 pass
         try:
             row["anti_retail"] = classify_anti_retail_interaction(
-                regime=str(row.get("regime") or "RANGE"),
+                regime=str(row.get("regime") or "TRANSITION"),
                 oi_quadrant=str(row.get("oi_quad") or "NEUTRAL"),
                 funding_z=float(row.get("cs_funding_z") or 0.0),
                 kyle_lambda_z=0.0,
@@ -1490,12 +1527,13 @@ async def run_persistent_session(
                     bundle = _build_offline_mock_bundle(symbols)
                 watcher.touch_feed_heartbeat()
 
-                forecasts = forecast_provider.build_forecasts(bundle)
+                forecasts = await asyncio.to_thread(forecast_provider.build_forecasts, bundle)
                 for symbol, forecast in forecasts.items():
                     bundle.scenarios_by_symbol[symbol] = orchestrator.evaluate_symbol_scenario(bundle, symbol, forecast)
                 drift_active = False
                 if snapshot_format == "v45":
-                    drift_active = _enrich_bundle_v45_signals(
+                    drift_active = await asyncio.to_thread(
+                        _enrich_bundle_v45_signals,
                         bundle,
                         signal_client=signal_feed_client,
                         drift_detector=drift_detector,
@@ -1512,7 +1550,7 @@ async def run_persistent_session(
                     policy_bridge.entry_cutoff_active = in_entry_cutoff
                     policy_bridge.entry_cutoff_reason = cutoff_reason if in_entry_cutoff else None
                     policy_bridge.drift_alert_active = drift_active
-                    policy_bridge.publish(bundle)
+                    policy_bridge.publish(bundle, forecasts_by_symbol=forecasts)
                     shm.write_atomic("director_snapshot", policy_bridge.snapshot())
                 if external_director:
                     audit = DecisionAuditV1(

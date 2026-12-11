@@ -375,3 +375,144 @@ def test_snapshot_v45_ablation_mock_end_to_end(tmp_path: Path) -> None:
     assert rep["v45"]["true_veto_recall_pct"] == 100.0
     assert (out_dir / "ablation_report.md").exists()
     assert (out_dir / "ablation_report.json").exists()
+
+
+def test_v45_zero_na_on_realistic_prefetched_bundle_and_real_7d_noise_rate() -> None:
+    from quantum_edge_core.contracts.optimization import (
+        ForecastBundleV1,
+        MarketFeatureSetV1,
+        ScenarioEvalV1,
+    )
+    from quantum_edge_core.market_data.institutional_features import compute_regime_physics
+    from tools.run_vst_session import _enrich_bundle_v45_signals
+
+    ctxs = {s: build_synthetic_enriched_context(s) for s in SEVEN_PAIRS}
+    feats = {
+        s: MarketFeatureSetV1(
+            symbol=s,
+            oi_current=125000.0,
+            oi_delta_1h_pct=1.4,
+            oi_delta_4h_pct=2.8,
+            oi_series_points=16,
+            liqmap_used_real_oi=True,
+            beta_to_btc=1.0 if s == "BTCUSDT" else 1.25,
+            corr_to_btc=0.88,
+            resid_alpha_last_bps=12.0,
+            resid_alpha_4h_bps=35.0,
+            btc_4h_regime="UP",
+            btc_4h_p_down=0.10,
+            btc_4h_p_up=0.78,
+        )
+        for s in SEVEN_PAIRS
+    }
+    forecasts = {
+        s: ForecastBundleV1(
+            symbol=s,
+            horizon="15m",
+            regime_probs={"TREND_UP": 0.82, "RANGE": 0.12, "TREND_DOWN": 0.06},
+            regime_maturity="ESTABLISHED",
+            regime_entropy=0.45,
+            cond_vol_bps=38.0,
+            vol_zscore=0.3,
+            return_quantiles_bps={"q05": -55.0, "q25": -15.0, "q50": 18.0, "q75": 48.0, "q95": 95.0},
+            barrier_probs={"up_first": 0.64, "down_first": 0.24, "timeout": 0.12},
+            expected_mfe_bps={"q50": 68.0, "q75": 92.0},
+            expected_mae_bps={"q50": 28.0, "q75": 42.0},
+        )
+        for s in SEVEN_PAIRS
+    }
+    scenarios = {
+        s: SimpleNamespace(
+            long_eval=ScenarioEvalV1(
+                symbol=s,
+                direction="LONG",
+                recommended_order_type="LIMIT",
+                ev_net_market_bps=12.0,
+                ev_net_limit_filled_bps=26.0,
+                ev_uncond_limit_bps=21.0,
+                best_ev_bps=26.0,
+                payoff_ratio=2.1,
+                risk_asymmetry=1.8,
+                rt_cost_market_bps=12.0,
+                rt_cost_limit_bps=4.0,
+                passes_ev_floor=True,
+                limit_fill_prob=0.80,
+            ),
+            short_eval=ScenarioEvalV1(
+                symbol=s,
+                direction="SHORT",
+                recommended_order_type="LIMIT",
+                ev_net_market_bps=-18.0,
+                ev_net_limit_filled_bps=-6.0,
+                ev_uncond_limit_bps=-5.0,
+                best_ev_bps=-6.0,
+                payoff_ratio=0.8,
+                risk_asymmetry=0.6,
+                rt_cost_market_bps=12.0,
+                rt_cost_limit_bps=4.0,
+                passes_ev_floor=False,
+                limit_fill_prob=0.80,
+            ),
+        )
+        for s in SEVEN_PAIRS
+    }
+    bundle = SimpleNamespace(
+        snapshot_id="snap_realistic_v45",
+        contexts_by_symbol=ctxs,
+        features_by_symbol=feats,
+        scenarios_by_symbol=scenarios,
+        market_leader={"btc_4h_closed_ret_bps": 110.0, "btc_4h_live_ret_bps": 55.0, "btc_4h_conflict": False},
+        external_advisory={"macro_regime": "RISK_ON", "mcap_change_24h_pct": 2.3, "btc_dominance_pct": 54.0},
+        vst_status={
+            "balance_vst": {"free": 261600.0, "total": 261600.0, "equity": 261600.0},
+            "open_positions": [],
+            "open_orders": [],
+            "open_orders_count": 0,
+        },
+    )
+    _enrich_bundle_v45_signals(bundle)
+    asm = PrefixContextAssembler(snapshot_format="v45")
+    res = asm.assemble_v45_snapshot(
+        bundle=bundle,
+        forecasts_by_symbol=forecasts,
+        now_ts=1_796_942_400.0,  # 22:00 UTC -> must be US (never OFF)
+    )
+    assert "ACC_RISK|eq=261.6k|pair_cap=1000|" in res.p2_dynamic
+    for sym in SEVEN_PAIRS:
+        line = next(ln for ln in res.p2_dynamic.splitlines() if ln.startswith(f"PAIR_V2|{sym}|"))
+        for bad in (
+            "b=NA",
+            ",s=OFF",
+            "hmm=NA",
+            "fw=NA",
+            "msl=NA",
+            "atr=NA",
+            "sqz=NA",
+            "cus=NA",
+            "vz=NA",
+            "evL=NA",
+            "evS=NA",
+            "tb=NA",
+        ):
+            assert bad not in line, f"Unexpected {bad} in {line}"
+        assert "hmm=U.82" in line
+        assert "evL=+26,evS=-6" in line
+        assert "tb=0.64/0.24" in line
+
+    # Check real 7d 7-pair archive NOISE rate (< 35%) if present locally
+    archive_dir = Path(__file__).resolve().parents[1] / "data" / "arena_7d_7pairs"
+    if archive_dir.exists():
+        import pyarrow.parquet as pq
+
+        noise_cnt = 0
+        tot_cnt = 0
+        for pq_file in sorted(archive_dir.glob("*_ohlcv_15m.parquet")):
+            tbl = pq.read_table(pq_file)
+            closes = [float(x) for x in tbl["close"].to_pylist() if x is not None]
+            for end in range(120, len(closes), 20):
+                reg = compute_regime_physics(closes[end - 120 : end])["regime"]
+                tot_cnt += 1
+                if reg == "NOISE":
+                    noise_cnt += 1
+        assert tot_cnt > 0
+        assert (noise_cnt / tot_cnt) * 100.0 < 35.0

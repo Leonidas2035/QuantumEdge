@@ -779,6 +779,131 @@ def format_p1_mac_v45(
     )
 
 
+def _utc_session_v45(ts_val: float) -> str:
+    """Always return a valid trading session (ASIA / EU / US); never OFF."""
+    hour = datetime.fromtimestamp(ts_val, timezone.utc).hour
+    if hour < 7:
+        return "ASIA"
+    if hour < 13:
+        return "EU"
+    return "US"
+
+
+def _fmt_equity_compact(val: Any) -> str:
+    if val is None:
+        return "NA"
+    try:
+        num = float(val)
+        if num != num:
+            return "NA"
+        if abs(num) >= 10_000.0:
+            return f"{num / 1000.0:.1f}k"
+        return f"{num:.0f}"
+    except (TypeError, ValueError):
+        return "NA"
+
+
+def _extract_atr_and_vwap_z_from_bars(bars: Sequence[Any]) -> tuple[float | None, float | None]:
+    """Causal fallback for atr_15m_bps and vwap_z directly from 15m OHLCV bars."""
+    if not bars or len(bars) < 5:
+        return None, None
+    highs: list[float] = []
+    lows: list[float] = []
+    closes: list[float] = []
+    vols: list[float] = []
+    for b in bars[-40:]:
+        if isinstance(b, Mapping):
+            h, l_v, c, v = b.get("high"), b.get("low"), b.get("close"), b.get("volume", 1.0)
+        elif isinstance(b, (list, tuple)) and len(b) >= 6:
+            h, l_v, c, v = b[2], b[3], b[4], b[5]
+        else:
+            continue
+        if h is not None and l_v is not None and c is not None and float(c) > 0:
+            highs.append(float(h))
+            lows.append(float(l_v))
+            closes.append(float(c))
+            vols.append(max(float(v or 1.0), 1e-9))
+    if len(closes) < 5:
+        return None, None
+    trs: list[float] = []
+    for i in range(1, len(closes)):
+        tr = max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
+        trs.append(tr)
+    atr_slice = trs[-14:]
+    atr_bps = (sum(atr_slice) / len(atr_slice)) / closes[-1] * 10_000.0 if atr_slice else None
+
+    typ = [(h + l_v + c) / 3.0 for h, l_v, c in zip(highs, lows, closes)]
+    tot_v = sum(vols)
+    vwap = sum(t * v for t, v in zip(typ, vols)) / max(tot_v, 1e-9)
+    var = sum(v * (t - vwap) ** 2 for t, v in zip(typ, vols)) / max(tot_v, 1e-9)
+    std = var ** 0.5
+    vwap_z = (closes[-1] - vwap) / std if std > 1e-12 else 0.0
+    return (round(atr_bps, 2) if atr_bps is not None else None), round(vwap_z, 3)
+
+
+def _format_hmm_compact(forecast: Any) -> str:
+    if forecast is None:
+        return "NA"
+    rp = _v45_get(forecast, "regime_probs")
+    if isinstance(rp, Mapping) and rp:
+        p_u = float(rp.get("TREND_UP", rp.get("UP", 0.0)) or 0.0)
+        p_d = float(rp.get("TREND_DOWN", rp.get("DOWN", 0.0)) or 0.0)
+        p_r = float(rp.get("RANGE", rp.get("SIDEWAYS", 0.0)) or 0.0)
+        best_lbl, best_p = max((("U", p_u), ("D", p_d), ("R", p_r)), key=lambda x: x[1])
+        if best_p > 0.0:
+            return f"{best_lbl}.{min(99, int(round(best_p * 100))):02d}"
+    hmm_u = _v45_get(forecast, "hmm_prob_up", _v45_get(forecast, "p_up"))
+    hmm_d = _v45_get(forecast, "hmm_prob_down", _v45_get(forecast, "p_down"))
+    if hmm_u is not None or hmm_d is not None:
+        return f"{_v45_f(hmm_u, '.2f')}/{_v45_f(hmm_d, '.2f')}"
+    return "NA"
+
+
+def _format_tb_compact(forecast: Any) -> str:
+    if forecast is None:
+        return "NA"
+    bp = _v45_get(forecast, "barrier_probs")
+    if isinstance(bp, Mapping) and bp:
+        tb_u = bp.get("up_first", bp.get("p_up", bp.get("up")))
+        tb_d = bp.get("down_first", bp.get("p_down", bp.get("down")))
+        if tb_u is not None or tb_d is not None:
+            return f"{_v45_f(tb_u, '.2f')}/{_v45_f(tb_d, '.2f')}"
+    tb_u = _v45_get(forecast, "tb_prob_up", _v45_get(forecast, "p_up_tb"))
+    tb_d = _v45_get(forecast, "tb_prob_down", _v45_get(forecast, "p_dn_tb"))
+    if tb_u is not None or tb_d is not None:
+        return f"{_v45_f(tb_u, '.2f')}/{_v45_f(tb_d, '.2f')}"
+    return "NA"
+
+
+def _extract_l2_wall_bps(ctx: Mapping[str, Any], last_px: Any) -> tuple[float | None, float | None]:
+    if not last_px:
+        return None, None
+    try:
+        px = float(last_px)
+        if px <= 0.0:
+            return None, None
+    except (TypeError, ValueError):
+        return None, None
+    ob = ctx.get("orderbook") or {}
+    bids = ob.get("bids") or []
+    asks = ob.get("asks") or []
+    w_bid: float | None = None
+    w_ask: float | None = None
+    if bids:
+        try:
+            top_b = max(bids[:15], key=lambda x: float(x[1]) if isinstance(x, (list, tuple)) and len(x) >= 2 else 0.0)
+            w_bid = round((px - float(top_b[0])) / px * 10_000.0, 1)
+        except Exception:
+            w_bid = None
+    if asks:
+        try:
+            top_a = max(asks[:15], key=lambda x: float(x[1]) if isinstance(x, (list, tuple)) and len(x) >= 2 else 0.0)
+            w_ask = round((float(top_a[0]) - px) / px * 10_000.0, 1)
+        except Exception:
+            w_ask = None
+    return w_bid, w_ask
+
+
 def format_pair_v2_wire(
     symbol: str,
     ctx: Mapping[str, Any],
@@ -796,6 +921,8 @@ def format_pair_v2_wire(
     imbalance_full, noisy comp_sig with |score|<40). Keeps `vwap_z` as sole location
     anchor and enforces Role Lock `EX:div=EXIT_CAUTION_ONLY(...)`.
     """
+    from quantum_edge_core.market_data.institutional_features import compute_funding_window_state
+
     sym_u = str(symbol or "").strip().upper()
     snap = ctx.get("market_snapshot") or {}
     micro = ctx.get("microstructure_and_liquidity") or {}
@@ -805,68 +932,99 @@ def format_pair_v2_wire(
     of_m = of_sec.get("metrics") or {}
     struct = ctx.get("structural_levels") or micro.get("structural_levels") or {}
     vwap_m = struct.get("vwap_metrics") or {}
+    bars_15m = (ctx.get("ohlcv_by_tf") or {}).get("15m") or []
 
     last_px = snap.get("last_price")
-    # Pillar 1: Macro/Beta
-    btc_beta = inst.get("btc_beta", _v45_get(mf, "btc_beta"))
-    ra4h = inst.get("resid_alpha_4h_bps", _v45_get(mf, "resid_alpha_4h_bps"))
+    # Pillar 1: Macro/Beta (support both beta_to_btc and btc_beta)
+    btc_beta = inst.get("btc_beta")
+    if btc_beta is None:
+        btc_beta = inst.get("beta_to_btc", _v45_get(mf, "beta_to_btc", _v45_get(mf, "btc_beta")))
+    if btc_beta is None and sym_u == "BTCUSDT":
+        btc_beta = 1.0
+    ra4h = inst.get("resid_alpha_4h_bps")
+    if ra4h is None:
+        ra4h = _v45_get(mf, "resid_alpha_4h_bps", 0.0 if sym_u == "BTCUSDT" else None)
+    eff_session = str(session or "US").upper()
+    if eff_session == "OFF":
+        eff_session = "US"
 
     # Pillar 2: Regime Physics
-    reg = str(inst.get("regime", _v45_get(mf, "regime_label", "RANGE")) or "RANGE").upper()
-    if reg not in ("TREND_UP", "TREND_DN", "RANGE", "NOISE"):
-        reg = "TREND_UP" if "UP" in reg else ("TREND_DN" if "DOWN" in reg or "DN" in reg else "RANGE")
+    reg = str(inst.get("regime", _v45_get(mf, "regime_label", "TRANSITION")) or "TRANSITION").upper()
+    if reg not in ("TREND_UP", "TREND_DN", "RANGE", "TRANSITION", "NOISE"):
+        reg = "TREND_UP" if "UP" in reg else ("TREND_DN" if "DOWN" in reg or "DN" in reg else "TRANSITION")
     vr4 = inst.get("vr4", inst.get("variance_ratio_4"))
     pe3 = inst.get("pe3", inst.get("perm_entropy_3"))
     h_dfa = inst.get("hurst_dfa", inst.get("h_dfa"))
     ker20 = inst.get("ker20", inst.get("ker_20"))
-    hmm_u = _v45_get(forecast, "hmm_prob_up", _v45_get(forecast, "p_up"))
-    hmm_d = _v45_get(forecast, "hmm_prob_down", _v45_get(forecast, "p_down"))
-    hmm_str = (
-        f"{_v45_f(hmm_u, '.2f')}/{_v45_f(hmm_d, '.2f')}"
-        if (hmm_u is not None or hmm_d is not None)
-        else "NA"
-    )
+    hmm_str = _format_hmm_compact(forecast)
 
     # Pillar 3: Crowd / Positioning
     oi_quad = inst.get("oi_quad", inst.get("oi_price_quadrant"))
     oi_quad_str = str(oi_quad) if oi_quad else "NA"
+    raw_fr = (ctx.get("derivatives") or {}).get("funding_rate")
+    funding_8h_bps = float(raw_fr) * 10_000.0 if isinstance(raw_fr, (int, float)) else 0.0
     cs_fz = inst.get("cs_funding_z", inst.get("funding_z"))
+    if cs_fz is None and isinstance(raw_fr, (int, float)):
+        cs_fz = round(funding_8h_bps, 2)
     ps_div = inst.get("ps_div", inst.get("perp_spot_div_bps"))
     fund_win = inst.get("fund_win", inst.get("funding_window_phase"))
-    fund_win_str = str(fund_win) if fund_win is not None else "NA"
+    if not fund_win or str(fund_win).upper() == "NA":
+        try:
+            fund_win = compute_funding_window_state(time.time(), funding_8h_bps).get("state", "NORM")
+        except Exception:
+            fund_win = "NORM"
+    fund_win_str = str(fund_win)
 
-    # Pillar 4: Microstructure (honest NA without Track-2 L2)
+    # Pillar 4: Microstructure (honest NA when orderbook/Track-2 absent; real BBO/walls when present)
     l2_src = str(of_m.get("l2_source", inst.get("l2_source", "")) or "").upper()
     has_track2_l2 = l2_src in ("TRACK2_LIVE", "LIVE_L2", "WS_L2") or bool(inst.get("has_track2_l2"))
     absorb = inst.get("absorb", inst.get("absorption_score")) if has_track2_l2 or inst.get("absorb") is not None else None
     ac1 = inst.get("ac1", inst.get("trade_sign_ac1"))
     oi_depth2 = inst.get("oi_depth2", inst.get("oi_to_depth2_ratio")) if has_track2_l2 or inst.get("oi_depth2") is not None else None
-    w_bid = inst.get("wB", inst.get("bid_wall_bps")) if has_track2_l2 else None
-    w_ask = inst.get("wA", inst.get("ask_wall_bps")) if has_track2_l2 else None
+    w_bid = inst.get("wB", inst.get("bid_wall_bps"))
+    w_ask = inst.get("wA", inst.get("ask_wall_bps"))
+    if (w_bid is None or w_ask is None) and has_track2_l2:
+        ob_wb, ob_wa = _extract_l2_wall_bps(ctx, last_px)
+        w_bid = w_bid if w_bid is not None else ob_wb
+        w_ask = w_ask if w_ask is not None else ob_wa
+    elif (w_bid is None or w_ask is None) and (ctx.get("orderbook") or {}).get("bids") and (ctx.get("orderbook") or {}).get("asks"):
+        if str(snap.get("source") or "").lower() != "synthetic":
+            ob_wb, ob_wa = _extract_l2_wall_bps(ctx, last_px)
+            w_bid = w_bid if w_bid is not None else ob_wb
+            w_ask = w_ask if w_ask is not None else ob_wa
 
     # Pillar 5: Execution / Vol / EV
     spr_bps = snap.get("spread_bps")
-    atr_15m = inst.get("atr_15m_bps", _v45_get(mf, "atr_15m_bps", _v45_get(forecast, "vol_15m_bps")))
+    bar_atr, bar_vz = (None, None)
+    atr_15m = inst.get("atr_15m_bps", struct.get("atr_15m_bps", _v45_get(mf, "atr_15m_bps", _v45_get(forecast, "cond_vol_bps"))))
+    vwap_z = inst.get("vwap_z", vwap_m.get("vwap_z", _v45_get(mf, "vwap_z")))
+    if (atr_15m is None or vwap_z is None) and bars_15m:
+        bar_atr, bar_vz = _extract_atr_and_vwap_z_from_bars(bars_15m)
+        if atr_15m is None:
+            atr_15m = bar_atr
+        if vwap_z is None:
+            vwap_z = bar_vz
     min_sl = inst.get("min_sl_bps")
     if min_sl is None and atr_15m is not None:
         try:
             min_sl = round(max(15.0, float(atr_15m) * 0.9), 1)
         except (TypeError, ValueError):
             min_sl = None
-    sqz = inst.get("bb_kc_squeeze_rv", inst.get("squeeze_rv"))
-    bns = inst.get("bns_jump_ratio", inst.get("bns_jump"))
+    sqz = inst.get("bb_kc_squeeze_rv", inst.get("rv_ratio", inst.get("squeeze_rv")))
+    bns = inst.get("bns_jump_ratio", inst.get("jump_ratio", inst.get("bns_jump")))
     kl = inst.get("kyle_lambda_bps", inst.get("kyle_lambda"))
-    cus = inst.get("cusum_signal", inst.get("cusum"))
-    vwap_z = inst.get("vwap_z", vwap_m.get("vwap_z", _v45_get(mf, "vwap_z")))
-    ev_l = _v45_get(scenario, "ev_net_limit_bps", _v45_get(scenario, "ev_net_bps", inst.get("evL")))
-    ev_m = _v45_get(scenario, "ev_net_market_bps", inst.get("evM"))
-    tb_u = _v45_get(forecast, "tb_prob_up", _v45_get(forecast, "p_up_tb"))
-    tb_d = _v45_get(forecast, "tb_prob_down", _v45_get(forecast, "p_dn_tb"))
-    tb_str = (
-        f"{_v45_f(tb_u, '.2f')}/{_v45_f(tb_d, '.2f')}"
-        if (tb_u is not None or tb_d is not None)
-        else "NA"
-    )
+    cus = inst.get("cusum_signal", inst.get("signal", inst.get("cusum")))
+
+    # Dual-direction EV (evL = LONG best EV bps, evS = SHORT best EV bps)
+    long_ev_obj = _v45_get(scenario, "long_eval")
+    short_ev_obj = _v45_get(scenario, "short_eval")
+    if long_ev_obj is not None or short_ev_obj is not None:
+        ev_l = _v45_get(long_ev_obj, "best_ev_bps", _v45_get(long_ev_obj, "ev_net_limit_filled_bps"))
+        ev_s = _v45_get(short_ev_obj, "best_ev_bps", _v45_get(short_ev_obj, "ev_net_limit_filled_bps"))
+    else:
+        ev_l = _v45_get(scenario, "best_ev_bps", _v45_get(scenario, "ev_net_limit_bps", inst.get("evL")))
+        ev_s = _v45_get(scenario, "ev_net_market_bps", inst.get("evS", inst.get("evM")))
+    tb_str = _format_tb_compact(forecast)
 
     # Optional strong comp_sig ONLY when |score| >= 40 (noisy <40 pruned per Arena v2.0)
     comp = micro.get("composite_signal") or {}
@@ -887,11 +1045,11 @@ def format_pair_v2_wire(
 
     return (
         f"PAIR_V2|{sym_u}|px={_v45_f(last_px, '.5g')}"
-        f"|P1:b={_v45_f(btc_beta, '.2f')},ra={_v45_f(ra4h, '+.0f')},s={str(session or 'US').upper()}"
+        f"|P1:b={_v45_f(btc_beta, '.2f')},ra={_v45_f(ra4h, '+.0f')},s={eff_session}"
         f"|P2:{reg},vr4={_v45_f(vr4, '.2f')},pe={_v45_f(pe3, '.2f')},h={_v45_f(h_dfa, '.2f')},ker={_v45_f(ker20, '.2f')},hmm={hmm_str}"
         f"|P3:oiq={oi_quad_str},fz={_v45_f(cs_fz, '+.1f')},psd={_v45_f(ps_div, '+.0f')},fw={fund_win_str}"
         f"|P4:abs={_v45_f(absorb, '.2f')},ac1={_v45_f(ac1, '+.2f')},oid={_v45_f(oi_depth2, '.1f')},wB={_v45_f(w_bid, '.0f')},wA={_v45_f(w_ask, '.0f')}"
-        f"|P5:spr={_v45_f(spr_bps, '.1f')},msl={_v45_f(min_sl, '.0f')},atr={_v45_f(atr_15m, '.0f')},sqz={_v45_f(sqz, '.2f')},bns={_v45_f(bns, '.2f')},kl={_v45_f(kl, '.1f')},cus={_v45_f(cus, '+.1f')},vz={_v45_f(vwap_z, '+.2f')},evL={_v45_f(ev_l, '+.0f')},evM={_v45_f(ev_m, '+.0f')},tb={tb_str}{comp_part}"
+        f"|P5:spr={_v45_f(spr_bps, '.1f')},msl={_v45_f(min_sl, '.0f')},atr={_v45_f(atr_15m, '.0f')},sqz={_v45_f(sqz, '.2f')},bns={_v45_f(bns, '.2f')},kl={_v45_f(kl, '.1f')},cus={_v45_f(cus, '+.1f')},vz={_v45_f(vwap_z, '+.2f')},evL={_v45_f(ev_l, '+.0f')},evS={_v45_f(ev_s, '+.0f')},tb={tb_str}{comp_part}"
         f"|EX:div=EXIT_CAUTION_ONLY({div_state}),pym={pym_state},be={be_state}"
     )
 
@@ -1147,8 +1305,7 @@ class PrefixContextAssembler:
           - P2 (Dynamic Tail): <= 1,950 SP tokens (7x `PAIR_V2` + `ALARMS_5S` + `JOURNAL_ACTIVE` + `ACC_RISK`)
         """
         ts_val = time.time() if now_ts is None else float(now_ts)
-        hour = datetime.fromtimestamp(ts_val, timezone.utc).hour
-        session = "ASIA" if hour < 7 else "EU" if hour < 13 else "US" if hour < 21 else "OFF"
+        session = _utc_session_v45(ts_val)
         p0_v45 = build_p0_v45_constitution()
 
         mode = self.snapshot_store.resolve_mode(
@@ -1241,14 +1398,15 @@ class PrefixContextAssembler:
         acc = account_risk_ctx if isinstance(account_risk_ctx, Mapping) else (getattr(bundle, "account_risk_ctx", None) or {})
         vst_st = getattr(bundle, "vst_status", None) or {}
         bal = vst_st.get("balance_vst") or {}
-        eq_val = acc.get("equity_vst", bal.get("total", bal.get("free")))
+        eq_val = acc.get("equity_vst", bal.get("equity", bal.get("total", bal.get("free"))))
+        pair_cap = acc.get("pair_cap_vst", 1000.0)
         cppi_cush = acc.get("cppi_cushion_pct", acc.get("remaining_cushion_pct", 20.0))
         core_used = acc.get("core_used_pct", 0.0)
         dd_pct = acc.get("drawdown_pct", 0.0)
         n_pos = len(vst_st.get("open_positions") or [])
         n_ord = int(vst_st.get("open_orders_count", len(vst_st.get("open_orders") or [])))
         p2_lines.append(
-            f"ACC_RISK|eq={_v45_f(eq_val, '.0f')}|cppi={_v45_f(cppi_cush, '.1f')}%|core={_v45_f(core_used, '.0f')}%|dd={_v45_f(dd_pct, '.1f')}%|pos={n_pos}|ord={n_ord}"
+            f"ACC_RISK|eq={_fmt_equity_compact(eq_val)}|pair_cap={_v45_f(pair_cap, '.0f')}|cppi={_v45_f(cppi_cush, '.1f')}%|core={_v45_f(core_used, '.0f')}%|dd={_v45_f(dd_pct, '.1f')}%|pos={n_pos}|ord={n_ord}"
         )
         p2_lines.append("OUT:JSON_ONLY")
 

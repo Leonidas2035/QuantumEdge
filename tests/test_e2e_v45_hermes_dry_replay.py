@@ -552,3 +552,61 @@ def test_hermes_live_director_resume_cli_flags_and_rc2_recovery(
     assert r4.return_code == 0
     assert orch.active_resume_session_id is None
     assert orch.session_established_in_epoch is False
+
+
+def test_policy_bridge_recent_3_snapshot_ring_buffer_and_180s_stale_rejection(tmp_path: Path) -> None:
+    venue = build_venue_profile("BINGX_VST")
+    ledger = OrderLedger(tmp_path / "orders_ring.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm_ring.sqlite3")
+    paper = PaperExchangeClient()
+    guard = LeanRiskGuard(RiskConfig(allowed_symbols=list(SEVEN_PAIRS), max_margin_vst=400.0, max_leverage=25))
+    executor = LeanExecutor(exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm, allow_hedge=True)
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True)
+    server = DaemonPolicyBridgeServer(
+        port=0,
+        token_file=tmp_path / "bridge_ring.token",
+        allowed_symbols=SEVEN_PAIRS,
+        bridge=bridge,
+        lock_ledger=lock_ledger,
+        venue_profile=venue,
+        watcher=watcher,
+        mode="external-tui",
+        dry_run=True,
+        snapshot_max_age_sec=180.0,
+    )
+
+    for idx in (1, 2, 3):
+        b = _make_dry_bundle(eth_price=2000.0 + idx)
+        b.snapshot_id = f"snap_ring_{idx}"
+        server.publish(b)
+
+    # Previous tick snapshot_id (snap_ring_1, still within 180s) MUST NOT return 409 STALE_SNAPSHOT_ID
+    st_prev, out_prev = server._mutate(
+        {
+            "kind": "HOLD_ACK",
+            "idempotency_key": "ring-ok-01",
+            "snapshot_id": "snap_ring_1",
+            "symbol": "ETHUSDT",
+            "payload": {"hold_blocker_code": "NO_LIQ_ASYMMETRY"},
+            "rationale": "Hold on previous tick within 180s ring buffer",
+        }
+    )
+    assert st_prev == 200 and out_prev["ok"] is True
+
+    # Age snap_ring_1 beyond 180s -> MUST return 409 STALE_SNAPSHOT_ID
+    old_ts = time.monotonic() - 250.0
+    server._recent_snapshots.clear()
+    server._recent_snapshots.append(("snap_ring_1", old_ts))
+    st_old, out_old = server._mutate(
+        {
+            "kind": "HOLD_ACK",
+            "idempotency_key": "ring-stale-02",
+            "snapshot_id": "snap_ring_1",
+            "symbol": "ETHUSDT",
+            "payload": {"hold_blocker_code": "NO_LIQ_ASYMMETRY"},
+            "rationale": "Genuinely stale > 180s",
+        }
+    )
+    assert st_old == 409 and out_old["code"] == "STALE_SNAPSHOT_ID"
