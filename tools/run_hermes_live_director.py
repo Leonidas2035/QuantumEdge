@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""Persistent Warm-Cached Hermes Live Director with Trading Journal, Alarm Loop & Rolling Compaction.
+
+Drives `/home/layman/.local/bin/hermes` strictly inside isolated
+`HERMES_HOME=/home/layman/QuantumEdge/runtime/hermes_live_director_home`
+against `gemini-4-hydrogen-medium` via `tools/agy_openai_proxy.py` (`:8045`)
+and MCP `tools/qe_hermes_mcp_server.py` -> `PolicyBridge (:8765)`.
+
+Capabilities:
+  1. Warm persistent session (`--continue <session_id> --create-if-missing`).
+  2. Event / Timer Alarm Loop: wakes immediately on `FILL_DETECTED`,
+     `LIMIT_RUNAWAY >= 45 bps`, `PRICE_TRIGGER`, or `TIMER_EXPIRED`.
+  3. Rolling Context Compaction (30-day ready): at `>= 50` wakeups or `>= 75,000`
+     tokens, flushes state to `TradingJournal` (RAM + `reports/` backup) and
+     rotates seamlessly to a fresh session seeded with the active Journal.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_ROOT = REPO_ROOT / "src"
+if str(_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SRC_ROOT))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir  # noqa: E402
+from quantum_edge_core.orchestrator.trading_journal import TradingJournal  # noqa: E402
+from tools.benchmark_count_tokens import estimate_gemini_sp_tokens  # noqa: E402
+from tools.qe_hermes_mcp_server import TOOLS, bridge_call  # noqa: E402
+
+DEFAULT_HERMES_BIN = Path("/home/layman/.local/bin/hermes")
+DEFAULT_HERMES_HOME = REPO_ROOT / "runtime" / "hermes_live_director_home"
+DEFAULT_MODEL = "gemini-4-hydrogen-medium"
+DEFAULT_BASE_URL = "http://127.0.0.1:8045/v1"
+DEFAULT_PROXY_KEY = "sk-antigravity-local"
+
+DIRECTOR_SOUL_MD = """# Hermes Live Director v5.1 (Hybrid 5P-CPPI)
+Ти портфельний директор QuantumEdge на BingX VST (REAL_TRADING=false). Виконанням і 5s-захистом керує QE Daemon.
+На кожному пробудженні:
+1. Виклич `qe_get_snapshot`: перевір `wake_reason`, `provider_truth` (позиції та лімітки), `trading_journal`, `cppi_status` і `pillars_by_symbol` (5 стовпів).
+2. Дотримуйся моделі `HYBRID_VOL_CORE_PYRAMID_CPPI` (40% Core / 40% Pyramid / 20% Buffer):
+   - Вхід лише при >=3/5 стовпів (`TIER_C` <=20%, `TIER_B` <=30%, `TIER_A` <=40% маржі).
+   - Якщо `wake_reason` містить `LIMIT_RUNAWAY` (>=45 bps без філу) і сетап залишається валідним з позитивним EV після taker-витрат — подай `MANAGE_LIMIT_ORDER` з `CANCEL_AND_MARKET`; інакше `REPLACE_LIMIT` або `CANCEL_LIMIT`.
+   - Пірамідинг (`PYRAMID_ADD`) дозволений лише для `TIER_A`/`TIER_B` у `T1`/`T2`, коли база >= +0.8R і SL >= +0.25R.
+3. Оновлюй план у `qe_journal_update` (теза, TP-план, contingency_plan) і перед завершенням ходу завжди задавай будильник через `qe_schedule_wakeup`.
+Звітуй українською у 3 стислі рядки: ринок/причина пробудження, дія/журнал, умова наступного будильника.
+"""
+
+DIRECTOR_MEMORY_MD = """# Інваріанти безпеки
+Single Exchange Writer: лише через MCP -> PolicyBridge (:8765) -> LeanExecutor. REAL_TRADING=false.
+Не відкривай нові входи, якщо `entry_cutoff_active=true` (<=30 хв до завершення сесії) або `cppi_status.regime=COOLDOWN_ONLY_REDUCE`.
+"""
+
+DIRECTOR_USER_MD = """# Оператор
+Стисла українська мова. Фактичні метрики, коди відповідей мосту та актуальні `plan_id` Журналу торгів.
+"""
+
+
+def validate_and_bootstrap_hermes_home(
+    profile_dir: Path | str,
+    *,
+    repo_root: Path = REPO_ROOT,
+    model: str = DEFAULT_MODEL,
+    provider: str = "custom",
+    base_url: str = DEFAULT_BASE_URL,
+    proxy_key: str = DEFAULT_PROXY_KEY,
+    bridge_port: int = 8765,
+    token_file: Path | str = "/dev/shm/quantumedge/policy_bridge.token",
+    allow_temp_test_dir: bool = False,
+) -> dict[str, Any]:
+    """Bootstrap isolated `HERMES_HOME` while strictly protecting `/home/layman/.hermes`."""
+    profile = Path(profile_dir).absolute()
+    allowed_Homes = {
+        (repo_root / "runtime" / "hermes_live_director_home").resolve(),
+        (repo_root / "runtime" / "hermes_tui_director_home").resolve(),
+    }
+    in_temp = allow_temp_test_dir and any(
+        p in profile.parents for p in (Path("/tmp"), Path("/dev/shm"))
+    )
+    if (
+        profile.resolve() != profile
+        or ".hermes" in profile.parts
+        or (profile not in allowed_Homes and not in_temp)
+    ):
+        raise ValueError(f"Refusing profile outside isolated runtime directory: {profile}")
+    if profile.exists() and (profile.stat().st_uid != os.geteuid() or (profile.stat().st_mode & 0o022)):
+        raise ValueError(f"Unsafe owner or permissions on isolated HERMES_HOME: {profile}")
+
+    for rel in ("memories", "skills", "SOUL.md", "memories/MEMORY.md", "memories/USER.md", "config.yaml", ".env"):
+        candidate = profile / rel
+        if candidate.is_symlink() or (candidate.is_file() and candidate.stat().st_nlink != 1):
+            raise ValueError(f"Refusing profile containing symlink or hardlink: {candidate}")
+
+    clean_url = base_url.rstrip("/")
+    parsed_url = urlsplit(clean_url)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+        raise ValueError(f"Invalid proxy base_url: {base_url!r}")
+
+    schemas = json.dumps(TOOLS, ensure_ascii=True, separators=(",", ":"))
+    schema_tokens = estimate_gemini_sp_tokens(schemas)
+    static_tokens = sum(
+        estimate_gemini_sp_tokens(part)
+        for part in (DIRECTOR_SOUL_MD, DIRECTOR_MEMORY_MD, DIRECTOR_USER_MD, schemas)
+    )
+    if static_tokens > 3000 or schema_tokens >= 800:
+        raise ValueError(
+            f"Static prompt exceeds token budget: static={static_tokens} (<=3000), schema={schema_tokens} (<800)"
+        )
+
+    profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+    profile.chmod(0o700)
+    (profile / "memories").mkdir(exist_ok=True, mode=0o700)
+    (profile / "skills").mkdir(exist_ok=True, mode=0o700)
+
+    endpoint = f"http://127.0.0.1:{int(bridge_port)}"
+    disabled = [
+        "terminal", "file", "web", "browser", "skills", "memory",
+        "session_search", "delegation", "cronjob", "code_execution", "context_engine",
+    ]
+    config: dict[str, Any] = {
+        "model": {"provider": provider, "base_url": clean_url, "default": model},
+        "fallback_model": [],
+        "fallback_providers": [],
+        "platform_toolsets": {"cli": ["quantumedge_bridge"], "tui": ["quantumedge_bridge"]},
+        "agent": {"disabled_toolsets": disabled, "max_turns": 12},
+        "skills": {"external_dirs": [], "inline_shell": False},
+        "compression": {"enabled": True},
+        "mcp_servers": {
+            "quantumedge_bridge": {
+                "command": str(repo_root / ".venv" / "bin" / "python"),
+                "args": [str(repo_root / "tools" / "qe_hermes_mcp_server.py")],
+                "env": {
+                    "QE_POLICY_BRIDGE_URL": endpoint,
+                    "QE_POLICY_BRIDGE_TOKEN_FILE": str(token_file),
+                },
+            }
+        },
+    }
+    if provider == "custom":
+        config["model"].update(api_key=proxy_key, api_mode="chat_completions")
+        config["providers"] = {
+            "custom": {"request_timeout_seconds": 180, "stale_timeout_seconds": 300}
+        }
+
+    files_to_write = (
+        ("SOUL.md", DIRECTOR_SOUL_MD),
+        ("memories/MEMORY.md", DIRECTOR_MEMORY_MD),
+        ("memories/USER.md", DIRECTOR_USER_MD),
+        ("config.yaml", json.dumps(config, ensure_ascii=False, indent=2) + "\n"),
+        (".env", f"OPENAI_API_KEY={proxy_key}\nHERMES_API_TIMEOUT=180\n"),
+    )
+    for rel, content in files_to_write:
+        dest = profile / rel
+        with tempfile.NamedTemporaryFile(
+            dir=dest.parent, mode="w", encoding="utf-8", delete=False
+        ) as fh:
+            fh.write(content)
+            tmp_name = fh.name
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, dest)
+
+    return {
+        "hermes_home": str(profile),
+        "static_est_tokens": static_tokens,
+        "mcp_schema_est_tokens": schema_tokens,
+        "bridge_endpoint": endpoint,
+        "base_url": clean_url,
+        "model": model,
+    }
+
+
+def evaluate_alarm_trigger_on_snapshot(
+    snapshot: Mapping[str, Any],
+    *,
+    baseline_positions: Mapping[tuple[str, str], float],
+    baseline_limit_ids: set[str],
+    elapsed_sleep_sec: float,
+) -> tuple[bool, str]:
+    """Pure deterministic evaluator checking whether an alarm event should wake Hermes early."""
+    sched = snapshot.get("wakeup_schedule") or {}
+    wake_in_sec = float(sched.get("wake_in_sec") or 180.0)
+    on_fill = bool(sched.get("on_fill", True))
+    runaway_thresh = float(sched.get("limit_runaway_bps") or 45.0)
+    price_triggers = sched.get("price_triggers") or []
+
+    pt = snapshot.get("provider_truth") or {}
+    cur_positions: dict[tuple[str, str], float] = {}
+    for pos in pt.get("open_positions") or []:
+        sym = str(pos.get("symbol") or "").upper()
+        side = str(pos.get("side") or "").upper()
+        qty = float(pos.get("qty") or 0.0)
+        if sym and qty > 0:
+            cur_positions[(sym, side)] = qty
+
+    cur_orders = pt.get("open_orders") or []
+    cur_limit_ids = {
+        str(o.get("id") or "")
+        for o in cur_orders
+        if str(o.get("type") or "").upper() == "LIMIT" and not o.get("ro")
+    }
+
+    # 1) Fill detection
+    if on_fill:
+        for key, qty in cur_positions.items():
+            prev_qty = baseline_positions.get(key, 0.0)
+            if abs(qty - prev_qty) > 1e-9:
+                return True, f"FILL_DETECTED:{key[0]}:{key[1]}:qty={qty}"
+        for key, prev_qty in baseline_positions.items():
+            if prev_qty > 0 and key not in cur_positions:
+                return True, f"POSITION_CLOSED_OR_STOPPED:{key[0]}:{key[1]}"
+        disappeared_limits = baseline_limit_ids - cur_limit_ids
+        if disappeared_limits and cur_positions != dict(baseline_positions):
+            oid = sorted(disappeared_limits)[0]
+            return True, f"LIMIT_FILLED:{oid}"
+
+    # 2) Limit Runaway (>= limit_runaway_bps without fill)
+    for esc in snapshot.get("limit_escalations") or []:
+        r_bps = float(esc.get("runaway_bps") or 0.0)
+        if r_bps >= runaway_thresh:
+            return (
+                True,
+                f"LIMIT_RUNAWAY:{esc.get('symbol')}:{esc.get('order_id')}:{r_bps:.1f}bps",
+            )
+    for ord_obj in cur_orders:
+        if str(ord_obj.get("type") or "").upper() == "LIMIT" and not ord_obj.get("ro"):
+            r_bps = ord_obj.get("runaway_bps")
+            if isinstance(r_bps, (int, float)) and float(r_bps) >= runaway_thresh:
+                return (
+                    True,
+                    f"LIMIT_RUNAWAY:{ord_obj.get('symbol')}:{ord_obj.get('id')}:{float(r_bps):.1f}bps",
+                )
+
+    # 3) Price alerts
+    pairs_sum = snapshot.get("pairs_summary") or {}
+    for trig in price_triggers:
+        if not isinstance(trig, Mapping):
+            continue
+        sym_t = str(trig.get("symbol") or "").upper()
+        op_t = str(trig.get("op") or ">=").strip()
+        target_px = trig.get("price")
+        cur_px = (pairs_sum.get(sym_t) or {}).get("px")
+        if not isinstance(target_px, (int, float)) or not isinstance(cur_px, (int, float)):
+            continue
+        hit = (
+            (op_t in (">=", ">", "above") and float(cur_px) >= float(target_px))
+            or (op_t in ("<=", "<", "below") and float(cur_px) <= float(target_px))
+        )
+        if hit:
+            return True, f"PRICE_TRIGGER:{sym_t}{op_t}{target_px}(px={cur_px})"
+
+    # 4) Scheduled timer
+    if elapsed_sleep_sec >= wake_in_sec:
+        return True, f"TIMER_EXPIRED:{wake_in_sec:.0f}s"
+
+    return False, "SLEEPING"
+
+
+@dataclass
+class HermesTurnResult:
+    return_code: int
+    total_tokens_used: int
+    session_id: str
+    wake_reason: str
+    compacted_before_turn: bool = False
+
+
+@dataclass
+class HermesLiveDirectorOrchestrator:
+    """Manages one warm persistent Hermes session with Alarm Loop and Rolling Context Compaction."""
+
+    hermes_home: Path = DEFAULT_HERMES_HOME
+    hermes_bin: Path = DEFAULT_HERMES_BIN
+    model: str = DEFAULT_MODEL
+    provider: str = "custom"
+    base_url: str = DEFAULT_BASE_URL
+    proxy_key: str = DEFAULT_PROXY_KEY
+    bridge_port: int = 8765
+    token_file: Path = Path("/dev/shm/quantumedge/policy_bridge.token")
+    journal: TradingJournal = field(default_factory=TradingJournal)
+    session_prefix: str = "qe-live-director"
+    max_wakeups_before_compact: int = 50
+    max_tokens_before_compact: int = 75_000
+    poll_interval_sec: float = 2.0
+    turn_timeout_sec: float = 240.0
+    backup_reports_dir: Path | None = REPO_ROOT / "reports" / "hermes_journal_backups"
+    turn_runner: Callable[[str, str, Path], tuple[int, int]] | None = None
+
+    epoch: int = 1
+    wakeups_in_epoch: int = 0
+    cumulative_tokens_in_epoch: int = 0
+    total_wakeups: int = 0
+    compaction_checkpoints: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def current_session_id(self) -> str:
+        return f"{self.session_prefix}-e{self.epoch:03d}"
+
+    def build_wakeup_prompt(self, wake_reason: str, *, is_fresh_epoch: bool = False) -> str:
+        if is_fresh_epoch:
+            journal_md = self.journal.render_markdown()
+            return (
+                f"[BOOTSTRAP EPOCH #{self.epoch} | SESSION={self.current_session_id} | WAKE_REASON={wake_reason}]\n"
+                "Контекст попередньої епохи стиснуто у Журнал торгів нижче. "
+                "Спершу виклич `qe_get_snapshot`, звіривши живі позиції/лімітки біржі (`provider_truth`) із Журналом. "
+                "Виконай одну обґрунтовану дію (`qe_submit_policy` / `qe_journal_update`) і задай наступний будильник через `qe_schedule_wakeup`.\n\n"
+                f"{journal_md}"
+            )
+        return (
+            f"[ALARM WAKEUP #{self.total_wakeups + 1} | EPOCH={self.epoch} | WAKE_REASON={wake_reason}]\n"
+            "Виклич `qe_get_snapshot`, оціни ринок, `provider_truth`, `cppi_status` і свій `trading_journal`. "
+            "Якщо ціна втекла від лімітки (`LIMIT_RUNAWAY`), виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
+            "Онови Журнал за потреби та обов'язково заплануй наступний будильник через `qe_schedule_wakeup`."
+        )
+
+    def maybe_compact_context(self) -> dict[str, Any] | None:
+        """Trigger Rolling Context Compaction at >= 50 wakeups or >= 75k tokens."""
+        reason: str | None = None
+        if self.wakeups_in_epoch >= self.max_wakeups_before_compact:
+            reason = f"MAX_WAKEUPS_REACHED({self.wakeups_in_epoch}>={self.max_wakeups_before_compact})"
+        elif self.cumulative_tokens_in_epoch >= self.max_tokens_before_compact:
+            reason = f"MAX_TOKENS_REACHED({self.cumulative_tokens_in_epoch}>={self.max_tokens_before_compact})"
+        if reason is None:
+            return None
+
+        prev_sid = self.current_session_id
+        next_epoch = self.epoch + 1
+        next_sid = f"{self.session_prefix}-e{next_epoch:03d}"
+        ckpt = self.journal.record_compaction_checkpoint(
+            epoch=self.epoch,
+            previous_session_id=prev_sid,
+            next_session_id=next_sid,
+            wakeups_count=self.wakeups_in_epoch,
+            cumulative_tokens=self.cumulative_tokens_in_epoch,
+            reason=reason,
+            backup_dir=self.backup_reports_dir,
+        )
+        self.compaction_checkpoints.append(ckpt)
+        self.epoch = next_epoch
+        self.wakeups_in_epoch = 0
+        self.cumulative_tokens_in_epoch = 0
+        return ckpt
+
+    def _invoke_hermes_cli(self, session_id: str, prompt: str, ram_dir: Path) -> tuple[int, int]:
+        query_file = ram_dir / f"wakeup_query_{session_id}.txt"
+        usage_file = ram_dir / f"wakeup_usage_{session_id}.json"
+        query_file.write_text(prompt, encoding="utf-8")
+        if usage_file.exists():
+            usage_file.unlink()
+
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "REAL_TRADING": "false",
+            "HERMES_HOME": str(self.hermes_home),
+            "HOME": str(self.hermes_home),
+            "XDG_CONFIG_HOME": str(self.hermes_home / "config"),
+            "XDG_DATA_HOME": str(self.hermes_home / "share"),
+            "XDG_CACHE_HOME": str(self.hermes_home / "cache"),
+            "QE_POLICY_BRIDGE_URL": f"http://127.0.0.1:{int(self.bridge_port)}",
+            "QE_POLICY_BRIDGE_TOKEN_FILE": str(self.token_file),
+        }
+        if self.provider == "custom":
+            env["OPENAI_API_KEY"] = self.proxy_key
+            env["OPENAI_BASE_URL"] = self.base_url.rstrip("/")
+            env["HERMES_API_TIMEOUT"] = "180"
+
+        cmd = [
+            str(self.hermes_bin),
+            "--usage-file",
+            str(usage_file),
+            "chat",
+            "--provider",
+            self.provider,
+            "--model",
+            self.model,
+            "--toolsets",
+            "quantumedge_bridge",
+            "--continue",
+            session_id,
+            "--create-if-missing",
+            "--query-file",
+            str(query_file),
+            "--oneshot",
+        ]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(self.hermes_home),
+            env=env,
+            timeout=self.turn_timeout_sec,
+            check=False,
+        )
+        used_tokens = estimate_gemini_sp_tokens(prompt) + 350
+        if usage_file.is_file():
+            try:
+                u_data = json.loads(usage_file.read_text(encoding="utf-8"))
+                if isinstance(u_data, Mapping):
+                    t_val = (
+                        u_data.get("total_tokens")
+                        or u_data.get("input_tokens", 0) + u_data.get("output_tokens", 0)
+                    )
+                    if isinstance(t_val, (int, float)) and t_val > 0:
+                        used_tokens = int(t_val)
+            except Exception:
+                pass
+        return int(proc.returncode), int(used_tokens)
+
+    def run_single_wakeup_turn(self, wake_reason: str) -> HermesTurnResult:
+        ckpt = self.maybe_compact_context()
+        is_fresh = (self.wakeups_in_epoch == 0)
+        prompt = self.build_wakeup_prompt(wake_reason, is_fresh_epoch=is_fresh)
+        ram_dir = get_ram_tmp_dir("hermes_director")
+        runner = self.turn_runner or self._invoke_hermes_cli
+        rc, tokens_used = runner(self.current_session_id, prompt, ram_dir)
+        self.wakeups_in_epoch += 1
+        self.total_wakeups += 1
+        self.cumulative_tokens_in_epoch += max(0, int(tokens_used))
+        return HermesTurnResult(
+            return_code=rc,
+            total_tokens_used=tokens_used,
+            session_id=self.current_session_id,
+            wake_reason=wake_reason,
+            compacted_before_turn=(ckpt is not None),
+        )
+
+    def wait_for_next_alarm(
+        self,
+        *,
+        snapshot_fetcher: Callable[[], dict[str, Any]],
+        max_wait_sec: float | None = None,
+    ) -> str:
+        """Sleep with low-overhead RAM snapshot polling until event or timer fires."""
+        initial = snapshot_fetcher()
+        pt = initial.get("provider_truth") or {}
+        base_pos = {
+            (str(p.get("symbol") or "").upper(), str(p.get("side") or "").upper()): float(p.get("qty") or 0.0)
+            for p in (pt.get("open_positions") or [])
+            if p.get("symbol") and float(p.get("qty") or 0.0) > 0
+        }
+        base_lims = {
+            str(o.get("id") or "")
+            for o in (pt.get("open_orders") or [])
+            if str(o.get("type") or "").upper() == "LIMIT" and not o.get("ro")
+        }
+        sched = initial.get("wakeup_schedule") or {}
+        target_sleep = float(sched.get("wake_in_sec") or 180.0)
+        if max_wait_sec is not None:
+            target_sleep = min(target_sleep, max(0.0, float(max_wait_sec)))
+
+        t0 = time.monotonic()
+        while True:
+            elapsed = time.monotonic() - t0
+            snap = snapshot_fetcher() if elapsed > 0 else initial
+            fired, reason = evaluate_alarm_trigger_on_snapshot(
+                snap,
+                baseline_positions=base_pos,
+                baseline_limit_ids=base_lims,
+                elapsed_sleep_sec=elapsed,
+            )
+            if fired:
+                return reason
+            if max_wait_sec is not None and elapsed >= max_wait_sec:
+                return f"SESSION_DEADLINE_REACHED:{elapsed:.1f}s"
+            time.sleep(min(self.poll_interval_sec, max(0.05, target_sleep - elapsed)))
+
+    def run_loop(self, *, duration_minutes: float = 360.0) -> dict[str, Any]:
+        """Run continuous live director loop with warm session, alarm wakeups & compaction."""
+        os.environ["REAL_TRADING"] = "false"
+        os.environ["QE_POLICY_BRIDGE_URL"] = f"http://127.0.0.1:{int(self.bridge_port)}"
+        os.environ["QE_POLICY_BRIDGE_TOKEN_FILE"] = str(self.token_file)
+
+        deadline = time.monotonic() + max(0.0, float(duration_minutes) * 60.0)
+        wake_reason = "INITIAL_SESSION_START"
+
+        def _fetch_snap() -> dict[str, Any]:
+            return bridge_call("/v1/snapshot")
+
+        while time.monotonic() < deadline:
+            try:
+                bridge_call(
+                    "/v1/wakeup",
+                    {
+                        "wake_in_sec": 180.0,
+                        "wake_reason": wake_reason,
+                        "reason": f"ACTIVE_TURN:{wake_reason}",
+                    },
+                )
+            except Exception:
+                pass
+
+            res = self.run_single_wakeup_turn(wake_reason)
+            print(
+                f"[HERMES_DIRECTOR] turn={self.total_wakeups} session={res.session_id} "
+                f"wake={wake_reason} rc={res.return_code} epoch_tokens={self.cumulative_tokens_in_epoch} "
+                f"compacted={res.compacted_before_turn}",
+                flush=True,
+            )
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                wake_reason = self.wait_for_next_alarm(
+                    snapshot_fetcher=_fetch_snap,
+                    max_wait_sec=rem,
+                )
+            except Exception as exc:
+                time.sleep(min(5.0, max(0.1, rem)))
+                wake_reason = f"BRIDGE_POLL_RETRY:{type(exc).__name__}"
+
+        return {
+            "total_wakeups": self.total_wakeups,
+            "epochs_used": self.epoch,
+            "current_session_id": self.current_session_id,
+            "compaction_count": len(self.compaction_checkpoints),
+            "active_journal_plans": len(self.journal.list_active_entries()),
+        }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="run_hermes_live_director",
+        description="Persistent Warm-Cached Hermes Live Director with Alarm Loop & Rolling Compaction",
+    )
+    p.add_argument("--hermes-home", type=Path, default=DEFAULT_HERMES_HOME)
+    p.add_argument("--hermes-bin", type=Path, default=DEFAULT_HERMES_BIN)
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--provider", default="custom")
+    p.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    p.add_argument("--bridge-port", type=int, default=8765)
+    p.add_argument(
+        "--token-file",
+        type=Path,
+        default=Path(os.environ.get("QE_POLICY_BRIDGE_TOKEN_FILE", "/dev/shm/quantumedge/policy_bridge.token")),
+    )
+    p.add_argument("--duration-minutes", type=float, default=360.0)
+    p.add_argument("--poll-interval-sec", type=float, default=2.0)
+    p.add_argument("--max-wakeups-before-compact", type=int, default=50)
+    p.add_argument("--max-tokens-before-compact", type=int, default=75_000)
+    p.add_argument("--journal-ram-dir", type=Path, default=None)
+    p.add_argument(
+        "--journal-backup-dir",
+        type=Path,
+        default=REPO_ROOT / "reports" / "hermes_journal_backups",
+    )
+    p.add_argument("--check-only", action="store_true", default=False)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    os.environ["REAL_TRADING"] = "false"
+    args = build_parser().parse_args(argv)
+    if not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,100}", str(args.model)):
+        raise SystemExit("Invalid model identifier")
+    boot = validate_and_bootstrap_hermes_home(
+        args.hermes_home,
+        model=args.model,
+        provider=args.provider,
+        base_url=args.base_url,
+        bridge_port=args.bridge_port,
+        token_file=args.token_file,
+        allow_temp_test_dir=bool(args.check_only),
+    )
+    if args.check_only:
+        print(json.dumps(boot, ensure_ascii=False), flush=True)
+        return 0
+
+    journal = TradingJournal(
+        ram_dir=args.journal_ram_dir,
+        backup_dir=args.journal_backup_dir,
+    )
+    director = HermesLiveDirectorOrchestrator(
+        hermes_home=Path(boot["hermes_home"]),
+        hermes_bin=args.hermes_bin,
+        model=args.model,
+        provider=args.provider,
+        base_url=args.base_url,
+        bridge_port=args.bridge_port,
+        token_file=args.token_file,
+        journal=journal,
+        max_wakeups_before_compact=args.max_wakeups_before_compact,
+        max_tokens_before_compact=args.max_tokens_before_compact,
+        poll_interval_sec=args.poll_interval_sec,
+        backup_reports_dir=args.journal_backup_dir,
+    )
+    summary = director.run_loop(duration_minutes=args.duration_minutes)
+    print(json.dumps(summary, ensure_ascii=False), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

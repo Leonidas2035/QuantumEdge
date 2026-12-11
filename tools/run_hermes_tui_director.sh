@@ -4,7 +4,7 @@ umask 077
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 python_bin="$repo/.venv/bin/python"
 hermes="/home/layman/.local/bin/hermes"
-profile="$repo/runtime/hermes_tui_director_home"
+profile="$repo/runtime/hermes_live_director_home"
 model="gemini-4-hydrogen-medium"
 provider="custom"
 base_url="http://127.0.0.1:8045/v1"
@@ -54,7 +54,11 @@ from tools.qe_hermes_mcp_server import TOOLS, bridge_call
 
 repo, profile, model, port, token_file, check, show, provider, base_url, proxy_key, skip_proxy_check = sys.argv[1:]
 repo, profile = Path(repo), Path(profile).absolute()
-default = repo / "runtime" / "hermes_tui_director_home"
+default = repo / "runtime" / "hermes_live_director_home"
+allowed_defaults = {
+    repo / "runtime" / "hermes_live_director_home",
+    repo / "runtime" / "hermes_tui_director_home",
+}
 if not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,100}", model) or not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
     raise SystemExit("Invalid model or bridge port")
 base_url = base_url.rstrip("/")
@@ -66,7 +70,7 @@ if (not re.fullmatch(r"[A-Za-z0-9_.:-]{1,60}", provider)
     raise SystemExit("Invalid provider or base URL")
 proxy_port = url.port
 if (profile.resolve() != profile or ".hermes" in profile.parts or
-        (profile != default and not (check == "1" and any(p in profile.parents for p in (Path("/tmp"), Path("/dev/shm")))))):
+        (profile not in allowed_defaults and not (check == "1" and any(p in profile.parents for p in (Path("/tmp"), Path("/dev/shm")))))):
     raise SystemExit("Refusing profile outside the isolated runtime directory")
 if profile.exists() and (profile.stat().st_uid != os.geteuid() or profile.stat().st_mode & 0o022):
     raise SystemExit("Unsafe owner or permissions on profile")
@@ -177,41 +181,15 @@ if [[ "$provider" == custom ]]; then
 fi
 cd "$profile"
 if ((autonomous)); then
-    "$python_bin" - "$hermes" "$provider" "$model" "$duration" "$cycle" <<'PYLOOP'
-import math
-import subprocess
-import sys
-import time
-hermes, provider, model, duration, cycle = sys.argv[1:]
-duration, cycle = float(duration) * 60, float(cycle)
-if not all(math.isfinite(v) and v > 0 for v in (duration, cycle)):
-    raise SystemExit("Invalid autonomous duration or cycle")
-end = time.monotonic() + duration
-turn = 0
-prompt = (
-    "Ти Hermes Shark Director на BingX VST. На цьому ході виклич qe_get_snapshot і "
-    "перевір усі BNBUSDT, LINKUSDT, SUIUSDT. Знайди найкращий позитивний EV сетап, "
-    "узгоджений із BTC_live, CVD та LiqMap. Подай SUBMIT_TRADE_INTENT з LIMIT біля bid "
-    "для LONG або ask для SHORT. Використовуй entry_limits, margin_vst <=400, leverage<=25, "
-    "номінал <=10000, обов'язкові SL/TP. Не дублюй зайняту ногу. Якщо позиція прибуткова "
-    "на цілі або імпульс вичерпався, можна CLOSE_LONG/CLOSE_SHORT. Для замка SET_LOCK_POLICY "
-    "з точним lock_id, sequence і TTL. Якщо краю немає, HOLD_ACK з валідним blocker. "
-    "Після відмови прочитай detail і зроби одне обґрунтоване виправлення. Закінчи хід "
-    "трьома стислими рядками українською. Захист між ходами виконує QE."
-)
-while time.monotonic() < end:
-    started = time.monotonic()
-    turn += 1
-    print(f"HERMES_TURN_START={turn}", flush=True)
-    try:
-        result = subprocess.run([hermes, "--provider", provider, "--model", model,
-                                 "--toolsets", "quantumedge_bridge", "--oneshot", prompt],
-                                timeout=min(240, max(1, end - started)))
-        print(f"HERMES_TURN_END={turn} RETURN_CODE={result.returncode}", flush=True)
-    except subprocess.TimeoutExpired:
-        print(f"HERMES_TURN_TIMEOUT={turn}", flush=True)
-    time.sleep(max(0, min(cycle - (time.monotonic() - started), end - time.monotonic())))
-PYLOOP
+    exec "$python_bin" "$repo/tools/run_hermes_live_director.py" \
+        --hermes-home "$profile" \
+        --hermes-bin "$hermes" \
+        --provider "$provider" \
+        --model "$model" \
+        --base-url "$base_url" \
+        --bridge-port "$port" \
+        --token-file "$token_file" \
+        --duration-minutes "$duration"
 else
     exec "$hermes" --tui --provider "$provider" --model "$model"
 fi

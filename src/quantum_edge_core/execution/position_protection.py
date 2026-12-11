@@ -36,6 +36,10 @@ from quantum_edge_core.execution.harness_bridge import HarnessBridge
 from quantum_edge_core.lock_bot.ddn import LockDDNConfig, LockDDNController, LockOrderPlanV4
 from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderThesisFSMStore, OrderThesisState
 from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
+from quantum_edge_core.orchestrator.trade_management import (
+    evaluate_limit_order_lifecycle,
+    evaluate_stepped_profit_protection,
+)
 
 _ORIG_FETCH_VST_STATUS = fetch_vst_status
 
@@ -91,6 +95,12 @@ class PositionProtectionWatcher:
         market_data_provider: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None,
         max_market_lag_ms: int = 5000,
         lock_reject_cooldown_sec: float = 60.0,
+        stale_limit_hard_ttl_sec: float | None = None,
+        limit_runaway_bps: float = 45.0,
+        enable_stepped_profit_protection: bool = False,
+        partial_tp_trigger_r: float = 0.70,
+        partial_tp_fraction: float = 0.50,
+        partial_tp_lock_sl_r: float = 0.30,
     ) -> None:
         self.market_data_provider = market_data_provider
         self.active_market_symbols: tuple[str, ...] = ()
@@ -139,6 +149,19 @@ class PositionProtectionWatcher:
         self.stale_feed_limit_sec = stale_feed_limit_sec
         self.new_position_sl_grace_sec = max(0.0, float(new_position_sl_grace_sec))
         self.limit_order_ttl_sec = max(0.0, float(limit_order_ttl_sec))
+        self.stale_limit_hard_ttl_sec = (
+            max(0.0, float(stale_limit_hard_ttl_sec))
+            if stale_limit_hard_ttl_sec is not None
+            else None
+        )
+        self.limit_runaway_bps = max(0.0, float(limit_runaway_bps))
+        self.enable_stepped_profit_protection = bool(enable_stepped_profit_protection)
+        self.partial_tp_trigger_r = float(partial_tp_trigger_r)
+        self.partial_tp_fraction = float(partial_tp_fraction)
+        self.partial_tp_lock_sl_r = float(partial_tp_lock_sl_r)
+        self._partial_tp_done: dict[tuple[str, str], float] = {}
+        self._planned_sl_by_pos: dict[tuple[str, str], float] = {}
+        self.pending_limit_escalations: dict[str, dict[str, Any]] = {}
         self.enable_breakeven_sl = bool(enable_breakeven_sl)
         self.breakeven_trigger_pct = float(breakeven_trigger_pct)
         self.breakeven_offset_pct = float(breakeven_offset_pct)
@@ -451,8 +474,18 @@ class PositionProtectionWatcher:
                 _exec_rest_call, self.client, method,
                 {"symbol": symbol.replace("USDT", "-USDT"), "limit": 200, "startTime": cursor},
             )
+            if isinstance(response, str):
+                response = _coerce_mapping(response) or _coerce_row_list(response)
             page = response.get("data", []) if isinstance(response, Mapping) else response
-            if page is None or page == {}:
+            if isinstance(page, str):
+                s_page = page.strip()
+                if not s_page:
+                    return rows
+                try:
+                    page = json.loads(s_page)
+                except Exception:
+                    return rows
+            if page is None or page == {} or page == "":
                 return rows
             if isinstance(page, Mapping):
                 arrays = [page[key] for key in ("income", "incomes", "incomeList", "list", "rows")
@@ -460,12 +493,14 @@ class PositionProtectionWatcher:
                 if len(arrays) == 1:
                     page = arrays[0]
             if not isinstance(page, list):
-                raise ValueError("Unexpected reconciliation income envelope")
-            rows.extend(row for row in page if isinstance(row, Mapping))
+                page = _coerce_row_list(page)
+            norm_page = [_coerce_mapping(row) for row in page]
+            norm_page = [row for row in norm_page if row]
+            rows.extend(norm_page)
             if len(page) < 200:
                 return rows
             next_cursor = max((_event_timestamp(row.get("time") or row.get("timestamp"))
-                               for row in page if isinstance(row, Mapping)), default=0)
+                               for row in norm_page), default=0)
             if next_cursor <= cursor:
                 raise RuntimeError("Income pagination stalled")
             cursor = next_cursor
@@ -513,10 +548,10 @@ class PositionProtectionWatcher:
         symbol = str(position["symbol"])
         side = str(position.get("positionSide") or position.get("side")).upper()
         since = int(datetime.fromisoformat(opened_at_utc).timestamp() * 1000)
-        fills = await asyncio.to_thread(fetch_vst_trade_fills, self.client, symbol, since_ms=since)
+        fills = _coerce_row_list(await asyncio.to_thread(fetch_vst_trade_fills, self.client, symbol, since_ms=since))
         closing = []
         for fill in fills:
-            info = fill.get("info") or {}
+            info = _coerce_mapping(fill.get("info"))
             if str(info.get("positionSide") or fill.get("positionSide") or "").upper() != side:
                 continue
             if str(fill.get("side") or "").lower() != ("sell" if side == "LONG" else "buy"):
@@ -528,16 +563,16 @@ class PositionProtectionWatcher:
         expected = float(position.get("contracts") or 0)
         if not closing or expected <= 0 or abs(qty - expected) > max(1e-8, expected * .001):
             return None
-        income = await asyncio.to_thread(fetch_vst_income_history, self.client, symbol, since_ms=since)
+        income = _coerce_row_list(await asyncio.to_thread(fetch_vst_income_history, self.client, symbol, since_ms=since))
         entry = float(position.get("entry_price") or position.get("entryPrice") or 0)
         if entry <= 0:
             return None
         exit_price = sum(float(f["price"]) * float(f["amount"]) for f in closing) / qty
         gross = (exit_price - entry) * qty * (1 if side == "LONG" else -1)
-        leg_fills = [f for f in fills if str((f.get("info") or {}).get("positionSide") or f.get("positionSide") or "").upper() == side
+        leg_fills = [f for f in fills if str(_coerce_mapping(f.get("info")).get("positionSide") or f.get("positionSide") or "").upper() == side
                      and f.get("timestamp") is not None and since <= int(f["timestamp"]) <= max(int(c["timestamp"]) for c in closing)]
-        fees = sum(abs(float((f.get("fee") or {}).get("cost") or 0)) for f in leg_fills)
-        funding = sum(float(r.get("income") or 0) for r in income if r.get("incomeType") == "FUNDING_FEE" and str(r.get("positionSide") or "").upper() == side)
+        fees = sum(abs(float(_coerce_mapping(f.get("fee")).get("cost") or 0)) for f in leg_fills)
+        funding = sum(float(r.get("income") or _coerce_mapping(r.get("info")).get("income") or 0) for r in income if (r.get("incomeType") or _coerce_mapping(r.get("info")).get("incomeType")) == "FUNDING_FEE" and str(r.get("positionSide") or _coerce_mapping(r.get("info")).get("positionSide") or "").upper() == side)
         rec = dict(trade_id=decision_id + ":" + side, decision_id=decision_id, symbol=symbol, side=side,
             entry_price=entry, exit_price=exit_price, qty=qty, notional_vst=entry*qty,
             gross_pnl_vst=gross, fees_vst=fees, funding_vst=funding, realized_net_pnl_vst=gross-fees+funding,
@@ -580,6 +615,13 @@ class PositionProtectionWatcher:
 
     def touch_feed_heartbeat(self, ts_sec: float | None = None) -> None:
         self._last_feed_ts = ts_sec if ts_sec is not None else time.time()
+
+    def register_planned_sl(self, symbol: str, side: str, sl_price: float) -> None:
+        """Register planned invalidation SL (`1R` distance) for stepped profit protection."""
+        sym_u = str(symbol or "").strip().upper()
+        side_u = "LONG" if "LONG" in str(side).upper() or str(side).upper() == "BUY" else "SHORT"
+        if sym_u and float(sl_price) > 0.0:
+            self._planned_sl_by_pos[(sym_u, side_u)] = float(sl_price)
 
     async def run_forever(self) -> None:
         while not self._stop.is_set():
@@ -739,6 +781,8 @@ class PositionProtectionWatcher:
         self._harvest_pending.intersection_update(active_pos_keys)
         for stale_key in [k for k in self._be_moved_positions if k not in active_pos_keys]:
             del self._be_moved_positions[stale_key]
+        for stale_ptp in [k for k in self._partial_tp_done if k not in active_pos_keys]:
+            del self._partial_tp_done[stale_ptp]
         for stale_seen in [k for k in self._position_first_seen_ts if k not in active_pos_keys]:
             del self._position_first_seen_ts[stale_seen]
         scoped_orders = [
@@ -801,62 +845,119 @@ class PositionProtectionWatcher:
                         )
             actions_taken.append(f"CANCELLED_ORPHANS:{len(reduce_only_orphans)}")
 
-        # 2. Expire stale resting entry LIMIT orders older than limit_order_ttl_sec
+        # 2. Managed resting entry LIMIT orders: runaway escalation (>= limit_runaway_bps) + emergency hard-TTL
         now_ts = time.time()
         expired_limit_ids: set[str] = set()
-        if self.limit_order_ttl_sec > 0:
-            for ord_obj in managed_orders:
-                sym_o = str(ord_obj.get("symbol") or "").upper()
-                oid = str(ord_obj.get("id") or "").strip()
-                raw_t = str(ord_obj.get("rawType") or ord_obj.get("type") or "").upper()
-                if (
-                    not oid
-                    or sym_o not in self.allowed_symbols
-                    or ord_obj.get("reduceOnly") is True
-                    or raw_t != "LIMIT"
-                ):
-                    continue
-                ts_raw = ord_obj.get("timestamp")
-                if ts_raw is None:
-                    continue
+        eff_hard_ttl_sec = (
+            self.stale_limit_hard_ttl_sec
+            if self.stale_limit_hard_ttl_sec is not None
+            else self.limit_order_ttl_sec
+        )
+        active_limit_ids: set[str] = set()
+        for ord_obj in managed_orders:
+            sym_o = str(ord_obj.get("symbol") or "").upper()
+            oid = str(ord_obj.get("id") or "").strip()
+            raw_t = str(ord_obj.get("rawType") or ord_obj.get("type") or "").upper()
+            if (
+                not oid
+                or sym_o not in self.allowed_symbols
+                or ord_obj.get("reduceOnly") is True
+                or raw_t != "LIMIT"
+            ):
+                continue
+            active_limit_ids.add(oid)
+            ts_raw = ord_obj.get("timestamp")
+            ts_sec = 0.0
+            if ts_raw is not None:
                 try:
                     ts_num = float(ts_raw)
+                    ts_sec = (ts_num / 1000.0) if ts_num > 1e11 else ts_num
                 except (TypeError, ValueError):
-                    continue
-                ts_sec = (ts_num / 1000.0) if ts_num > 1e11 else ts_num
-                if ts_sec > 0 and (now_ts - ts_sec) > self.limit_order_ttl_sec:
-                    if not self.dry_run:
-                        res_c = await asyncio.to_thread(
-                            cancel_vst_order_by_id, self.client, sym_o, oid
-                        )
-                        if res_c.get("cancelled"):
-                            expired_limit_ids.add(oid)
-                            actions_taken.append(f"EXPIRED_STALE_LIMIT:{sym_o}:{oid}")
-                            order_side = str(ord_obj.get('positionSide') or '').upper()
-                            active_same_leg = (sym_o, order_side) in active_pos_keys if self.allow_hedge else sym_o in active_pos_symbols
-                            if self.order_fsm is not None and not active_same_leg and (not self.allow_hedge or order_side in ('LONG', 'SHORT')):
-                                try:
-                                    if self.order_fsm.get_state(sym_o, order_side if self.allow_hedge else None) != OrderThesisState.FLAT:
-                                        self.order_fsm.transition(
-                                            sym_o,
-                                            OrderThesisState.FLAT,
-                                            reason=f"EXPIRED_STALE_LIMIT:{oid}",
-                                            **({'side': order_side} if self.allow_hedge else {}),
-                                        )
-                                except Exception:
-                                    pass
-                            if not self.allow_hedge and self.thesis_store is not None and hasattr(
-                                self.thesis_store, "mark_expired_by_symbol"
-                            ):
-                                try:
-                                    self.thesis_store.mark_expired_by_symbol(
-                                        sym_o, new_state="EXPIRED"
-                                    )
-                                except Exception:
-                                    pass
-                    else:
+                    ts_sec = 0.0
+            age_sec = max(0.0, now_ts - ts_sec) if ts_sec > 0 else 0.0
+
+            ord_px = float(ord_obj.get("price") or 0.0)
+            pos_side_o = str(ord_obj.get("positionSide") or "").upper()
+            wire_side_o = str(ord_obj.get("side") or "").lower()
+            ord_dir = (
+                pos_side_o
+                if pos_side_o in ("LONG", "SHORT")
+                else ("LONG" if wire_side_o == "buy" else "SHORT")
+            )
+            md_sym = (self._market_data_cache.get(sym_o) or {})
+            mark_o = float(
+                ord_obj.get("mark_price")
+                or md_sym.get("mark_price")
+                or next(
+                    (
+                        p.get("mark_price") or p.get("markPrice")
+                        for p in positions
+                        if str(p.get("symbol") or "").upper() == sym_o
+                        and (p.get("mark_price") or p.get("markPrice"))
+                    ),
+                    0.0,
+                )
+                or 0.0
+            )
+            if mark_o <= 0.0 and md_sym.get("best_bid") and md_sym.get("best_ask"):
+                mark_o = (float(md_sym["best_bid"]) + float(md_sym["best_ask"])) / 2.0
+
+            if ord_px > 0.0 and mark_o > 0.0 and self.limit_runaway_bps > 0.0:
+                lim_verdict = evaluate_limit_order_lifecycle(
+                    order_id=oid,
+                    symbol=sym_o,
+                    side=ord_dir,
+                    limit_price=ord_px,
+                    current_mark_price=mark_o,
+                    order_age_sec=age_sec,
+                    stale_limit_hard_ttl_sec=eff_hard_ttl_sec,
+                    limit_runaway_bps=self.limit_runaway_bps,
+                )
+                if lim_verdict.status == "LIMIT_RUNAWAY_ESCALATION":
+                    self.pending_limit_escalations[oid] = lim_verdict.to_dict()
+                    actions_taken.append(
+                        f"LIMIT_RUNAWAY:{sym_o}:{oid}:{lim_verdict.runaway_bps:.1f}bps"
+                    )
+                elif oid in self.pending_limit_escalations and lim_verdict.status == "ACTIVE_WAITING":
+                    del self.pending_limit_escalations[oid]
+
+            if eff_hard_ttl_sec > 0 and ts_sec > 0 and age_sec > eff_hard_ttl_sec:
+                if not self.dry_run:
+                    res_c = await asyncio.to_thread(
+                        cancel_vst_order_by_id, self.client, sym_o, oid
+                    )
+                    if res_c.get("cancelled"):
                         expired_limit_ids.add(oid)
-                        actions_taken.append(f"DRY_WOULD_EXPIRE_LIMIT:{sym_o}:{oid}")
+                        self.pending_limit_escalations.pop(oid, None)
+                        actions_taken.append(f"EXPIRED_STALE_LIMIT:{sym_o}:{oid}")
+                        order_side = str(ord_obj.get('positionSide') or '').upper()
+                        active_same_leg = (sym_o, order_side) in active_pos_keys if self.allow_hedge else sym_o in active_pos_symbols
+                        if self.order_fsm is not None and not active_same_leg and (not self.allow_hedge or order_side in ('LONG', 'SHORT')):
+                            try:
+                                if self.order_fsm.get_state(sym_o, order_side if self.allow_hedge else None) != OrderThesisState.FLAT:
+                                    self.order_fsm.transition(
+                                        sym_o,
+                                        OrderThesisState.FLAT,
+                                        reason=f"EXPIRED_STALE_LIMIT:{oid}",
+                                        **({'side': order_side} if self.allow_hedge else {}),
+                                    )
+                            except Exception:
+                                pass
+                        if not self.allow_hedge and self.thesis_store is not None and hasattr(
+                            self.thesis_store, "mark_expired_by_symbol"
+                        ):
+                            try:
+                                self.thesis_store.mark_expired_by_symbol(
+                                    sym_o, new_state="EXPIRED"
+                                )
+                            except Exception:
+                                pass
+                else:
+                    expired_limit_ids.add(oid)
+                    self.pending_limit_escalations.pop(oid, None)
+                    actions_taken.append(f"DRY_WOULD_EXPIRE_LIMIT:{sym_o}:{oid}")
+        for stale_oid in [oid for oid in self.pending_limit_escalations if oid not in active_limit_ids]:
+            del self.pending_limit_escalations[stale_oid]
 
         # 3. Check open scoped positions for missing SL + stale feed (with grace period) or imminent liquidation
         feed_stale = (now_ts - self._last_feed_ts) > self.stale_feed_limit_sec
@@ -1038,6 +1139,126 @@ class PositionProtectionWatcher:
 
             if self.lock_ddn_controller is not None and sum(p.get("symbol")==sym for p in positions)>1:
                 continue
+            entry = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
+            is_long = "LONG" in side
+            is_short = "SHORT" in side
+            if self.enable_stepped_profit_protection and qty > 0 and mark > 0 and entry > 0 and (is_long or is_short):
+                pos_side_sp = "LONG" if is_long else "SHORT"
+                pos_key_sp = (sym, pos_side_sp)
+                rounded_entry_sp = round(entry, 6)
+                managed_sl_sp = [
+                    o
+                    for o in sym_orders
+                    if self._is_managed_order(o)
+                    and "STOP" in str(o.get("rawType") or o.get("type") or "").upper()
+                    and "PROFIT" not in str(o.get("rawType") or o.get("type") or "").upper()
+                ]
+                cur_sl_sp: float | None = None
+                old_sl_id_sp: str | None = None
+                for sl_o in managed_sl_sp:
+                    oinfo = _coerce_mapping(sl_o.get("info"))
+                    for cand_p in (sl_o.get("stopPrice"), sl_o.get("triggerPrice"), oinfo.get("stopPrice"), oinfo.get("triggerPrice")):
+                        if cand_p is not None:
+                            try:
+                                pv = float(cand_p)
+                                if pv > 0:
+                                    cur_sl_sp = pv
+                                    old_sl_id_sp = str(sl_o["id"]) if sl_o.get("id") is not None else None
+                                    break
+                            except (TypeError, ValueError):
+                                pass
+                planned_sl = self._planned_sl_by_pos.get(pos_key_sp)
+                if planned_sl is None:
+                    if cur_sl_sp is not None and ((is_long and cur_sl_sp < entry) or (is_short and cur_sl_sp > entry)):
+                        planned_sl = cur_sl_sp
+                    else:
+                        planned_sl = entry * (0.992 if is_long else 1.008)
+                stepped = evaluate_stepped_profit_protection(
+                    side=pos_side_sp,
+                    entry_price=entry,
+                    current_mark_price=mark,
+                    initial_sl_price=planned_sl,
+                    current_sl_price=cur_sl_sp,
+                    current_qty=qty,
+                    partial_tp_done=(self._partial_tp_done.get(pos_key_sp) == rounded_entry_sp),
+                    partial_tp_trigger_r=self.partial_tp_trigger_r,
+                    partial_tp_fraction=self.partial_tp_fraction,
+                    lock_sl_at_partial_r=self.partial_tp_lock_sl_r,
+                )
+                if stepped.action == "PARTIAL_TP_AND_LOCK_SL" and stepped.close_qty > 0 and not pending_close:
+                    rem_qty = max(0.0, round(qty - stepped.close_qty, 8))
+                    if self.dry_run:
+                        self._partial_tp_done[pos_key_sp] = rounded_entry_sp
+                        actions_taken.append(f"DRY_STEPPED_PARTIAL_TP:{sym}:{stepped.close_qty}")
+                        if stepped.new_sl_price is not None and rem_qty > 0:
+                            q_sl = self._quantize_price(sym, stepped.new_sl_price, pos_side_sp)
+                            actions_taken.append(f"DRY_STEPPED_SL_LOCK:{sym}->{q_sl}")
+                        continue
+                    p_dec = TradeDecision.model_validate({
+                        "decision_id": f"prot-ptp-{sym.lower()}-{uuid.uuid4().hex[:10]}",
+                        "symbol": sym,
+                        "action": f"CLOSE_{pos_side_sp}",
+                        "order_type": "MARKET",
+                        "qty": stepped.close_qty,
+                        "reason": f"STEPPED_PARTIAL_TP_{stepped.current_r:.2f}R",
+                    })
+                    p_res = await asyncio.to_thread(
+                        self.bridge.submit_decision,
+                        p_dec,
+                        current_price=mark,
+                        open_positions_count=len(positions),
+                        position_qty=qty,
+                        open_positions=positions,
+                        open_orders=scoped_orders,
+                        protective_close=True,
+                    )
+                    if p_res.status in ("SUBMITTED", "FILLED", "UNKNOWN"):
+                        self._partial_tp_done[pos_key_sp] = rounded_entry_sp
+                        actions_taken.append(f"STEPPED_PARTIAL_TP:{sym}:{stepped.close_qty}")
+                        if stepped.new_sl_price is not None and rem_qty > 0:
+                            q_sl = self._quantize_price(sym, stepped.new_sl_price, pos_side_sp)
+                            if (is_long and q_sl < mark) or (is_short and q_sl > mark):
+                                await asyncio.to_thread(
+                                    move_vst_stop_loss,
+                                    self.client,
+                                    symbol=sym,
+                                    position_side=pos_side_sp,
+                                    contracts=rem_qty,
+                                    new_stop_price=q_sl,
+                                    old_order_id=old_sl_id_sp,
+                                    old_order_ids=[str(o["id"]) for o in managed_sl_sp if o.get("id")],
+                                    decision_id=f"{int(now_ts)}",
+                                )
+                                self._be_moved_positions[pos_key_sp] = rounded_entry_sp
+                                actions_taken.append(f"STEPPED_SL_LOCK:{sym}->{q_sl}")
+                        invalidate_vst_status_cache(self.client)
+                        continue
+                elif stepped.action == "MOVE_SL_ONLY" and stepped.new_sl_price is not None:
+                    q_sl = self._quantize_price(sym, stepped.new_sl_price, pos_side_sp)
+                    tick_sp = float(get_symbol_tick_size(sym, client=self.client))
+                    improves = cur_sl_sp is None or (
+                        (is_long and q_sl > cur_sl_sp + 0.5 * tick_sp)
+                        or (is_short and q_sl < cur_sl_sp - 0.5 * tick_sp)
+                    )
+                    if improves and ((is_long and q_sl < mark) or (is_short and q_sl > mark)):
+                        if self.dry_run:
+                            actions_taken.append(f"DRY_STEPPED_TRAIL_SL:{sym}->{q_sl}")
+                        else:
+                            await asyncio.to_thread(
+                                move_vst_stop_loss,
+                                self.client,
+                                symbol=sym,
+                                position_side=pos_side_sp,
+                                contracts=qty,
+                                new_stop_price=q_sl,
+                                old_order_id=old_sl_id_sp,
+                                old_order_ids=[str(o["id"]) for o in managed_sl_sp if o.get("id")],
+                                decision_id=f"{int(now_ts)}",
+                            )
+                            self._be_moved_positions[pos_key_sp] = rounded_entry_sp
+                            actions_taken.append(f"STEPPED_TRAIL_SL:{sym}->{q_sl}")
+                        continue
+
             if not (self.enable_breakeven_sl and qty > 0 and mark > 0):
                 continue
             entry = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
@@ -1237,11 +1458,73 @@ def _event_timestamp(value):
         return 0
 
 
+def _coerce_mapping(value: Any) -> dict[str, Any]:
+    """Safely normalize a Mapping or JSON-encoded object string into a plain dict."""
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, str):
+        s = value.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, Mapping):
+                    return dict(parsed)
+            except Exception:
+                return {}
+    return {}
+
+
+def _coerce_row_list(payload: Any) -> list[dict[str, Any]]:
+    """Safely normalize JSON string / envelope dict / list of rows into list[dict]."""
+    if payload is None or payload == "" or payload == {}:
+        return []
+    if isinstance(payload, str):
+        s = payload.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+        except Exception:
+            return []
+        return _coerce_row_list(parsed)
+    if isinstance(payload, Mapping):
+        for env_key in ("data", "income", "incomes", "incomeList", "fills", "trades", "list", "rows"):
+            if env_key in payload and payload[env_key] is not payload:
+                inner = payload[env_key]
+                if inner is None or inner == "" or inner == {}:
+                    return []
+                return _coerce_row_list(inner)
+        record_keys = {"id", "tranId", "tradeId", "incomeType", "order", "orderId", "amount", "income", "timestamp", "time"}
+        if any(k in payload for k in record_keys):
+            return [dict(payload)]
+        return []
+    if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
+        out: list[dict[str, Any]] = []
+        for item in payload:
+            if isinstance(item, Mapping):
+                out.append(dict(item))
+            elif isinstance(item, str):
+                coerced = _coerce_mapping(item)
+                if coerced:
+                    out.append(coerced)
+        return out
+    return []
+
+
 def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_rows,
                               avg_entry_by_side, ensure_primary_notional_vst=None, *, order_fsm=None, session_start_ms=0):
     """Reconcile valid rows independently. Persist unresolved identities for replay."""
     fills_applied = funding_applied = quarantined = newly_quarantined = 0
-    normalized = [normalize_vst_trade_fill(fill if isinstance(fill, Mapping) else {}) for fill in fills]
+    raw_fills = _coerce_row_list(fills)
+    clean_income_rows = _coerce_row_list(income_rows)
+    sanitized_fills: list[dict[str, Any]] = []
+    for raw_f in raw_fills:
+        f_copy = dict(raw_f)
+        f_copy["info"] = _coerce_mapping(f_copy.get("info"))
+        if isinstance(f_copy.get("fee"), str):
+            f_copy["fee"] = _coerce_mapping(f_copy.get("fee"))
+        sanitized_fills.append(f_copy)
+    normalized = [normalize_vst_trade_fill(f_item) for f_item in sanitized_fills]
     with lock_ledger.transaction() as conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS lock_fill_quarantine (
           event_uid TEXT PRIMARY KEY, symbol TEXT, order_id TEXT, ts_ms INTEGER, reason TEXT)""")
@@ -1255,12 +1538,16 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
 
     income_by_order = {}
     qty_by_order = {}
-    for row in income_rows:
-        info = row.get("info") or {}
+    for row in clean_income_rows:
+        info = _coerce_mapping(row.get("info"))
         kind = row.get("incomeType") or info.get("incomeType")
         oid = str(row.get("orderId") or info.get("orderId") or "")
         if kind == "REALIZED_PNL" and oid:
-            income_by_order[oid] = income_by_order.get(oid, 0.0) + float(row.get("income", info.get("income", 0)))
+            try:
+                inc_val = float(row.get("income", info.get("income", 0)) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            income_by_order[oid] = income_by_order.get(oid, 0.0) + inc_val
     for fill in normalized:
         oid = str(fill.get("order") or "")
         qty_by_order[oid] = qty_by_order.get(oid, 0.0) + float(fill.get("amount") or 0)
@@ -1268,7 +1555,7 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
         ts = _event_timestamp(fill["timestamp"])
         if 0 < ts < session_start_ms:
             continue
-        info = fill.get("info") or {}
+        info = _coerce_mapping(fill.get("info"))
         order_id = fill["order"] or ""
         uid = f"fill:{symbol}:{fill['id']}"
         if fill["id"] is None:
@@ -1301,8 +1588,8 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
             expected_action = ("CLOSE_" if close else "OPEN_") + side
             if order and order["action"] != expected_action:
                 raise ValueError("INCONSISTENT_ORDER_SIDE")
-            fee_info = fill.get("fee")
-            fee_raw = fee_info.get("cost") if isinstance(fee_info, Mapping) else None
+            fee_info = _coerce_mapping(fill.get("fee"))
+            fee_raw = fee_info.get("cost") if fee_info else None
             if fee_raw is None:
                 fee_raw = info.get("commission")
             if fee_raw is None:
@@ -1342,18 +1629,22 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
             is_losing_leg_trim=bool(fill.get("is_losing_leg_trim")),closed_trade=record)
         with lock_ledger.transaction() as conn:
             conn.execute("DELETE FROM lock_fill_quarantine WHERE event_uid=?", (uid,))
-    for row in income_rows:
-        if not isinstance(row, Mapping) or row.get("incomeType") != "FUNDING_FEE":
+    for row in clean_income_rows:
+        info = _coerce_mapping(row.get("info"))
+        inc_type = row.get("incomeType") or info.get("incomeType")
+        if inc_type != "FUNDING_FEE":
             continue
-        tid = row.get("tranId") or row.get("id")
-        ts = _event_timestamp(row.get("time") or row.get("timestamp"))
+        tid = row.get("tranId") or row.get("id") or info.get("tranId") or info.get("id")
+        ts = _event_timestamp(row.get("time") or row.get("timestamp") or info.get("time") or info.get("timestamp"))
         if 0 < ts < session_start_ms:
             continue
+        pos_side_val = row.get("positionSide") or info.get("positionSide")
         uid = f"fund:{symbol}:{tid}"
         if not tid:
-            uid += f":{ts}:{row.get('positionSide')}"
+            uid += f":{ts}:{pos_side_val}"
         try:
-            amount = float(row["income"])
+            raw_inc = row.get("income") if row.get("income") is not None else info.get("income")
+            amount = float(raw_inc)
             if not tid or ts <= 0 or not math.isfinite(amount):
                 raise ValueError("INVALID_FUNDING")
             closed_at = datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat()
@@ -1362,7 +1653,7 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
             newly_quarantined += quarantine(uid, "", ts, "INVALID_FUNDING")
             continue
         lock_ledger.ensure_lock_group(symbol, "LONG", ensure_primary_notional_vst or 0, ts)
-        record = dict(trade_id=uid, decision_id=uid,symbol=symbol,side=str(row.get("positionSide") or "BOTH"),
+        record = dict(trade_id=uid, decision_id=uid,symbol=symbol,side=str(pos_side_val or "BOTH"),
             gross_pnl_vst=0.,fees_vst=0.,funding_vst=amount,realized_net_pnl_vst=amount,
             exit_reason="FUNDING_FEE",closed_at_utc=closed_at)
         funding_applied += lock_ledger.record_cashflow_idempotent(uid,symbol,"FUNDING_FEE",ts,

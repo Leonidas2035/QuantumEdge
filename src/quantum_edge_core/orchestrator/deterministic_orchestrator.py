@@ -1291,6 +1291,7 @@ class DeterministicTradingOrchestrator:
         scenario_engine: ScenarioEngine | None = None,
         enable_scenario_ev_pre_filter: bool = True,
         local_transport: LocalLlamaCppTransport | LLMTransport | None = None,
+        dual_local_router: Any | None = None,
         enable_local_stage1: bool = True,
         enable_adversarial_critic: bool = False,
         model_id: str = "gemini-4-carbon",
@@ -1336,6 +1337,7 @@ class DeterministicTradingOrchestrator:
         self.min_ev_floor_bps = min_ev_floor_bps
         self.enable_scenario_ev_pre_filter = bool(enable_scenario_ev_pre_filter)
         self.local_transport = local_transport
+        self.dual_local_router = dual_local_router
         self.enable_local_stage1 = bool(enable_local_stage1)
         self.enable_adversarial_critic = bool(enable_adversarial_critic)
         self.model_id = model_id
@@ -1597,7 +1599,7 @@ class DeterministicTradingOrchestrator:
         stage1_backend = "cloud"
         local_stage1_used = False
         screen: ScreeningDecisionV1 | None = None
-        if self.local_transport is not None and self.enable_local_stage1:
+        if (self.dual_local_router is not None or self.local_transport is not None) and self.enable_local_stage1:
             try:
                 symbols = sorted(set(scoped_vst["allowed_symbols"]).intersection(scoped_bundle.contexts_by_symbol))
                 local_instruction = LOCAL_STAGE1_SCREENER_SYSTEM_PROMPT
@@ -1612,7 +1614,17 @@ class DeterministicTradingOrchestrator:
                         symbols, open_position_symbols=open_position_symbols
                     ),
                 )
-                s1_local_resp = await self.local_transport.generate(local_req)
+                if self.dual_local_router is not None:
+                    s1_dual_res = await self.dual_local_router.generate_for_role(
+                        "stage1_screener",
+                        local_req,
+                    )
+                    if not s1_dual_res.ok or s1_dual_res.response is None:
+                        raise RuntimeError(s1_dual_res.error_code or "DUAL_STAGE1_UNAVAILABLE")
+                    s1_local_resp = s1_dual_res.response
+                else:
+                    assert self.local_transport is not None
+                    s1_local_resp = await self.local_transport.generate(local_req)
                 usage_ids.append(s1_local_resp.usage.record_id)
                 screen = parse_structured_model_json(s1_local_resp.text, ScreeningDecisionV1)
                 stage1_backend = "local_llamacpp"
@@ -2022,24 +2034,68 @@ class DeterministicTradingOrchestrator:
             stage1_summary=screen.model_dump(mode="json"),
             forecast=cand_fc,
         )
-        s2_resp = await self.transport.generate(
-            LLMRequest(
-                decision_id=decision_id,
-                stage="stage2_drill",
-                model=s2_model_id,
-                system_instruction=s2_prompt.p0_static,
-                p1_slow_prefix=s2_prompt.p1_slow,
-                p2_dynamic_tail=s2_prompt.p2_dynamic,
-                images=s2_prompt.images,
-                thinking_level=s2_level,
-                max_output_tokens=1024 if self.hermes_token_diet else 16_384,
-                response_schema=TradeDecisionV2.model_json_schema(),
-                timeout_sec=self.stage2_timeout_sec,
-                prefix_hash=s2_prompt.prefix_hash,
-                context_hash=s2_prompt.context_hash,
-                snapshot_id=scoped_bundle.snapshot_id,
-            )
+        s2_req = LLMRequest(
+            decision_id=decision_id,
+            stage="stage2_drill",
+            model=s2_model_id,
+            system_instruction=s2_prompt.p0_static,
+            p1_slow_prefix=s2_prompt.p1_slow,
+            p2_dynamic_tail=s2_prompt.p2_dynamic,
+            images=s2_prompt.images,
+            thinking_level=s2_level,
+            max_output_tokens=1024 if self.hermes_token_diet else 16_384,
+            response_schema=TradeDecisionV2.model_json_schema(),
+            timeout_sec=self.stage2_timeout_sec,
+            prefix_hash=s2_prompt.prefix_hash,
+            context_hash=s2_prompt.context_hash,
+            snapshot_id=scoped_bundle.snapshot_id,
         )
+        t_s2_cloud = time.perf_counter()
+        try:
+            s2_resp = await self.transport.generate(s2_req)
+            if self.dual_local_router is not None:
+                self.dual_local_router.record_tier_call(
+                    "cloud",
+                    s2_resp.usage.latency_ms or ((time.perf_counter() - t_s2_cloud) * 1000.0),
+                )
+        except Exception as cloud_exc:
+            if self.dual_local_router is not None and not isinstance(cloud_exc, ValueError):
+                self.dual_local_router.record_fail_closed()
+                fc_reason = f"CLOUD_ARBITER_UNAVAILABLE_FAIL_CLOSED:{type(cloud_exc).__name__}"
+                fc_dec = TradeDecisionV2(
+                    regime_read="Cloud arbiter temporarily unavailable; fail-closed HOLD enforced.",
+                    primary_edge="Zero live exposure mutation while cloud arbiter is unreachable.",
+                    counter_thesis=str(cloud_exc)[:180] or "Cloud arbiter timeout/connect error.",
+                    action="HOLD",
+                    symbol=cand_sym,
+                    hold_blocker_code=HoldBlockerCode.NO_LIQ_ASYMMETRY,
+                    thesis_status="CONFIRMED",
+                    confidence=0.50,
+                )
+                fc_payload = dict(
+                    fc_dec.model_dump(mode="json"),
+                    **stage1_audit,
+                    stage1_backend=stage1_backend,
+                    cloud_fail_closed=True,
+                    cloud_error=str(cloud_exc)[:300],
+                )
+                fc_audit = DecisionAuditV1(
+                    decision_id=decision_id,
+                    snapshot_id=scoped_bundle.snapshot_id,
+                    context_hash=s2_prompt.context_hash,
+                    prefix_hash=s2_prompt.prefix_hash,
+                    model_provider_id=s2_model_id,
+                    thinking_level=s2_level,
+                    complexity_score=complexity_score,
+                    usage_record_ids=usage_ids,
+                    decision_payload=fc_payload,
+                    validator_passed=False,
+                    validator_reason=fc_reason,
+                    execution_result={"status": "REJECTED", "reason": fc_reason},
+                )
+                self.ledger.record_decision_audit(fc_audit)
+                return fc_audit
+            raise
         usage_ids.append(s2_resp.usage.record_id)
         decision_v2 = parse_structured_model_json(s2_resp.text, TradeDecisionV2)
         self._notify_cache_result(
@@ -2270,113 +2326,205 @@ class DeterministicTradingOrchestrator:
                 lean_dict["leverage"] = sizing.leverage
                 decision_payload["sizing"] = sizing.to_audit_dict()
 
-            # === STAGE 3: Post-Stage-2 Local Adversarial Critic (QE-09) ===
+            # === STAGE 3: Post-Stage-2 Local Adversarial Critic (QE-09 / Dual-Local 3-Tier) ===
             if (
                 self.enable_adversarial_critic
-                and self.local_transport is not None
+                and (self.dual_local_router is not None or self.local_transport is not None)
                 and decision_v2.action in ("OPEN_LONG", "OPEN_SHORT")
             ):
-                critic_sys = (
-                    "You are the Adversarial Risk Critic for QuantumEdge 50x Isolated Perpetuals. "
-                    "Audit the proposed trade against spread, net EV, HTF alignment, OI/beta features, "
-                    "and macro regime. Return ONLY JSON matching CritiqueVerdictV1: "
-                    "severity='PASS' if consistent, 'WARN' (with suggested_size_mult in 0.25..1.0) if "
-                    "moderate counter-risk exists, or 'VETO_DATA_CONFLICT' (approved=false) if severe "
-                    "contradiction or negative edge/data conflict is present."
-                )
-                critic_payload = {
-                    "decision": {
-                        "symbol": decision_v2.symbol,
-                        "action": decision_v2.action,
-                        "order_type": lean_dict.get("order_type", decision_v2.order_type),
-                        "entry_price": lean_dict.get("entry_price", decision_v2.entry_price),
-                        "sl_price": decision_v2.sl_price,
-                        "tp_price": decision_v2.tp_price,
-                        "margin_vst": lean_dict.get("margin_vst"),
-                        "leverage": lean_dict.get("leverage"),
-                        "confidence": decision_v2.confidence,
-                        "regime_read": decision_v2.regime_read,
-                        "primary_edge": decision_v2.primary_edge,
-                        "counter_thesis": decision_v2.counter_thesis,
-                    },
-                    "market_snapshot": target_ctx.get("market_snapshot") or {},
-                    "scenario_eval": decision_payload.get("scenario_eval"),
-                    "market_features": (
-                        feat_sym.model_dump(mode="json") if feat_sym is not None else None
-                    ),
-                    "external_advisory": (
-                        scoped_bundle.external_advisory.model_dump(mode="json")
-                        if hasattr(scoped_bundle.external_advisory, "model_dump")
-                        else scoped_bundle.external_advisory
-                    ),
-                    "htf_alignment": decision_payload.get("htf_alignment"),
-                }
-                try:
-                    if hasattr(self.local_transport, "infer_structured"):
-                        verdict, critic_resp = await self.local_transport.infer_structured(  # type: ignore[attr-defined]
-                            decision_id=decision_id,
-                            snapshot_id=scoped_bundle.snapshot_id,
-                            stage="adversarial_critic",
-                            system_prompt=critic_sys,
-                            user_payload=critic_payload,
-                            response_model=CritiqueVerdictV1,
-                            max_tokens=384,
-                        )
-                    else:
-                        critic_req = LLMRequest(
-                            decision_id=decision_id,
-                            stage="adversarial_critic",
-                            model=getattr(self.local_transport, "model_name", self.model_id),
-                            system_instruction=critic_sys,
-                            p2_dynamic_tail=json.dumps(
-                                critic_payload, separators=(",", ":"), sort_keys=True
-                            ),
-                            thinking_level=ThinkingLevel.LOW,
-                            max_output_tokens=384,
-                            response_schema=CritiqueVerdictV1.model_json_schema(),
-                            snapshot_id=scoped_bundle.snapshot_id,
-                        )
-                        critic_resp = await self.local_transport.generate(critic_req)
-                        verdict = parse_structured_model_json(critic_resp.text, CritiqueVerdictV1)
-                    usage_ids.append(critic_resp.usage.record_id)
-                    decision_payload["critic_verdict"] = verdict.model_dump(mode="json")
-
-                    if verdict.severity == "VETO_DATA_CONFLICT" or not verdict.approved:
-                        ok_val = False
-                        val_reason = "LOCAL_CRITIC_VETO_DATA_CONFLICT"
-                        exec_res = {
-                            "status": "REJECTED",
-                            "reason": "LOCAL_CRITIC_VETO_DATA_CONFLICT",
-                        }
-                    elif verdict.severity == "WARN":
-                        mult = float(verdict.suggested_size_mult)
-                        lean_dict["margin_vst"] = round(
-                            float(lean_dict.get("margin_vst") or 0.0) * mult, 4
-                        )
-                        decision_payload["margin_vst"] = lean_dict["margin_vst"]
-                        if lean_dict.get("qty") is not None:
-                            lean_dict["qty"] = round(float(lean_dict["qty"]) * mult, 6)
-                            decision_payload["qty"] = lean_dict["qty"]
-                        if isinstance(decision_payload.get("sizing"), dict):
-                            sz_d = decision_payload["sizing"]
-                            if sz_d.get("margin_vst") is not None:
-                                sz_d["margin_vst"] = round(float(sz_d["margin_vst"]) * mult, 2)
-                            if sz_d.get("notional_vst") is not None:
-                                sz_d["notional_vst"] = round(float(sz_d["notional_vst"]) * mult, 2)
-                            if sz_d.get("est_loss_at_sl_vst") is not None:
-                                sz_d["est_loss_at_sl_vst"] = round(
-                                    float(sz_d["est_loss_at_sl_vst"]) * mult, 2
-                                )
-                            sz_d["critic_size_mult"] = mult
-                except Exception as critic_exc:
-                    logger.warning(
-                        "Local Adversarial Critic unavailable (%s); continuing fail-soft to LeanRiskGuard.",
-                        critic_exc,
+                risk_brief: dict[str, Any] | None = None
+                entry_for_brief = float(lean_dict.get("entry_price") or decision_v2.entry_price or 0.0)
+                sl_for_brief = float(decision_v2.sl_price or 0.0)
+                emerg_sl_for_brief = float(lean_dict.get("sl_price") or sl_for_brief or 0.0)
+                tp_for_brief = float(decision_v2.tp_price or 0.0)
+                lev_for_brief = float(lean_dict.get("leverage") or 1.0)
+                snap_for_brief = target_ctx.get("market_snapshot") or {}
+                spread_for_brief = snap_for_brief.get("spread_bps")
+                if entry_for_brief > 0.0 and sl_for_brief > 0.0 and tp_for_brief > 0.0 and lev_for_brief > 0.0:
+                    from quantum_edge_ml.model_router.deterministic_risk_context import (
+                        build_deterministic_risk_brief,
                     )
+
+                    risk_brief = build_deterministic_risk_brief(
+                        symbol=decision_v2.symbol,
+                        side="LONG" if decision_v2.action == "OPEN_LONG" else "SHORT",
+                        entry_price=entry_for_brief,
+                        sl_price=sl_for_brief,
+                        tp_price=tp_for_brief,
+                        leverage=lev_for_brief,
+                        venue_id=self.venue_profile.venue_id,
+                        observed_spread_bps=(
+                            float(spread_for_brief)
+                            if spread_for_brief is not None and float(spread_for_brief) >= 0.0
+                            else None
+                        ),
+                        emergency_sl_price=emerg_sl_for_brief if emerg_sl_for_brief > 0.0 else None,
+                        scenario_eval=decision_payload.get("scenario_eval"),
+                    )
+                    decision_payload["deterministic_risk_brief"] = risk_brief
+
+                if risk_brief is not None and (
+                    bool(risk_brief.get("liq_before_sl"))
+                    or risk_brief.get("positive_ev_after_costs") is False
+                ):
+                    if self.dual_local_router is not None:
+                        self.dual_local_router.record_deterministic_veto()
+                    veto_reason = (
+                        "DETERMINISTIC_RISK_BRIEF_VETO_LIQ_BEFORE_SL"
+                        if risk_brief.get("liq_before_sl")
+                        else "DETERMINISTIC_RISK_BRIEF_VETO_NEG_EV"
+                    )
+                    ok_val = False
+                    val_reason = veto_reason
+                    exec_res = {"status": "REJECTED", "reason": veto_reason}
                     decision_payload["critic_verdict"] = {
-                        "status": "UNAVAILABLE",
-                        "error": str(critic_exc)[:160],
+                        "approved": False,
+                        "severity": "VETO_DATA_CONFLICT",
+                        "counter_thesis_risk": veto_reason,
+                        "suggested_size_mult": 0.0,
                     }
+                else:
+                    critic_sys = (
+                        "You are the Adversarial Risk Critic for QuantumEdge 50x Isolated Perpetuals. "
+                        "Audit the proposed trade against spread, net EV, HTF alignment, OI/beta features, "
+                        "deterministic_risk_brief, and macro regime. Note: requested_sl_price is the planned "
+                        "thesis invalidation stop used for R-multiple sizing, while emergency_sl_price is an "
+                        "optional wider exchange catastrophe stop beyond the hedge trigger (not a data conflict). "
+                        "Return ONLY JSON matching CritiqueVerdictV1: "
+                        "severity='PASS' if consistent, 'WARN' (with suggested_size_mult in 0.25..1.0) if "
+                        "moderate counter-risk exists, or 'VETO_DATA_CONFLICT' (approved=false) if severe "
+                        "contradiction or negative edge/data conflict is present."
+                    )
+                    critic_payload = {
+                        "decision": {
+                            "symbol": decision_v2.symbol,
+                            "action": decision_v2.action,
+                            "order_type": lean_dict.get("order_type", decision_v2.order_type),
+                            "entry_price": lean_dict.get("entry_price", decision_v2.entry_price),
+                            "requested_sl_price": decision_v2.sl_price,
+                            "requested_sl_dist_bps": (
+                                risk_brief.get("requested_sl_dist_bps") if risk_brief else None
+                            ),
+                            "emergency_sl_price": lean_dict.get("sl_price", decision_v2.sl_price),
+                            "emergency_sl_dist_bps": (
+                                risk_brief.get("emergency_sl_dist_bps") if risk_brief else None
+                            ),
+                            "tp_price": decision_v2.tp_price,
+                            "margin_vst": lean_dict.get("margin_vst"),
+                            "leverage": lean_dict.get("leverage"),
+                            "confidence": decision_v2.confidence,
+                            "regime_read": decision_v2.regime_read,
+                            "primary_edge": decision_v2.primary_edge,
+                            "counter_thesis": decision_v2.counter_thesis,
+                        },
+                        "deterministic_risk_brief": risk_brief,
+                        "market_snapshot": target_ctx.get("market_snapshot") or {},
+                        "scenario_eval": decision_payload.get("scenario_eval"),
+                        "market_features": (
+                            feat_sym.model_dump(mode="json") if feat_sym is not None else None
+                        ),
+                        "external_advisory": (
+                            scoped_bundle.external_advisory.model_dump(mode="json")
+                            if hasattr(scoped_bundle.external_advisory, "model_dump")
+                            else scoped_bundle.external_advisory
+                        ),
+                        "htf_alignment": decision_payload.get("htf_alignment"),
+                    }
+                    try:
+                        if self.dual_local_router is not None:
+                            critic_req = LLMRequest(
+                                decision_id=decision_id,
+                                stage="adversarial_critic",
+                                model=self.dual_local_router.config.cpu_model,
+                                system_instruction=critic_sys,
+                                p2_dynamic_tail=json.dumps(
+                                    critic_payload, separators=(",", ":"), sort_keys=True
+                                ),
+                                images=[],  # CPU critic is strictly text-only
+                                thinking_level=ThinkingLevel.LOW,
+                                max_output_tokens=384,
+                                response_schema=CritiqueVerdictV1.model_json_schema(),
+                                snapshot_id=scoped_bundle.snapshot_id,
+                            )
+                            parsed_v, dual_critic_res = await self.dual_local_router.infer_structured_for_role(
+                                "adversarial_critic",
+                                critic_req,
+                                CritiqueVerdictV1,
+                                risk_brief=risk_brief,
+                            )
+                            if not dual_critic_res.ok or parsed_v is None:
+                                raise RuntimeError(
+                                    dual_critic_res.error_code or "DUAL_CPU_CRITIC_UNAVAILABLE"
+                                )
+                            verdict = parsed_v
+                            critic_resp = dual_critic_res.response
+                        elif hasattr(self.local_transport, "infer_structured"):
+                            verdict, critic_resp = await self.local_transport.infer_structured(  # type: ignore[attr-defined]
+                                decision_id=decision_id,
+                                snapshot_id=scoped_bundle.snapshot_id,
+                                stage="adversarial_critic",
+                                system_prompt=critic_sys,
+                                user_payload=critic_payload,
+                                response_model=CritiqueVerdictV1,
+                                max_tokens=384,
+                            )
+                        else:
+                            assert self.local_transport is not None
+                            critic_req = LLMRequest(
+                                decision_id=decision_id,
+                                stage="adversarial_critic",
+                                model=getattr(self.local_transport, "model_name", self.model_id),
+                                system_instruction=critic_sys,
+                                p2_dynamic_tail=json.dumps(
+                                    critic_payload, separators=(",", ":"), sort_keys=True
+                                ),
+                                thinking_level=ThinkingLevel.LOW,
+                                max_output_tokens=384,
+                                response_schema=CritiqueVerdictV1.model_json_schema(),
+                                snapshot_id=scoped_bundle.snapshot_id,
+                            )
+                            critic_resp = await self.local_transport.generate(critic_req)
+                            verdict = parse_structured_model_json(critic_resp.text, CritiqueVerdictV1)
+                        if critic_resp is not None:
+                            usage_ids.append(critic_resp.usage.record_id)
+                        decision_payload["critic_verdict"] = verdict.model_dump(mode="json")
+
+                        if verdict.severity == "VETO_DATA_CONFLICT" or not verdict.approved:
+                            ok_val = False
+                            val_reason = "LOCAL_CRITIC_VETO_DATA_CONFLICT"
+                            exec_res = {
+                                "status": "REJECTED",
+                                "reason": "LOCAL_CRITIC_VETO_DATA_CONFLICT",
+                            }
+                        elif verdict.severity == "WARN":
+                            mult = float(verdict.suggested_size_mult)
+                            lean_dict["margin_vst"] = round(
+                                float(lean_dict.get("margin_vst") or 0.0) * mult, 4
+                            )
+                            decision_payload["margin_vst"] = lean_dict["margin_vst"]
+                            if lean_dict.get("qty") is not None:
+                                lean_dict["qty"] = round(float(lean_dict["qty"]) * mult, 6)
+                                decision_payload["qty"] = lean_dict["qty"]
+                            if isinstance(decision_payload.get("sizing"), dict):
+                                sz_d = decision_payload["sizing"]
+                                if sz_d.get("margin_vst") is not None:
+                                    sz_d["margin_vst"] = round(float(sz_d["margin_vst"]) * mult, 2)
+                                if sz_d.get("notional_vst") is not None:
+                                    sz_d["notional_vst"] = round(float(sz_d["notional_vst"]) * mult, 2)
+                                if sz_d.get("est_loss_at_sl_vst") is not None:
+                                    sz_d["est_loss_at_sl_vst"] = round(
+                                        float(sz_d["est_loss_at_sl_vst"]) * mult, 2
+                                    )
+                                sz_d["critic_size_mult"] = mult
+                    except Exception as critic_exc:
+                        logger.warning(
+                            "Local Adversarial Critic unavailable (%s); continuing fail-soft to LeanRiskGuard.",
+                            critic_exc,
+                        )
+                        decision_payload["critic_verdict"] = {
+                            "status": "UNAVAILABLE",
+                            "error": str(critic_exc)[:160],
+                        }
 
             if ok_val:
                 replaced_entry_ids: list[str] = []

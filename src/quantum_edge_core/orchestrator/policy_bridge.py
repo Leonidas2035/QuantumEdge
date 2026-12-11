@@ -15,16 +15,20 @@ from pathlib import Path
 import secrets
 import stat
 import time
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from quantum_edge_core.contracts.lean import TradeDecision
 from quantum_edge_core.contracts.optimization import HoldBlockerCode, LockPolicyIntentV1, TradeDecisionV2
 from quantum_edge_core.execution.analytics_enricher import closed_analytics_bars, format_struct_v1_line
-from quantum_edge_core.execution.bingx_vst_adapter import is_vst_sandbox_client
+from quantum_edge_core.execution.bingx_vst_adapter import (
+    cancel_vst_order_by_id,
+    is_vst_sandbox_client,
+)
 from quantum_edge_core.execution.harness_bridge import PaperExchangeClient
 from quantum_edge_core.execution.market_context_serializer import MarketContextSerializer
+from quantum_edge_core.execution.order_ledger import OrderThesisState
 from quantum_edge_core.execution.risk_guard import (
     align_emergency_sl_beyond_hedge_trigger,
     compute_adaptive_hedge_trigger_bps,
@@ -32,6 +36,15 @@ from quantum_edge_core.execution.risk_guard import (
 from quantum_edge_core.lock_bot.ddn import LockPolicyValidator
 from quantum_edge_core.orchestrator.deterministic_orchestrator import DeterministicTradingOrchestrator
 from quantum_edge_core.orchestrator.prefix_context_assembler import format_acc_risk_wire, format_lock_state_wire
+from quantum_edge_core.orchestrator.trade_management import (
+    PairBudgetEnvelope,
+    compute_cppi_multiplier,
+    evaluate_limit_order_lifecycle,
+    evaluate_orthogonal_pillars,
+    evaluate_pyramid_add,
+    is_within_entry_cutoff_window,
+)
+from quantum_edge_core.orchestrator.trading_journal import TradingJournal
 
 SNAPSHOT_MAX_BYTES = 12_000
 MAX_BODY = 16_384
@@ -39,7 +52,14 @@ MAX_BODY = 16_384
 
 class PolicyBridgeRequestV1(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    kind: Literal["SET_LOCK_POLICY", "SUBMIT_TRADE_INTENT", "HOLD_ACK", "SET_ENTRIES_PAUSED"]
+    kind: Literal[
+        "SET_LOCK_POLICY",
+        "SUBMIT_TRADE_INTENT",
+        "MANAGE_LIMIT_ORDER",
+        "PYRAMID_ADD",
+        "HOLD_ACK",
+        "SET_ENTRIES_PAUSED",
+    ]
     idempotency_key: str = Field(min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_.:-]+$")
     snapshot_id: str = Field(min_length=1, max_length=64)
     symbol: str = Field(default="", max_length=20)
@@ -54,6 +74,7 @@ class PolicyBridgeResponseV1(BaseModel):
     detail: str | None = None
     guard_reason: str | None = None
     missing_fields: list[str] = Field(default_factory=list)
+    plan_id: str | None = None
 
 
 def _encode(obj: dict) -> bytes:
@@ -67,9 +88,26 @@ def _number(value):
 class DaemonPolicyBridgeServer:
     """Serialize director mutations in the same event loop as the watcher."""
 
-    def __init__(self, *, port, token_file, allowed_symbols, bridge, lock_ledger, venue_profile,
-                 watcher, mode="external-tui", dry_run=True, snapshot_max_age_sec=90,
-                 event_sink=None):
+    def __init__(
+        self,
+        *,
+        port,
+        token_file,
+        allowed_symbols,
+        bridge,
+        lock_ledger,
+        venue_profile,
+        watcher,
+        mode="external-tui",
+        dry_run=True,
+        snapshot_max_age_sec=90,
+        event_sink=None,
+        trading_journal: TradingJournal | None = None,
+        budget_envelope: PairBudgetEnvelope | None = None,
+        session_deadline_mono: float = math.inf,
+        session_duration_sec: float | None = None,
+        no_new_entries_before_end_min: float = 30.0,
+    ):
         self.port = port
         self.token_file = Path(token_file)
         self.allowed_symbols = frozenset(allowed_symbols)
@@ -81,7 +119,25 @@ class DaemonPolicyBridgeServer:
         self.dry_run = dry_run
         self.snapshot_max_age_sec = snapshot_max_age_sec
         self.event_sink = event_sink
+        self.journal = trading_journal or TradingJournal()
+        self.budget_envelope = budget_envelope or PairBudgetEnvelope()
+        self.session_deadline_mono = float(session_deadline_mono)
+        self.session_duration_sec = session_duration_sec
+        self.no_new_entries_before_end_min = float(no_new_entries_before_end_min)
         self.entries_paused = False
+        self.entry_cutoff_active = False
+        self.entry_cutoff_reason: str | None = None
+        self.wake_reason: str = "INITIAL_BOOT"
+        self.wakeup_schedule: dict[str, Any] = {
+            "wake_in_sec": 180.0,
+            "on_fill": True,
+            "limit_runaway_bps": float(getattr(watcher, "limit_runaway_bps", 45.0)),
+            "price_triggers": [],
+            "reason": "DEFAULT_CYCLE_SLEEP",
+            "scheduled_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        self._start_equity_vst: float | None = None
+        self._peak_equity_vst: float | None = None
         self._server = None
         self._token_fd = None
         self._token = ""
@@ -141,19 +197,36 @@ class DaemonPolicyBridgeServer:
             self._token_fd = None
         self._token = ""
 
+    def _check_entry_cutoff(self) -> tuple[bool, str | None]:
+        if self.entry_cutoff_active:
+            return True, self.entry_cutoff_reason or "NO_NEW_ENTRIES_BEFORE_SESSION_END"
+        if math.isfinite(self.session_deadline_mono):
+            rem = self.session_deadline_mono - time.monotonic()
+            blocked, reason = is_within_entry_cutoff_window(
+                rem,
+                self.no_new_entries_before_end_min,
+                total_duration_sec=self.session_duration_sec,
+            )
+            if blocked:
+                return True, reason
+        return False, None
+
     def health(self):
+        cutoff_on, _ = self._check_entry_cutoff()
         return {
             "ok": True, "mode": self.mode, "venue": "BINGX_VST", "real_trading": False,
             "watcher_runs": self.watcher.ticks_completed,
             "uptime_sec": round(time.monotonic() - self._started_at, 1),
-            "entries_paused": self.entries_paused, "dry_run": self.dry_run,
+            "entries_paused": self.entries_paused,
+            "entry_cutoff_active": cutoff_on,
+            "dry_run": self.dry_run,
         }
 
     def _position_status(self):
         latest = self.watcher.latest_vst_status
         if latest and 0 <= int(time.time() * 1000) - latest[0] <= 15_000:
             return latest[1]
-        return self._bundle.vst_status if self.dry_run else None
+        return self._bundle.vst_status if (self.dry_run and self._bundle is not None) else None
 
     def _lock(self, symbol, status, mark, spread):
         group = self.ledger.get_lock_group(symbol)
@@ -172,6 +245,76 @@ class DaemonPolicyBridgeServer:
             legs[side] = (qty, notional / qty if qty else 0.0)
         return self.ledger.compute_snapshot(symbol, mark, *legs["LONG"], *legs["SHORT"], spread or 0)
 
+    def _build_provider_truth(self, status: Mapping[str, Any], price_by_sym: Mapping[str, float | None]) -> dict[str, Any]:
+        now_ts = time.time()
+        runaway_thresh = float(self.wakeup_schedule.get("limit_runaway_bps") or 45.0)
+        hard_ttl = float(
+            self.watcher.stale_limit_hard_ttl_sec
+            if getattr(self.watcher, "stale_limit_hard_ttl_sec", None) is not None
+            else getattr(self.watcher, "limit_order_ttl_sec", 7200.0)
+        )
+        pos_out = []
+        for p in (status.get("open_positions") or []):
+            sym = str(p.get("symbol") or "").upper()
+            if sym not in self.allowed_symbols:
+                continue
+            qty = float(p.get("contracts") or 0.0)
+            if qty <= 0:
+                continue
+            pos_out.append({
+                "symbol": sym,
+                "side": str(p.get("positionSide") or p.get("side") or "").upper(),
+                "qty": _number(qty),
+                "entry_px": _number(p.get("entry_price") or p.get("entryPrice")),
+                "mark_px": _number(p.get("mark_price") or p.get("markPrice") or price_by_sym.get(sym)),
+                "upnl": _number(p.get("unrealized_pnl")),
+                "lev": _number(p.get("leverage")),
+                "liq_px": _number(p.get("liquidation_price") or p.get("liquidationPrice")),
+            })
+        ord_out = []
+        for o in (status.get("open_orders") or [])[:12]:
+            sym = str(o.get("symbol") or "").upper()
+            if sym not in self.allowed_symbols:
+                continue
+            oid = str(o.get("id") or "")
+            otype = str(o.get("rawType") or o.get("type") or "").upper()
+            px = _number(o.get("price"))
+            mark_px = price_by_sym.get(sym)
+            pos_side = str(o.get("positionSide") or "").upper()
+            w_side = str(o.get("side") or "").lower()
+            dir_side = pos_side if pos_side in ("LONG", "SHORT") else ("LONG" if w_side == "buy" else "SHORT")
+            ts_raw = o.get("timestamp")
+            age_s = 0.0
+            if isinstance(ts_raw, (int, float)) and ts_raw > 0:
+                ts_sec = ts_raw / 1000.0 if ts_raw > 1e11 else float(ts_raw)
+                age_s = round(max(0.0, now_ts - ts_sec), 1)
+            runaway_bps = None
+            if otype == "LIMIT" and not o.get("reduceOnly") and px and mark_px:
+                lv = evaluate_limit_order_lifecycle(
+                    order_id=oid,
+                    symbol=sym,
+                    side=dir_side,
+                    limit_price=px,
+                    current_mark_price=mark_px,
+                    order_age_sec=age_s,
+                    stale_limit_hard_ttl_sec=hard_ttl,
+                    limit_runaway_bps=runaway_thresh,
+                )
+                runaway_bps = lv.runaway_bps
+            ord_out.append({
+                "id": oid,
+                "symbol": sym,
+                "side": dir_side,
+                "type": otype,
+                "px": px,
+                "stop_px": _number(o.get("stopPrice") or o.get("triggerPrice")),
+                "amt": _number(o.get("amount")),
+                "ro": bool(o.get("reduceOnly")),
+                "age_s": age_s,
+                "runaway_bps": runaway_bps,
+            })
+        return {"open_positions": pos_out, "open_orders": ord_out}
+
     def publish(self, bundle):
         """Publish one coherent market cycle. All subsequent GET requests are RAM-only."""
         now = datetime.now(timezone.utc)
@@ -179,14 +322,24 @@ class DaemonPolicyBridgeServer:
         positions = status.get("open_positions") or []
         orders = status.get("open_orders") or []
         btc = bundle.market_leader or {}
+        btc_4h_reg = str(btc.get("btc_4h_regime") or ("UP" if float(btc.get("btc_4h_closed_ret_bps") or 0) >= 60 else "DOWN" if float(btc.get("btc_4h_closed_ret_bps") or 0) <= -60 else "RANGE"))
+        btc_4h_bps = float(btc.get("btc_4h_live_ret_bps") or btc.get("btc_4h_closed_ret_bps") or btc.get("chg_4h_bps") or 0.0)
+
         pairs, lock_lines, struct_lines, sequences, lock_ids = {}, [], [], {}, {}
+        pillars_by_symbol: dict[str, dict[str, Any]] = {}
+        price_by_sym: dict[str, float | None] = {}
         exposure, liq_distances = {}, []
+
         for symbol in sorted(self.allowed_symbols & bundle.contexts_by_symbol.keys()):
             ctx = bundle.contexts_by_symbol[symbol]
             snap = ctx.get("market_snapshot") or {}
             px, spread = _number(snap.get("last_price")), _number(snap.get("spread_bps"))
+            price_by_sym[symbol] = px
             micro = ctx.get("microstructure_and_liquidity") or {}
-            profile = MarketContextSerializer.build_structural_profile("15m", (ctx.get("ohlcv_by_tf") or {}).get("15m") or [])
+            ohlcv_map = ctx.get("ohlcv_by_tf") or {}
+            profile = MarketContextSerializer.build_structural_profile("15m", ohlcv_map.get("15m") or [])
+            prof_4h = MarketContextSerializer.build_structural_profile("4h", ohlcv_map.get("4h") or []) if ohlcv_map.get("4h") else {}
+            prof_1d = MarketContextSerializer.build_structural_profile("1d", ohlcv_map.get("1d") or []) if ohlcv_map.get("1d") else {}
             zones = (micro.get("liqmap") or {}).get("zones") or []
             nearest = {}
             for zone in zones:
@@ -205,14 +358,43 @@ class DaemonPolicyBridgeServer:
                     if liq > 0:
                         liq_distances.append(abs(mark - liq) / mark * 100)
             exposure[symbol] = dict(mark_price=1, long_qty=notionals["LONG"], short_qty=notionals["SHORT"])
+
+            ev_l = _number(scenario.long_eval.best_ev_bps) if scenario else None
+            ev_s = _number(scenario.short_eval.best_ev_bps) if scenario else None
+            imb_val = float((ctx.get("microstructure") or {}).get("imbalance_top10") or (micro.get("orderflow") or {}).get("imbalance") or 0.0)
+            cvd_val = float((micro.get("orderflow") or {}).get("cvd_or_delta") or 0.0)
+            dom_side = "LONG" if (ev_l or 0.0) >= (ev_s or 0.0) and float(prof_4h.get("di_diff") or profile.get("di_diff") or 0.0) >= 0 else "SHORT"
+            dom_ev = float((ev_l if dom_side == "LONG" else ev_s) or 0.0)
+            p_assess = evaluate_orthogonal_pillars(
+                side=dom_side,
+                tactic="T1_TREND_PULLBACK" if float(profile.get("adx14") or 20.0) >= 20.0 else "T3_RANGE_SWEEP",
+                htf_1d_di_diff=prof_1d.get("di_diff"),
+                htf_4h_di_diff=prof_4h.get("di_diff", profile.get("di_diff")),
+                btc_4h_regime=btc_4h_reg,
+                btc_4h_ret_bps=btc_4h_bps,
+                l2_imbalance=imb_val,
+                cvd_delta=cvd_val,
+                liq_magnet_aligned=bool(nearest.get("SHORT_LIQ" if dom_side == "LONG" else "LONG_LIQ", 99.0) <= 2.5),
+                ev_net_bps=dom_ev,
+                net_r_multiple=1.6 if dom_ev > 5.0 else 0.8,
+                adx_15m=float(profile.get("adx14") or 20.0),
+            )
+            pillars_by_symbol[symbol] = {
+                "bias": dom_side,
+                "score": p_assess.score,
+                "tier": p_assess.conviction_tier,
+                "passed": p_assess.pillars_passed,
+            }
             pairs[symbol] = dict(
                 px=px, spr_bps=spread, rsi15=_number(profile.get("rsi14")), adx15=_number(profile.get("adx14")),
-                di15=_number(profile.get("di_diff")), imb10=_number((ctx.get("microstructure") or {}).get("imbalance_top10")),
-                cvd=_number((micro.get("orderflow") or {}).get("cvd_or_delta")),
-                ev_l_bps=_number(scenario.long_eval.best_ev_bps) if scenario else None,
-                ev_s_bps=_number(scenario.short_eval.best_ev_bps) if scenario else None,
+                di15=_number(profile.get("di_diff")), imb10=_number(imb_val),
+                cvd=_number(cvd_val),
+                ev_l_bps=ev_l,
+                ev_s_bps=ev_s,
                 liq_dn_pct=nearest.get("LONG_LIQ"), liq_up_pct=nearest.get("SHORT_LIQ"),
-                open_legs=[str(p.get("positionSide") or p.get("side")).upper() for p in legs
+                pillars_score=p_assess.score,
+                conviction_tier=p_assess.conviction_tier,
+                open_legs=[str(p.get("positionSide") or pos.get("side")).upper() for pos in legs for p in [pos]
                            if str(p.get("positionSide") or p.get("side")).upper() in notionals],
                 pending_orders=sum(o.get("symbol") == symbol for o in orders),
             )
@@ -226,14 +408,27 @@ class DaemonPolicyBridgeServer:
             if lock is not None:
                 lock_lines.append(format_lock_state_wire(lock, vwap_d=vwap.get("vwap_d"), vwap_z=vwap.get("vwap_z")))
                 sequences[symbol], lock_ids[symbol] = lock.policy_seq, lock.lock_id
+
         balance = status.get("balance_vst") or {}
         equity = _number(balance.get("equity", balance.get("total")))
+        if equity is not None and equity > 0:
+            if self._start_equity_vst is None:
+                self._start_equity_vst = equity
+            self._peak_equity_vst = max(self._peak_equity_vst or equity, equity)
+
+        dd_pct = 0.0
+        if equity is not None and self._peak_equity_vst and self._peak_equity_vst > 0:
+            dd_pct = max(0.0, (self._peak_equity_vst - equity) / self._peak_equity_vst * 100.0)
+        cppi_state = compute_cppi_multiplier(envelope=self.budget_envelope, drawdown_pct=dd_pct)
+
         cross_risk = self.ledger.compute_cross_risk_pct(
             exposure, equity, {symbol: self.venue.get_spec(symbol).tier1_mmr for symbol in exposure},
         ) if equity and equity > 0 else None
         risk = dict(bundle.account_risk_ctx or {})
         risk.update(equity_vst=equity, avail_vst=balance.get("free"), cross_risk_pct=cross_risk,
                     min_liq_distance_pct=min(liq_distances, default=None), active_locks=len(lock_lines))
+
+        provider_truth = self._build_provider_truth(status, price_by_sym)
         snapshot = dict(
             snapshot_id=bundle.snapshot_id, ts_utc=now.isoformat(), age_sec=0,
             session_utc="ASIA" if now.hour < 7 else "EU" if now.hour < 13 else "US" if now.hour < 21 else "OFF",
@@ -247,7 +442,15 @@ class DaemonPolicyBridgeServer:
                               max_notional_vst=self.bridge.executor.risk_guard.config.max_notional_per_pair_vst),
             acc_risk_wire=format_acc_risk_wire(risk), lock_states_wire=lock_lines, struct_lines=struct_lines,
             pairs_summary=pairs, policy_seq_by_symbol=sequences, lock_id_by_symbol=lock_ids,
+            provider_truth=provider_truth,
+            cppi_status=cppi_state.to_dict(),
+            pillars_by_symbol=pillars_by_symbol,
         )
+        if len(_encode(snapshot)) > SNAPSHOT_MAX_BYTES - 512:
+            # Trim verbose pillar lists before failing budget check on large 7-pair snapshots
+            snapshot["pillars_by_symbol"] = {
+                k: {"score": v["score"], "tier": v["tier"]} for k, v in pillars_by_symbol.items()
+            }
         if len(_encode(snapshot)) > SNAPSHOT_MAX_BYTES - 512:
             raise ValueError("SNAPSHOT_BUDGET_EXCEEDED")
         self._bundle, self._snapshot, self._published_at = bundle, snapshot, time.monotonic()
@@ -255,109 +458,180 @@ class DaemonPolicyBridgeServer:
     def snapshot(self):
         if self._snapshot is None:
             return None
-        return dict(
-            self._snapshot, age_sec=round(time.monotonic() - self._published_at, 2),
-            entries_paused=self.entries_paused,
-            watcher_health=dict(attempts=self.watcher.ticks_attempted, completed=self.watcher.ticks_completed,
-                                errors=self.watcher.ticks_failed, reconcile_errors=self.watcher.reconcile_errors,
-                                quarantined_fills=self.watcher.quarantined_fills_total),
+        cutoff_on, cutoff_reason = self._check_entry_cutoff()
+        live_status = self._position_status()
+        price_map = {
+            sym: (info or {}).get("px")
+            for sym, info in (self._snapshot.get("pairs_summary") or {}).items()
+        }
+        provider_truth = (
+            self._build_provider_truth(live_status, price_map)
+            if isinstance(live_status, Mapping)
+            else self._snapshot.get("provider_truth", {"open_positions": [], "open_orders": []})
         )
+        escalations = list(getattr(self.watcher, "pending_limit_escalations", {}).values())
+        eff_wake_reason = self.wake_reason
+        if escalations and "LIMIT_RUNAWAY" not in eff_wake_reason:
+            top = escalations[0]
+            eff_wake_reason = f"LIMIT_RUNAWAY:{top.get('symbol')}:{top.get('order_id')}:{top.get('runaway_bps')}bps"
 
-    def _apply(self, req):
-        def result(ok, code, order_status=None, detail=None):
-            return PolicyBridgeResponseV1(ok=ok, code=code, order_status=order_status,
-                                          detail=detail, guard_reason=detail).model_dump(exclude_none=True)
+        out = dict(
+            self._snapshot,
+            age_sec=round(time.monotonic() - self._published_at, 2),
+            entries_paused=self.entries_paused,
+            entry_cutoff_active=cutoff_on,
+            entry_cutoff_reason=cutoff_reason,
+            wake_reason=eff_wake_reason,
+            wakeup_schedule=dict(self.wakeup_schedule),
+            limit_escalations=escalations,
+            provider_truth=provider_truth,
+            trading_journal=self.journal.compact_for_snapshot(max_active=4, max_recent_closed=2),
+            watcher_health=dict(
+                attempts=self.watcher.ticks_attempted,
+                completed=self.watcher.ticks_completed,
+                errors=self.watcher.ticks_failed,
+                reconcile_errors=self.watcher.reconcile_errors,
+                quarantined_fills=self.watcher.quarantined_fills_total,
+            ),
+        )
+        if len(_encode(out)) > SNAPSHOT_MAX_BYTES:
+            out["trading_journal"] = self.journal.compact_for_snapshot(max_active=2, max_recent_closed=0)
+        return out
 
-        if req.symbol and req.symbol not in self.allowed_symbols:
-            return result(False, "SYMBOL_NOT_ALLOWED")
-        if req.kind == "HOLD_ACK":
-            value = req.payload.get("hold_blocker_code")
+    def _sync_journal_from_payload(
+        self,
+        *,
+        symbol: str,
+        payload: Mapping[str, Any],
+        default_status: str,
+        default_order_type: str = "LIMIT",
+        side: str | None = None,
+        order_id: str | None = None,
+    ) -> str | None:
+        j_card = payload.get("journal_entry")
+        if not isinstance(j_card, Mapping):
+            plan_id = payload.get("plan_id")
+            if isinstance(plan_id, str) and plan_id.strip() and self.journal.get_entry(plan_id.strip()):
+                self.journal.update_entry(
+                    plan_id.strip(),
+                    status=default_status,
+                    order_type=default_order_type,
+                    order_id=order_id,
+                    outcome_notes=payload.get("outcome_notes"),
+                )
+                return plan_id.strip()
+            return None
+        merged = dict(j_card)
+        merged.setdefault("plan_id", f"plan-{symbol.lower()}-{int(time.time())}")
+        merged["symbol"] = symbol
+        merged.setdefault("status", default_status)
+        merged.setdefault("order_type", default_order_type)
+        if side in ("LONG", "SHORT"):
+            merged.setdefault("side", side)
+        if order_id:
+            merged["order_id"] = order_id
+        for p_key in ("entry_price", "sl_price", "tp_price"):
+            if payload.get(p_key) is not None and merged.get(p_key) is None:
+                merged[p_key] = payload[p_key]
+        entry = self.journal.upsert_entry(merged)
+        return entry.plan_id
+
+    def _cancel_resting_limit(self, symbol: str, order_id: str, status: dict[str, Any]) -> tuple[bool, str]:
+        executor = self.bridge.executor
+        client = executor.exchange_client
+        orders = list(status.get("open_orders") or [])
+        target = next(
+            (o for o in orders if str(o.get("id") or "") == str(order_id) and str(o.get("symbol") or "").upper() == symbol),
+            None,
+        )
+        if target is None and not isinstance(client, PaperExchangeClient):
+            return False, f"Resting LIMIT order {order_id!r} not found on {symbol}"
+        order_side = str((target or {}).get("positionSide") or "").upper()
+        if isinstance(client, PaperExchangeClient):
+            client.cancel_order(str(order_id), symbol)
+        else:
+            res = cancel_vst_order_by_id(client, symbol, str(order_id))
+            if not res.get("cancelled"):
+                return False, f"Exchange refused cancel for order {order_id}: {res}"
+        if isinstance(status.get("open_orders"), list):
+            status["open_orders"] = [o for o in status["open_orders"] if str(o.get("id") or "") != str(order_id)]
+        getattr(self.watcher, "pending_limit_escalations", {}).pop(str(order_id), None)
+        if executor.order_fsm is not None:
             try:
-                blocker = HoldBlockerCode(value)
-            except ValueError:
-                return result(False, "INVALID_HOLD_ACK", detail="hold_blocker_code must be one of " +
-                              ",".join(v.value for v in HoldBlockerCode if v != HoldBlockerCode.NONE))
-            if blocker == HoldBlockerCode.NONE or not req.rationale.strip():
-                return result(False, "INVALID_HOLD_ACK")
-            if self.event_sink is not None:
-                self.event_sink("DIRECTOR_HOLD_ACK", {"symbol": req.symbol, "snapshot_id": req.snapshot_id,
-                                                     "hold_blocker_code": blocker.value, "rationale": req.rationale})
-            return result(True, "HOLD_ACK")
-        if req.kind == "SET_ENTRIES_PAUSED":
-            paused = req.payload.get("paused")
-            if type(paused) is not bool:
-                return result(False, "INVALID_PAUSE")
-            self.entries_paused = paused
-            return result(True, "ENTRIES_PAUSED" if paused else "ENTRIES_RESUMED")
+                fsm_side = order_side if (executor.allow_hedge and order_side in ("LONG", "SHORT")) else None
+                if executor.order_fsm.get_state(symbol, fsm_side) == OrderThesisState.PENDING_LIMIT:
+                    executor.order_fsm.transition(
+                        symbol,
+                        OrderThesisState.FLAT,
+                        reason=f"DIRECTOR_CANCEL_LIMIT:{order_id}",
+                        **({"side": fsm_side} if fsm_side else {}),
+                    )
+            except Exception:
+                pass
+        return True, "CANCELLED"
 
-        ctx = self._bundle.contexts_by_symbol.get(req.symbol)
-        if ctx is None:
-            return result(False, "SYMBOL_NOT_IN_SNAPSHOT")
-        status = self._position_status()
-        if status is None:
-            return result(False, "STALE_ACCOUNT_STATUS")
-        snap = ctx.get("market_snapshot") or {}
-        legs = [p for p in status.get("open_positions") or [] if p.get("symbol") == req.symbol]
-        mark = next((p.get("mark_price") or p.get("markPrice") for p in legs
-                     if p.get("mark_price") or p.get("markPrice")), snap.get("last_price"))
-        ref = _number(mark)
-        spread = _number(snap.get("spread_bps"))
-        if ref is None or ref <= 0:
-            return result(False, "MARK_PRICE_UNAVAILABLE")
+    def _submit_validated_trade_payload(
+        self,
+        *,
+        req: PolicyBridgeRequestV1,
+        trade_payload: dict[str, Any],
+        ctx: Mapping[str, Any],
+        status: dict[str, Any],
+        ref: float,
+        spread: float | None,
+        dca_level_limit: int | None = None,
+    ) -> dict[str, Any]:
+        def result(ok, code, order_status=None, detail=None, plan_id=None):
+            return PolicyBridgeResponseV1(
+                ok=ok, code=code, order_status=order_status,
+                detail=detail, guard_reason=detail, plan_id=plan_id,
+            ).model_dump(exclude_none=True)
 
-        if req.kind == "SET_LOCK_POLICY":
-            policy = LockPolicyIntentV1.model_validate(req.payload)
-            lock = self._lock(req.symbol, status, ref, spread)
-            controller = self.watcher.lock_ddn_controller
-            if controller is None or lock is None or not (lock.long_qty > 0 and lock.short_qty > 0):
-                return result(False, "ACTIVE_LOCK_REQUIRED")
-            now_ms = int(time.time() * 1000)
-            if policy.expires_at_ms > now_ms + 3_600_000:
-                return result(False, "POLICY_TTL_TOO_LONG")
-            data = policy.model_dump(mode="json")
-            if data["mode"] == "HOLD_LOCK_WAIT":
-                data["mode"] = "PAUSE"
-            ok, reason = LockPolicyValidator.validate_policy(data, lock, now_ms=now_ms, snapshot_id=req.snapshot_id)
-            if not ok:
-                return result(False, reason)
-            self.ledger.set_lock_state(req.symbol, lock.state, policy_seq=policy.sequence,
-                                       policy_json=_encode(data).decode(), policy_expires_at_ms=policy.expires_at_ms)
-            if not hasattr(controller, "active_policies"):
-                controller.active_policies = {}
-            controller.active_policies[req.symbol] = data
-            self._snapshot["policy_seq_by_symbol"][req.symbol] = policy.sequence
-            return result(True, "LOCK_POLICY_APPLIED")
-
-        intent = TradeDecisionV2.model_validate(req.payload)
+        clean_payload = {
+            k: v for k, v in trade_payload.items()
+            if k in TradeDecisionV2.model_fields
+        }
+        intent = TradeDecisionV2.model_validate(clean_payload)
         if intent.symbol != req.symbol or intent.action not in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT"):
-            return result(False, "TRADE_INTENT_NOT_ALLOWED")
+            return result(False, "TRADE_INTENT_NOT_ALLOWED", detail="action must be OPEN_LONG, OPEN_SHORT, CLOSE_LONG, or CLOSE_SHORT matching symbol")
         opening = intent.action.startswith("OPEN_")
-        if opening and self.entries_paused:
-            return result(False, "ENTRIES_PAUSED")
-        if not self.dry_run and self.watcher.latest_vst_status[0] <= self._last_order_status_timestamp:
-            return result(False, "WAIT_FOR_ACCOUNT_REFRESH")
+        if opening:
+            if self.entries_paused:
+                return result(False, "ENTRIES_PAUSED", detail="New entries are currently paused by operator/director")
+            cutoff_on, cutoff_reason = self._check_entry_cutoff()
+            if cutoff_on:
+                return result(False, "NO_NEW_ENTRIES_BEFORE_SESSION_END", detail=cutoff_reason)
+        if not self.dry_run and self.watcher.latest_vst_status and self.watcher.latest_vst_status[0] <= self._last_order_status_timestamp:
+            return result(False, "WAIT_FOR_ACCOUNT_REFRESH", detail="Wait for next 5s watcher status refresh before submitting another mutation")
         side = intent.action.split("_", 1)[1]
         _, qty = DeterministicTradingOrchestrator._find_open_position(status, req.symbol, side)
         if not opening and not qty:
-            return result(False, "POSITION_NOT_FOUND")
+            return result(False, "POSITION_NOT_FOUND", detail=f"No open {side} position on {req.symbol} to close")
         executor = self.bridge.executor
         guard = executor.risk_guard
         decision_id = "director-" + hashlib.sha256(req.idempotency_key.encode()).hexdigest()[:24]
         ok, reason = DeterministicTradingOrchestrator._post_validate_trade(intent, ctx, shark=guard.config.shark_demo)
         if not ok:
-            return result(False, reason.split("(", 1)[0])
+            return result(False, reason.split("(", 1)[0], detail=reason)
         decision = intent.to_lean_decision_dict(decision_id, active_position_side=side)
+        legs = [p for p in status.get("open_positions") or [] if p.get("symbol") == req.symbol]
         if opening:
             entry = decision.get("entry_price") if intent.order_type == "LIMIT" else ref
             entry = entry or ref
             if not (intent.sl_price < entry < intent.tp_price if side == "LONG"
                     else intent.tp_price < entry < intent.sl_price):
-                return result(False, "INVALID_ENTRY_BRACKET")
+                return result(
+                    False,
+                    "INVALID_ENTRY_BRACKET",
+                    detail=f"Invalid {side} bracket around entry={entry}: sl_price={intent.sl_price}, tp_price={intent.tp_price}",
+                )
+            if hasattr(self.watcher, "register_planned_sl"):
+                self.watcher.register_planned_sl(req.symbol, side, float(intent.sl_price))
             if guard.config.trading_style == "shark-lock-ddn" and not legs:
                 levels = ctx.get("structural_levels") or {}
                 atr = _number(levels.get("atr_15m_bps"))
                 if atr is None and not self.dry_run:
-                    return result(False, "ATR_UNAVAILABLE")
+                    return result(False, "ATR_UNAVAILABLE", detail="15m ATR unavailable for adaptive hedge trigger")
                 trigger = compute_adaptive_hedge_trigger_bps(
                     atr or 0, spread or self.venue.get_spec(req.symbol).typical_spread_bps, is_sandbox=True,
                 )
@@ -386,15 +660,342 @@ class DaemonPolicyBridgeServer:
                     is_hedge_or_lock_step=False,
                 ))
         lean = TradeDecision.model_validate(decision)
-        if not self.dry_run:
+        if not self.dry_run and self.watcher.latest_vst_status:
             self._last_order_status_timestamp = self.watcher.latest_vst_status[0]
         executor.bind_next_execution_context(decision_id, venue_profile=self.venue, live_spread_bps=spread)
         order = self.bridge.submit_decision(
-            lean, current_price=ref, position_qty=qty, open_positions_count=len(status.get("open_positions") or []),
-            open_positions=status.get("open_positions") or [], open_orders=status.get("open_orders") or [],
+            lean,
+            current_price=ref,
+            position_qty=qty,
+            open_positions_count=len(status.get("open_positions") or []),
+            open_positions=status.get("open_positions") or [],
+            open_orders=status.get("open_orders") or [],
+            **({"dca_level_limit": dca_level_limit} if dca_level_limit is not None else {}),
         )
         accepted = order.status not in ("REJECTED", "UNKNOWN", "FAILED")
-        return result(accepted, "ORDER_ACCEPTED" if accepted else "ORDER_NOT_ACCEPTED", order.status, order.error)
+        plan_id = None
+        if accepted:
+            j_status = (
+                "PYRAMIDED"
+                if dca_level_limit is not None
+                else ("CLOSED" if not opening else ("PENDING_LIMIT" if intent.order_type == "LIMIT" else "ACTIVE"))
+            )
+            plan_id = self._sync_journal_from_payload(
+                symbol=req.symbol,
+                payload=trade_payload,
+                default_status=j_status,
+                default_order_type=intent.order_type,
+                side=side,
+                order_id=order.exchange_order_id or order.client_order_id,
+            )
+        return result(
+            accepted,
+            "ORDER_ACCEPTED" if accepted else "ORDER_NOT_ACCEPTED",
+            order.status,
+            order.error,
+            plan_id=plan_id,
+        )
+
+    def _apply(self, req):
+        def result(ok, code, order_status=None, detail=None, plan_id=None):
+            return PolicyBridgeResponseV1(
+                ok=ok, code=code, order_status=order_status,
+                detail=detail, guard_reason=detail, plan_id=plan_id,
+            ).model_dump(exclude_none=True)
+
+        if req.symbol and req.symbol not in self.allowed_symbols:
+            return result(False, "SYMBOL_NOT_ALLOWED", detail=f"Symbol {req.symbol!r} not in allowed universe {sorted(self.allowed_symbols)}")
+        if req.kind == "HOLD_ACK":
+            value = req.payload.get("hold_blocker_code")
+            try:
+                blocker = HoldBlockerCode(value)
+            except ValueError:
+                return result(False, "INVALID_HOLD_ACK", detail="hold_blocker_code must be one of " +
+                              ",".join(v.value for v in HoldBlockerCode if v != HoldBlockerCode.NONE))
+            if blocker == HoldBlockerCode.NONE or not req.rationale.strip():
+                return result(False, "INVALID_HOLD_ACK", detail="Non-NONE hold_blocker_code and non-empty rationale required")
+            if self.event_sink is not None:
+                self.event_sink("DIRECTOR_HOLD_ACK", {"symbol": req.symbol, "snapshot_id": req.snapshot_id,
+                                                     "hold_blocker_code": blocker.value, "rationale": req.rationale})
+            return result(True, "HOLD_ACK")
+        if req.kind == "SET_ENTRIES_PAUSED":
+            paused = req.payload.get("paused")
+            if type(paused) is not bool:
+                return result(False, "INVALID_PAUSE", detail="payload.paused must be a boolean")
+            self.entries_paused = paused
+            return result(True, "ENTRIES_PAUSED" if paused else "ENTRIES_RESUMED")
+
+        ctx = self._bundle.contexts_by_symbol.get(req.symbol)
+        if ctx is None:
+            return result(False, "SYMBOL_NOT_IN_SNAPSHOT", detail=f"Symbol {req.symbol!r} missing from current snapshot")
+        raw_status = self._position_status()
+        if raw_status is None:
+            return result(False, "STALE_ACCOUNT_STATUS", detail="Account status older than 15s; refresh snapshot")
+        status = dict(raw_status)
+        snap = ctx.get("market_snapshot") or {}
+        legs = [p for p in status.get("open_positions") or [] if p.get("symbol") == req.symbol]
+        mark = next((p.get("mark_price") or p.get("markPrice") for p in legs
+                     if p.get("mark_price") or p.get("markPrice")), snap.get("last_price"))
+        ref = _number(mark)
+        spread = _number(snap.get("spread_bps"))
+        if ref is None or ref <= 0:
+            return result(False, "MARK_PRICE_UNAVAILABLE", detail="Live mark/last price unavailable")
+
+        if req.kind == "SET_LOCK_POLICY":
+            policy = LockPolicyIntentV1.model_validate(req.payload)
+            lock = self._lock(req.symbol, status, ref, spread)
+            controller = self.watcher.lock_ddn_controller
+            if controller is None or lock is None or not (lock.long_qty > 0 and lock.short_qty > 0):
+                return result(False, "ACTIVE_LOCK_REQUIRED", detail="Both LONG and SHORT legs must be active for SET_LOCK_POLICY")
+            now_ms = int(time.time() * 1000)
+            if policy.expires_at_ms > now_ms + 3_600_000:
+                return result(False, "POLICY_TTL_TOO_LONG", detail="expires_at_ms must be <= 3600s from now")
+            data = policy.model_dump(mode="json")
+            if data["mode"] == "HOLD_LOCK_WAIT":
+                data["mode"] = "PAUSE"
+            ok, reason = LockPolicyValidator.validate_policy(data, lock, now_ms=now_ms, snapshot_id=req.snapshot_id)
+            if not ok:
+                return result(False, reason, detail=f"LockPolicyValidator rejected policy: {reason}")
+            self.ledger.set_lock_state(req.symbol, lock.state, policy_seq=policy.sequence,
+                                       policy_json=_encode(data).decode(), policy_expires_at_ms=policy.expires_at_ms)
+            if not hasattr(controller, "active_policies"):
+                controller.active_policies = {}
+            controller.active_policies[req.symbol] = data
+            self._snapshot["policy_seq_by_symbol"][req.symbol] = policy.sequence
+            return result(True, "LOCK_POLICY_APPLIED")
+
+        if req.kind == "MANAGE_LIMIT_ORDER":
+            directive = str(req.payload.get("directive") or req.payload.get("limit_action") or "").upper()
+            if directive not in ("KEEP_LIMIT", "REPLACE_LIMIT", "CANCEL_AND_MARKET", "CANCEL_LIMIT"):
+                return result(
+                    False,
+                    "INVALID_LIMIT_DIRECTIVE",
+                    detail="directive must be KEEP_LIMIT, REPLACE_LIMIT, CANCEL_AND_MARKET, or CANCEL_LIMIT",
+                )
+            open_lims = [
+                o for o in (status.get("open_orders") or [])
+                if str(o.get("symbol") or "").upper() == req.symbol
+                and not o.get("reduceOnly")
+                and str(o.get("rawType") or o.get("type") or "").upper() == "LIMIT"
+            ]
+            oid = str(req.payload.get("order_id") or (open_lims[0].get("id") if open_lims else "") or "").strip()
+            if not oid:
+                return result(False, "LIMIT_ORDER_NOT_FOUND", detail=f"No resting entry LIMIT order found on {req.symbol}")
+
+            if directive == "KEEP_LIMIT":
+                getattr(self.watcher, "pending_limit_escalations", {}).pop(oid, None)
+                pid = self._sync_journal_from_payload(
+                    symbol=req.symbol, payload=req.payload, default_status="PENDING_LIMIT", order_id=oid
+                )
+                return result(True, "LIMIT_KEPT", order_status="OPEN", plan_id=pid)
+
+            if directive == "CANCEL_LIMIT":
+                ok_c, msg_c = self._cancel_resting_limit(req.symbol, oid, status)
+                if not ok_c:
+                    return result(False, "CANCEL_LIMIT_FAILED", detail=msg_c)
+                pid = self._sync_journal_from_payload(
+                    symbol=req.symbol, payload=req.payload, default_status="CANCELLED", order_id=oid
+                )
+                return result(True, "LIMIT_CANCELLED", order_status="CANCELLED", plan_id=pid)
+
+            # Both REPLACE_LIMIT and CANCEL_AND_MARKET open a replacement order -> check cutoff first
+            cutoff_on, cutoff_reason = self._check_entry_cutoff()
+            if cutoff_on:
+                return result(False, "NO_NEW_ENTRIES_BEFORE_SESSION_END", detail=cutoff_reason)
+            if self.entries_paused:
+                return result(False, "ENTRIES_PAUSED", detail="Entries are paused; use CANCEL_LIMIT instead")
+
+            ok_c, msg_c = self._cancel_resting_limit(req.symbol, oid, status)
+            if not ok_c:
+                return result(False, "CANCEL_BEFORE_REPLACE_FAILED", detail=msg_c)
+
+            follow_payload = dict(req.payload.get("trade_intent") or req.payload)
+            follow_payload["symbol"] = req.symbol
+            if directive == "CANCEL_AND_MARKET":
+                follow_payload["order_type"] = "MARKET"
+                follow_payload.pop("entry_price", None)
+            else:
+                follow_payload["order_type"] = "LIMIT"
+                if follow_payload.get("entry_price") is None:
+                    return result(False, "MISSING_REPLACEMENT_PRICE", detail="REPLACE_LIMIT requires entry_price")
+            res = self._submit_validated_trade_payload(
+                req=req, trade_payload=follow_payload, ctx=ctx, status=status, ref=ref, spread=spread
+            )
+            if res.get("ok"):
+                res["code"] = "CANCELLED_AND_MARKET_SUBMITTED" if directive == "CANCEL_AND_MARKET" else "LIMIT_REPLACED"
+            return res
+
+        if req.kind == "PYRAMID_ADD":
+            cutoff_on, cutoff_reason = self._check_entry_cutoff()
+            if cutoff_on:
+                return result(False, "NO_NEW_ENTRIES_BEFORE_SESSION_END", detail=cutoff_reason)
+            action = str(req.payload.get("action") or "OPEN_LONG").upper()
+            if action not in ("OPEN_LONG", "OPEN_SHORT"):
+                return result(False, "INVALID_PYRAMID_ACTION", detail="PYRAMID_ADD action must be OPEN_LONG or OPEN_SHORT")
+            side = action.removeprefix("OPEN_")
+            base_leg = next(
+                (p for p in legs if str(p.get("positionSide") or p.get("side") or "").upper() == side and float(p.get("contracts") or 0) > 0),
+                None,
+            )
+            if base_leg is None:
+                return result(False, "BASE_POSITION_REQUIRED", detail=f"No open {side} base leg on {req.symbol} for PYRAMID_ADD")
+            base_entry = float(base_leg.get("entry_price") or base_leg.get("entryPrice") or 0.0)
+            base_qty = float(base_leg.get("contracts") or 0.0)
+            base_lev = int(float(base_leg.get("leverage") or req.payload.get("leverage") or 25))
+            base_margin = float(base_leg.get("isolated_margin") or base_leg.get("initialMargin") or (base_qty * base_entry / max(base_lev, 1)))
+            base_init_sl = float(
+                req.payload.get("base_initial_sl_price")
+                or getattr(self.watcher, "_planned_sl_by_pos", {}).get((req.symbol, side))
+                or (base_entry * (0.992 if side == "LONG" else 1.008))
+            )
+            base_cur_sl = float(req.payload.get("base_current_sl_price") or req.payload.get("sl_price") or 0.0)
+            tactic = str(req.payload.get("tactic") or "T1_TREND_PULLBACK")
+            tier = str(req.payload.get("conviction_tier") or "TIER_A")
+            pillars_override = (tier == "TIER_A")
+            pillars = evaluate_orthogonal_pillars(
+                side=side,
+                tactic=tactic if tactic in ("T1_TREND_PULLBACK", "T2_BREAKOUT_INTERCEPT", "T3_RANGE_SWEEP") else "T1_TREND_PULLBACK",
+                htf_aligned_override=True,
+                orderflow_override=True,
+                crowd_override=True,
+                ev_math_override=True,
+                vol_regime_override=pillars_override,
+            )
+            if tier not in ("TIER_A", "TIER_B"):
+                pillars = evaluate_orthogonal_pillars(
+                    side=side,
+                    tactic="T3_RANGE_SWEEP",
+                    htf_aligned_override=True,
+                    orderflow_override=True,
+                    crowd_override=True,
+                    ev_math_override=False,
+                    vol_regime_override=False,
+                )
+            cppi = compute_cppi_multiplier(envelope=self.budget_envelope, drawdown_pct=0.0)
+            pyr = evaluate_pyramid_add(
+                symbol=req.symbol,
+                side=side,
+                base_entry_price=base_entry,
+                base_initial_sl_price=base_init_sl,
+                base_current_sl_price=base_cur_sl,
+                base_qty=base_qty,
+                base_margin_vst=base_margin,
+                current_mark_price=ref,
+                add_sl_price=float(req.payload.get("sl_price") or base_cur_sl),
+                pillars=pillars,
+                cppi=cppi,
+                envelope=self.budget_envelope,
+                venue_profile=self.venue,
+                preferred_leverage=base_lev,
+            )
+            if not pyr.approved:
+                return result(
+                    False,
+                    pyr.reject_reason or "PYRAMID_REJECTED",
+                    detail=(
+                        f"Pyramid rejected ({pyr.reject_reason}): base_unrealized_r={pyr.base_unrealized_r} (need >=0.80), "
+                        f"base_locked_sl_r={pyr.base_locked_sl_r} (need >=0.25), tier={pillars.conviction_tier}, tactic={pillars.tactic}"
+                    ),
+                )
+            executor = self.bridge.executor
+            if executor.order_fsm is not None:
+                rec_fsm = executor.order_fsm.get_record(req.symbol, side if executor.allow_hedge else None)
+                if not rec_fsm or rec_fsm.get("state") == "FLAT":
+                    try:
+                        executor.order_fsm.open_thesis(
+                            symbol=req.symbol,
+                            thesis_id=f"base-{req.symbol.lower()}",
+                            direction=side,
+                            initial_state=OrderThesisState.OPEN_PROTECTED,
+                            decision_id=f"base-{req.symbol.lower()}",
+                            allow_hedge=executor.allow_hedge,
+                        )
+                    except Exception:
+                        pass
+            add_payload = dict(req.payload)
+            add_payload.update(
+                symbol=req.symbol,
+                action=action,
+                order_type=str(req.payload.get("order_type") or "MARKET"),
+                margin_vst=pyr.add_margin_vst,
+                leverage=base_lev,
+            )
+            res = self._submit_validated_trade_payload(
+                req=req, trade_payload=add_payload, ctx=ctx, status=status, ref=ref, spread=spread, dca_level_limit=2
+            )
+            if res.get("ok"):
+                res["code"] = "PYRAMID_ADD_ACCEPTED"
+            return res
+
+        return self._submit_validated_trade_payload(
+            req=req, trade_payload=req.payload, ctx=ctx, status=status, ref=ref, spread=spread
+        )
+
+    def _apply_journal_update(self, data: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        if not isinstance(data, Mapping):
+            return 400, {"ok": False, "code": "INVALID_JOURNAL_PAYLOAD", "detail": "JSON object required"}
+        plan_id = str(data.get("plan_id") or "").strip()
+        try:
+            if plan_id and self.journal.get_entry(plan_id) is not None and "symbol" not in data:
+                updates = {k: v for k, v in data.items() if k != "plan_id"}
+                entry = self.journal.update_entry(plan_id, **updates)
+            else:
+                payload = dict(data)
+                if not plan_id:
+                    sym_slug = str(payload.get("symbol") or "pair").lower()
+                    payload["plan_id"] = f"plan-{sym_slug}-{int(time.time())}"
+                entry = self.journal.upsert_entry(payload)
+        except (ValidationError, KeyError, ValueError, TypeError) as exc:
+            return 422, {"ok": False, "code": "INVALID_JOURNAL_ENTRY", "detail": str(exc)[:240]}
+        if self.event_sink is not None:
+            try:
+                self.event_sink("DIRECTOR_JOURNAL_UPDATE", {"plan_id": entry.plan_id, "symbol": entry.symbol, "status": entry.status})
+            except OSError:
+                pass
+        return 200, {"ok": True, "code": "JOURNAL_UPDATED", "plan_id": entry.plan_id, "status": entry.status}
+
+    def _apply_wakeup_schedule(self, data: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        if not isinstance(data, Mapping):
+            return 400, {"ok": False, "code": "INVALID_WAKEUP_PAYLOAD", "detail": "JSON object required"}
+        try:
+            wake_in = float(data.get("wake_in_sec", 180.0))
+            runaway_bps = float(data.get("limit_runaway_bps", 45.0))
+        except (TypeError, ValueError):
+            return 422, {"ok": False, "code": "INVALID_WAKEUP_NUMERIC", "detail": "wake_in_sec and limit_runaway_bps must be numbers"}
+        if not (1.0 <= wake_in <= 86_400.0) or not (5.0 <= runaway_bps <= 1000.0):
+            return 422, {"ok": False, "code": "WAKEUP_OUT_OF_RANGE", "detail": "wake_in_sec in [1,86400], limit_runaway_bps in [5,1000]"}
+        triggers_raw = data.get("price_triggers") or []
+        if not isinstance(triggers_raw, list) or len(triggers_raw) > 16:
+            return 422, {"ok": False, "code": "INVALID_PRICE_TRIGGERS", "detail": "price_triggers must be a list of <= 16 items"}
+        clean_triggers = []
+        for item in triggers_raw:
+            if not isinstance(item, Mapping):
+                continue
+            sym_t = str(item.get("symbol") or "").upper()
+            op_t = str(item.get("op") or item.get("direction") or ">=").strip()
+            px_t = _number(item.get("price"))
+            if sym_t and px_t and px_t > 0 and op_t in (">=", "<=", ">", "<", "above", "below"):
+                clean_triggers.append({"symbol": sym_t, "op": op_t, "price": px_t})
+        on_fill = bool(data.get("on_fill", True))
+        reason = str(data.get("reason") or "SCHEDULED_SLEEP")[:180]
+        if data.get("wake_reason"):
+            self.wake_reason = str(data["wake_reason"])[:180]
+        self.wakeup_schedule = {
+            "wake_in_sec": round(wake_in, 2),
+            "on_fill": on_fill,
+            "limit_runaway_bps": round(runaway_bps, 2),
+            "price_triggers": clean_triggers,
+            "reason": reason,
+            "scheduled_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        if hasattr(self.watcher, "limit_runaway_bps"):
+            self.watcher.limit_runaway_bps = round(runaway_bps, 2)
+        if self.event_sink is not None:
+            try:
+                self.event_sink("DIRECTOR_SCHEDULE_WAKEUP", dict(self.wakeup_schedule))
+            except OSError:
+                pass
+        return 200, {"ok": True, "code": "WAKEUP_SCHEDULED", "wakeup_schedule": dict(self.wakeup_schedule)}
 
     def _mutate(self, data):
         req = PolicyBridgeRequestV1.model_validate(data)
@@ -408,12 +1009,12 @@ class DaemonPolicyBridgeServer:
         while self._mutations and now - self._mutations[0] >= 60:
             self._mutations.popleft()
         if len(self._mutations) >= 6:
-            return 429, {"ok": False, "code": "RATE_LIMIT_EXCEEDED"}
+            return 429, {"ok": False, "code": "RATE_LIMIT_EXCEEDED", "detail": "Max 6 exchange policy mutations per 60s"}
         self._mutations.append(now)
         if self.mode != "external-tui":
             return 403, {"ok": False, "code": "DIRECTOR_MODE_REQUIRED"}
         if self._bundle is None or req.snapshot_id != self._bundle.snapshot_id or now - self._published_at > self.snapshot_max_age_sec:
-            return 409, {"ok": False, "code": "STALE_SNAPSHOT_ID"}
+            return 409, {"ok": False, "code": "STALE_SNAPSHOT_ID", "detail": "Call qe_get_snapshot to obtain fresh snapshot_id"}
         try:
             response = self._apply(req)
         except ValidationError as exc:
@@ -421,9 +1022,9 @@ class DaemonPolicyBridgeServer:
             response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT",
                         "missing_fields": fields, "detail": "Correct payload fields: " + ", ".join(fields)}
         except (ValueError, TypeError) as exc:
-            response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT", "detail": type(exc).__name__}
-        except Exception:
-            response = {"ok": False, "code": "DIRECTOR_MUTATION_FAILED"}
+            response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT", "detail": f"{type(exc).__name__}: {str(exc)[:180]}"}
+        except Exception as exc:
+            response = {"ok": False, "code": "DIRECTOR_MUTATION_FAILED", "detail": type(exc).__name__}
         status = 200 if response["ok"] else 422
         self._results[req.idempotency_key] = (now, signature, status, response)
         if len(self._results) > 1000:
@@ -433,7 +1034,6 @@ class DaemonPolicyBridgeServer:
                 self.event_sink("DIRECTOR_MUTATION", {"kind": req.kind, "symbol": req.symbol,
                                                      "snapshot_id": req.snapshot_id, **response})
             except OSError:
-                # The response cache and order ledger already reflect the mutation.
                 pass
         return status, response
 
@@ -460,12 +1060,19 @@ class DaemonPolicyBridgeServer:
         if (method, path) == ("GET", "/v1/snapshot"):
             snapshot = self.snapshot()
             return (200, snapshot) if snapshot is not None else (503, {"ok": False, "code": "SNAPSHOT_NOT_READY"})
-        if (method, path) == ("POST", "/v1/policy"):
+        if (method, path) == ("GET", "/v1/wakeup"):
+            return 200, {"ok": True, "wake_reason": self.wake_reason, "wakeup_schedule": dict(self.wakeup_schedule)}
+        if method == "POST" and path in ("/v1/policy", "/v1/journal", "/v1/wakeup"):
             size = int(headers.get("content-length", 0))
             if not 0 < size <= MAX_BODY or "transfer-encoding" in headers:
                 raise ValueError("Invalid request size")
             raw = await reader.readexactly(size)
-            return self._mutate(json.loads(raw))
+            body_obj = json.loads(raw)
+            if path == "/v1/policy":
+                return self._mutate(body_obj)
+            if path == "/v1/journal":
+                return self._apply_journal_update(body_obj)
+            return self._apply_wakeup_schedule(body_obj)
         return 404, {"ok": False, "code": "NOT_FOUND"}
 
     async def _handle_connection(self, reader, writer):

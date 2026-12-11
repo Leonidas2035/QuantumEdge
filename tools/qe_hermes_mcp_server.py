@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-tool stdio MCP adapter for the authenticated local QuantumEdge daemon."""
+"""Four-tool stdio MCP adapter for the authenticated local QuantumEdge daemon."""
 
 import json
 import os
@@ -14,36 +14,70 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 TOOLS = [
     {
         "name": "qe_get_snapshot",
-        "description": "Read the latest compact QuantumEdge VST market and lock snapshot.",
+        "description": "Read market, Provider Truth positions/orders, Journal, wake_reason, CPPI & 5 pillars.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "qe_submit_policy",
-        "description": "Send one snapshot-bound VST policy, trade intent, HOLD reason or entry pause.",
+        "description": "Submit trade intent, limit directive, pyramid add, lock policy, HOLD_ACK or pause.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"enum": ["SET_LOCK_POLICY", "SUBMIT_TRADE_INTENT", "HOLD_ACK", "SET_ENTRIES_PAUSED"]},
+                "kind": {
+                    "enum": [
+                        "SUBMIT_TRADE_INTENT",
+                        "MANAGE_LIMIT_ORDER",
+                        "PYRAMID_ADD",
+                        "SET_LOCK_POLICY",
+                        "HOLD_ACK",
+                        "SET_ENTRIES_PAUSED",
+                    ]
+                },
                 "idempotency_key": {"type": "string", "maxLength": 96},
                 "snapshot_id": {"type": "string", "maxLength": 64},
-                "symbol": {"type": "string", "description": "Pair, required for a trade or lock policy."},
-                "payload": {"type": "object", "description": (
-                    "SET_LOCK_POLICY: symbol, lock_id, sequence, snapshot_id, expires_at_ms, mode, rationale. "
-                    "Modes: LOCK_RANGE_SCALP, LOCK_TREND_UNLOCK (trail_winning_leg_bps), CLOSE_LOCK_PROFIT, HOLD_LOCK_WAIT. "
-                    "TRADE: symbol, action (OPEN_LONG/OPEN_SHORT/CLOSE_LONG/CLOSE_SHORT), order_type, "
-                    "entry_price (LIMIT), sl_price, tp_price, margin_vst, leverage, confidence, "
-                    "regime_read, primary_edge, counter_thesis. HOLD_ACK: hold_blocker_code must be NEGATIVE_EV_NET, SPREAD_EXCEEDS_EDGE, CONFLICTING_HTF_REGIME, "
-                    "NO_LIQ_ASYMMETRY or ACTIVE_POSITION_ON_TRACK. PAUSE: paused boolean. "
-                    "Respect snapshot entry_limits for margin_vst and leverage. Texts regime_read and primary_edge need 8+ chars. "
-                    "On rejection read detail and missing_fields before correcting the payload."
-                )},
+                "symbol": {"type": "string"},
+                "payload": {
+                    "type": "object",
+                    "description": (
+                        "TRADE: symbol,action,order_type,entry_price,sl_price,tp_price,margin_vst,leverage,confidence,regime_read,primary_edge,counter_thesis,journal_entry. "
+                        "MANAGE_LIMIT_ORDER: directive(KEEP_LIMIT|REPLACE_LIMIT|CANCEL_AND_MARKET|CANCEL_LIMIT),order_id,trade_intent. "
+                        "PYRAMID_ADD: action,sl_price,tp_price,base_current_sl_price,tactic,conviction_tier. "
+                        "LOCK: lock_id,sequence,expires_at_ms,mode. HOLD_ACK: hold_blocker_code. PAUSE: paused."
+                    ),
+                },
                 "rationale": {"type": "string", "maxLength": 220},
             },
             "required": ["kind", "idempotency_key", "snapshot_id", "payload"],
             "additionalProperties": False,
         },
     },
+    {
+        "name": "qe_journal_update",
+        "description": "Upsert Trading Journal card (plan_id,symbol,tactic,conviction_tier,pillars_passed,status,tp_plan,contingency_plan) in RAM.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"plan_id": {"type": "string"}},
+            "required": ["plan_id"],
+            "additionalProperties": True,
+        },
+    },
+    {
+        "name": "qe_schedule_wakeup",
+        "description": "Schedule alarm: wake_in_sec, on_fill, limit_runaway_bps, price_triggers, reason.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"wake_in_sec": {"type": "number"}},
+            "required": ["wake_in_sec"],
+            "additionalProperties": True,
+        },
+    },
 ]
+TOOL_ROUTES = {
+    "qe_get_snapshot": ("/v1/snapshot", False),
+    "qe_submit_policy": ("/v1/policy", True),
+    "qe_journal_update": ("/v1/journal", True),
+    "qe_schedule_wakeup": ("/v1/wakeup", True),
+}
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_LINE_BYTES = 24_576
 
@@ -55,7 +89,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 def bridge_call(route, payload=None):
     """Send bounded, nonredirecting requests to the configured loopback endpoint."""
-    if route not in ("/v1/health", "/v1/snapshot", "/v1/policy"):
+    if route not in ("/v1/health", "/v1/snapshot", "/v1/policy", "/v1/journal", "/v1/wakeup"):
         raise ValueError("Invalid bridge route")
     endpoint = urlsplit(os.environ.get("QE_POLICY_BRIDGE_URL", "http://127.0.0.1:8765"))
     if (endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port
@@ -108,7 +142,7 @@ def handle_jsonrpc_message(message):
         version = params.get("protocolVersion")
         return reply(result={
             "protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-            "serverInfo": {"name": "quantumedge-bridge", "version": "1.0.0"},
+            "serverInfo": {"name": "quantumedge-bridge", "version": "1.1.0"},
             "capabilities": {"tools": {}},
         })
     if method == "ping":
@@ -119,13 +153,13 @@ def handle_jsonrpc_message(message):
         return reply(error=(-32601, "Method not found"))
     name = params.get("name")
     arguments = params.get("arguments", {})
-    if not isinstance(arguments, dict) or name not in ("qe_get_snapshot", "qe_submit_policy"):
+    if not isinstance(arguments, dict) or name not in TOOL_ROUTES:
         return reply(error=(-32602, "Invalid tool call"))
     if name == "qe_get_snapshot" and arguments:
         return reply(error=(-32602, "Invalid snapshot arguments"))
+    route, takes_body = TOOL_ROUTES[name]
     try:
-        result = (bridge_call("/v1/snapshot") if name == "qe_get_snapshot"
-                  else bridge_call("/v1/policy", arguments))
+        result = bridge_call(route, arguments if takes_body else None)
     except (ValueError, TypeError, OSError, URLError):
         result = {"ok": False, "code": "BRIDGE_UNAVAILABLE"}
     return reply(result={

@@ -61,6 +61,9 @@ SUPPORTED_GEMINI4_MODELS: tuple[str, ...] = (
 )
 
 MODEL_ALIASES: dict[str, str] = {
+    "hydrogen-medium": "gemini-4-hydrogen-medium",
+    "hydrogen-high": "gemini-4-hydrogen-high",
+    "hydrogen-low": "gemini-4-hydrogen-low",
     "gemini-4-hydrogen": "gemini-4-hydrogen-medium",
     "gemini-4-carbon": "gemini-4-carbon-medium",
     "gemini-4-neon": "gemini-4-neon-medium",

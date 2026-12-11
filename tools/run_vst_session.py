@@ -94,6 +94,7 @@ from quantum_edge_core.orchestrator.prefix_context_assembler import (
     SnapshotStore,
     ThesisMemoryStore,
 )
+from quantum_edge_core.orchestrator.trade_management import is_within_entry_cutoff_window
 from quantum_edge_ml.model_router.backends.transport import (
     AgyDirectCliTransport,
     AgyProxyTransport,
@@ -408,6 +409,18 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"- Sum IECU: `{sum_iecu}` | Latency p95 (ms): `{u.get('latency_imputed_p95_ms')}`",
         f"- **IECU Projections:** `1h≈{iecu_1h}` | `5h≈{iecu_5h}` | `24h≈{iecu_24h}`",
         f"- **ApiBudgetStats:** `rest_calls={api.get('rest_calls_total', 0)}`, `cache_hits={api.get('rest_cache_hits', 0)}`, `ws_updates={api.get('ws_updates_applied', 0)}`, `rl_retries={api.get('rate_limit_retries', 0)}`",
+    ]
+    drt = summary.get("dual_router_telemetry")
+    if isinstance(drt, dict) and drt:
+        lines += [
+            "",
+            "## 2B. 3-Tier Router Telemetry",
+            f"- **GPU Tier (`{drt.get('gpu_url')}`, `{drt.get('gpu_model')}`):** calls=`{drt.get('gpu_calls', 0)}` | p50=`{drt.get('gpu_p50_ms')}`ms | p95=`{drt.get('gpu_p95_ms')}`ms | peak_vram=`{drt.get('peak_vram_mib', 0.0)}` MiB",
+            f"- **CPU Tier (`{drt.get('cpu_url')}`, `{drt.get('cpu_model')}`):** calls=`{drt.get('cpu_calls', 0)}` | p50=`{drt.get('cpu_p50_ms')}`ms | p95=`{drt.get('cpu_p95_ms')}`ms",
+            f"- **Cloud Tier (`{drt.get('cloud_url')}`, `{drt.get('cloud_model')}`):** calls=`{drt.get('cloud_calls', 0)}` | p50=`{drt.get('cloud_p50_ms')}`ms | p95=`{drt.get('cloud_p95_ms')}`ms",
+            f"- **Safety & Savings:** deterministic_local_vetos=`{drt.get('deterministic_local_vetos', 0)}` (saved cloud calls) | fail_closed_events=`{drt.get('fail_closed_events', 0)}`",
+        ]
+    lines += [
         "",
         "## 3. Cycle Log",
         "| # | UTC | BTC_15m/4h | Action | Symbol | Type | Entry/SL/TP | Risk/Conv | Notional | ExecStatus | OpenPos | uPnL | Think | IECU_cum |",
@@ -623,6 +636,7 @@ async def run_persistent_session(
     *,
     transport_override: LLMTransport | None = None,
     exchange_client_override: Any | None = None,
+    dual_router_override: Any | None = None,
 ) -> dict[str, Any]:
     """Execute a persistent RAM-First multi-cycle VST session in a single Python process."""
     with contextlib.suppress(Exception):
@@ -712,6 +726,14 @@ async def run_persistent_session(
 
         ex_client = _SessionOfflinePaperClient()
 
+    eff_cloud_proxy_url = str(
+        getattr(args, "cloud_proxy_url", None)
+        or getattr(args, "proxy_url", None)
+        or os.environ.get("QE_LLM_CLOUD_URL")
+        or os.environ.get("AGY_PROXY_URL")
+        or "http://127.0.0.1:8045/v1"
+    ).strip()
+
     if external_director:
         transport: LLMTransport = _SessionMockTransport(usage_ledger)
     elif transport_override is not None:
@@ -721,7 +743,12 @@ async def run_persistent_session(
             usage_ledger, default_symbol=symbols[0] if symbols else "BNBUSDT"
         )
     elif args.transport == "agy-proxy":
-        transport = AgyProxyTransport(usage_ledger, base_url=args.proxy_url, record_to_ledger=True)
+        transport = AgyProxyTransport(
+            usage_ledger,
+            base_url=eff_cloud_proxy_url,
+            record_to_ledger=True,
+            preserve_explicit_model_alias=True,
+        )
     elif args.transport == "codex-direct":
         transport = _build_codex_transport(args, usage_ledger)
     elif args.transport == "gemini-direct":
@@ -772,18 +799,53 @@ async def run_persistent_session(
     )
     forecast_provider = LocalForecastProvider(refit_interval_sec=900.0)
     position_sizer = ConvictionPositionSizer()
-    local_llm_url = None if external_director else getattr(args, "local_llm_url", None)
-    local_llm_model = str(getattr(args, "local_llm_model", "qwen3.5-4b-q4_k_m"))
-    enable_local_critic = bool(getattr(args, "enable_local_critic", False))
-    local_transport: LocalLlamaCppTransport | None = (
-        LocalLlamaCppTransport(
-            base_url=str(local_llm_url),
-            model_name=local_llm_model,
-            usage_ledger=usage_ledger,
-        )
-        if local_llm_url
-        else None
+    enable_dual_local = bool(
+        not external_director
+        and (getattr(args, "enable_dual_local_router", False) or dual_router_override is not None)
     )
+    local_llm_url = None if external_director else getattr(args, "local_llm_url", None)
+    local_critic_url = str(getattr(args, "local_critic_url", "http://127.0.0.1:8082/v1"))
+    local_gpu_model = str(getattr(args, "local_gpu_model", "gemma-4-e4b-it-q4_k_m"))
+    local_cpu_model = str(getattr(args, "local_cpu_model", "qwen3.5-4b"))
+    local_llm_model = str(
+        local_gpu_model if enable_dual_local else getattr(args, "local_llm_model", "qwen3.5-4b-q4_k_m")
+    )
+    enable_local_critic = bool(getattr(args, "enable_local_critic", False) or enable_dual_local)
+    dual_router: Any | None = None
+    if enable_dual_local:
+        if dual_router_override is not None:
+            dual_router = dual_router_override
+        else:
+            from quantum_edge_ml.model_router.dual_local_router import (
+                DualLocalModelRouter,
+                DualLocalRouterConfig,
+            )
+
+            dual_cfg = DualLocalRouterConfig(
+                gpu_url=str(local_llm_url or os.environ.get("QE_LLM_GPU_URL") or "http://127.0.0.1:8081/v1"),
+                cpu_url=str(local_critic_url or os.environ.get("QE_LLM_CPU_URL") or "http://127.0.0.1:8082/v1"),
+                dual_enabled=True,
+                gpu_model=local_gpu_model,
+                cpu_model=local_cpu_model,
+                cloud_model=str(getattr(args, "tier2_model", None) or args.model),
+                cloud_url=eff_cloud_proxy_url,
+            )
+            dual_router = DualLocalModelRouter(
+                config=dual_cfg,
+                ledger=usage_ledger,
+                cloud_transport=transport,
+            )
+        local_transport: LocalLlamaCppTransport | None = dual_router.gpu_transport
+    else:
+        local_transport = (
+            LocalLlamaCppTransport(
+                base_url=str(local_llm_url),
+                model_name=local_llm_model,
+                usage_ledger=usage_ledger,
+            )
+            if local_llm_url
+            else None
+        )
     lock_ledger = LockLedgerV1(order_ledger)
     model_fields = _session_model_fields(args, local_llm_model if local_transport is not None else None)
     if external_director:
@@ -810,6 +872,9 @@ async def run_persistent_session(
             alloc_alpha=float(getattr(args, "lock_trim_alloc", 0.70)),
             exit_profit_target_vst=float(getattr(args, "lock_exit_target_vst", 25.0)),
         )
+    stale_limit_hard_ttl_sec = float(getattr(args, "stale_limit_hard_ttl_sec", 7200.0))
+    limit_runaway_bps = float(getattr(args, "limit_runaway_bps", 45.0))
+    no_new_entries_before_end_min = float(getattr(args, "no_new_entries_before_end_min", 30.0))
     watcher = PositionProtectionWatcher(
         ex_client,
         bridge,
@@ -817,6 +882,9 @@ async def run_persistent_session(
         interval_sec=float(args.protection_interval_sec),
         idle_interval_sec=float(getattr(args, "protection_idle_interval_sec", 25.0)),
         limit_order_ttl_sec=limit_ttl_sec,
+        stale_limit_hard_ttl_sec=stale_limit_hard_ttl_sec,
+        limit_runaway_bps=limit_runaway_bps,
+        enable_stepped_profit_protection=bool(getattr(args, "enable_stepped_profit", False)),
         enable_breakeven_sl=bool(getattr(args, "enable_breakeven_sl", True)),
         breakeven_trigger_pct=float(getattr(args, "be_trigger_pct", 0.50)),
         breakeven_offset_pct=float(getattr(args, "be_offset_pct", 0.20)),
@@ -842,8 +910,9 @@ async def run_persistent_session(
         order_fsm=order_fsm,
         venue_profile=venue_profile,
         local_transport=local_transport,
+        dual_local_router=dual_router,
         enable_local_stage1=local_transport is not None and not getattr(args, "stage1_model", None),
-        enable_adversarial_critic=bool(enable_local_critic and local_transport is not None),
+        enable_adversarial_critic=bool(enable_local_critic and (dual_router is not None or local_transport is not None)),
         model_id=tier2_model or args.model,
         stage1_model_id=getattr(args, "stage1_model", None),
         stage1_thinking_override=ThinkingLevel(effort1) if effort1 else None,
@@ -1203,6 +1272,9 @@ async def run_persistent_session(
             "api_stats": api_snap,
             "external_advisory": last_external_advisory,
             "external_intel_stats": ext_intel_client.stats if ext_intel_client is not None else {},
+            "dual_router_telemetry": (
+                dual_router.telemetry_snapshot() if dual_router is not None else None
+            ),
         }
 
     async def _flush_incremental_outputs(
@@ -1270,7 +1342,14 @@ async def run_persistent_session(
                 regime_sig = _derive_regime_signature(
                     forecasts, bundle.contexts_by_symbol, serializer
                 )
+                in_entry_cutoff, cutoff_reason = is_within_entry_cutoff_window(
+                    deadline - time.monotonic(),
+                    no_new_entries_before_end_min,
+                    total_duration_sec=duration_sec,
+                )
                 if policy_bridge is not None:
+                    policy_bridge.entry_cutoff_active = in_entry_cutoff
+                    policy_bridge.entry_cutoff_reason = cutoff_reason if in_entry_cutoff else None
                     policy_bridge.publish(bundle)
                     shm.write_atomic("director_snapshot", policy_bridge.snapshot())
                 if external_director:
@@ -1280,6 +1359,19 @@ async def run_persistent_session(
                         thinking_level=ThinkingLevel.LOW, decision_payload={"action": "DIRECTOR_WAIT"},
                         validator_passed=True, validator_reason="SNAPSHOT_PUBLISHED",
                         execution_result={"status": "SKIPPED_HOLD"},
+                    )
+                elif in_entry_cutoff and not (bundle.vst_status.get("open_positions") or []):
+                    audit = DecisionAuditV1(
+                        decision_id=f"cutoff-{bundle.snapshot_id}",
+                        snapshot_id=bundle.snapshot_id,
+                        context_hash="",
+                        prefix_hash="",
+                        model_provider_id="deterministic-cutoff",
+                        thinking_level=ThinkingLevel.LOW,
+                        decision_payload={"action": "HOLD", "hold_blocker_code": "ACTIVE_POSITION_ON_TRACK"},
+                        validator_passed=True,
+                        validator_reason=cutoff_reason,
+                        execution_result={"status": "SKIPPED_HOLD", "reason": cutoff_reason},
                     )
                 else:
                     audit = await orchestrator.run_decision_cycle(
@@ -1302,6 +1394,29 @@ async def run_persistent_session(
 
                 dp = audit.decision_payload
                 exec_res = audit.execution_result or {}
+                if dp.get("cloud_fail_closed") or str(audit.validator_reason or "").startswith("CLOUD_ARBITER_UNAVAILABLE_FAIL_CLOSED"):
+                    _append_durable_event(
+                        event_log_path,
+                        "CLOUD_ARBITER_FAIL_CLOSED",
+                        {
+                            "cycle": seq,
+                            "decision_id": audit.decision_id,
+                            "reason": audit.validator_reason,
+                            "cloud_error": dp.get("cloud_error"),
+                        },
+                    )
+                elif str(audit.validator_reason or "").startswith("DETERMINISTIC_RISK_BRIEF_VETO"):
+                    _append_durable_event(
+                        event_log_path,
+                        "DUAL_ROUTER_DETERMINISTIC_VETO",
+                        {
+                            "cycle": seq,
+                            "decision_id": audit.decision_id,
+                            "symbol": dp.get("symbol"),
+                            "reason": audit.validator_reason,
+                            "risk_brief": dp.get("deterministic_risk_brief"),
+                        },
+                    )
                 sizing = dp.get("sizing")
                 usage_snap = usage_ledger.summarize()
                 refresh_effective_models()
@@ -1698,10 +1813,14 @@ async def run_persistent_session(
         end_scoped = scope_vst_status_to_symbols(end_status, symbols)
         usage_summary = usage_ledger.summarize()
         refresh_effective_models()
-        if local_transport is not None:
+        if dual_router is not None:
+            with contextlib.suppress(Exception):
+                await dual_router.close()
+        elif local_transport is not None:
             with contextlib.suppress(Exception):
                 await local_transport.close()
-        await transport.close()
+        if dual_router is None:
+            await transport.close()
         order_fsm.close()
         thesis_store.close()
         usage_ledger.close()
@@ -1863,9 +1982,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--codex-stage2-effort", choices=("low", "medium", "high"))
     parser.add_argument("--codex-reasoning-effort", choices=("low", "medium", "high"), default=None)
     parser.add_argument("--proxy-url", default="http://127.0.0.1:8045/v1", help="Proxy URL if --transport agy-proxy")
-    parser.add_argument("--local-llm-url", default=None, help="Optional local llama-server URL (e.g. http://127.0.0.1:8081/v1) for 0-IECU Stage-1 screening")
-    parser.add_argument("--local-llm-model", default="qwen3.5-4b-q4_k_m", help="Local llama-server model alias (default: qwen3.5-4b-q4_k_m)")
-    parser.add_argument("--enable-local-critic", action="store_true", default=False, help="Enable post-Stage-2 local Adversarial Critic when --local-llm-url is set")
+    parser.add_argument(
+        "--cloud-proxy-url",
+        default=os.environ.get("QE_LLM_CLOUD_URL") or os.environ.get("AGY_PROXY_URL") or "http://127.0.0.1:8045/v1",
+        help="AGY Cloud Proxy URL for hydrogen-medium (default: QE_LLM_CLOUD_URL / AGY_PROXY_URL / http://127.0.0.1:8045/v1)",
+    )
+    parser.add_argument(
+        "--enable-dual-local-router",
+        action="store_true",
+        default=False,
+        help="Enable 3-tier DualLocalModelRouter (GPU Gemma-4 + CPU Qwen3.5 + Cloud hydrogen-medium)",
+    )
+    parser.add_argument("--local-llm-url", default=None, help="Optional local GPU llama-server URL (e.g. http://127.0.0.1:8081/v1) for 0-IECU Stage-1/Vision")
+    parser.add_argument("--local-critic-url", default="http://127.0.0.1:8082/v1", help="Local CPU llama-server URL for text-only Adversarial Critic / Operator (default: http://127.0.0.1:8082/v1)")
+    parser.add_argument("--local-gpu-model", default="gemma-4-e4b-it-q4_k_m", help="Local GPU model alias for Stage-1 / Vision (default: gemma-4-e4b-it-q4_k_m)")
+    parser.add_argument("--local-cpu-model", default="qwen3.5-4b", help="Local CPU model alias for Adversarial Critic / Operator (default: qwen3.5-4b)")
+    parser.add_argument("--local-llm-model", default="qwen3.5-4b-q4_k_m", help="Legacy single local llama-server model alias (default: qwen3.5-4b-q4_k_m)")
+    parser.add_argument("--enable-local-critic", action="store_true", default=False, help="Enable post-Stage-2 local Adversarial Critic when --local-llm-url or --enable-dual-local-router is set")
     reuse_grp = parser.add_mutually_exclusive_group()
     reuse_grp.add_argument("--reuse-session", dest="reuse_session", action="store_true", default=None, help="Reuse CLI history with agy-direct or codex-direct (Codex persists session files)")
     reuse_grp.add_argument("--no-reuse-session", dest="reuse_session", action="store_false", help="Start a fresh CLI session for each request (default)")
@@ -1884,6 +2017,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shark-tp-vst", type=float, default=30.0)
     parser.add_argument("--auto-hedge-loss-vst", type=float, default=45.0)
     parser.add_argument("--limit-order-ttl-min", type=float, default=None, help="Cancel unfilled entry LIMIT orders older than N minutes (default: 20.0, 0=disabled)")
+    parser.add_argument("--stale-limit-hard-ttl-sec", type=float, default=7200.0, help="Emergency hard-TTL in seconds for managed resting LIMIT orders (default: 7200.0)")
+    parser.add_argument("--limit-runaway-bps", type=float, default=45.0, help="Price runaway threshold in bps from resting LIMIT order triggering wakeup/escalation (default: 45.0)")
+    parser.add_argument("--no-new-entries-before-end-min", type=float, default=30.0, help="Block new opening entries within N minutes before session end (default: 30.0, supports 6h-30d sessions)")
+    parser.add_argument("--enable-stepped-profit", action="store_true", default=False, help="Enable stepped partial TP (+0.7R) and SL trailing in watcher")
     parser.add_argument("--no-breakeven-sl", dest="enable_breakeven_sl", action="store_false", default=True, help="Disable deterministic breakeven SL move in watcher")
     parser.add_argument("--director-mode", choices=("internal-llm", "external-tui"), default="internal-llm")
     parser.add_argument("--policy-bridge-port", type=int, default=0)

@@ -28,7 +28,13 @@ class PaperExchangeClient:
 
     def __init__(self) -> None:
         self.submitted_orders: list[dict[str, Any]] = []
+        self.cancelled_orders: list[dict[str, Any]] = []
         self._counter: int = 0
+
+    def cancel_order(self, order_id: str, symbol: str | None = None) -> dict[str, Any]:
+        rec = {"id": str(order_id), "symbol": symbol, "status": "canceled"}
+        self.cancelled_orders.append(rec)
+        return rec
 
     def create_order(
         self,

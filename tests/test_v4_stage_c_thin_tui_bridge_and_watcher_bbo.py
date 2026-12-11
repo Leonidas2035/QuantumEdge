@@ -196,7 +196,12 @@ def test_mcp_stdio_server_exposes_only_two_tools_and_proxies_to_bridge(execution
             assert [r["id"] for r in replies] == [1, 2, 3, 4]
             assert replies[0]["result"]["protocolVersion"] == "2025-06-18"
             tools = replies[1]["result"]["tools"]
-            assert [t["name"] for t in tools] == ["qe_get_snapshot", "qe_submit_policy"]
+            assert [t["name"] for t in tools] == [
+                "qe_get_snapshot",
+                "qe_submit_policy",
+                "qe_journal_update",
+                "qe_schedule_wakeup",
+            ]
             assert estimate_gemini_sp_tokens(json.dumps(tools, separators=(",", ":"))) < 800
             assert not replies[2]["result"]["isError"]
             assert json.loads(replies[3]["result"]["content"][0]["text"])["code"] == "HOLD_ACK"
