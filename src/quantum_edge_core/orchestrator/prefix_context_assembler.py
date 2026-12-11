@@ -38,7 +38,11 @@ from quantum_edge_core.orchestrator.deterministic_orchestrator import (
     serialize_stage2_candidate,
 )
 from quantum_edge_core.execution.analytics_enricher import format_struct_v1_line
-from quantum_edge_core.orchestrator.prompts import SHARK_CROSS_HEDGE_ADDENDUM, build_p0_static_prefix
+from quantum_edge_core.orchestrator.prompts import (
+    SHARK_CROSS_HEDGE_ADDENDUM,
+    build_p0_static_prefix,
+    build_p0_v45_constitution,
+)
 from quantum_edge_ml.model_router.backends.transport import ImageAttachment
 from quantum_edge_ml.model_router.router.cache import ImplicitCacheEvictionMonitor
 
@@ -634,6 +638,264 @@ def format_trajectory_v1_line(
     return "|".join(chunks) if len(chunks) > 1 else ""
 
 
+def _v45_f(val: Any, fmt: str = ".2f", default: str = "NA") -> str:
+    if val is None:
+        return default
+    try:
+        num = float(val)
+        if num != num:  # NaN check
+            return default
+        return format(num, fmt)
+    except (TypeError, ValueError):
+        return default
+
+
+def _v45_get(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def format_macro_global_v45(
+    *,
+    market_leader: Mapping[str, Any] | None = None,
+    external_advisory: Any = None,
+    deribit_vol: Mapping[str, Any] | None = None,
+    session: str = "US",
+) -> str:
+    """Render compact P1 MACRO_GLOBAL line for Hermes v4.5 (updated 1x/hour)."""
+    ml = market_leader if isinstance(market_leader, Mapping) else {}
+    btc_4h_closed = ml.get("btc_4h_closed_ret_bps", ml.get("ret_4h_bps", ml.get("chg_4h_bps")))
+    btc_4h_live = ml.get("btc_4h_live_ret_bps", ml.get("ret_1h_bps", ml.get("chg_1h_bps")))
+    conflict = ml.get("btc_4h_conflict")
+    if conflict is None:
+        if btc_4h_closed is not None and btc_4h_live is not None:
+            try:
+                c_val = float(btc_4h_closed)
+                l_val = float(btc_4h_live)
+                conflict = (c_val * l_val < 0.0) and (abs(c_val) >= 40.0) and (abs(l_val) >= 40.0)
+            except (TypeError, ValueError):
+                conflict = False
+        else:
+            conflict = False
+    conflict_flag = "Y" if bool(conflict) else "N"
+
+    dv = deribit_vol if isinstance(deribit_vol, Mapping) else {}
+    dvol = _v45_f(dv.get("dvol"), ".1f")
+    rr25 = _v45_f(dv.get("rr_25d", dv.get("rr25")), "+.1f")
+    term = _v45_f(dv.get("term_slope", dv.get("term")), "+.2f")
+
+    cg_reg = _v45_get(external_advisory, "macro_regime", _v45_get(external_advisory, "regime"))
+    cg_mcap = _v45_get(external_advisory, "mcap_change_24h_pct", _v45_get(external_advisory, "mcap_24h_pct"))
+    cg_btcd = _v45_get(external_advisory, "btc_dominance_pct", _v45_get(external_advisory, "btc_dom"))
+    if cg_reg or cg_mcap is not None:
+        cg_str = f"{str(cg_reg or 'NEUT')[:8]}/{_v45_f(cg_mcap, '+.1f')}%/btcd={_v45_f(cg_btcd, '.1f')}"
+    else:
+        cg_str = "NA"
+
+    return (
+        f"MACRO_GLOBAL|btc4h_c={_v45_f(btc_4h_closed, '+.0f')}bp"
+        f"|btc4h_l={_v45_f(btc_4h_live, '+.0f')}bp"
+        f"|CONFLICT={conflict_flag}"
+        f"|dvol={dvol}|rr25={rr25}|term={term}"
+        f"|cg={cg_str}|sess={str(session or 'US').upper()}"
+    )
+
+
+def format_p1_mac_v45(
+    symbol: str,
+    ctx: Mapping[str, Any],
+    *,
+    serializer: MarketContextSerializer | None = None,
+    cutoff_ms: float | None = None,
+) -> str:
+    """Render compact 1-line hourly P1_MAC summary (1d/4h/1h DI, adx_14, swH/swL, PAVA LiqMap).
+
+    Strictly omits raw 30-bar 1d/4h DELTA_BPS_V1 tables.
+    """
+    from quantum_edge_core.execution.analytics_enricher import closed_analytics_bars
+
+    sym_u = str(symbol or "").strip().upper()
+    ser = serializer or MarketContextSerializer()
+    ohlcv = ctx.get("ohlcv_by_tf") or {}
+    di_parts: list[str] = []
+    adx_val: float | None = None
+    sw_h: float | None = None
+    sw_l: float | None = None
+
+    tf_ms_map = {"1d": 86_400_000, "4h": 14_400_000, "1h": 3_600_000}
+    for tf in ("1d", "4h", "1h"):
+        raw_bars = ohlcv.get(tf) or []
+        bars = closed_analytics_bars(raw_bars, tf_ms_map[tf], now_ms=cutoff_ms) if raw_bars else []
+        if not bars:
+            bars = list(raw_bars)
+        if bars:
+            prof = ser.build_structural_profile(tf, bars)
+            di_d = prof.get("di_diff")
+            di_parts.append(f"{tf}:{_v45_f(di_d, '+.0f')}")
+            if tf == "4h" or (adx_val is None and prof.get("adx14") is not None):
+                if prof.get("adx14") is not None:
+                    adx_val = float(prof["adx14"])
+            if tf in ("4h", "1h"):
+                tail_b = bars[-20:]
+                highs: list[float] = []
+                lows: list[float] = []
+                for b in tail_b:
+                    if isinstance(b, Mapping):
+                        highs.append(float(b.get("high", 0.0)))
+                        lows.append(float(b.get("low", 0.0)))
+                    elif isinstance(b, (list, tuple)) and len(b) >= 4:
+                        highs.append(float(b[2]))
+                        lows.append(float(b[3]))
+                hi = max(highs, default=0.0)
+                lo = min(lows, default=0.0)
+                if hi > 0 and sw_h is None:
+                    sw_h = hi
+                if lo > 0 and sw_l is None:
+                    sw_l = lo
+        else:
+            di_parts.append(f"{tf}:NA")
+
+    liq = (ctx.get("microstructure_and_liquidity") or {}).get("liqmap") or {}
+    near_l = liq.get("nearest_long_liq") if isinstance(liq, Mapping) else None
+    near_s = liq.get("nearest_short_liq") if isinstance(liq, Mapping) else None
+    l_str = (
+        f"{_v45_f(near_l.get('price'), '.4g')}({_v45_f(near_l.get('calibrated_confidence', near_l.get('confidence')), '.2f')})"
+        if isinstance(near_l, Mapping) and near_l.get("price") is not None
+        else "NA"
+    )
+    s_str = (
+        f"{_v45_f(near_s.get('price'), '.4g')}({_v45_f(near_s.get('calibrated_confidence', near_s.get('confidence')), '.2f')})"
+        if isinstance(near_s, Mapping) and near_s.get("price") is not None
+        else "NA"
+    )
+    return (
+        f"P1_MAC|{sym_u}|di={','.join(di_parts)}"
+        f"|adx={_v45_f(adx_val, '.0f')}"
+        f"|swH={_v45_f(sw_h, '.5g')}|swL={_v45_f(sw_l, '.5g')}"
+        f"|liq=L:{l_str},S:{s_str}"
+    )
+
+
+def format_pair_v2_wire(
+    symbol: str,
+    ctx: Mapping[str, Any],
+    *,
+    forecast: Any = None,
+    features: Any = None,
+    scenario: Any = None,
+    institutional: Mapping[str, Any] | None = None,
+    session: str = "US",
+    position_hint: Mapping[str, Any] | None = None,
+) -> str:
+    """Render compact 5-pillar Hermes v4.5 PAIR_V2 wire line using Arena v2.0 winners.
+
+    Strictly omits PRUNE features (rsi_14, bb_pct_b, macd_hist, OHLCV vpin_proxy,
+    imbalance_full, noisy comp_sig with |score|<40). Keeps `vwap_z` as sole location
+    anchor and enforces Role Lock `EX:div=EXIT_CAUTION_ONLY(...)`.
+    """
+    sym_u = str(symbol or "").strip().upper()
+    snap = ctx.get("market_snapshot") or {}
+    micro = ctx.get("microstructure_and_liquidity") or {}
+    inst = dict(institutional or micro.get("institutional_features") or {})
+    mf = features if features is not None else micro.get("market_features")
+    of_sec = micro.get("orderflow") or {}
+    of_m = of_sec.get("metrics") or {}
+    struct = ctx.get("structural_levels") or micro.get("structural_levels") or {}
+    vwap_m = struct.get("vwap_metrics") or {}
+
+    last_px = snap.get("last_price")
+    # Pillar 1: Macro/Beta
+    btc_beta = inst.get("btc_beta", _v45_get(mf, "btc_beta"))
+    ra4h = inst.get("resid_alpha_4h_bps", _v45_get(mf, "resid_alpha_4h_bps"))
+
+    # Pillar 2: Regime Physics
+    reg = str(inst.get("regime", _v45_get(mf, "regime_label", "RANGE")) or "RANGE").upper()
+    if reg not in ("TREND_UP", "TREND_DN", "RANGE", "NOISE"):
+        reg = "TREND_UP" if "UP" in reg else ("TREND_DN" if "DOWN" in reg or "DN" in reg else "RANGE")
+    vr4 = inst.get("vr4", inst.get("variance_ratio_4"))
+    pe3 = inst.get("pe3", inst.get("perm_entropy_3"))
+    h_dfa = inst.get("hurst_dfa", inst.get("h_dfa"))
+    ker20 = inst.get("ker20", inst.get("ker_20"))
+    hmm_u = _v45_get(forecast, "hmm_prob_up", _v45_get(forecast, "p_up"))
+    hmm_d = _v45_get(forecast, "hmm_prob_down", _v45_get(forecast, "p_down"))
+    hmm_str = (
+        f"{_v45_f(hmm_u, '.2f')}/{_v45_f(hmm_d, '.2f')}"
+        if (hmm_u is not None or hmm_d is not None)
+        else "NA"
+    )
+
+    # Pillar 3: Crowd / Positioning
+    oi_quad = inst.get("oi_quad", inst.get("oi_price_quadrant"))
+    oi_quad_str = str(oi_quad) if oi_quad else "NA"
+    cs_fz = inst.get("cs_funding_z", inst.get("funding_z"))
+    ps_div = inst.get("ps_div", inst.get("perp_spot_div_bps"))
+    fund_win = inst.get("fund_win", inst.get("funding_window_phase"))
+    fund_win_str = str(fund_win) if fund_win is not None else "NA"
+
+    # Pillar 4: Microstructure (honest NA without Track-2 L2)
+    l2_src = str(of_m.get("l2_source", inst.get("l2_source", "")) or "").upper()
+    has_track2_l2 = l2_src in ("TRACK2_LIVE", "LIVE_L2", "WS_L2") or bool(inst.get("has_track2_l2"))
+    absorb = inst.get("absorb", inst.get("absorption_score")) if has_track2_l2 or inst.get("absorb") is not None else None
+    ac1 = inst.get("ac1", inst.get("trade_sign_ac1"))
+    oi_depth2 = inst.get("oi_depth2", inst.get("oi_to_depth2_ratio")) if has_track2_l2 or inst.get("oi_depth2") is not None else None
+    w_bid = inst.get("wB", inst.get("bid_wall_bps")) if has_track2_l2 else None
+    w_ask = inst.get("wA", inst.get("ask_wall_bps")) if has_track2_l2 else None
+
+    # Pillar 5: Execution / Vol / EV
+    spr_bps = snap.get("spread_bps")
+    atr_15m = inst.get("atr_15m_bps", _v45_get(mf, "atr_15m_bps", _v45_get(forecast, "vol_15m_bps")))
+    min_sl = inst.get("min_sl_bps")
+    if min_sl is None and atr_15m is not None:
+        try:
+            min_sl = round(max(15.0, float(atr_15m) * 0.9), 1)
+        except (TypeError, ValueError):
+            min_sl = None
+    sqz = inst.get("bb_kc_squeeze_rv", inst.get("squeeze_rv"))
+    bns = inst.get("bns_jump_ratio", inst.get("bns_jump"))
+    kl = inst.get("kyle_lambda_bps", inst.get("kyle_lambda"))
+    cus = inst.get("cusum_signal", inst.get("cusum"))
+    vwap_z = inst.get("vwap_z", vwap_m.get("vwap_z", _v45_get(mf, "vwap_z")))
+    ev_l = _v45_get(scenario, "ev_net_limit_bps", _v45_get(scenario, "ev_net_bps", inst.get("evL")))
+    ev_m = _v45_get(scenario, "ev_net_market_bps", inst.get("evM"))
+    tb_u = _v45_get(forecast, "tb_prob_up", _v45_get(forecast, "p_up_tb"))
+    tb_d = _v45_get(forecast, "tb_prob_down", _v45_get(forecast, "p_dn_tb"))
+    tb_str = (
+        f"{_v45_f(tb_u, '.2f')}/{_v45_f(tb_d, '.2f')}"
+        if (tb_u is not None or tb_d is not None)
+        else "NA"
+    )
+
+    # Optional strong comp_sig ONLY when |score| >= 40 (noisy <40 pruned per Arena v2.0)
+    comp = micro.get("composite_signal") or {}
+    comp_score = comp.get("score")
+    comp_part = ""
+    if comp_score is not None:
+        try:
+            if abs(float(comp_score)) >= 40.0:
+                comp_part = f",cs={str(comp.get('signal') or '')[:1]}{int(round(float(comp_score)))}"
+        except (TypeError, ValueError):
+            pass
+
+    # Role-Locked Exit / Management hints
+    div_state = str(inst.get("tactical_div", "NONE") or "NONE").upper()
+    pos_h = position_hint if isinstance(position_hint, Mapping) else {}
+    pym_state = str(pos_h.get("pym", "OFF") or "OFF").upper()
+    be_state = str(pos_h.get("be", "OFF") or "OFF").upper()
+
+    return (
+        f"PAIR_V2|{sym_u}|px={_v45_f(last_px, '.5g')}"
+        f"|P1:b={_v45_f(btc_beta, '.2f')},ra={_v45_f(ra4h, '+.0f')},s={str(session or 'US').upper()}"
+        f"|P2:{reg},vr4={_v45_f(vr4, '.2f')},pe={_v45_f(pe3, '.2f')},h={_v45_f(h_dfa, '.2f')},ker={_v45_f(ker20, '.2f')},hmm={hmm_str}"
+        f"|P3:oiq={oi_quad_str},fz={_v45_f(cs_fz, '+.1f')},psd={_v45_f(ps_div, '+.0f')},fw={fund_win_str}"
+        f"|P4:abs={_v45_f(absorb, '.2f')},ac1={_v45_f(ac1, '+.2f')},oid={_v45_f(oi_depth2, '.1f')},wB={_v45_f(w_bid, '.0f')},wA={_v45_f(w_ask, '.0f')}"
+        f"|P5:spr={_v45_f(spr_bps, '.1f')},msl={_v45_f(min_sl, '.0f')},atr={_v45_f(atr_15m, '.0f')},sqz={_v45_f(sqz, '.2f')},bns={_v45_f(bns, '.2f')},kl={_v45_f(kl, '.1f')},cus={_v45_f(cus, '+.1f')},vz={_v45_f(vwap_z, '+.2f')},evL={_v45_f(ev_l, '+.0f')},evM={_v45_f(ev_m, '+.0f')},tb={tb_str}{comp_part}"
+        f"|EX:div=EXIT_CAUTION_ONLY({div_state}),pym={pym_state},be={be_state}"
+    )
+
+
 @dataclass(slots=True)
 class AssembledPrompt:
     """3-layer assembled prompt with byte-stable P0+P1 prefix hashes."""
@@ -672,6 +934,7 @@ class PrefixContextAssembler:
         scalp_tp_vst: float | None = None,
         min_ev_floor_bps: float = 8.0,
         recent_memory: RecentDecisionMemory | None = None,
+        snapshot_format: Literal["v45", "legacy"] = "legacy",
     ) -> None:
         self.serializer = serializer or MarketContextSerializer()
         self.thesis_store = thesis_store or ThesisMemoryStore()
@@ -681,18 +944,23 @@ class PrefixContextAssembler:
         self.trading_style = trading_style
         self.persona = persona
         self.recent_memory = recent_memory
+        self.snapshot_format: Literal["v45", "legacy"] = snapshot_format
         self._traj_history: dict[str, deque[dict[str, float | None]]] = {}
         self._traj_last_snap_by_sym: dict[str, str] = {}
         self._session_tag = ""
         self._macro_bucket: int | None = None
         self._macro_text = ""
+        self._v45_macro_bucket: int | None = None
+        self._v45_p1_text = ""
         self.last_resync_mode: ResyncMode | None = None
-        self.p0_static = build_p0_static_prefix(
-            extra_reference_playbook=extra_reference_playbook, persona=persona
-        )
-
-        if trading_style == "shark-cross-hedge":
-            self.p0_static += "\n" + SHARK_CROSS_HEDGE_ADDENDUM
+        if snapshot_format == "v45":
+            self.p0_static = build_p0_v45_constitution()
+        else:
+            self.p0_static = build_p0_static_prefix(
+                extra_reference_playbook=extra_reference_playbook, persona=persona
+            )
+            if trading_style == "shark-cross-hedge":
+                self.p0_static += "\n" + SHARK_CROSS_HEDGE_ADDENDUM
 
     @staticmethod
     def _leg_status_line(bundle: Any) -> str:
@@ -855,6 +1123,151 @@ class PrefixContextAssembler:
             since_rowid=cp.thesis_watermark
         )
 
+    def assemble_v45_snapshot(
+        self,
+        *,
+        bundle: Any,
+        trigger_summary: str = "HEARTBEAT",
+        forecasts_by_symbol: Mapping[str, Any] | None = None,
+        institutional_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+        deribit_vol: Mapping[str, Any] | None = None,
+        alarms_5s: Sequence[str] = (),
+        journal_cards: Sequence[Mapping[str, Any]] = (),
+        account_risk_ctx: Mapping[str, Any] | None = None,
+        position_hints_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+        current_seq: int = 0,
+        regime_signature: str = "DEFAULT",
+        now_ts: float | None = None,
+    ) -> AssembledPrompt:
+        """Assemble cache-compatible 3-layer Hermes v4.5 snapshot (<= 3,500 SP tokens across 7 pairs).
+
+        Budgets:
+          - P0 (Static Constitution): <= 800 SP tokens (byte-stable)
+          - P1 (Slow Macro, 1x/hour): <= 750 SP tokens (`MACRO_GLOBAL` + 7x `P1_MAC`)
+          - P2 (Dynamic Tail): <= 1,950 SP tokens (7x `PAIR_V2` + `ALARMS_5S` + `JOURNAL_ACTIVE` + `ACC_RISK`)
+        """
+        ts_val = time.time() if now_ts is None else float(now_ts)
+        hour = datetime.fromtimestamp(ts_val, timezone.utc).hour
+        session = "ASIA" if hour < 7 else "EU" if hour < 13 else "US" if hour < 21 else "OFF"
+        p0_v45 = build_p0_v45_constitution()
+
+        mode = self.snapshot_store.resolve_mode(
+            now_ts=ts_val,
+            current_seq=current_seq,
+            regime_signature=regime_signature,
+        )
+        hour_bucket = int(ts_val // 3600)
+        if mode == ResyncMode.RESYNC or self._v45_macro_bucket != hour_bucket or not self._v45_p1_text:
+            p1_lines = [
+                format_macro_global_v45(
+                    market_leader=getattr(bundle, "market_leader", None),
+                    external_advisory=getattr(bundle, "external_advisory", None),
+                    deribit_vol=deribit_vol,
+                    session=session,
+                )
+            ]
+            cutoff_ms = float(hour_bucket * 3_600_000)
+            for sym in sorted(bundle.contexts_by_symbol.keys()):
+                p1_lines.append(
+                    format_p1_mac_v45(
+                        sym,
+                        bundle.contexts_by_symbol[sym],
+                        serializer=self.serializer,
+                        cutoff_ms=cutoff_ms,
+                    )
+                )
+            p1_slow = "\n".join(p1_lines)
+            self._v45_p1_text = p1_slow
+            self._v45_macro_bucket = hour_bucket
+            self.snapshot_store.commit_checkpoint(
+                snapshot_id=str(getattr(bundle, "snapshot_id", "v45")),
+                now_ts=ts_val,
+                seq=current_seq,
+                p1_text=p1_slow,
+                regime_signature=regime_signature,
+                thesis_watermark=0,
+            )
+            resync_mode = ResyncMode.RESYNC
+        else:
+            p1_slow = self._v45_p1_text
+            if mode == ResyncMode.LOCAL_RECONSTRUCT:
+                self.snapshot_store.advance_seq(current_seq)
+            resync_mode = mode
+
+        self.last_resync_mode = resync_mode
+        p2_lines: list[str] = [
+            f"SNAP_V45|id={getattr(bundle, 'snapshot_id', 'na')}|mode={resync_mode.value}|trig={str(trigger_summary)[:40]}"
+        ]
+        feats_map = getattr(bundle, "features_by_symbol", None) or {}
+        scens_map = getattr(bundle, "scenarios_by_symbol", None) or {}
+        inst_map = institutional_by_symbol or {}
+        fc_map = forecasts_by_symbol or {}
+        pos_hints = position_hints_by_symbol or {}
+
+        for sym in sorted(bundle.contexts_by_symbol.keys()):
+            ctx = bundle.contexts_by_symbol[sym]
+            p2_lines.append(
+                format_pair_v2_wire(
+                    sym,
+                    ctx,
+                    forecast=fc_map.get(sym),
+                    features=feats_map.get(sym),
+                    scenario=scens_map.get(sym),
+                    institutional=inst_map.get(sym),
+                    session=session,
+                    position_hint=pos_hints.get(sym),
+                )
+            )
+
+        if alarms_5s:
+            compact_alarms = ";".join(str(a)[:48] for a in list(alarms_5s)[:4])
+            p2_lines.append(f"ALARMS_5S|{compact_alarms}")
+        else:
+            p2_lines.append("ALARMS_5S|NONE")
+
+        if journal_cards:
+            j_items: list[str] = []
+            for card in list(journal_cards)[:4]:
+                if isinstance(card, Mapping):
+                    c_sym = str(card.get("symbol") or "").upper()
+                    c_side = str(card.get("side") or "")[:1].upper()
+                    c_st = str(card.get("status") or "OPEN")[:6].upper()
+                    c_r = _v45_f(card.get("unrealized_r", card.get("pnl_r")), "+.1f", "0.0")
+                    j_items.append(f"{c_sym}:{c_side}:{c_st}:{c_r}R")
+            p2_lines.append("JOURNAL_ACTIVE|" + (";".join(j_items) if j_items else "NONE"))
+        else:
+            p2_lines.append("JOURNAL_ACTIVE|NONE")
+
+        acc = account_risk_ctx if isinstance(account_risk_ctx, Mapping) else (getattr(bundle, "account_risk_ctx", None) or {})
+        vst_st = getattr(bundle, "vst_status", None) or {}
+        bal = vst_st.get("balance_vst") or {}
+        eq_val = acc.get("equity_vst", bal.get("total", bal.get("free")))
+        cppi_cush = acc.get("cppi_cushion_pct", acc.get("remaining_cushion_pct", 20.0))
+        core_used = acc.get("core_used_pct", 0.0)
+        dd_pct = acc.get("drawdown_pct", 0.0)
+        n_pos = len(vst_st.get("open_positions") or [])
+        n_ord = int(vst_st.get("open_orders_count", len(vst_st.get("open_orders") or [])))
+        p2_lines.append(
+            f"ACC_RISK|eq={_v45_f(eq_val, '.0f')}|cppi={_v45_f(cppi_cush, '.1f')}%|core={_v45_f(core_used, '.0f')}%|dd={_v45_f(dd_pct, '.1f')}%|pos={n_pos}|ord={n_ord}"
+        )
+        p2_lines.append("OUT:JSON_ONLY")
+
+        p2_dynamic = "\n".join(p2_lines)
+        prefix_hash = hashlib.sha256((p0_v45 + "\n" + p1_slow).encode("utf-8")).hexdigest()[:16]
+        context_hash = hashlib.sha256((prefix_hash + "\n" + p2_dynamic).encode("utf-8")).hexdigest()[:16]
+        return AssembledPrompt(
+            p0_static=p0_v45,
+            p1_slow=p1_slow,
+            p2_dynamic=p2_dynamic,
+            images=[],
+            prefix_hash=prefix_hash,
+            p0_prefix_hash=hashlib.sha256(p0_v45.encode("utf-8")).hexdigest()[:16],
+            p1_context_hash=hashlib.sha256(p1_slow.encode("utf-8")).hexdigest()[:16],
+            context_hash=context_hash,
+            resync_mode=resync_mode,
+            estimated_p2_tokens=_estimate_sp_tokens_cached(p2_dynamic),
+        )
+
     def assemble_stage1(
         self,
         *,
@@ -868,6 +1281,16 @@ class PrefixContextAssembler:
         account_risk_ctx: Mapping[str, Any] | None = None,
         recent_memory: RecentDecisionMemory | None = None,
     ) -> AssembledPrompt:
+        if self.snapshot_format == "v45":
+            return self.assemble_v45_snapshot(
+                bundle=bundle,
+                trigger_summary=trigger_summary,
+                forecasts_by_symbol=forecasts_by_symbol,
+                account_risk_ctx=account_risk_ctx,
+                current_seq=current_seq,
+                regime_signature=regime_signature,
+                now_ts=now_ts,
+            )
         p1_slow, resync_mode = self._ensure_p1(
             bundle,
             current_seq=current_seq,
@@ -1168,5 +1591,8 @@ __all__ = [
     "ThesisMemoryStore",
     "format_acc_risk_wire",
     "format_lock_state_wire",
+    "format_macro_global_v45",
+    "format_p1_mac_v45",
+    "format_pair_v2_wire",
     "format_trajectory_v1_line",
 ]

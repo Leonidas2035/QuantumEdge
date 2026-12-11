@@ -37,6 +37,7 @@ from quantum_edge_core.lock_bot.ddn import LockDDNConfig, LockDDNController, Loc
 from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderThesisFSMStore, OrderThesisState
 from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
 from quantum_edge_core.orchestrator.trade_management import (
+    compute_adaptive_limit_ttl_minutes,
     evaluate_limit_order_lifecycle,
     evaluate_stepped_profit_protection,
 )
@@ -903,6 +904,20 @@ class PositionProtectionWatcher:
                 mark_o = (float(md_sym["best_bid"]) + float(md_sym["best_ask"])) / 2.0
 
             if ord_px > 0.0 and mark_o > 0.0 and self.limit_runaway_bps > 0.0:
+                lim_offset_bps = abs(mark_o - ord_px) / max(mark_o, 1e-9) * 10_000.0
+                sigma_1m_bps = float(
+                    md_sym.get("sigma_1m_bps")
+                    or ord_obj.get("sigma_1m_bps")
+                    or 10.0
+                )
+                adaptive_review_ttl_min = compute_adaptive_limit_ttl_minutes(
+                    lim_offset_bps, sigma_1m_bps
+                )
+                kyle_lambda_z = float(
+                    md_sym.get("kyle_lambda_z")
+                    or ord_obj.get("kyle_lambda_z")
+                    or 0.0
+                )
                 lim_verdict = evaluate_limit_order_lifecycle(
                     order_id=oid,
                     symbol=sym_o,
@@ -914,9 +929,24 @@ class PositionProtectionWatcher:
                     limit_runaway_bps=self.limit_runaway_bps,
                 )
                 if lim_verdict.status == "LIMIT_RUNAWAY_ESCALATION":
-                    self.pending_limit_escalations[oid] = lim_verdict.to_dict()
+                    esc_payload = lim_verdict.to_dict()
+                    esc_payload["kyle_lambda_z"] = round(kyle_lambda_z, 3)
+                    esc_payload["adaptive_review_ttl_min"] = adaptive_review_ttl_min
+                    self.pending_limit_escalations[oid] = esc_payload
                     actions_taken.append(
-                        f"LIMIT_RUNAWAY:{sym_o}:{oid}:{lim_verdict.runaway_bps:.1f}bps"
+                        f"LIMIT_RUNAWAY:{sym_o}:{oid}:{lim_verdict.runaway_bps:.1f}bps:kyle_z={kyle_lambda_z:.2f}"
+                    )
+                elif (
+                    age_sec >= adaptive_review_ttl_min * 60.0
+                    and lim_verdict.status == "ACTIVE_WAITING"
+                ):
+                    esc_payload = lim_verdict.to_dict()
+                    esc_payload["status"] = "LIMIT_REVIEW_WINDOW"
+                    esc_payload["kyle_lambda_z"] = round(kyle_lambda_z, 3)
+                    esc_payload["adaptive_review_ttl_min"] = adaptive_review_ttl_min
+                    self.pending_limit_escalations[oid] = esc_payload
+                    actions_taken.append(
+                        f"LIMIT_REVIEW:{sym_o}:{oid}:{adaptive_review_ttl_min:.1f}m"
                     )
                 elif oid in self.pending_limit_escalations and lim_verdict.status == "ACTIVE_WAITING":
                     del self.pending_limit_escalations[oid]

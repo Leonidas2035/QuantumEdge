@@ -478,6 +478,7 @@ def compute_core_position_plan(
     emergency_sl_price: float | None = None,
     preferred_leverage: int | None = None,
     lock_leverage: bool = False,
+    drift_alert_active: bool = False,
 ) -> CorePositionPlan:
     """Compute Volatility-Targeted Core position size strictly from `requested_sl_price` / `ATR`.
 
@@ -613,9 +614,10 @@ def compute_core_position_plan(
     cost_bps = 2.0 * float(venue.taker_fee_bps) + float(spec.typical_spread_bps)
     all_in_stop_bps = eff_stop_bps + cost_bps
 
-    # Core leg risk capped strictly at <= 1.0R (scaled by tier core_r_cap and CPPI multiplier)
+    # Core leg risk capped strictly at <= 1.0R (scaled by tier core_r_cap, CPPI multiplier, and drift brake)
+    drift_mult = 0.5 if bool(drift_alert_active) else 1.0
     unit_1r_vst = envelope.unit_risk_1r_vst
-    allowed_core_r = min(1.0, float(pillars.core_r_cap)) * float(cppi.multiplier)
+    allowed_core_r = min(1.0, float(pillars.core_r_cap)) * float(cppi.multiplier) * drift_mult
     risk_budget_vst = min(unit_1r_vst, unit_1r_vst * allowed_core_r)
 
     # Select safe leverage where isolated liquidation lies strictly beyond requested_sl
@@ -674,10 +676,11 @@ def compute_core_position_plan(
     # Volatility-targeted notional from planned stop distance
     raw_notional_from_risk = risk_budget_vst / max(all_in_stop_bps / 10_000.0, 1e-6)
 
-    # Margin cap: strictly <= 40% pair budget AND tier cap * CPPI multiplier
+    # Margin cap: strictly <= 40% pair budget (20% under drift_alert_active) AND tier cap * CPPI multiplier
+    eff_core_cap_pct = float(envelope.core_margin_cap_pct) * drift_mult
     eff_margin_cap_pct = min(
-        float(envelope.core_margin_cap_pct),
-        float(pillars.max_margin_pct) * float(cppi.multiplier),
+        eff_core_cap_pct,
+        float(pillars.max_margin_pct) * float(cppi.multiplier) * drift_mult,
     )
     max_core_margin_vst = float(envelope.pair_budget_vst) * eff_margin_cap_pct
     max_notional_from_margin = max_core_margin_vst * float(chosen_lev)
@@ -775,6 +778,7 @@ def evaluate_pyramid_add(
     venue_id: str = "BINGX_VST",
     preferred_leverage: int = 25,
     requested_add_margin_pct: float | None = None,
+    drift_alert_active: bool = False,
 ) -> PyramidAddPlan:
     """Evaluate profit-funded 2nd-leg pyramid (+30-40% margin, total up to 75-80% margin).
 
@@ -825,6 +829,8 @@ def evaluate_pyramid_add(
             reject_reason=reason,
         )
 
+    if bool(drift_alert_active):
+        return _reject("DRIFT_ALERT_PYRAMID_BLOCKED")
     if pillars.conviction_tier not in ("TIER_A", "TIER_B"):
         return _reject("PYRAMID_REQUIRES_TIER_A_OR_B")
     if pillars.tactic not in ("T1_TREND_PULLBACK", "T2_BREAKOUT_INTERCEPT"):
@@ -934,6 +940,48 @@ def evaluate_pyramid_add(
         protected_profit_cushion_vst=round(locked_profit_vst, 4),
         reject_reason=None,
     )
+
+
+def compute_adaptive_limit_ttl_minutes(
+    limit_offset_bps: float,
+    sigma_1m_bps: float,
+    min_ttl_min: float = 12.0,
+    max_ttl_min: float = 25.0,
+) -> float:
+    """Compute first-passage-time adaptive LIMIT review window in minutes.
+
+    Formula: clip((max(limit_offset_bps, 1.0) / (0.6745 * max(sigma_1m_bps, 3.0))) ** 2, min_ttl, max_ttl).
+    Examples:
+      - d=20 bps, sigma=10 bps -> 12.0 min
+      - d=30 bps, sigma=10 bps -> 19.8 min
+    """
+    d_eff = max(float(limit_offset_bps), 1.0)
+    sig_eff = max(float(sigma_1m_bps), 3.0)
+    raw_min = (d_eff / (0.6745 * sig_eff)) ** 2
+    clipped = max(float(min_ttl_min), min(float(max_ttl_min), raw_min))
+    return round(clipped, 2)
+
+
+def should_trigger_cancel_and_market(
+    *,
+    runaway_bps: float,
+    kyle_lambda_z: float,
+    ofi_aligned: bool,
+    ev_net_market_bps: float,
+    vpin_tier: str = "LOW",
+    runaway_threshold_bps: float = 45.0,
+) -> tuple[bool, str]:
+    """Gate CANCEL_AND_MARKET chase strictly on runaway, aligned OFI, impact/VPIN, and positive market EV."""
+    if float(runaway_bps) < float(runaway_threshold_bps):
+        return False, f"RUNAWAY_BELOW_THRESHOLD({runaway_bps:.1f}<{runaway_threshold_bps:.1f})"
+    if not bool(ofi_aligned):
+        return False, "OFI_NOT_ALIGNED"
+    vpin_u = str(vpin_tier or "LOW").strip().upper()
+    if float(kyle_lambda_z) < 1.5 and vpin_u != "HIGH":
+        return False, f"LOW_IMPACT_PRESSURE(kyle_z={kyle_lambda_z:.2f},vpin={vpin_u})"
+    if float(ev_net_market_bps) < 15.0:
+        return False, f"MARKET_EV_BELOW_15BPS({ev_net_market_bps:.1f})"
+    return True, "CANCEL_AND_MARKET_APPROVED"
 
 
 def evaluate_limit_order_lifecycle(
@@ -1150,6 +1198,7 @@ __all__ = [
     "PyramidAddPlan",
     "SteppedProfitVerdict",
     "TacticCode",
+    "compute_adaptive_limit_ttl_minutes",
     "compute_core_position_plan",
     "compute_cppi_multiplier",
     "evaluate_limit_order_lifecycle",
@@ -1157,4 +1206,5 @@ __all__ = [
     "evaluate_pyramid_add",
     "evaluate_stepped_profit_protection",
     "is_within_entry_cutoff_window",
+    "should_trigger_cancel_and_market",
 ]
