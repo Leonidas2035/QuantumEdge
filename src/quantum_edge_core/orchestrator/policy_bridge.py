@@ -35,7 +35,11 @@ from quantum_edge_core.execution.risk_guard import (
 )
 from quantum_edge_core.lock_bot.ddn import LockPolicyValidator
 from quantum_edge_core.orchestrator.deterministic_orchestrator import DeterministicTradingOrchestrator
-from quantum_edge_core.orchestrator.prefix_context_assembler import format_acc_risk_wire, format_lock_state_wire
+from quantum_edge_core.orchestrator.prefix_context_assembler import (
+    PrefixContextAssembler,
+    format_acc_risk_wire,
+    format_lock_state_wire,
+)
 from quantum_edge_core.orchestrator.trade_management import (
     PairBudgetEnvelope,
     compute_cppi_multiplier,
@@ -45,6 +49,8 @@ from quantum_edge_core.orchestrator.trade_management import (
     is_within_entry_cutoff_window,
 )
 from quantum_edge_core.orchestrator.trading_journal import TradingJournal
+from quantum_edge_ml.model_router.deterministic_risk_context import build_deterministic_risk_brief
+from quantum_edge_ml.model_router.dual_local_router import evaluate_deterministic_pre_veto
 
 SNAPSHOT_MAX_BYTES = 12_000
 MAX_BODY = 16_384
@@ -107,6 +113,9 @@ class DaemonPolicyBridgeServer:
         session_deadline_mono: float = math.inf,
         session_duration_sec: float | None = None,
         no_new_entries_before_end_min: float = 30.0,
+        drift_alert_active: bool = False,
+        snapshot_format: Literal["v45", "legacy"] = "v45",
+        assembler: PrefixContextAssembler | None = None,
     ):
         self.port = port
         self.token_file = Path(token_file)
@@ -124,6 +133,10 @@ class DaemonPolicyBridgeServer:
         self.session_deadline_mono = float(session_deadline_mono)
         self.session_duration_sec = session_duration_sec
         self.no_new_entries_before_end_min = float(no_new_entries_before_end_min)
+        self.drift_alert_active = bool(drift_alert_active)
+        self.snapshot_format: Literal["v45", "legacy"] = snapshot_format
+        self._v45_assembler = assembler or PrefixContextAssembler(snapshot_format="v45")
+        self.deterministic_pre_vetos: int = 0
         self.entries_paused = False
         self.entry_cutoff_active = False
         self.entry_cutoff_reason: str | None = None
@@ -473,10 +486,48 @@ class DaemonPolicyBridgeServer:
         eff_wake_reason = self.wake_reason
         if escalations and "LIMIT_RUNAWAY" not in eff_wake_reason:
             top = escalations[0]
-            eff_wake_reason = f"LIMIT_RUNAWAY:{top.get('symbol')}:{top.get('order_id')}:{top.get('runaway_bps')}bps"
+            eff_wake_reason = (
+                f"LIMIT_RUNAWAY:{top.get('symbol')}:{top.get('order_id')}:"
+                f"{top.get('runaway_bps')}bps:kyle_z={top.get('kyle_lambda_z', 0.0)}:"
+                f"ttl={top.get('adaptive_review_ttl_min', 12.0)}m"
+            )
+
+        v45_fields: dict[str, Any] = {"snapshot_format": self.snapshot_format, "drift_alert_active": self.drift_alert_active}
+        if self.snapshot_format == "v45" and self._bundle is not None:
+            alarms_5s = [
+                f"{e.get('status', 'ALARM')}:{e.get('symbol')}:{e.get('order_id')}:"
+                f"{e.get('runaway_bps', 0.0)}bps:kz={e.get('kyle_lambda_z', 0.0)}:ttl={e.get('adaptive_review_ttl_min', 12.0)}m"
+                for e in escalations[:4]
+            ]
+            j_cards = [
+                {
+                    "symbol": e.symbol,
+                    "side": e.side,
+                    "status": e.status,
+                    "unrealized_r": getattr(e, "unrealized_r", 0.0),
+                }
+                for e in self.journal.list_active_entries()[:4]
+            ]
+            v45_prompt = self._v45_assembler.assemble_v45_snapshot(
+                bundle=self._bundle,
+                trigger_summary=eff_wake_reason[:40],
+                institutional_by_symbol=getattr(self._bundle, "institutional_by_symbol", None),
+                deribit_vol=getattr(self._bundle, "deribit_vol", None),
+                alarms_5s=alarms_5s,
+                journal_cards=j_cards,
+                account_risk_ctx={
+                    "equity_vst": (self._snapshot.get("cppi_status") or {}).get("buffer_vst", 200.0) * 5.0,
+                    "cppi_cushion_pct": (self._snapshot.get("cppi_status") or {}).get("buffer_pct", 20.0),
+                    "drawdown_pct": (self._snapshot.get("cppi_status") or {}).get("drawdown_pct", 0.0),
+                },
+            )
+            v45_fields["v45_p1_slow"] = v45_prompt.p1_slow
+            v45_fields["v45_p2_dynamic"] = v45_prompt.p2_dynamic
+            v45_fields["v45_p0_prefix_hash"] = v45_prompt.p0_prefix_hash
 
         out = dict(
             self._snapshot,
+            **v45_fields,
             age_sec=round(time.monotonic() - self._published_at, 2),
             entries_paused=self.entries_paused,
             entry_cutoff_active=cutoff_on,
@@ -496,6 +547,8 @@ class DaemonPolicyBridgeServer:
         )
         if len(_encode(out)) > SNAPSHOT_MAX_BYTES:
             out["trading_journal"] = self.journal.compact_for_snapshot(max_active=2, max_recent_closed=0)
+        if len(_encode(out)) > SNAPSHOT_MAX_BYTES and "v45_p1_slow" in out:
+            out.pop("v45_p1_slow", None)
         return out
 
     def _sync_journal_from_payload(
@@ -625,6 +678,37 @@ class DaemonPolicyBridgeServer:
                     "INVALID_ENTRY_BRACKET",
                     detail=f"Invalid {side} bracket around entry={entry}: sl_price={intent.sl_price}, tp_price={intent.tp_price}",
                 )
+            # Hard Deterministic Pre-Veto (LIQ_BEFORE_SL + NEG_EV) before LeanExecutor
+            eff_lev = int(intent.leverage or guard.config.max_leverage or 25)
+            risk_brief = build_deterministic_risk_brief(
+                symbol=req.symbol,
+                side=side,
+                entry_price=float(entry),
+                sl_price=float(intent.sl_price),
+                tp_price=float(intent.tp_price),
+                leverage=eff_lev,
+                venue_id=self.venue.venue_id,
+                observed_spread_bps=float(spread) if spread is not None and float(spread) >= 0.0 else None,
+                scenario_eval=trade_payload.get("scenario_eval"),
+            )
+            explicit_ev = trade_payload.get("ev_net_bps")
+            if explicit_ev is not None:
+                try:
+                    if float(explicit_ev) <= 0.0:
+                        risk_brief["positive_ev_after_costs"] = False
+                except (TypeError, ValueError):
+                    pass
+            pre_veto, pre_code = evaluate_deterministic_pre_veto(risk_brief)
+            if pre_veto and pre_code:
+                self.deterministic_pre_vetos += 1
+                return result(
+                    False,
+                    pre_code,
+                    detail=f"{pre_code}: liq_before_sl={risk_brief.get('liq_before_sl')}, positive_ev_after_costs={risk_brief.get('positive_ev_after_costs')}, net_r_multiple={risk_brief.get('net_r_multiple')}",
+                )
+            if self.drift_alert_active and decision.get("margin_vst") is not None:
+                drift_cap = round(self.budget_envelope.pair_budget_vst * self.budget_envelope.core_margin_cap_pct * 0.5, 4)
+                decision["margin_vst"] = min(float(decision["margin_vst"]), drift_cap)
             if hasattr(self.watcher, "register_planned_sl"):
                 self.watcher.register_planned_sl(req.symbol, side, float(intent.sl_price))
             if guard.config.trading_style == "shark-lock-ddn" and not legs:
@@ -887,6 +971,7 @@ class DaemonPolicyBridgeServer:
                 envelope=self.budget_envelope,
                 venue_profile=self.venue,
                 preferred_leverage=base_lev,
+                drift_alert_active=self.drift_alert_active,
             )
             if not pyr.approved:
                 return result(

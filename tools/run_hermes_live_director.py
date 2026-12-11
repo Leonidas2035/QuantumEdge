@@ -40,6 +40,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir  # noqa: E402
+from quantum_edge_core.orchestrator.prompts import build_p0_v45_constitution  # noqa: E402
 from quantum_edge_core.orchestrator.trading_journal import TradingJournal  # noqa: E402
 from tools.benchmark_count_tokens import estimate_gemini_sp_tokens  # noqa: E402
 from tools.qe_hermes_mcp_server import TOOLS, bridge_call  # noqa: E402
@@ -311,20 +312,29 @@ class HermesLiveDirectorOrchestrator:
     def current_session_id(self) -> str:
         return f"{self.session_prefix}-e{self.epoch:03d}"
 
-    def build_wakeup_prompt(self, wake_reason: str, *, is_fresh_epoch: bool = False) -> str:
+    def build_wakeup_prompt(
+        self,
+        wake_reason: str,
+        *,
+        is_fresh_epoch: bool = False,
+        alarms_5s: Sequence[str] = (),
+    ) -> str:
+        alarms_line = f"\nALARMS_5S|{';'.join(str(a)[:64] for a in alarms_5s[:4])}" if alarms_5s else ""
         if is_fresh_epoch:
             journal_md = self.journal.render_markdown()
+            p0_v45 = build_p0_v45_constitution()
             return (
-                f"[BOOTSTRAP EPOCH #{self.epoch} | SESSION={self.current_session_id} | WAKE_REASON={wake_reason}]\n"
+                f"[BOOTSTRAP EPOCH #{self.epoch} | SESSION={self.current_session_id} | WAKE_REASON={wake_reason}]{alarms_line}\n"
+                f"{p0_v45}\n\n"
                 "Контекст попередньої епохи стиснуто у Журнал торгів нижче. "
                 "Спершу виклич `qe_get_snapshot`, звіривши живі позиції/лімітки біржі (`provider_truth`) із Журналом. "
                 "Виконай одну обґрунтовану дію (`qe_submit_policy` / `qe_journal_update`) і задай наступний будильник через `qe_schedule_wakeup`.\n\n"
                 f"{journal_md}"
             )
         return (
-            f"[ALARM WAKEUP #{self.total_wakeups + 1} | EPOCH={self.epoch} | WAKE_REASON={wake_reason}]\n"
-            "Виклич `qe_get_snapshot`, оціни ринок, `provider_truth`, `cppi_status` і свій `trading_journal`. "
-            "Якщо ціна втекла від лімітки (`LIMIT_RUNAWAY`), виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
+            f"[ALARM WAKEUP #{self.total_wakeups + 1} | EPOCH={self.epoch} | WAKE_REASON={wake_reason}]{alarms_line}\n"
+            "Виклич `qe_get_snapshot`, оціни ринок (`PAIR_V2`), `provider_truth`, `cppi_status` і свій `trading_journal`. "
+            "Якщо ціна втекла від лімітки (`LIMIT_RUNAWAY` з `kyle_lambda_z`/`adaptive_ttl_left`), виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
             "Онови Журнал за потреби та обов'язково заплануй наступний будильник через `qe_schedule_wakeup`."
         )
 

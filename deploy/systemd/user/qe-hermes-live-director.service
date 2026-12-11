@@ -1,0 +1,33 @@
+[Unit]
+Description=QuantumEdge Persistent Warm-Cached Hermes Live Director (Isolated HERMES_HOME, PolicyBridge :8765)
+After=qe-local-llm-dual.target qe-market-hub.service
+Wants=qe-market-hub.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=%h/QuantumEdge
+Environment=PYTHONPATH=src:.
+Environment=REAL_TRADING=false
+Environment=HERMES_HOME=%h/QuantumEdge/runtime/hermes_live_director_home
+Environment=QE_LLM_CLOUD_MODEL=gemini-4-hydrogen-medium
+Environment=QE_POLICY_BRIDGE_URL=http://127.0.0.1:8765
+Environment=QE_POLICY_BRIDGE_TOKEN_FILE=/dev/shm/quantumedge/policy_bridge.token
+ExecStartPre=/usr/bin/mkdir -p /dev/shm/quantumedge/qe_hermes_live %h/QuantumEdge/runtime/hermes_live_director_home
+ExecStart=%h/QuantumEdge/.venv/bin/python -u -m tools.run_hermes_live_director \
+ --hermes-home %h/QuantumEdge/runtime/hermes_live_director_home \
+ --model gemini-4-hydrogen-medium \
+ --base-url http://127.0.0.1:8045/v1 \
+ --bridge-port 8765 \
+ --token-file /dev/shm/quantumedge/policy_bridge.token
+StandardOutput=append:/dev/shm/quantumedge/qe_hermes_live/director.log
+StandardError=append:/dev/shm/quantumedge/qe_hermes_live/director.log
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+# Manual start only after audit; do not auto-restart live trading director.
+Restart=no
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

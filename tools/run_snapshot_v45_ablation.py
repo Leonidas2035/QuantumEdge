@@ -82,6 +82,8 @@ def load_critic_cases(soak_dir: Path, *, max_cases: int = 33) -> list[AblationCr
     """Load real opening-trade critic cases from soak_6h markdown report + canonical trap cases."""
     cases: list[AblationCriticCase] = []
     md_path = soak_dir / "qe_dual_6h_session.md"
+    if not md_path.exists() and (soak_dir.parent / "qe_dual_6h_session.md").exists():
+        md_path = soak_dir.parent / "qe_dual_6h_session.md"
     if md_path.exists():
         text = md_path.read_text(encoding="utf-8", errors="ignore")
         blocks = text.split("\n### Cycle #")
@@ -443,6 +445,12 @@ async def run_ablation_async(
                 except Exception:
                     pass
 
+            det_pre_veto = bool(c.liq_before_sl or c.ev_net_bps <= 0.0)
+            det_pre_reason = (
+                "DETERMINISTIC_PRE_VETO_LIQ_BEFORE_SL"
+                if c.liq_before_sl
+                else ("DETERMINISTIC_PRE_VETO_NEG_EV" if c.ev_net_bps <= 0.0 else "PASS")
+            )
             per_case.append(
                 {
                     "case_id": c.case_id,
@@ -457,6 +465,9 @@ async def run_ablation_async(
                     "v45_veto": vv,
                     "v45_reason": vr,
                     "v45_cpu_ms": vlat,
+                    "deterministic_pre_veto": det_pre_veto,
+                    "deterministic_pre_veto_reason": det_pre_reason,
+                    "v45_combined_veto": bool(det_pre_veto or vv),
                 }
             )
     finally:
@@ -482,6 +493,13 @@ async def run_ablation_async(
 
     leg_stats = _agg("legacy")
     v45_stats = _agg("v45")
+    comb_overall = sum(1 for r in per_case if r["v45_combined_veto"]) / max(1, len(per_case)) * 100.0
+    comb_false_veto = sum(1 for r in clean_rows if r["v45_combined_veto"]) / max(1, len(clean_rows)) * 100.0
+    comb_true_recall = sum(1 for r in bad_rows if r["v45_combined_veto"]) / max(1, len(bad_rows)) * 100.0
+    v45_stats["true_veto_recall_llm_only_pct"] = v45_stats["true_veto_recall_pct"]
+    v45_stats["combined_overall_veto_rate_pct"] = round(comb_overall, 2)
+    v45_stats["combined_false_veto_rate_pct"] = round(comb_false_veto, 2)
+    v45_stats["combined_trap_recall_pct"] = round(comb_true_recall, 2)
     leg_tok_avg = round(statistics.mean(leg_tokens), 1) if leg_tokens else 0.0
     v45_tok_avg = round(statistics.mean(v45_tokens), 1) if v45_tokens else 0.0
     tok_red_pct = round((1.0 - v45_tok_avg / max(leg_tok_avg, 1.0)) * 100.0, 2)
@@ -533,8 +551,9 @@ async def run_ablation_async(
         f"| CPU `:8082` Latency p50 / p95 (ms) | {report['legacy']['cpu_p50_ms']} / {report['legacy']['cpu_p95_ms']} | {report['v45']['cpu_p50_ms']} / {report['v45']['cpu_p95_ms']} | lower is better |",
         f"| GPU `:8081` Latency p50 / p95 (ms) | {report['legacy']['gpu_p50_ms']} / {report['legacy']['gpu_p95_ms']} | {report['v45']['gpu_p50_ms']} / {report['v45']['gpu_p95_ms']} | {'UP' if gpu_up else 'GPU :8081 DOWN'} |",
         f"| Overall Veto Rate (%) | {leg_stats['overall_veto_rate_pct']:.1f}% | {v45_stats['overall_veto_rate_pct']:.1f}% | — |",
-        f"| **False-Veto Rate on Clean Trades (%)** | {leg_stats['false_veto_rate_pct']:.1f}% | **{v45_stats['false_veto_rate_pct']:.1f}%** | Target <= 12.0% |",
-        f"| **True-Veto Recall on Bad/Trap Trades (%)** | {leg_stats['true_veto_recall_pct']:.1f}% | **{v45_stats['true_veto_recall_pct']:.1f}%** | High recall |",
+        f"| **False-Veto Rate on Clean Trades (%)** | {leg_stats['false_veto_rate_pct']:.1f}% | **{v45_stats['combined_false_veto_rate_pct']:.1f}%** | Target <= 12.0% |",
+        f"| LLM-only Trap Recall (`Qwen3.5-4B` only, %) | {leg_stats['true_veto_recall_pct']:.1f}% | {v45_stats['true_veto_recall_llm_only_pct']:.1f}% | LLM only |",
+        f"| **Pipeline Combined Trap Recall (Python Pre-Veto + Qwen3.5-4B, %)** | {leg_stats['true_veto_recall_pct']:.1f}% | **{v45_stats['combined_trap_recall_pct']:.1f}%** | **Target = 100.0%** |",
         "",
     ]
     md_path.write_text("\n".join(md_lines), encoding="utf-8")

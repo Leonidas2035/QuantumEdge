@@ -631,6 +631,139 @@ def validate_shark_startup(args, symbols):
         raise ValueError("Invalid Shark sizing or protection settings")
 
 
+def _enrich_bundle_v45_signals(
+    bundle: Any,
+    *,
+    signal_client: Any | None = None,
+    drift_detector: Any | None = None,
+) -> bool:
+    """Fail-soft v4.5 enrichment: institutional_features + PublicSignalFeedClient + PageHinkley drift.
+
+    Strictly preserves execution-venue VST `spread_bps` (Signal Feed != Execution Feed).
+    Returns `drift_alert_active` bool.
+    """
+    from quantum_edge_core.market_data.institutional_features import (
+        classify_anti_retail_interaction,
+        compute_bb_kc_squeeze,
+        compute_bns_semivariance_and_jump,
+        compute_cross_sectional_funding_z,
+        compute_cusum_bar_trigger,
+        compute_funding_window_state,
+        compute_kyle_lambda_and_vpin_proxy,
+        compute_oi_price_quadrant,
+        compute_regime_physics,
+    )
+
+    inst_by_sym: dict[str, dict[str, Any]] = {}
+    funding_map: dict[str, float] = {}
+    for sym, ctx in (bundle.contexts_by_symbol or {}).items():
+        fr = (ctx.get("derivatives") or {}).get("funding_rate")
+        if isinstance(fr, (int, float)):
+            funding_map[sym] = float(fr)
+    cs_fz_map = compute_cross_sectional_funding_z(funding_map) if funding_map else {}
+    try:
+        fwin = compute_funding_window_state(int(time.time() * 1000), 0.0)
+    except Exception:
+        fwin = {"phase": "NA"}
+
+    deribit_vol: dict[str, Any] | None = None
+    if signal_client is not None:
+        try:
+            dv = signal_client.fetch_deribit_forward_signals("BTC")
+            if dv is not None:
+                deribit_vol = dv.to_dict() if hasattr(dv, "to_dict") else dict(dv.__dict__)
+        except Exception:
+            deribit_vol = None
+
+    drift_active = False
+    for sym, ctx in (bundle.contexts_by_symbol or {}).items():
+        bars_15m = (ctx.get("ohlcv_by_tf") or {}).get("15m") or []
+        closes = [
+            float(b["close"]) if isinstance(b, dict) else float(b[4])
+            for b in bars_15m
+            if (isinstance(b, dict) and b.get("close") is not None) or (isinstance(b, (list, tuple)) and len(b) >= 5)
+        ]
+        row: dict[str, Any] = {
+            "cs_funding_z": cs_fz_map.get(sym),
+            "fund_win": fwin.get("phase") if isinstance(fwin, dict) else "NA",
+        }
+        if len(closes) >= 20:
+            try:
+                phys = compute_regime_physics(closes)
+                row.update(
+                    regime=phys.get("regime"),
+                    vr4=phys.get("vr4"),
+                    pe3=phys.get("pe3"),
+                    hurst_dfa=phys.get("hurst_dfa"),
+                    ker20=phys.get("ker20"),
+                )
+            except Exception:
+                pass
+            try:
+                bns = compute_bns_semivariance_and_jump(closes)
+                row["bns_jump_ratio"] = bns.get("jump_ratio")
+            except Exception:
+                pass
+            try:
+                cus = compute_cusum_bar_trigger(closes)
+                row["cusum_signal"] = cus.get("cusum_signal")
+            except Exception:
+                pass
+        if len(bars_15m) >= 20:
+            try:
+                kl = compute_kyle_lambda_and_vpin_proxy(bars_15m)
+                row["kyle_lambda_bps"] = kl.get("kyle_lambda_bps")
+            except Exception:
+                pass
+            try:
+                sqz = compute_bb_kc_squeeze(bars_15m)
+                row["bb_kc_squeeze_rv"] = sqz.get("bb_kc_squeeze_rv")
+            except Exception:
+                pass
+        if signal_client is not None:
+            try:
+                oi_rows = signal_client.fetch_oi_history_15m(sym, limit=4)
+                if len(oi_rows) >= 2 and len(closes) >= 2:
+                    oi_delta_pct = (
+                        (float(oi_rows[-1]["open_interest"]) - float(oi_rows[0]["open_interest"]))
+                        / max(float(oi_rows[0]["open_interest"]), 1e-9)
+                        * 100.0
+                    )
+                    px_delta_pct = (closes[-1] - closes[-2]) / max(closes[-2], 1e-9) * 100.0
+                    row["oi_quad"] = compute_oi_price_quadrant(px_delta_pct, oi_delta_pct)
+            except Exception:
+                pass
+        try:
+            row["anti_retail"] = classify_anti_retail_interaction(
+                regime=str(row.get("regime") or "RANGE"),
+                oi_quadrant=str(row.get("oi_quad") or "NEUTRAL"),
+                funding_z=float(row.get("cs_funding_z") or 0.0),
+                kyle_lambda_z=0.0,
+            )
+        except Exception:
+            pass
+        inst_by_sym[sym] = row
+        micro = ctx.setdefault("microstructure_and_liquidity", {})
+        micro["institutional_features"] = row
+
+    if drift_detector is not None:
+        try:
+            drift_active = bool(getattr(drift_detector, "drift_detected", False))
+        except Exception:
+            drift_active = False
+
+    for attr_name, attr_val in (
+        ("institutional_by_symbol", inst_by_sym),
+        ("deribit_vol", deribit_vol),
+        ("drift_alert_active", drift_active),
+    ):
+        try:
+            setattr(bundle, attr_name, attr_val)
+        except AttributeError:
+            pass
+    return drift_active
+
+
 async def run_persistent_session(
     args: argparse.Namespace,
     *,
@@ -788,6 +921,21 @@ async def run_persistent_session(
     if args.transport == "codex-direct":
         effort1 = getattr(args, "codex_stage1_effort", None) or getattr(args, "codex_reasoning_effort", None)
         effort2 = getattr(args, "codex_stage2_effort", None) or getattr(args, "codex_reasoning_effort", None)
+    snapshot_format = str(getattr(args, "snapshot_format", "v45") or "v45")
+    if snapshot_format not in ("v45", "legacy"):
+        snapshot_format = "v45"
+    enable_ext_signal_feeds = getattr(args, "enable_external_signal_feeds", None)
+    if enable_ext_signal_feeds is None:
+        enable_ext_signal_feeds = (snapshot_format == "v45")
+    signal_feed_client: Any | None = None
+    if enable_ext_signal_feeds and not dry_run:
+        try:
+            from quantum_edge_core.market_data.external_signal_feeds import PublicSignalFeedClient
+
+            signal_feed_client = PublicSignalFeedClient(timeout_sec=4.0)
+        except Exception:
+            signal_feed_client = None
+
     assembler = PrefixContextAssembler(
         persona=persona,
         serializer=serializer,
@@ -796,6 +944,7 @@ async def run_persistent_session(
         include_images=False,
         risk_limits=risk_cfg,
         trading_style=trading_style,
+        snapshot_format=snapshot_format,
     )
     forecast_provider = LocalForecastProvider(refit_interval_sec=900.0)
     position_sizer = ConvictionPositionSizer()
@@ -1006,12 +1155,17 @@ async def run_persistent_session(
     if trading_style == "shark-lock-ddn":
         watcher.market_data_provider = watcher_market_data
 
+    from quantum_edge_core.evaluation.alpha_attribution import StandardizedPageHinkley
+
+    drift_detector = StandardizedPageHinkley()
     policy_bridge = DaemonPolicyBridgeServer(
         port=policy_port, token_file=getattr(args, "policy_bridge_token_file", "/dev/shm/quantumedge/policy_bridge.token"),
         allowed_symbols=symbols, bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue_profile,
         watcher=watcher, mode=director_mode, dry_run=dry_run,
         snapshot_max_age_sec=max(15, min(180, float(args.cycle_interval_sec) * 1.5)),
         event_sink=lambda kind, payload: _append_durable_event(event_log_path, kind, payload),
+        snapshot_format=snapshot_format,
+        assembler=assembler,
     ) if policy_port else None
 
     replay_arg = getattr(args, "record_replay", None)
@@ -1339,6 +1493,13 @@ async def run_persistent_session(
                 forecasts = forecast_provider.build_forecasts(bundle)
                 for symbol, forecast in forecasts.items():
                     bundle.scenarios_by_symbol[symbol] = orchestrator.evaluate_symbol_scenario(bundle, symbol, forecast)
+                drift_active = False
+                if snapshot_format == "v45":
+                    drift_active = _enrich_bundle_v45_signals(
+                        bundle,
+                        signal_client=signal_feed_client,
+                        drift_detector=drift_detector,
+                    )
                 regime_sig = _derive_regime_signature(
                     forecasts, bundle.contexts_by_symbol, serializer
                 )
@@ -1350,6 +1511,7 @@ async def run_persistent_session(
                 if policy_bridge is not None:
                     policy_bridge.entry_cutoff_active = in_entry_cutoff
                     policy_bridge.entry_cutoff_reason = cutoff_reason if in_entry_cutoff else None
+                    policy_bridge.drift_alert_active = drift_active
                     policy_bridge.publish(bundle)
                     shm.write_atomic("director_snapshot", policy_bridge.snapshot())
                 if external_director:
@@ -1986,6 +2148,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--cloud-proxy-url",
         default=os.environ.get("QE_LLM_CLOUD_URL") or os.environ.get("AGY_PROXY_URL") or "http://127.0.0.1:8045/v1",
         help="AGY Cloud Proxy URL for hydrogen-medium (default: QE_LLM_CLOUD_URL / AGY_PROXY_URL / http://127.0.0.1:8045/v1)",
+    )
+    parser.add_argument(
+        "--snapshot-format",
+        choices=("v45", "legacy"),
+        default="v45",
+        help="Prompt/bridge snapshot format: compact 5-pillar Hermes v4.5 (<=3500 SP tok) or legacy (default: v45)",
+    )
+    ext_sig_grp = parser.add_mutually_exclusive_group()
+    ext_sig_grp.add_argument(
+        "--enable-external-signal-feeds",
+        dest="enable_external_signal_feeds",
+        action="store_true",
+        default=None,
+        help="Enable read-only Bybit OI/Spot + Deribit DVOL/25d-RR signal feeds (default: auto-enabled on v45)",
+    )
+    ext_sig_grp.add_argument(
+        "--no-external-signal-feeds",
+        dest="enable_external_signal_feeds",
+        action="store_false",
+        help="Disable external public signal feeds",
     )
     parser.add_argument(
         "--enable-dual-local-router",

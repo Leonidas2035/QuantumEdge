@@ -1,0 +1,30 @@
+[Unit]
+Description=QuantumEdge Read-Only Track-2 Signal Feed Recorder (RAM-First -> Archive)
+After=qe-market-hub.service
+Wants=qe-market-hub.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Nice=10
+WorkingDirectory=%h/QuantumEdge
+Environment=PYTHONPATH=src:.
+Environment=REAL_TRADING=false
+ExecStartPre=/usr/bin/mkdir -p /dev/shm/quantumedge/track2_buf %h/QuantumEdge/data/track2_live_archive
+ExecStart=%h/QuantumEdge/.venv/bin/python -u -m tools.record_track2_signal_feed \
+ --zmq-endpoint tcp://127.0.0.1:5555 \
+ --ram-buf-dir /dev/shm/quantumedge/track2_buf \
+ --archive-dir %h/QuantumEdge/data/track2_live_archive \
+ --flush-interval-sec 900 \
+ --poll-interval-sec 60
+StandardOutput=append:/dev/shm/quantumedge/qe-track2-recorder.log
+StandardError=append:/dev/shm/quantumedge/qe-track2-recorder.log
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

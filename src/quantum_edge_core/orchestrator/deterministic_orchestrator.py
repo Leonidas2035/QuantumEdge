@@ -2363,17 +2363,15 @@ class DeterministicTradingOrchestrator:
                     )
                     decision_payload["deterministic_risk_brief"] = risk_brief
 
-                if risk_brief is not None and (
-                    bool(risk_brief.get("liq_before_sl"))
-                    or risk_brief.get("positive_ev_after_costs") is False
-                ):
+                from quantum_edge_ml.model_router.dual_local_router import (
+                    evaluate_deterministic_pre_veto,
+                )
+
+                pre_veto_hit, pre_veto_code = evaluate_deterministic_pre_veto(risk_brief)
+                if pre_veto_hit and pre_veto_code:
                     if self.dual_local_router is not None:
                         self.dual_local_router.record_deterministic_veto()
-                    veto_reason = (
-                        "DETERMINISTIC_RISK_BRIEF_VETO_LIQ_BEFORE_SL"
-                        if risk_brief.get("liq_before_sl")
-                        else "DETERMINISTIC_RISK_BRIEF_VETO_NEG_EV"
-                    )
+                    veto_reason = pre_veto_code
                     ok_val = False
                     val_reason = veto_reason
                     exec_res = {"status": "REJECTED", "reason": veto_reason}

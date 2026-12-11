@@ -1,11 +1,12 @@
 [Unit]
-Description=QuantumEdge VST event-driven soak (manual start after audit)
-After=qe-local-llm.service qe-market-hub.service
-Requires=qe-local-llm.service qe-market-hub.service
+Description=QuantumEdge 6h VST event-driven soak (3-tier GPU Gemma-4 + CPU Qwen3.5 + Cloud hydrogen-medium)
+After=qe-local-llm-dual.target qe-local-llm-gpu.service qe-local-llm-cpu.service qe-market-hub.service
+Requires=qe-local-llm-gpu.service qe-local-llm-cpu.service qe-market-hub.service
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Service]
+Environment="PATH=/home/layman/.local/bin:/home/layman/.openclaw/tools/node-v24.22.1/bin:/usr/local/bin:/usr/bin:/bin"
 Type=notify
 NotifyAccess=main
 WatchdogSec=90s
@@ -16,25 +17,32 @@ WorkingDirectory=%h/QuantumEdge
 Environment=PYTHONPATH=src:.
 Environment=REAL_TRADING=false
 Environment=QE_VENUE_ID=BINGX_VST
-ExecStartPre=/usr/bin/mkdir -p /dev/shm/quantumedge/qe12_systemd
+Environment=QE_LLM_DUAL_ENABLED=true
+Environment=QE_LLM_GPU_URL=http://127.0.0.1:8081/v1
+Environment=QE_LLM_CPU_URL=http://127.0.0.1:8082/v1
+Environment=QE_LLM_CLOUD_MODEL=gemini-4-hydrogen-medium
+ExecStartPre=/usr/bin/mkdir -p /dev/shm/quantumedge/qe_dual_6h %h/QuantumEdge/reports/soak_6h
 ExecStart=%h/QuantumEdge/.venv/bin/python -u -m tools.run_vst_session \
  --live-vst --mode event-driven --trading-style shark-lock-ddn --margin-mode CROSS \
  --symbols BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,BNBUSDT,LINKUSDT,AAVEUSDT --fail-on-foreign-positions \
- --duration-minutes 2880 --cycle-interval-sec 180 --min-wakeup-interval-sec 180 \
+ --duration-minutes 360 --cycle-interval-sec 180 --min-wakeup-interval-sec 180 \
  --protection-interval-sec 5 --protection-idle-interval-sec 20 \
  --max-leverage 25 --shark-margin-vst 400 --max-margin-vst 400 --max-notional-vst 10000 --max-open-legs 14 --pair-capital-budget-vst 1000 --risk-per-trade-r-pct 0.02 --max-effective-leverage-per-pair 4 --max-pair-loss-vst 50 \
- --persona hermes --hermes-token-diet --transport codex-direct --model gpt-6.1-terra --codex-reasoning-effort medium --codex-stage1-effort low --codex-stage2-effort medium --reuse-session \
- --local-llm-url http://127.0.0.1:8081/v1 --enable-local-critic \
- --tier2-model gpt-6.1-terra --tier2-escalation-model gpt-6.1-terra \
+ --persona hermes --hermes-token-diet --snapshot-format v45 --enable-external-signal-feeds \
+ --stale-limit-hard-ttl-sec 7200 --limit-runaway-bps 45 --no-new-entries-before-end-min 30 \
+ --transport agy-proxy --cloud-proxy-url http://127.0.0.1:8045/v1 \
+ --model gemini-4-hydrogen-medium --tier2-model gemini-4-hydrogen-medium --tier2-escalation-model gemini-4-hydrogen-medium \
+ --enable-dual-local-router --local-llm-url http://127.0.0.1:8081/v1 --local-critic-url http://127.0.0.1:8082/v1 \
+ --local-gpu-model gemma-4-e4b-it-q4_k_m --local-cpu-model qwen3.5-4b --enable-local-critic \
  --deep-lock-escalation-vst 150 --hedge-trigger-atr-mult 1.25 --hedge-trigger-spread-mult 3.0 \
  --lock-scalp-chunk-pct 0.25 --lock-trim-alloc 0.70 --lock-exit-target-vst 25 --lock-order-tif PostOnly \
  --enable-coingecko --hub-zmq-endpoint tcp://127.0.0.1:5555 --shm-dir /dev/shm/quantumedge \
- --record-replay /dev/shm/quantumedge/qe12_systemd/replay.jsonl \
- --event-log-path /dev/shm/quantumedge/qe12_systemd/events.jsonl \
- --ledger-db /dev/shm/quantumedge/qe12_systemd/usage.sqlite3 \
- --order-ledger-db /dev/shm/quantumedge/qe12_systemd/orders.sqlite3 \
- --thesis-db /dev/shm/quantumedge/qe12_systemd/theses.sqlite3 \
- --report-out %h/QuantumEdge/reports/soak_48h/qe12_systemd_session.md \
+ --record-replay /dev/shm/quantumedge/qe_dual_6h/replay.jsonl \
+ --event-log-path /dev/shm/quantumedge/qe_dual_6h/events.jsonl \
+ --ledger-db /dev/shm/quantumedge/qe_dual_6h/usage.sqlite3 \
+ --order-ledger-db /dev/shm/quantumedge/qe_dual_6h/orders.sqlite3 \
+ --thesis-db /dev/shm/quantumedge/qe_dual_6h/theses.sqlite3 \
+ --report-out %h/QuantumEdge/reports/soak_6h/qe_dual_6h_session.md \
  --close-on-exit --close-on-crash --sync-gdrive
 # A failed cleanup requires inspection, not an automatic new trading session.
 Restart=no
