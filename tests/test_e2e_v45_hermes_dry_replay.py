@@ -497,12 +497,14 @@ def test_hermes_live_director_resume_cli_flags_and_rc2_recovery(
 
     recorded_cmds: list[list[str]] = []
     responses = [
-        # Turn 1: fresh epoch creation succeeds and emits real session_id
-        SimpleNamespace(returncode=0, stdout="OK\nSession: real-sess-abc123\n", stderr=""),
-        # Turn 2: resume succeeds with zero creation overrides
+        # Turn 1: fresh epoch creation succeeds (NO --continue / --create-if-missing) and prints real local-<hex> ID
+        SimpleNamespace(returncode=0, stdout="OK\nSession:        local-b7aed71e90ab\n", stderr=""),
+        # Turn 2: resume succeeds with --resume local-b7aed71e90ab and zero creation overrides
         SimpleNamespace(returncode=0, stdout="OK resumed\n", stderr=""),
         # Turn 3: resume fails with rc=2 (missing session) -> must NOT inflate tokens and must rotate epoch
         SimpleNamespace(returncode=2, stdout="", stderr="Error: session not found on resume"),
+        # Turn 4 (epoch 2): fresh creation where CLI prints NO Session ID -> must remain fresh (no rc=2 loop)
+        SimpleNamespace(returncode=0, stdout="OK without session banner\n", stderr=""),
     ]
 
     def _fake_run(cmd: list[str], **_kwargs: Any) -> Any:
@@ -511,27 +513,29 @@ def test_hermes_live_director_resume_cli_flags_and_rc2_recovery(
 
     monkeypatch.setattr("tools.run_hermes_live_director.subprocess.run", _fake_run)
 
-    # Turn 1 (creation)
+    # Turn 1 (creation): includes --provider/--model/--toolsets, NO --continue / --create-if-missing
     r1 = orch.run_single_wakeup_turn("INITIAL_SESSION_START")
     assert r1.return_code == 0
     assert r1.total_tokens_used > 0
     assert orch.session_established_in_epoch is True
-    assert orch.active_resume_session_id == "real-sess-abc123"
+    assert orch.active_resume_session_id == "local-b7aed71e90ab"
     cmd1 = recorded_cmds[0]
     assert "--model" in cmd1
     assert "--provider" in cmd1
     assert "--toolsets" in cmd1
-    assert "--create-if-missing" in cmd1
+    assert "--continue" not in cmd1
+    assert "--create-if-missing" not in cmd1
+    assert "--resume" not in cmd1
 
-    # Turn 2 (resume): MUST NOT include any creation overrides
+    # Turn 2 (resume): MUST pass --resume local-b7aed71e90ab and NO creation overrides or --continue
     tokens_after_t1 = orch.cumulative_tokens_in_epoch
     r2 = orch.run_single_wakeup_turn("TIMER_EXPIRED:180s")
     assert r2.return_code == 0
     assert orch.cumulative_tokens_in_epoch > tokens_after_t1
     cmd2 = recorded_cmds[1]
     assert "--resume" in cmd2
-    assert "real-sess-abc123" in cmd2
-    for forbidden in ("-m", "--model", "--provider", "-t", "--toolsets", "--create-if-missing"):
+    assert "local-b7aed71e90ab" in cmd2
+    for forbidden in ("-m", "--model", "--provider", "-t", "--toolsets", "--continue", "--create-if-missing"):
         assert forbidden not in cmd2
 
     # Turn 3 (rc=2 on resume): zero token inflation + clean epoch rotation
@@ -542,3 +546,9 @@ def test_hermes_live_director_resume_cli_flags_and_rc2_recovery(
     assert orch.session_established_in_epoch is False
     assert orch.active_resume_session_id is None
     assert orch.cumulative_tokens_in_epoch == 0
+
+    # Turn 4 (no Session ID printed on turn 1 of epoch 2): stays fresh (is_resume=False next turn)
+    r4 = orch.run_single_wakeup_turn("INITIAL_SESSION_START")
+    assert r4.return_code == 0
+    assert orch.active_resume_session_id is None
+    assert orch.session_established_in_epoch is False

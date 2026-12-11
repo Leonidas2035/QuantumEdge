@@ -388,8 +388,9 @@ class HermesLiveDirectorOrchestrator:
     @staticmethod
     def _extract_session_id_from_output(output: str) -> str | None:
         for pat in (
+            r"\bSession\s*:\s*(local-[A-Za-z0-9_.:-]+)",
+            r"--resume\s+(local-[A-Za-z0-9_.:-]+)",
             r"(?:session[_\s-]*id|resume[_\s-]*id)\s*[:=]\s*([A-Za-z0-9_.:-]{4,80})",
-            r"--resume\s+([A-Za-z0-9_.:-]{4,80})",
             r"\bSession\s*:\s*([A-Za-z0-9_.:-]{4,80})",
         ):
             m = re.search(pat, output or "", flags=re.IGNORECASE)
@@ -405,18 +406,15 @@ class HermesLiveDirectorOrchestrator:
         usage_file: Path,
         is_resume: bool,
     ) -> list[str]:
-        """Build hermes CLI command: creation flags ONLY on turn #1; zero overrides on resume."""
-        if is_resume:
-            if self.active_resume_session_id:
-                resume_flags = ["--resume", self.active_resume_session_id]
-            else:
-                resume_flags = ["--continue", session_id]
+        """Build hermes CLI command: creation flags ONLY on turn #1 (no --continue); --resume <real_id> on turn #2..N."""
+        if is_resume and self.active_resume_session_id:
             return [
                 str(self.hermes_bin),
                 "--usage-file",
                 str(usage_file),
                 "chat",
-                *resume_flags,
+                "--resume",
+                self.active_resume_session_id,
                 "--query-file",
                 str(query_file),
                 "--oneshot",
@@ -432,9 +430,6 @@ class HermesLiveDirectorOrchestrator:
             self.model,
             "--toolsets",
             "quantumedge_bridge",
-            "--continue",
-            session_id,
-            "--create-if-missing",
             "--query-file",
             str(query_file),
             "--oneshot",
@@ -465,7 +460,7 @@ class HermesLiveDirectorOrchestrator:
             env["OPENAI_BASE_URL"] = self.base_url.rstrip("/")
             env["HERMES_API_TIMEOUT"] = "180"
 
-        is_resume = bool(self.session_established_in_epoch)
+        is_resume = bool(self.session_established_in_epoch and self.active_resume_session_id)
         cmd = self.build_hermes_cli_command(
             session_id,
             query_file=query_file,
@@ -526,7 +521,11 @@ class HermesLiveDirectorOrchestrator:
         rc, tokens_used = runner(sid_used, prompt, ram_dir)
         self.total_wakeups += 1
         if rc == 0:
-            self.session_established_in_epoch = True
+            if self.turn_runner is not None or self.active_resume_session_id:
+                self.session_established_in_epoch = True
+            else:
+                # Real CLI did not emit a parseable Session ID -> stay fresh for next turn
+                self.session_established_in_epoch = False
             self.wakeups_in_epoch += 1
             self.cumulative_tokens_in_epoch += max(0, int(tokens_used))
             reported_tokens = max(0, int(tokens_used))
