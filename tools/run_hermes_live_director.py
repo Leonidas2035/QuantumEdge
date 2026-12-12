@@ -157,9 +157,15 @@ def validate_and_bootstrap_hermes_home(
     }
     if provider in {"custom", "lmstudio"}:
         config["model"].update(api_key=proxy_key, api_mode="chat_completions")
-    if provider == "lmstudio" and parsed_url.hostname in {"127.0.0.1", "localhost", "::1"}:
+    local_small_context = (
+        parsed_url.hostname in {"127.0.0.1", "localhost", "::1"}
+        and parsed_url.port in {8081, 8082}
+    )
+    if local_small_context:
+        config["compression"]["enabled"] = False
+    if provider == "lmstudio" and local_small_context:
         # Hermes permits an explicitly declared sub-64K window for its LM Studio local route.
-        # llama.cpp serves 16K here; director compaction is capped at 9.5K tokens.
+        # llama.cpp serves 16K here; director compaction is capped at 10.5K tokens.
         config["model"].update(context_length=16_384, lmstudio_load_mode="jit")
     if provider == "custom":
         config["providers"] = {
@@ -288,6 +294,25 @@ class HermesTurnResult:
     compacted_before_turn: bool = False
 
 
+def read_usage_prompt_tokens(usage_file: Path | str) -> int:
+    """Read actual prompt/input counts from Hermes' --usage-file report."""
+    try:
+        data = json.loads(Path(usage_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return 0
+    if not isinstance(data, Mapping):
+        return 0
+    usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
+    values = (
+        data.get("last_prompt_tokens"), data.get("prompt_tokens"), data.get("input_tokens"),
+        usage.get("last_prompt_tokens"), usage.get("prompt_tokens"), usage.get("input_tokens"),
+    )
+    return max(
+        (int(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0),
+        default=0,
+    )
+
+
 @dataclass
 class HermesLiveDirectorOrchestrator:
     """Manages one warm persistent Hermes session with Alarm Loop and Rolling Context Compaction."""
@@ -351,7 +376,7 @@ class HermesLiveDirectorOrchestrator:
         )
 
     def maybe_compact_context(self) -> dict[str, Any] | None:
-        """Trigger Rolling Context Compaction at >= 50 wakeups or >= 75k tokens."""
+        """Rotate before the local context budget or wakeup cap is reached."""
         reason: str | None = None
         if self.wakeups_in_epoch >= self.max_wakeups_before_compact:
             reason = f"MAX_WAKEUPS_REACHED({self.wakeups_in_epoch}>={self.max_wakeups_before_compact})"
@@ -381,7 +406,19 @@ class HermesLiveDirectorOrchestrator:
         return ckpt
 
     def _rotate_clean_epoch_on_resume_error(self, reason: str) -> None:
-        """Recover from broken/missing resume session by rotating to a clean new epoch."""
+        """Preserve the journal and rotate any failed turn into a clean Hermes session."""
+        prev_sid = self.current_session_id
+        next_sid = f"{self.session_prefix}-e{self.epoch + 1:03d}"
+        ckpt = self.journal.record_compaction_checkpoint(
+            epoch=self.epoch,
+            previous_session_id=prev_sid,
+            next_session_id=next_sid,
+            wakeups_count=self.wakeups_in_epoch,
+            cumulative_tokens=self.cumulative_tokens_in_epoch,
+            reason=f"FAILED_TURN:{reason[:120]}",
+            backup_dir=self.backup_reports_dir,
+        )
+        self.compaction_checkpoints.append(ckpt)
         self.epoch += 1
         self.wakeups_in_epoch = 0
         self.cumulative_tokens_in_epoch = 0
@@ -486,17 +523,18 @@ class HermesLiveDirectorOrchestrator:
         )
         stdout_txt = proc.stdout or ""
         stderr_txt = proc.stderr or ""
-        self.last_stderr = stderr_txt
+        self.last_stderr = f"{stderr_txt}\n{stdout_txt}".strip()
         if stdout_txt.strip():
             print(stdout_txt.rstrip(), flush=True)
         if proc.returncode != 0:
             safe_cmd = " ".join(cmd)
             print(
                 f"[HERMES_DIRECTOR_ERR] rc={proc.returncode} is_resume={is_resume} "
-                f"cmd={safe_cmd!r} stderr={stderr_txt.strip()[:400]!r}",
+                f"cmd={safe_cmd!r} stderr={self.last_stderr[:400]!r}",
                 flush=True,
             )
-            return int(proc.returncode), 0
+            actual_prompt_tokens = read_usage_prompt_tokens(usage_file)
+            return int(proc.returncode), max(estimate_gemini_sp_tokens(prompt) + 350, actual_prompt_tokens)
 
         if not is_resume:
             extracted = self._extract_session_id_from_output(stdout_txt + "\n" + stderr_txt)
@@ -504,19 +542,7 @@ class HermesLiveDirectorOrchestrator:
                 self.active_resume_session_id = extracted
 
         used_tokens = estimate_gemini_sp_tokens(prompt) + 350
-        if usage_file.is_file():
-            try:
-                u_data = json.loads(usage_file.read_text(encoding="utf-8"))
-                if isinstance(u_data, Mapping):
-                    t_val = (
-                        u_data.get("total_tokens")
-                        or u_data.get("input_tokens", 0) + u_data.get("output_tokens", 0)
-                    )
-                    if isinstance(t_val, (int, float)) and t_val > 0:
-                        used_tokens = int(t_val)
-            except Exception:
-                pass
-        return 0, int(used_tokens)
+        return 0, max(used_tokens, read_usage_prompt_tokens(usage_file))
 
     def run_single_wakeup_turn(self, wake_reason: str) -> HermesTurnResult:
         ckpt = self.maybe_compact_context()
@@ -528,6 +554,24 @@ class HermesLiveDirectorOrchestrator:
         self.last_stderr = ""
         rc, tokens_used = runner(sid_used, prompt, ram_dir)
         self.total_wakeups += 1
+        self.cumulative_tokens_in_epoch += max(0, int(tokens_used))
+        err_low = self.last_stderr.lower()
+        context_failure = any(marker in err_low for marker in (
+            "exceeds the available context size",
+            "over the compression threshold",
+            "below the minimum 64,000",
+        ))
+        if rc != 0 or context_failure:
+            if rc == 0:
+                rc = 1
+            self._rotate_clean_epoch_on_resume_error(self.last_stderr or f"rc={rc}")
+            return HermesTurnResult(
+                return_code=rc,
+                total_tokens_used=0,
+                session_id=sid_used,
+                wake_reason=wake_reason,
+                compacted_before_turn=True,
+            )
         if rc == 0:
             if self.turn_runner is not None or self.active_resume_session_id:
                 self.session_established_in_epoch = True
@@ -535,19 +579,9 @@ class HermesLiveDirectorOrchestrator:
                 # Real CLI did not emit a parseable Session ID -> stay fresh for next turn
                 self.session_established_in_epoch = False
             self.wakeups_in_epoch += 1
-            self.cumulative_tokens_in_epoch += max(0, int(tokens_used))
             reported_tokens = max(0, int(tokens_used))
         else:
             reported_tokens = 0
-            err_low = self.last_stderr.lower()
-            if not is_fresh and (
-                rc == 2
-                or "not found" in err_low
-                or "no session" in err_low
-                or "resume" in err_low
-                or "creation overrides" in err_low
-            ):
-                self._rotate_clean_epoch_on_resume_error(self.last_stderr or f"rc={rc}")
         return HermesTurnResult(
             return_code=rc,
             total_tokens_used=reported_tokens,
@@ -633,12 +667,8 @@ class HermesLiveDirectorOrchestrator:
             if rem <= 0:
                 break
             if res.return_code != 0:
-                consec_err = getattr(self, "_consec_err", 0) + 1
-                self._consec_err = consec_err
-                time.sleep(min(300.0, 30.0 * (2 ** (consec_err - 1)), rem))
-                wake_reason = f"HERMES_RETRY_AFTER_ERROR:{res.return_code}"
+                wake_reason = f"FRESH_EPOCH_AFTER_ERROR:{res.return_code}"
                 continue
-            self._consec_err = 0
             try:
                 wake_reason = self.wait_for_next_alarm(
                     snapshot_fetcher=_fetch_snap,
@@ -704,9 +734,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parsed = urlsplit(args.base_url)
     if parsed.hostname in {"127.0.0.1", "localhost", "::1"} and parsed.port in {8081, 8082}:
         if args.max_wakeups_before_compact == 50:
-            args.max_wakeups_before_compact = 10
+            args.max_wakeups_before_compact = 4
         if args.max_tokens_before_compact == 75_000:
-            args.max_tokens_before_compact = 9500
+            args.max_tokens_before_compact = 10_500
     if args.check_only:
         print(json.dumps(boot, ensure_ascii=False), flush=True)
         return 0

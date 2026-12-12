@@ -82,6 +82,89 @@ PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_LINE_BYTES = 24_576
 
 
+def _compact_pair_wire(wire: str) -> tuple[str, list[str]]:
+    """Keep actionable 5-pillar fields while dropping repeated verbose P2 details."""
+    rows: list[str] = []
+    alarms: list[str] = []
+    for line in str(wire or "").splitlines():
+        if line.startswith("ALARMS_5S|"):
+            raw = line.split("|", 1)[1]
+            alarms.extend([] if raw == "NONE" else [x for x in re.split(r"[;,]", raw) if x])
+            continue
+        if not line.startswith("PAIR_V2|"):
+            continue
+        parts = line.split("|")
+        if len(parts) < 3:
+            continue
+        row = parts[1:3]
+        for prefix, keys, keep_first in (
+            ("P1:", ("b", "ra"), False),
+            ("P2:", ("vr4", "hmm"), True),
+            ("P3:", ("oiq", "fz"), False),
+            ("P4:", ("abs", "oid", "wB", "wA"), False),
+            ("P5:", ("spr", "msl", "evL", "evS", "tb"), False),
+        ):
+            segment = next((p for p in parts if p.startswith(prefix)), None)
+            if segment is None:
+                continue
+            label, _, body = segment.partition(":")
+            fields = body.split(",")
+            selected = ([fields[0]] if keep_first and fields else [])
+            selected.extend(
+                field for field in fields
+                if "=" in field and field.split("=", 1)[0] in keys
+                and field.split("=", 1)[1] not in ("NA", "NONE")
+            )
+            row.append(label + ":" + ",".join(selected))
+        rows.append("|".join(row))
+    return "\n".join(rows), alarms
+
+
+def compact_v45_snapshot(snapshot: dict) -> dict:
+    """Remove duplicate v45 renderings before passing a snapshot to the small local model."""
+    if not isinstance(snapshot, dict) or snapshot.get("snapshot_format") != "v45":
+        return snapshot
+    p2, alarms = _compact_pair_wire(snapshot.get("v45_p2_dynamic", ""))
+
+    def compact_rows(rows, allowed):
+        return [
+            {k: row[k] for k in allowed if k in row}
+            for row in (rows or []) if isinstance(row, dict)
+        ]
+
+    truth = snapshot.get("provider_truth") or {}
+    journal = snapshot.get("trading_journal") or {}
+    cppi = snapshot.get("cppi_status") or {}
+    limits = snapshot.get("policy_limits") or snapshot.get("entry_limits") or {}
+    return {
+        "snapshot_id": snapshot.get("snapshot_id"),
+        "wake_reason": snapshot.get("wake_reason"),
+        "v45_p2_dynamic": p2,
+        "provider_truth": {
+            "open_positions": compact_rows(truth.get("open_positions"), (
+                "symbol", "side", "qty", "entry_price", "mark_price", "unrealized_pnl", "leverage", "margin_vst", "liq_price",
+            )),
+            "open_orders": compact_rows(truth.get("open_orders"), (
+                "id", "symbol", "side", "type", "price", "remaining", "ro",
+            )),
+        },
+        "trading_journal": {
+            "active_count": journal.get("active_count", 0),
+            "active_plans": compact_rows(journal.get("active_plans"), (
+                "plan_id", "symbol", "side", "status", "tactic", "conviction_tier", "entry_thesis",
+                "tp_plan", "contingency_plan", "sl_price", "tp_price", "order_id", "unrealized_r",
+            ))[:4],
+        },
+        "cppi_status": {k: cppi[k] for k in (
+            "regime", "allow_new_entries", "drawdown_pct", "buffer_pct", "remaining_cushion_vst", "multiplier",
+        ) if k in cppi},
+        "alarms": alarms,
+        "policy_limits": {k: limits[k] for k in (
+            "max_margin_vst", "max_leverage", "max_notional_vst", "max_open_legs", "risk_per_trade_r_pct",
+        ) if k in limits},
+    }
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -161,6 +244,8 @@ def handle_jsonrpc_message(message):
     route, takes_body = TOOL_ROUTES[name]
     try:
         result = bridge_call(route, arguments if takes_body else None)
+        if name == "qe_get_snapshot" and isinstance(result, dict):
+            result = compact_v45_snapshot(result)
     except (ValueError, TypeError, OSError, URLError):
         result = {"ok": False, "code": "BRIDGE_UNAVAILABLE"}
     return reply(result={

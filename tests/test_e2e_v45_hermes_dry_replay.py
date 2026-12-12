@@ -31,7 +31,13 @@ from tools.benchmark_count_tokens import (
     build_synthetic_enriched_context,
     estimate_gemini_sp_tokens,
 )
-from tools.run_hermes_live_director import evaluate_alarm_trigger_on_snapshot, validate_and_bootstrap_hermes_home
+from tools.qe_hermes_mcp_server import compact_v45_snapshot
+from tools.run_hermes_live_director import (
+    HermesLiveDirectorOrchestrator,
+    evaluate_alarm_trigger_on_snapshot,
+    read_usage_prompt_tokens,
+    validate_and_bootstrap_hermes_home,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEVEN_PAIRS = (
@@ -633,3 +639,70 @@ def test_hermes_bootstrap_writes_local_gemma_settings(tmp_path: Path) -> None:
     assert config["model"]["api_key"] == "local-llama"
     assert config["model"]["provider"] == "lmstudio"
     assert config["model"]["context_length"] == 16_384
+    assert config["compression"]["enabled"] is False
+
+
+def test_usage_file_prompt_tokens_prefer_real_context_count(tmp_path: Path) -> None:
+    usage = tmp_path / "usage.json"
+    usage.write_text(json.dumps({"input_tokens": 2332, "prompt_tokens": 16922, "output_tokens": 311}), encoding="utf-8")
+    assert read_usage_prompt_tokens(usage) == 16922
+
+
+def test_context_and_compression_failures_rotate_to_fresh_epoch(tmp_path: Path) -> None:
+    for idx, error in enumerate((
+        "request exceeds the available context size",
+        "Auxiliary compression model is below the minimum 64,000 required by Hermes Agent",
+    )):
+        def runner(_sid: str, _prompt: str, _ram_dir: Path, message=error) -> tuple[int, int]:
+            director.last_stderr = message
+            return 1, 16922
+
+        director = HermesLiveDirectorOrchestrator(
+            journal=TradingJournal(ram_dir=tmp_path / f"journal-{idx}"),
+            backup_reports_dir=None,
+            turn_runner=runner,
+        )
+        director.session_established_in_epoch = True
+        director.active_resume_session_id = "local-dead-session"
+        result = director.run_single_wakeup_turn("ALARM")
+        command = director.build_hermes_cli_command(
+            director.current_session_id,
+            query_file=tmp_path / "q.txt",
+            usage_file=tmp_path / "u.json",
+            is_resume=director.session_established_in_epoch,
+        )
+        assert result.return_code != 0 and result.compacted_before_turn
+        assert director.epoch == 2 and director.active_resume_session_id is None
+        assert "--resume" not in command
+
+
+def test_v45_mcp_snapshot_compacts_duplicate_payload(tmp_path: Path) -> None:
+    rows = []
+    for symbol in SEVEN_PAIRS:
+        rows.append(
+            f"PAIR_V2|{symbol}|px=100|P1:b=.8,ra=+5,s=EU|P2:TRANSITION,vr4=.98,pe=.91,h=.50,ker=.1,hmm=R.99|"
+            "P3:oiq=NEUTRAL,fz=NA,psd=NA,fw=NORM|P4:abs=NA,ac1=NA,oid=NA,wB=20,wA=22|"
+            "P5:spr=10,msl=20,atr=40,sqz=.7,bns=.1,kl=2,cus=0,vz=.2,evL=+10,evS=-2,tb=.7/.2|EX:div=NONE,pym=OFF,be=OFF"
+        )
+    snapshot = {
+        "snapshot_format": "v45", "snapshot_id": "snap-1", "wake_reason": "TIMER",
+        "v45_p2_dynamic": "SNAP_V45|id=snap-1\n" + "\n".join(rows) + "\nALARMS_5S|NONE\nJOURNAL_ACTIVE|NONE\nACC_RISK|eq=1000",
+        "pairs_summary": {s: {"verbose": "x" * 250} for s in SEVEN_PAIRS},
+        "pillars_by_symbol": {s: {"verbose": "x" * 150} for s in SEVEN_PAIRS},
+        "struct_lines": ["x" * 500], "v45_p1_slow": "x" * 800,
+        "provider_truth": {"open_positions": [], "open_orders": []},
+        "trading_journal": {"active_count": 0, "active_plans": [], "recent_closed": ["x" * 200]},
+        "cppi_status": {"regime": "NORMAL", "allow_new_entries": True, "drawdown_pct": 0, "buffer_pct": 20,
+                        "remaining_cushion_vst": 200, "multiplier": 1, "verbose": "x" * 100},
+        "entry_limits": {"max_margin_vst": 400, "max_leverage": 25, "max_notional_vst": 10000},
+    }
+    original = json.dumps(snapshot, separators=(",", ":"))
+    compact = json.dumps(compact_v45_snapshot(snapshot), separators=(",", ":"))
+    original_tokens = estimate_gemini_sp_tokens(original)
+    compact_tokens = estimate_gemini_sp_tokens(compact)
+    assert set(json.loads(compact)) == {
+        "snapshot_id", "wake_reason", "v45_p2_dynamic", "provider_truth", "trading_journal",
+        "cppi_status", "alarms", "policy_limits",
+    }
+    assert len(compact) < len(original) * 0.4
+    assert 600 <= compact_tokens <= 900
