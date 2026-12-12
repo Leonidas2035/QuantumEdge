@@ -50,6 +50,7 @@ DEFAULT_HERMES_HOME = REPO_ROOT / "runtime" / "hermes_live_director_home"
 DEFAULT_MODEL = "gemma-4-e4b-it-q4_k_m"
 DEFAULT_BASE_URL = "http://127.0.0.1:8081/v1"
 DEFAULT_PROXY_KEY = "local-llama"
+DEFAULT_PROVIDER = "lmstudio"
 
 DIRECTOR_SOUL_MD = """# Hermes Live Director v5.1 (Hybrid 5P-CPPI)
 Ти портфельний директор QuantumEdge на BingX VST (REAL_TRADING=false). Виконанням і 5s-захистом керує QE Daemon.
@@ -79,7 +80,7 @@ def validate_and_bootstrap_hermes_home(
     *,
     repo_root: Path = REPO_ROOT,
     model: str = DEFAULT_MODEL,
-    provider: str = "custom",
+    provider: str = DEFAULT_PROVIDER,
     base_url: str = DEFAULT_BASE_URL,
     proxy_key: str = DEFAULT_PROXY_KEY,
     bridge_port: int = 8765,
@@ -154,8 +155,13 @@ def validate_and_bootstrap_hermes_home(
             }
         },
     }
-    if provider == "custom":
+    if provider in {"custom", "lmstudio"}:
         config["model"].update(api_key=proxy_key, api_mode="chat_completions")
+    if provider == "lmstudio" and parsed_url.hostname in {"127.0.0.1", "localhost", "::1"}:
+        # Hermes permits an explicitly declared sub-64K window for its LM Studio local route.
+        # llama.cpp serves 16K here; director compaction is capped at 9.5K tokens.
+        config["model"].update(context_length=16_384, lmstudio_load_mode="jit")
+    if provider == "custom":
         config["providers"] = {
             "custom": {"request_timeout_seconds": 180, "stale_timeout_seconds": 300}
         }
@@ -289,7 +295,7 @@ class HermesLiveDirectorOrchestrator:
     hermes_home: Path = DEFAULT_HERMES_HOME
     hermes_bin: Path = DEFAULT_HERMES_BIN
     model: str = DEFAULT_MODEL
-    provider: str = "custom"
+    provider: str = DEFAULT_PROVIDER
     base_url: str = DEFAULT_BASE_URL
     proxy_key: str = DEFAULT_PROXY_KEY
     bridge_port: int = 8765
@@ -457,7 +463,7 @@ class HermesLiveDirectorOrchestrator:
             "QE_POLICY_BRIDGE_TOKEN_FILE": str(self.token_file),
             "QE_POLICY_BRIDGE_TIMEOUT_SEC": str(self.bridge_timeout_sec),
         }
-        if self.provider == "custom":
+        if self.provider in {"custom", "lmstudio"}:
             env["OPENAI_API_KEY"] = self.proxy_key
             env["OPENAI_BASE_URL"] = self.base_url.rstrip("/")
             env["HERMES_API_TIMEOUT"] = "180"
@@ -659,7 +665,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hermes-home", type=Path, default=DEFAULT_HERMES_HOME)
     p.add_argument("--hermes-bin", type=Path, default=DEFAULT_HERMES_BIN)
     p.add_argument("--model", default=DEFAULT_MODEL)
-    p.add_argument("--provider", default="custom")
+    p.add_argument("--provider", default=DEFAULT_PROVIDER)
     p.add_argument("--base-url", default=DEFAULT_BASE_URL)
     p.add_argument("--bridge-port", type=int, default=8765)
     p.add_argument(

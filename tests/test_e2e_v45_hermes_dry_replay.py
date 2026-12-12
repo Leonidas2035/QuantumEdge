@@ -615,7 +615,7 @@ def test_policy_bridge_recent_3_snapshot_ring_buffer_and_180s_stale_rejection(tm
 
 def test_p0_director_has_autonomy_growth_and_compact_tool_examples() -> None:
     prompt = build_p0_v45_constitution()
-    assert "FULL AUTONOMY" in prompt and "NEVER ask the user" in prompt
+    assert "FULL AUTONOMY" in prompt and "NEVER ask user permission" in prompt
     assert "CAPITAL GROWTH OBJECTIVE" in prompt and "LONG and SHORT" in prompt
     assert 'qe_submit_policy {"kind"' in prompt
     assert 'qe_journal_update {"plan_id"' in prompt
@@ -631,3 +631,5 @@ def test_hermes_bootstrap_writes_local_gemma_settings(tmp_path: Path) -> None:
     assert config["model"]["base_url"] == "http://127.0.0.1:8081/v1"
     assert config["model"]["default"] == "gemma-4-e4b-it-q4_k_m"
     assert config["model"]["api_key"] == "local-llama"
+    assert config["model"]["provider"] == "lmstudio"
+    assert config["model"]["context_length"] == 16_384
