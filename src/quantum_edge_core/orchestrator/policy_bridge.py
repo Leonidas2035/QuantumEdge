@@ -48,7 +48,7 @@ from quantum_edge_core.orchestrator.trade_management import (
     evaluate_pyramid_add,
     is_within_entry_cutoff_window,
 )
-from quantum_edge_core.orchestrator.trading_journal import TradingJournal
+from quantum_edge_core.orchestrator.trading_journal import JournalEntry, TradingJournal
 from quantum_edge_ml.model_router.deterministic_risk_context import build_deterministic_risk_brief
 from quantum_edge_ml.model_router.dual_local_router import evaluate_deterministic_pre_veto
 
@@ -724,7 +724,7 @@ class DaemonPolicyBridgeServer:
                 decision["margin_vst"] = min(float(decision["margin_vst"]), drift_cap)
             if hasattr(self.watcher, "register_planned_sl"):
                 self.watcher.register_planned_sl(req.symbol, side, float(intent.sl_price))
-            if guard.config.trading_style == "shark-lock-ddn" and not legs:
+            if guard.config.trading_style == "shark-lock-ddn" and not legs and self.mode != "external-tui":
                 levels = ctx.get("structural_levels") or {}
                 atr = _number(levels.get("atr_15m_bps"))
                 if atr is None and not self.dry_run:
@@ -1032,13 +1032,16 @@ class DaemonPolicyBridgeServer:
     def _apply_journal_update(self, data: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         if not isinstance(data, Mapping):
             return 400, {"ok": False, "code": "INVALID_JOURNAL_PAYLOAD", "detail": "JSON object required"}
-        plan_id = str(data.get("plan_id") or "").strip()
+        allowed = set(JournalEntry.model_fields)
+        payload = {k: v for k, v in data.items() if k in allowed}
+        if "thesis" in data and "entry_thesis" not in payload:
+            payload["entry_thesis"] = data["thesis"]
+        plan_id = str(payload.get("plan_id") or "").strip()
         try:
-            if plan_id and self.journal.get_entry(plan_id) is not None and "symbol" not in data:
-                updates = {k: v for k, v in data.items() if k != "plan_id"}
+            if plan_id and self.journal.get_entry(plan_id) is not None and "symbol" not in payload:
+                updates = {k: v for k, v in payload.items() if k != "plan_id"}
                 entry = self.journal.update_entry(plan_id, **updates)
             else:
-                payload = dict(data)
                 if not plan_id:
                     sym_slug = str(payload.get("symbol") or "pair").lower()
                     payload["plan_id"] = f"plan-{sym_slug}-{int(time.time())}"
@@ -1128,6 +1131,8 @@ class DaemonPolicyBridgeServer:
         except Exception as exc:
             response = {"ok": False, "code": "DIRECTOR_MUTATION_FAILED", "detail": type(exc).__name__}
         status = 200 if response["ok"] else 422
+        if hasattr(self.watcher, "note_director_activity"):
+            self.watcher.note_director_activity()
         self._results[req.idempotency_key] = (now, signature, status, response)
         if len(self._results) > 1000:
             self._results.popitem(last=False)

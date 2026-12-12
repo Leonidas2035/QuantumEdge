@@ -516,3 +516,10 @@ def test_v45_zero_na_on_realistic_prefetched_bundle_and_real_7d_noise_rate() -> 
                     noise_cnt += 1
         assert tot_cnt > 0
         assert (noise_cnt / tot_cnt) * 100.0 < 35.0
+
+
+def test_public_signal_oi_parser_accepts_aliases_and_list_wrapping() -> None:
+    assert PublicSignalFeedClient._oi_value({"openInterest": "12.5"}) == "12.5"
+    assert PublicSignalFeedClient._oi_value({"open_interest": "8"}) == "8"
+    assert PublicSignalFeedClient._oi_value([{"sumOpenInterest": "4"}]) == "4"
+    assert PublicSignalFeedClient._oi_value([]) is None

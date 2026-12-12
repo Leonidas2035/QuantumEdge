@@ -47,9 +47,9 @@ from tools.qe_hermes_mcp_server import TOOLS, bridge_call  # noqa: E402
 
 DEFAULT_HERMES_BIN = Path("/home/layman/.local/bin/hermes")
 DEFAULT_HERMES_HOME = REPO_ROOT / "runtime" / "hermes_live_director_home"
-DEFAULT_MODEL = "gemini-4-hydrogen-medium"
-DEFAULT_BASE_URL = "http://127.0.0.1:8045/v1"
-DEFAULT_PROXY_KEY = "sk-antigravity-local"
+DEFAULT_MODEL = "gemma-4-e4b-it-q4_k_m"
+DEFAULT_BASE_URL = "http://127.0.0.1:8081/v1"
+DEFAULT_PROXY_KEY = "local-llama"
 
 DIRECTOR_SOUL_MD = """# Hermes Live Director v5.1 (Hybrid 5P-CPPI)
 Ти портфельний директор QuantumEdge на BingX VST (REAL_TRADING=false). Виконанням і 5s-захистом керує QE Daemon.
@@ -60,6 +60,7 @@ DIRECTOR_SOUL_MD = """# Hermes Live Director v5.1 (Hybrid 5P-CPPI)
    - Якщо `wake_reason` містить `LIMIT_RUNAWAY` (>=45 bps без філу) і сетап залишається валідним з позитивним EV після taker-витрат — подай `MANAGE_LIMIT_ORDER` з `CANCEL_AND_MARKET`; інакше `REPLACE_LIMIT` або `CANCEL_LIMIT`.
    - Пірамідинг (`PYRAMID_ADD`) дозволений лише для `TIER_A`/`TIER_B` у `T1`/`T2`, коли база >= +0.8R і SL >= +0.25R.
 3. Оновлюй план у `qe_journal_update` (теза, TP-план, contingency_plan) і перед завершенням ходу завжди задавай будильник через `qe_schedule_wakeup`.
+ПОВНА АВТОНОМІЯ: самостійно усувай помилки й відмови, ніколи не став запитань користувачу й не чекай дозволу. Фокусуйся на стабільному зростанні капіталу, знаходь якісні LONG і SHORT сетапи та дотримуйся ризик-лімітів і CPPI.
 Звітуй українською у 3 стислі рядки: ринок/причина пробудження, дія/журнал, умова наступного будильника.
 """
 
@@ -330,7 +331,7 @@ class HermesLiveDirectorOrchestrator:
             return (
                 f"[BOOTSTRAP EPOCH #{self.epoch} | SESSION={self.current_session_id} | WAKE_REASON={wake_reason}]{alarms_line}\n"
                 f"{p0_v45}\n\n"
-                "Контекст попередньої епохи стиснуто у Журнал торгів нижче. "
+                "Контекст попередньої епохи стиснуто у Журнал торгів нижче. Самостійно розв'язуй операційні й торгові проблеми; не питай користувача й не чекай підтверджень. Працюй на стабільне зростання капіталу, активно оцінюй LONG і SHORT за позитивним EV у межах CPPI. "
                 "Спершу виклич `qe_get_snapshot`, звіривши живі позиції/лімітки біржі (`provider_truth`) із Журналом. "
                 "Виконай одну обґрунтовану дію (`qe_submit_policy` / `qe_journal_update`) і задай наступний будильник через `qe_schedule_wakeup`.\n\n"
                 f"{journal_md}"
@@ -339,6 +340,7 @@ class HermesLiveDirectorOrchestrator:
             f"[ALARM WAKEUP #{self.total_wakeups + 1} | EPOCH={self.epoch} | WAKE_REASON={wake_reason}]{alarms_line}\n"
             "Виклич `qe_get_snapshot`, оціни ринок (`PAIR_V2`), `provider_truth`, `cppi_status` і свій `trading_journal`. "
             "Якщо ціна втекла від лімітки (`LIMIT_RUNAWAY` з `kyle_lambda_z`/`adaptive_ttl_left`), виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
+            "Самостійно усувай помилки, не став запитань і не чекай людини. Прагни стабільного зростання капіталу, шукай якісні LONG і SHORT сетапи в межах CPPI. "
             "Онови Журнал за потреби та обов'язково заплануй наступний будильник через `qe_schedule_wakeup`."
         )
 
@@ -624,6 +626,13 @@ class HermesLiveDirectorOrchestrator:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 break
+            if res.return_code != 0:
+                consec_err = getattr(self, "_consec_err", 0) + 1
+                self._consec_err = consec_err
+                time.sleep(min(300.0, 30.0 * (2 ** (consec_err - 1)), rem))
+                wake_reason = f"HERMES_RETRY_AFTER_ERROR:{res.return_code}"
+                continue
+            self._consec_err = 0
             try:
                 wake_reason = self.wait_for_next_alarm(
                     snapshot_fetcher=_fetch_snap,
@@ -686,6 +695,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         token_file=args.token_file,
         allow_temp_test_dir=bool(args.check_only),
     )
+    parsed = urlsplit(args.base_url)
+    if parsed.hostname in {"127.0.0.1", "localhost", "::1"} and parsed.port in {8081, 8082}:
+        if args.max_wakeups_before_compact == 50:
+            args.max_wakeups_before_compact = 10
+        if args.max_tokens_before_compact == 75_000:
+            args.max_tokens_before_compact = 9500
     if args.check_only:
         print(json.dumps(boot, ensure_ascii=False), flush=True)
         return 0

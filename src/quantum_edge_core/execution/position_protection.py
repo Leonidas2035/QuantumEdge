@@ -162,6 +162,7 @@ class PositionProtectionWatcher:
         self.partial_tp_lock_sl_r = float(partial_tp_lock_sl_r)
         self._partial_tp_done: dict[tuple[str, str], float] = {}
         self._planned_sl_by_pos: dict[tuple[str, str], float] = {}
+        self._last_director_activity_ts = time.time()
         self.pending_limit_escalations: dict[str, dict[str, Any]] = {}
         self.enable_breakeven_sl = bool(enable_breakeven_sl)
         self.breakeven_trigger_pct = float(breakeven_trigger_pct)
@@ -623,6 +624,10 @@ class PositionProtectionWatcher:
         side_u = "LONG" if "LONG" in str(side).upper() or str(side).upper() == "BUY" else "SHORT"
         if sym_u and float(sl_price) > 0.0:
             self._planned_sl_by_pos[(sym_u, side_u)] = float(sl_price)
+            self._last_director_activity_ts = time.time()
+
+    def note_director_activity(self, ts_sec: float | None = None) -> None:
+        self._last_director_activity_ts = time.time() if ts_sec is None else float(ts_sec)
 
     async def run_forever(self) -> None:
         while not self._stop.is_set():
@@ -1198,6 +1203,24 @@ class PositionProtectionWatcher:
                             except (TypeError, ValueError):
                                 pass
                 planned_sl = self._planned_sl_by_pos.get(pos_key_sp)
+                if (planned_sl is not None and cur_sl_sp is not None
+                        and now_ts - self._last_director_activity_ts > 600.0
+                        and ((is_long and cur_sl_sp < planned_sl < mark)
+                             or (is_short and cur_sl_sp > planned_sl > mark))):
+                    q_sl = self._quantize_price(sym, planned_sl, pos_side_sp)
+                    if self.dry_run:
+                        actions_taken.append(f"DRY_STALE_DIRECTOR_SL_TIGHTEN:{sym}->{q_sl}")
+                    else:
+                        await asyncio.to_thread(
+                            move_vst_stop_loss, self.client, symbol=sym,
+                            position_side=pos_side_sp, contracts=qty, new_stop_price=q_sl,
+                            old_order_id=old_sl_id_sp,
+                            old_order_ids=[str(o["id"]) for o in managed_sl_sp if o.get("id")],
+                            decision_id=f"{int(now_ts)}",
+                        )
+                        actions_taken.append(f"STALE_DIRECTOR_SL_TIGHTEN:{sym}->{q_sl}")
+                        invalidate_vst_status_cache(self.client)
+                    continue
                 if planned_sl is None:
                     if cur_sl_sp is not None and ((is_long and cur_sl_sp < entry) or (is_short and cur_sl_sp > entry)):
                         planned_sl = cur_sl_sp

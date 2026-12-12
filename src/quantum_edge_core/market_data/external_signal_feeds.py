@@ -87,6 +87,15 @@ class PublicSignalFeedClient:
     def close(self) -> None:
         self._client.close()
 
+    @staticmethod
+    def _oi_value(row: Any) -> Any:
+        """Accept public OI field aliases and list-wrapped result rows."""
+        if isinstance(row, list):
+            row = row[0] if row else None
+        if not isinstance(row, dict):
+            return None
+        return row.get("open_interest", row.get("openInterest", row.get("sumOpenInterest", row.get("sumOpenInterestValue"))))
+
     def __enter__(self) -> PublicSignalFeedClient:
         return self
 
@@ -117,12 +126,14 @@ class PublicSignalFeedClient:
                 if not isinstance(r, dict):
                     continue
                 ts_raw = r.get("timestamp")
-                oi_raw = r.get("openInterest")
+                oi_raw = self._oi_value(r)
                 if ts_raw is None or oi_raw is None:
                     continue
                 oi_val = float(oi_raw)
                 if math.isfinite(oi_val) and oi_val > 0.0:
-                    parsed.append({"ts": int(ts_raw), "oi": oi_val, "source": "bybit_v5"})
+                    parsed.append(
+                        {"ts": int(ts_raw), "oi": oi_val, "open_interest": oi_val, "source": "bybit_v5"}
+                    )
             if parsed:
                 parsed.sort(key=lambda item: item["ts"])
                 self.stats["oi_bybit_ok"] += 1
@@ -149,7 +160,9 @@ class PublicSignalFeedClient:
                         continue
                     oi_val = float(oi_raw)
                     if math.isfinite(oi_val) and oi_val > 0.0:
-                        parsed.append({"ts": int(ts_raw), "oi": oi_val, "source": "binance_fapi"})
+                        parsed.append(
+                            {"ts": int(ts_raw), "oi": oi_val, "open_interest": oi_val, "source": "binance_fapi"}
+                        )
             if parsed:
                 parsed.sort(key=lambda item: item["ts"])
                 self.stats["oi_binance_failover_ok"] += 1

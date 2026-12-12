@@ -328,6 +328,19 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         for c in cycles
         if str(c.get("execution_status") or "") not in ("", "SKIPPED_HOLD", "ERROR", "QUOTA_REACHED", "REJECTED")
     )
+    director_orders = int(summary.get("policy_bridge_orders_submitted") or 0)
+    event_path = summary.get("event_log_path")
+    if event_path and not director_orders:
+        try:
+            with Path(event_path).open(encoding="utf-8") as fh:
+                director_orders = sum(
+                    1 for line in fh
+                    if (lambda e: e.get("event") == "DIRECTOR_MUTATION" and e.get("ok") is True
+                        and e.get("order_status") in {"SUBMITTED", "FILLED", "UNKNOWN"})(json.loads(line))
+                )
+        except (OSError, ValueError, TypeError):
+            pass
+    trades_submitted += director_orders
     start_eq = summary.get("start_equity_vst")
     cur_eq = summary.get("current_equity_vst", summary.get("end_equity_vst"))
     net_pnl = (
@@ -744,8 +757,8 @@ def _enrich_bundle_v45_signals(
                 oi_rows = signal_client.fetch_oi_history_15m(sym, limit=4)
                 if len(oi_rows) >= 2 and len(closes) >= 2:
                     oi_delta_pct = (
-                        (float(oi_rows[-1]["open_interest"]) - float(oi_rows[0]["open_interest"]))
-                        / max(float(oi_rows[0]["open_interest"]), 1e-9)
+                        (float(oi_rows[-1].get("open_interest", oi_rows[-1].get("oi"))) - float(oi_rows[0].get("open_interest", oi_rows[0].get("oi"))))
+                        / max(float(oi_rows[0].get("open_interest", oi_rows[0].get("oi"))), 1e-9)
                         * 100.0
                     )
                     px_delta_pct = (closes[-1] - closes[-2]) / max(closes[-2], 1e-9) * 100.0

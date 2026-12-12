@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -30,7 +31,7 @@ from tools.benchmark_count_tokens import (
     build_synthetic_enriched_context,
     estimate_gemini_sp_tokens,
 )
-from tools.run_hermes_live_director import evaluate_alarm_trigger_on_snapshot
+from tools.run_hermes_live_director import evaluate_alarm_trigger_on_snapshot, validate_and_bootstrap_hermes_home
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEVEN_PAIRS = (
@@ -610,3 +611,23 @@ def test_policy_bridge_recent_3_snapshot_ring_buffer_and_180s_stale_rejection(tm
         }
     )
     assert st_old == 409 and out_old["code"] == "STALE_SNAPSHOT_ID"
+
+
+def test_p0_director_has_autonomy_growth_and_compact_tool_examples() -> None:
+    prompt = build_p0_v45_constitution()
+    assert "FULL AUTONOMY" in prompt and "NEVER ask the user" in prompt
+    assert "CAPITAL GROWTH OBJECTIVE" in prompt and "LONG and SHORT" in prompt
+    assert 'qe_submit_policy {"kind"' in prompt
+    assert 'qe_journal_update {"plan_id"' in prompt
+
+
+def test_hermes_bootstrap_writes_local_gemma_settings(tmp_path: Path) -> None:
+    profile = tmp_path / "isolated-hermes"
+    validate_and_bootstrap_hermes_home(
+        profile, model="gemma-4-e4b-it-q4_k_m", base_url="http://127.0.0.1:8081/v1",
+        proxy_key="local-llama", allow_temp_test_dir=True,
+    )
+    config = json.loads((profile / "config.yaml").read_text(encoding="utf-8"))
+    assert config["model"]["base_url"] == "http://127.0.0.1:8081/v1"
+    assert config["model"]["default"] == "gemma-4-e4b-it-q4_k_m"
+    assert config["model"]["api_key"] == "local-llama"
