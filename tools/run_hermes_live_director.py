@@ -86,6 +86,7 @@ def validate_and_bootstrap_hermes_home(
     bridge_port: int = 8765,
     token_file: Path | str = "/dev/shm/quantumedge/policy_bridge.token",
     allow_temp_test_dir: bool = False,
+    context_length: int | None = None,
 ) -> dict[str, Any]:
     """Bootstrap isolated `HERMES_HOME` while strictly protecting `/home/layman/.hermes`."""
     profile = Path(profile_dir).absolute()
@@ -164,9 +165,20 @@ def validate_and_bootstrap_hermes_home(
     if local_small_context:
         config["compression"]["enabled"] = False
     if provider == "lmstudio" and local_small_context:
-        # Hermes permits an explicitly declared sub-64K window for its LM Studio local route.
-        # llama.cpp serves 16K here; director compaction is capped at 10.5K tokens.
-        config["model"].update(context_length=16_384, lmstudio_load_mode="jit")
+        eff_ctx = int(context_length) if context_length is not None else 0
+        if eff_ctx <= 0:
+            try:
+                from urllib.request import urlopen
+
+                props_url = f"{parsed_url.scheme}://{parsed_url.netloc}/props"
+                with urlopen(props_url, timeout=1.0) as resp:
+                    props = json.loads(resp.read().decode("utf-8"))
+                eff_ctx = int(((props.get("default_generation_settings") or {}).get("n_ctx")) or 0)
+            except Exception:
+                eff_ctx = 0
+        if eff_ctx <= 0:
+            eff_ctx = 65_536
+        config["model"].update(context_length=eff_ctx, lmstudio_load_mode="jit")
     if provider == "custom":
         config["providers"] = {
             "custom": {"request_timeout_seconds": 180, "stale_timeout_seconds": 300}
@@ -716,6 +728,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path(os.environ.get("QE_POLICY_BRIDGE_TOKEN_FILE", "/dev/shm/quantumedge/policy_bridge.token")),
     )
+    p.add_argument("--context-length", type=int, default=None)
     p.add_argument("--duration-minutes", type=float, default=360.0)
     p.add_argument("--poll-interval-sec", type=float, default=2.0)
     p.add_argument("--max-wakeups-before-compact", type=int, default=50)
@@ -743,13 +756,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         bridge_port=args.bridge_port,
         token_file=args.token_file,
         allow_temp_test_dir=bool(args.check_only),
+        context_length=args.context_length,
     )
     parsed = urlsplit(args.base_url)
     if parsed.hostname in {"127.0.0.1", "localhost", "::1"} and parsed.port in {8081, 8082}:
         if args.max_wakeups_before_compact == 50:
-            args.max_wakeups_before_compact = 4
+            args.max_wakeups_before_compact = 12
         if args.max_tokens_before_compact == 75_000:
-            args.max_tokens_before_compact = 10_500
+            args.max_tokens_before_compact = 24_000
     if args.check_only:
         print(json.dumps(boot, ensure_ascii=False), flush=True)
         return 0

@@ -673,7 +673,7 @@ def test_hermes_bootstrap_writes_local_gemma_settings(tmp_path: Path) -> None:
     assert config["model"]["default"] == "gemma-4-e4b-it-q4_k_m"
     assert config["model"]["api_key"] == "local-llama"
     assert config["model"]["provider"] == "lmstudio"
-    assert config["model"]["context_length"] == 16_384
+    assert config["model"]["context_length"] == 65_536
     assert config["compression"]["enabled"] is False
 
 

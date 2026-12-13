@@ -1,0 +1,41 @@
+[Unit]
+Description=QuantumEdge local Gemma-4-E4B-it-Q4_K_M multimodal inference on GPU (rootless)
+Conflicts=qe-local-llm.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/QuantumEdge
+Environment=QE_LLM_GPU_HOST=127.0.0.1
+Environment=QE_LLM_GPU_PORT=8081
+Environment=QE_LLM_GPU_CTX_SIZE=65536
+Environment=QE_LLM_GPU_ALIAS=gemma-4-e4b-it-q4_k_m
+Environment=QE_LLM_GPU_MODEL=%h/QuantumEdge/models/gemma-4-E4B-it-Q4_K_M.gguf
+ExecStartPre=/usr/bin/mkdir -p /dev/shm/quantumedge
+ExecStart=/home/layman/.local/bin/llama-server \
+  --host ${QE_LLM_GPU_HOST} \
+  --port ${QE_LLM_GPU_PORT} \
+  --model ${QE_LLM_GPU_MODEL} \
+  --alias ${QE_LLM_GPU_ALIAS} \
+  --n-gpu-layers 99 \
+  --ctx-size ${QE_LLM_GPU_CTX_SIZE} \
+  --parallel 1 \
+  --flash-attn on \
+  --cache-type-k q8_0 \
+  --cache-type-v q8_0 \
+  --jinja \
+  --chat-template-kwargs '{"enable_thinking": false}' \
+  --metrics \
+  --no-webui
+ExecStartPost=/bin/bash -c 'for i in {1..60}; do /usr/bin/curl --max-time 1 -sf http://127.0.0.1:8081/health >/dev/null && exit 0; sleep 0.5; done; exit 1'
+StandardOutput=append:/dev/shm/quantumedge/qe-local-llm-gpu.log
+StandardError=append:/dev/shm/quantumedge/qe-local-llm-gpu.log
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=65s
+TimeoutStopSec=20s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=qe-local-llm-dual.target
