@@ -619,6 +619,41 @@ def test_policy_bridge_recent_3_snapshot_ring_buffer_and_180s_stale_rejection(tm
     assert st_old == 409 and out_old["code"] == "STALE_SNAPSHOT_ID"
 
 
+def test_wakeup_schedule_zero_defaults_and_p0_v45_budget(tmp_path: Path) -> None:
+    p0_v45 = build_p0_v45_constitution()
+    assert estimate_gemini_sp_tokens(p0_v45) <= 800
+    assert "Active Plans: 0" in p0_v45
+
+    venue = build_venue_profile("BINGX_VST")
+    ledger = OrderLedger(tmp_path / "orders_w.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm_w.sqlite3")
+    paper = PaperExchangeClient()
+    guard = LeanRiskGuard(RiskConfig(allowed_symbols=list(SEVEN_PAIRS), max_margin_vst=400.0, max_leverage=25))
+    executor = LeanExecutor(exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm, allow_hedge=True)
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True)
+    server = DaemonPolicyBridgeServer(
+        port=0,
+        token_file=tmp_path / "bridge_w.token",
+        allowed_symbols=SEVEN_PAIRS,
+        bridge=bridge,
+        lock_ledger=lock_ledger,
+        venue_profile=venue,
+        watcher=watcher,
+        mode="external-tui",
+        dry_run=True,
+    )
+
+    code_zero, res_zero = server._apply_wakeup_schedule({"wake_in_sec": 0, "limit_runaway_bps": 0})
+    assert code_zero == 200 and res_zero["ok"] is True
+    assert server.wakeup_schedule["wake_in_sec"] == 60.0
+    assert server.wakeup_schedule["limit_runaway_bps"] == 45.0
+
+    code_neg, res_neg = server._apply_wakeup_schedule({"wake_in_sec": -10, "limit_runaway_bps": 45})
+    assert code_neg == 422 and res_neg["code"] == "WAKEUP_OUT_OF_RANGE"
+
+
 def test_p0_director_has_autonomy_growth_and_compact_tool_examples() -> None:
     prompt = build_p0_v45_constitution()
     assert "FULL AUTONOMY" in prompt and "NEVER ask user permission" in prompt

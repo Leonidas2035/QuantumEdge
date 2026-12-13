@@ -362,17 +362,19 @@ class HermesLiveDirectorOrchestrator:
             return (
                 f"[BOOTSTRAP EPOCH #{self.epoch} | SESSION={self.current_session_id} | WAKE_REASON={wake_reason}]{alarms_line}\n"
                 f"{p0_v45}\n\n"
-                "Контекст попередньої епохи стиснуто у Журнал торгів нижче. Самостійно розв'язуй операційні й торгові проблеми; не питай користувача й не чекай підтверджень. Працюй на стабільне зростання капіталу, активно оцінюй LONG і SHORT за позитивним EV у межах CPPI. "
-                "Спершу виклич `qe_get_snapshot`, звіривши живі позиції/лімітки біржі (`provider_truth`) із Журналом. "
-                "Виконай одну обґрунтовану дію (`qe_submit_policy` / `qe_journal_update`) і задай наступний будильник через `qe_schedule_wakeup`.\n\n"
+                "Спершу виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `v45_p2_dynamic` (`PAIR_V2`) та `pairs_summary`.\n"
+                "ВАЖЛИВО: `Active Plans: 0` / `pos=0` означає ВІЛЬНИЙ КАПІТАЛ (FLAT) — НЕ пропускай вхід через 0 активних планів!\n"
+                "Якщо є пара з позитивним EV (`evL >= 10` -> `OPEN_LONG`, `evS >= 10` -> `OPEN_SHORT`, `R:R >= 1.8:1`, `LIMIT` у межах 0..15 bps від `px`) і `entry_cutoff_active=false`, "
+                "негайно подай ордер через `qe_submit_policy` (`SUBMIT_TRADE_INTENT`). Не викликай `qe_journal_update`, якщо угоду не відкрито. "
+                "Наприкінці виклич `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`).\n\n"
                 f"{journal_md}"
             )
         return (
             f"[ALARM WAKEUP #{self.total_wakeups + 1} | EPOCH={self.epoch} | WAKE_REASON={wake_reason}]{alarms_line}\n"
-            "Виклич `qe_get_snapshot`, оціни ринок (`PAIR_V2`), `provider_truth`, `cppi_status` і свій `trading_journal`. "
-            "Якщо ціна втекла від лімітки (`LIMIT_RUNAWAY` з `kyle_lambda_z`/`adaptive_ttl_left`), виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
-            "Самостійно усувай помилки, не став запитань і не чекай людини. Прагни стабільного зростання капіталу, шукай якісні LONG і SHORT сетапи в межах CPPI. "
-            "Онови Журнал за потреби та обов'язково заплануй наступний будильник через `qe_schedule_wakeup`."
+            "Виклич `qe_get_snapshot`, проскануй УСІ 7 пар у `PAIR_V2` (`evL`/`evS`), `provider_truth` і `cppi_status`.\n"
+            "Якщо `pos=0` і `ord=0` та є пара з `evL >= 10` або `evS >= 10` (`entry_cutoff_active=false`) — відкрий угоду через `qe_submit_policy` (`LIMIT` у межах 0..15 bps від `px`, `R:R >= 1.8:1`).\n"
+            "Якщо є `LIMIT_RUNAWAY`, виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
+            "Не викликай `qe_journal_update` при HOLD без `plan_id`. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`)."
         )
 
     def maybe_compact_context(self) -> dict[str, Any] | None:
@@ -641,6 +643,17 @@ class HermesLiveDirectorOrchestrator:
 
         def _fetch_snap() -> dict[str, Any]:
             return bridge_call("/v1/snapshot", timeout=self.bridge_timeout_sec)
+
+        # Wait up to 60s for the daemon to publish the first market snapshot before Turn 1
+        snap_wait_deadline = min(deadline, time.monotonic() + 60.0)
+        while time.monotonic() < snap_wait_deadline:
+            try:
+                first_snap = _fetch_snap()
+                if isinstance(first_snap, Mapping) and first_snap.get("snapshot_id"):
+                    break
+            except Exception:
+                pass
+            time.sleep(min(2.0, max(0.2, snap_wait_deadline - time.monotonic())))
 
         while time.monotonic() < deadline:
             try:

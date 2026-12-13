@@ -1126,8 +1126,12 @@ class DaemonPolicyBridgeServer:
         if not isinstance(data, Mapping):
             return 400, {"ok": False, "code": "INVALID_WAKEUP_PAYLOAD", "detail": "JSON object required"}
         try:
-            wake_in = float(data.get("wake_in_sec", 180.0))
-            runaway_bps = float(data.get("limit_runaway_bps", 45.0))
+            raw_wake = data.get("wake_in_sec", 180.0)
+            wake_in = 180.0 if raw_wake is None else float(raw_wake)
+            raw_runaway = data.get("limit_runaway_bps", 45.0)
+            runaway_bps = 45.0 if raw_runaway is None or float(raw_runaway) == 0.0 else float(raw_runaway)
+            if wake_in == 0.0:
+                wake_in = 60.0
         except (TypeError, ValueError):
             return 422, {"ok": False, "code": "INVALID_WAKEUP_NUMERIC", "detail": "wake_in_sec and limit_runaway_bps must be numbers"}
         if not (1.0 <= wake_in <= 86_400.0) or not (5.0 <= runaway_bps <= 1000.0):
