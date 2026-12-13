@@ -187,6 +187,61 @@ class TradingJournal:
             reverse=True,
         )
 
+    def reconcile_with_provider_truth(
+        self,
+        status: Mapping[str, Any] | None,
+        *,
+        grace_sec: float = 0.0,
+    ) -> list[str]:
+        """Mark stale ACTIVE/PENDING_LIMIT/PYRAMIDED plans CANCELLED when exchange shows pos=0 and ord=0."""
+        if not isinstance(status, Mapping):
+            return []
+        if "open_positions" not in status or "open_orders" not in status:
+            return []
+        active_syms: set[str] = set()
+        for pos in status.get("open_positions") or []:
+            if isinstance(pos, Mapping):
+                sym = str(pos.get("symbol") or "").strip().upper()
+                qty = pos.get("qty", pos.get("contracts", pos.get("positionAmt", 0)))
+                try:
+                    if sym and abs(float(qty or 0)) > 0:
+                        active_syms.add(sym)
+                except (TypeError, ValueError):
+                    if sym:
+                        active_syms.add(sym)
+        for order in status.get("open_orders") or []:
+            if isinstance(order, Mapping):
+                sym = str(order.get("symbol") or "").strip().upper()
+                if sym:
+                    active_syms.add(sym)
+
+        now_dt = datetime.now(timezone.utc)
+        reconciled: list[str] = []
+        for entry in list(self.list_active_entries()):
+            sym = entry.symbol.strip().upper()
+            if sym in active_syms:
+                continue
+            if grace_sec > 0.0:
+                try:
+                    updated_dt = datetime.fromisoformat(entry.updated_at_utc)
+                    if updated_dt.tzinfo is None:
+                        updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+                    if (now_dt - updated_dt).total_seconds() < grace_sec:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            merged = entry.model_dump(mode="json")
+            merged["status"] = "CANCELLED"
+            merged["outcome_notes"] = (
+                f"RECONCILED_FLAT: provider_truth pos=0, ord=0 for {sym}"
+            )
+            merged["updated_at_utc"] = _utc_now_iso()
+            self._entries[entry.plan_id] = JournalEntry.model_validate(merged)
+            reconciled.append(entry.plan_id)
+        if reconciled:
+            self._persist()
+        return reconciled
+
     def compact_for_snapshot(
         self,
         *,

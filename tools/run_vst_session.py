@@ -56,6 +56,7 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
 )
 from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
 from quantum_edge_core.orchestrator.policy_bridge import DaemonPolicyBridgeServer
+from quantum_edge_core.orchestrator.trading_journal import TradingJournal
 from quantum_edge_core.market_data.config import CANONICAL_7_SYMBOLS
 from quantum_edge_core.market_data.shm_store import DEFAULT_SHM_DIR, ShmSnapshotStore
 from quantum_edge_core.orchestrator.event_loop import EventDrivenTradingLoop
@@ -1216,6 +1217,7 @@ async def run_persistent_session(
         event_sink=lambda kind, payload: _append_durable_event(event_log_path, kind, payload),
         snapshot_format=snapshot_format,
         assembler=assembler,
+        trading_journal=TradingJournal(ram_dir=args.journal_path.parent),
     ) if policy_port else None
 
     replay_arg = getattr(args, "record_replay", None)

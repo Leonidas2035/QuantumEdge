@@ -14,12 +14,12 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 TOOLS = [
     {
         "name": "qe_get_snapshot",
-        "description": "Read market, Provider Truth positions/orders, Journal, wake_reason, CPPI & 5 pillars.",
+        "description": "Read market, Truth, Journal, CPPI & pillars.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "qe_submit_policy",
-        "description": "Submit trade intent, limit directive, pyramid add, lock policy, HOLD_ACK or pause.",
+        "description": "Submit trade, limit, pyramid, lock, HOLD_ACK or pause.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -39,31 +39,31 @@ TOOLS = [
                 "payload": {
                     "type": "object",
                     "description": (
-                        "TRADE: symbol,action,order_type,entry_price,sl_price,tp_price,margin_vst,leverage,confidence,regime_read,primary_edge,counter_thesis,journal_entry. "
-                        "MANAGE_LIMIT_ORDER: directive(KEEP_LIMIT|REPLACE_LIMIT|CANCEL_AND_MARKET|CANCEL_LIMIT),order_id,trade_intent. "
-                        "PYRAMID_ADD: action,sl_price,tp_price,base_current_sl_price,tactic,conviction_tier. "
-                        "LOCK: lock_id,sequence,expires_at_ms,mode. HOLD_ACK: hold_blocker_code. PAUSE: paused."
+                        "TRADE: symbol,action(OPEN_LONG|OPEN_SHORT|CLOSE_*),order_type(LIMIT|MARKET),entry_price,sl_price,tp_price,margin_vst,leverage,confidence,regime_read,primary_edge,counter_thesis,journal_entry. "
+                        "LIMIT: directive(KEEP|REPLACE|CANCEL_AND_MARKET|CANCEL)_LIMIT,order_id,trade_intent. "
+                        "PYRAMID: action,sl_price,tp_price,base_current_sl_price,tactic,conviction_tier. "
+                        "LOCK: lock_id,sequence,expires_at_ms,mode. HOLD: hold_blocker_code. PAUSE: paused."
                     ),
                 },
                 "rationale": {"type": "string", "maxLength": 220},
             },
-            "required": ["kind", "idempotency_key", "snapshot_id", "payload"],
-            "additionalProperties": False,
+            "required": ["kind"],
+            "additionalProperties": True,
         },
     },
     {
         "name": "qe_journal_update",
-        "description": "Upsert Trading Journal card (plan_id,symbol,tactic,conviction_tier,pillars_passed,status,tp_plan,contingency_plan) in RAM.",
+        "description": "Journal: plan_id,symbol,tactic(T1_TREND_PULLBACK|T2_BREAKOUT_INTERCEPT|T3_RANGE_SWEEP),tier(TIER_A|B|C),pillars_passed,status(PENDING_LIMIT|ACTIVE|PYRAMIDED|CLOSED|CANCELLED),entry_thesis,tp_plan,contingency_plan.",
         "inputSchema": {
             "type": "object",
             "properties": {"plan_id": {"type": "string"}},
-            "required": ["plan_id"],
+            "required": [],
             "additionalProperties": True,
         },
     },
     {
         "name": "qe_schedule_wakeup",
-        "description": "Schedule alarm: wake_in_sec, on_fill, limit_runaway_bps, price_triggers, reason.",
+        "description": "Alarm: wake_in_sec,on_fill,limit_runaway_bps,price_triggers,reason.",
         "inputSchema": {
             "type": "object",
             "properties": {"wake_in_sec": {"type": "number"}},

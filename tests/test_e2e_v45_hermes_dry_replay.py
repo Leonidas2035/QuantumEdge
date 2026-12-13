@@ -706,3 +706,95 @@ def test_v45_mcp_snapshot_compacts_duplicate_payload(tmp_path: Path) -> None:
     }
     assert len(compact) < len(original) * 0.4
     assert 600 <= compact_tokens <= 900
+
+
+def test_p0_examples_4b_normalization_and_ghost_journal_reconciliation(tmp_path: Path) -> None:
+    """Verify P0 examples, 4B payload normalization (with Pre-Veto intact), and ghost journal reconciliation."""
+    import re
+    from quantum_edge_core.orchestrator.prompts import SYSTEM_PROMPT_P0_V45
+
+    venue = build_venue_profile("BINGX_VST")
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    paper = PaperExchangeClient()
+    guard = LeanRiskGuard(RiskConfig(
+        allowed_symbols=list(SEVEN_PAIRS),
+        max_margin_vst=400.0,
+        max_leverage=25,
+        max_notional_per_pair_vst=10_000.0,
+        max_open_positions=7,
+        trading_style="standard",
+    ))
+    executor = LeanExecutor(
+        exchange_client=paper,
+        risk_guard=guard,
+        ledger=ledger,
+        order_fsm=fsm,
+        allow_hedge=True,
+        allow_same_side_dca=False,
+        capital_budget_vst=1000.0,
+    )
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True)
+    journal = TradingJournal(ram_dir=tmp_path / "journal")
+    # Seed a stale ghost ACTIVE plan for SOLUSDT before startup
+    journal.upsert_entry({
+        "plan_id": "plan_sol_ghost", "symbol": "SOLUSDT", "tactic": "T3_RANGE_SWEEP",
+        "conviction_tier": "TIER_B", "pillars_passed": ["P1", "P2"], "status": "ACTIVE",
+        "entry_thesis": "Ghost plan from previous session",
+    })
+    assert len(journal.list_active_entries()) == 1
+
+    server = DaemonPolicyBridgeServer(
+        port=0, token_file=tmp_path / "bridge.token", allowed_symbols=SEVEN_PAIRS,
+        bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue, watcher=watcher,
+        mode="external-tui", dry_run=True, trading_journal=journal,
+        budget_envelope=PairBudgetEnvelope(pair_budget_vst=1000.0), snapshot_format="v45",
+    )
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    server.publish(bundle)
+    snap = server.snapshot()
+    assert snap is not None
+    # Ghost SOLUSDT plan is reconciled to CANCELLED when provider_truth has pos=0, ord=0
+    assert snap["trading_journal"]["active_count"] == 0
+    assert journal.get_entry("plan_sol_ghost").status == "CANCELLED"
+    assert "RECONCILED_FLAT" in journal.get_entry("plan_sol_ghost").outcome_notes
+
+    # 1) Exact P0 example payloads pass PolicyBridge with ok=True
+    m_pol = re.search(r"qe_submit_policy (\{.*?\});", SYSTEM_PROMPT_P0_V45)
+    m_jrn = re.search(r"qe_journal_update (\{.*?\})\.", SYSTEM_PROMPT_P0_V45)
+    assert m_pol and m_jrn
+    p0_policy = json.loads(m_pol.group(1))
+    p0_policy["snapshot_id"] = bundle.snapshot_id
+    st_pol, res_pol = server._mutate(p0_policy)
+    assert st_pol == 200 and res_pol["ok"] is True, res_pol
+
+    p0_journal = json.loads(m_jrn.group(1))
+    st_jrn, res_jrn = server._apply_journal_update(p0_journal)
+    assert st_jrn == 200 and res_jrn["ok"] is True, res_jrn
+
+    # 2) Common 4B quirks (side="LONG", flat fields, numeric strings, missing idempotency_key/snapshot_id)
+    quirk_flat = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "symbol": "solusdt",
+        "side": "LONG",
+        "order_type": "limit",
+        "entry_price": "99.0",
+        "sl_price": "97.0",
+        "tp_price": "103.5",
+        "margin_vst": "25",
+        "leverage": "5x",
+        "confidence": "0.78",
+        "regime_read": "TREND_UP above VWAP",
+        "primary_edge": "Positive EV + OI support",
+        "counter_thesis": "BTC drop invalidates",
+        "rationale": "normalized 4B payload",
+    }
+    st_q, res_q = server._mutate(quirk_flat)
+    assert st_q == 200 and res_q["ok"] is True, res_q
+
+    # 3) Pre-Veto (LIQ_BEFORE_SL) is STILL strictly enforced after normalization
+    quirk_liq = dict(quirk_flat, symbol="btcusdt", sl_price="50.0", leverage="25")
+    st_liq, res_liq = server._mutate(quirk_liq)
+    assert st_liq == 422 and res_liq["ok"] is False and "LIQ_BEFORE_SL" in res_liq["code"], res_liq

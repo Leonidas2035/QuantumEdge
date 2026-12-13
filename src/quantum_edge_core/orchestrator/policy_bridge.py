@@ -15,6 +15,7 @@ from pathlib import Path
 import secrets
 import stat
 import time
+import uuid
 from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -151,6 +152,7 @@ class DaemonPolicyBridgeServer:
         }
         self._start_equity_vst: float | None = None
         self._peak_equity_vst: float | None = None
+        self._startup_journal_reconciled = False
         self._server = None
         self._token_fd = None
         self._token = ""
@@ -482,6 +484,12 @@ class DaemonPolicyBridgeServer:
             return None
         cutoff_on, cutoff_reason = self._check_entry_cutoff()
         live_status = self._position_status()
+        if isinstance(live_status, Mapping):
+            self.journal.reconcile_with_provider_truth(
+                live_status,
+                grace_sec=0.0 if not self._startup_journal_reconciled else 60.0,
+            )
+            self._startup_journal_reconciled = True
         price_map = {
             sym: (info or {}).get("px")
             for sym, info in (self._snapshot.get("pairs_summary") or {}).items()
@@ -714,10 +722,11 @@ class DaemonPolicyBridgeServer:
             pre_veto, pre_code = evaluate_deterministic_pre_veto(risk_brief)
             if pre_veto and pre_code:
                 self.deterministic_pre_vetos += 1
+                hint = " | Set |tp_price-entry| >= 1.8*|entry-sl|" if "NEG_EV" in pre_code else ""
                 return result(
                     False,
                     pre_code,
-                    detail=f"{pre_code}: liq_before_sl={risk_brief.get('liq_before_sl')}, positive_ev_after_costs={risk_brief.get('positive_ev_after_costs')}, net_r_multiple={risk_brief.get('net_r_multiple')}",
+                    detail=f"{pre_code}: liq_before_sl={risk_brief.get('liq_before_sl')}, positive_ev_after_costs={risk_brief.get('positive_ev_after_costs')}, net_r_multiple={risk_brief.get('net_r_multiple')}{hint}",
                 )
             if self.drift_alert_active and decision.get("margin_vst") is not None:
                 drift_cap = round(self.budget_envelope.pair_budget_vst * self.budget_envelope.core_margin_cap_pct * 0.5, 4)
@@ -1036,6 +1045,32 @@ class DaemonPolicyBridgeServer:
         payload = {k: v for k, v in data.items() if k in allowed}
         if "thesis" in data and "entry_thesis" not in payload:
             payload["entry_thesis"] = data["thesis"]
+        if "tactic" in payload and isinstance(payload["tactic"], str):
+            tactic_raw = payload["tactic"].strip().upper()
+            tactic_aliases = {
+                "T1": "T1_TREND_PULLBACK",
+                "T1_EV_ENTRY": "T1_TREND_PULLBACK",
+                "TREND_PULLBACK": "T1_TREND_PULLBACK",
+                "T2": "T2_BREAKOUT_INTERCEPT",
+                "BREAKOUT": "T2_BREAKOUT_INTERCEPT",
+                "BREAKOUT_INTERCEPT": "T2_BREAKOUT_INTERCEPT",
+                "T3": "T3_RANGE_SWEEP",
+                "RANGE_SWEEP": "T3_RANGE_SWEEP",
+            }
+            payload["tactic"] = tactic_aliases.get(tactic_raw, tactic_raw)
+        if "conviction_tier" in payload and isinstance(payload["conviction_tier"], str):
+            payload["conviction_tier"] = payload["conviction_tier"].strip().upper()
+        if "status" in payload and isinstance(payload["status"], str):
+            payload["status"] = payload["status"].strip().upper()
+        if "symbol" in payload and isinstance(payload["symbol"], str):
+            payload["symbol"] = payload["symbol"].strip().upper()
+        if "pillars_passed" in payload and isinstance(payload["pillars_passed"], str):
+            payload["pillars_passed"] = [
+                p.strip() for p in payload["pillars_passed"].replace(",", " ").split() if p.strip()
+            ]
+        for str_key in ("tp_plan", "contingency_plan", "entry_thesis", "outcome_notes"):
+            if str_key in payload and payload[str_key] is not None and not isinstance(payload[str_key], str):
+                payload[str_key] = str(payload[str_key])
         plan_id = str(payload.get("plan_id") or "").strip()
         try:
             if plan_id and self.journal.get_entry(plan_id) is not None and "symbol" not in payload:
@@ -1047,7 +1082,14 @@ class DaemonPolicyBridgeServer:
                     payload["plan_id"] = f"plan-{sym_slug}-{int(time.time())}"
                 entry = self.journal.upsert_entry(payload)
         except (ValidationError, KeyError, ValueError, TypeError) as exc:
-            return 422, {"ok": False, "code": "INVALID_JOURNAL_ENTRY", "detail": str(exc)[:240]}
+            return 422, {
+                "ok": False,
+                "code": "INVALID_JOURNAL_ENTRY",
+                "detail": (
+                    f"{str(exc)[:180]} | Valid tactic: T1_TREND_PULLBACK|T2_BREAKOUT_INTERCEPT|T3_RANGE_SWEEP; "
+                    "tier: TIER_A|TIER_B|TIER_C; pillars_passed: list[str]"
+                ),
+            }
         if self.event_sink is not None:
             try:
                 self.event_sink("DIRECTOR_JOURNAL_UPDATE", {"plan_id": entry.plan_id, "symbol": entry.symbol, "status": entry.status})
@@ -1098,8 +1140,74 @@ class DaemonPolicyBridgeServer:
                 pass
         return 200, {"ok": True, "code": "WAKEUP_SCHEDULED", "wakeup_schedule": dict(self.wakeup_schedule)}
 
+    def _normalize_policy_request_data(self, raw_data: Mapping[str, Any]) -> dict[str, Any]:
+        """Normalize common 4B model payload quirks without weakening any risk or Pre-Veto guard."""
+        data = dict(raw_data)
+        if not str(data.get("idempotency_key") or "").strip():
+            data["idempotency_key"] = f"auto-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+        if not str(data.get("snapshot_id") or "").strip() and self._recent_snapshots:
+            latest_sid, latest_ts = self._recent_snapshots[-1]
+            if (time.monotonic() - latest_ts) <= self.snapshot_max_age_sec:
+                data["snapshot_id"] = latest_sid
+        payload = dict(data["payload"]) if isinstance(data.get("payload"), Mapping) else {}
+        trade_keys = set(TradeDecisionV2.model_fields) | {"side"}
+        for key in list(data.keys()):
+            if key not in ("kind", "idempotency_key", "snapshot_id", "symbol", "payload", "rationale") and key in trade_keys:
+                val = data.pop(key)
+                if key not in payload:
+                    payload[key] = val
+        top_sym = str(data.get("symbol") or payload.get("symbol") or "").strip().upper()
+        if top_sym:
+            data["symbol"] = top_sym
+            if data.get("kind") == "SUBMIT_TRADE_INTENT" and not str(payload.get("symbol") or "").strip():
+                payload["symbol"] = top_sym
+        if data.get("kind") == "SUBMIT_TRADE_INTENT":
+            if not str(payload.get("action") or "").strip() and isinstance(payload.get("side"), str):
+                side_u = payload["side"].strip().upper()
+                if side_u in ("LONG", "BUY"):
+                    payload["action"] = "OPEN_LONG"
+                elif side_u in ("SHORT", "SELL"):
+                    payload["action"] = "OPEN_SHORT"
+            elif isinstance(payload.get("action"), str):
+                act_u = payload["action"].strip().upper()
+                if act_u in ("LONG", "BUY"):
+                    payload["action"] = "OPEN_LONG"
+                elif act_u in ("SHORT", "SELL"):
+                    payload["action"] = "OPEN_SHORT"
+                else:
+                    payload["action"] = act_u
+            if isinstance(payload.get("order_type"), str):
+                payload["order_type"] = payload["order_type"].strip().upper()
+            for fkey in ("entry_price", "sl_price", "tp_price", "margin_vst", "confidence", "invalidation_price"):
+                if isinstance(payload.get(fkey), str):
+                    try:
+                        payload[fkey] = float(payload[fkey].strip())
+                    except ValueError:
+                        pass
+            if isinstance(payload.get("leverage"), str):
+                try:
+                    payload["leverage"] = int(float(payload["leverage"].strip().rstrip("xX")))
+                except ValueError:
+                    pass
+            elif isinstance(payload.get("leverage"), float) and payload["leverage"].is_integer():
+                payload["leverage"] = int(payload["leverage"])
+        data["payload"] = payload
+        return data
+
     def _mutate(self, data):
-        req = PolicyBridgeRequestV1.model_validate(data)
+        if not isinstance(data, Mapping):
+            return 422, {"ok": False, "code": "INVALID_POLICY_OR_INTENT", "detail": "Request body must be a JSON object"}
+        try:
+            normalized = self._normalize_policy_request_data(data)
+            req = PolicyBridgeRequestV1.model_validate(normalized)
+        except ValidationError as exc:
+            fields = [".".join(map(str, error["loc"])) for error in exc.errors(include_input=False)]
+            return 422, {
+                "ok": False,
+                "code": "INVALID_POLICY_OR_INTENT",
+                "missing_fields": fields,
+                "detail": "Fix top-level fields: " + ", ".join(fields),
+            }
         now = time.monotonic()
         signature = hashlib.sha256(_encode(req.model_dump(mode="json"))).digest()
         while self._results and now - next(iter(self._results.values()))[0] >= 3600:
@@ -1125,7 +1233,8 @@ class DaemonPolicyBridgeServer:
         except ValidationError as exc:
             fields = [".".join(map(str, error["loc"])) for error in exc.errors(include_input=False)]
             response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT",
-                        "missing_fields": fields, "detail": "Correct payload fields: " + ", ".join(fields)}
+                        "missing_fields": fields,
+                        "detail": "Missing/invalid payload fields: " + ", ".join(fields) + " (SUBMIT_TRADE_INTENT requires payload.{symbol,action,order_type,entry_price,sl_price,tp_price,margin_vst,leverage,confidence,regime_read,primary_edge,counter_thesis})"}
         except (ValueError, TypeError) as exc:
             response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT", "detail": f"{type(exc).__name__}: {str(exc)[:180]}"}
         except Exception as exc:
