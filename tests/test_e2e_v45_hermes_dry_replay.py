@@ -798,3 +798,69 @@ def test_p0_examples_4b_normalization_and_ghost_journal_reconciliation(tmp_path:
     quirk_liq = dict(quirk_flat, symbol="btcusdt", sl_price="50.0", leverage="25")
     st_liq, res_liq = server._mutate(quirk_liq)
     assert st_liq == 422 and res_liq["ok"] is False and "LIQ_BEFORE_SL" in res_liq["code"], res_liq
+
+
+def test_neg_ev_returns_min_tp_price_and_retry_passes(tmp_path: Path) -> None:
+    """Verify ~1:1 R:R intent gets DETERMINISTIC_PRE_VETO_NEG_EV with details.min_tp_price that passes on retry."""
+    venue = build_venue_profile("BINGX_VST")
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    paper = PaperExchangeClient()
+    guard = LeanRiskGuard(RiskConfig(
+        allowed_symbols=list(SEVEN_PAIRS),
+        max_margin_vst=400.0,
+        max_leverage=25,
+        max_notional_per_pair_vst=10_000.0,
+        max_open_positions=7,
+        trading_style="standard",
+    ))
+    executor = LeanExecutor(
+        exchange_client=paper,
+        risk_guard=guard,
+        ledger=ledger,
+        order_fsm=fsm,
+        allow_hedge=True,
+        allow_same_side_dca=False,
+        capital_budget_vst=1000.0,
+    )
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True)
+    server = DaemonPolicyBridgeServer(
+        port=0, token_file=tmp_path / "bridge.token", allowed_symbols=SEVEN_PAIRS,
+        bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue, watcher=watcher,
+        mode="external-tui", dry_run=True, trading_journal=TradingJournal(ram_dir=tmp_path / "journal"),
+        budget_envelope=PairBudgetEnvelope(pair_budget_vst=1000.0), snapshot_format="v45",
+    )
+    bundle = _make_dry_bundle(eth_price=1467.4)
+    server.publish(bundle)
+
+    bad_rr = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "idempotency_key": "neg-ev-1to1",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 1467.4,
+            "sl_price": 1400.0,
+            "tp_price": 1534.4,
+            "margin_vst": 25.0,
+            "leverage": 5,
+            "confidence": 0.78,
+            "regime_read": "RANGE above support",
+            "primary_edge": "EV_L=+38 + absorption",
+            "counter_thesis": "Break below 1400 invalidates",
+        },
+    }
+    st1, res1 = server._mutate(bad_rr)
+    assert st1 == 422 and res1["ok"] is False and res1["code"] == "DETERMINISTIC_PRE_VETO_NEG_EV", res1
+    min_tp = res1["details"]["min_tp_price"]
+    assert min_tp >= 1592.0 and f"Set tp_price >= {min_tp} and retry" in res1["detail"]
+
+    retry_req = dict(bad_rr, idempotency_key="neg-ev-retry-ok")
+    retry_req["payload"] = dict(bad_rr["payload"], tp_price=min_tp)
+    st2, res2 = server._mutate(retry_req)
+    assert st2 == 200 and res2["ok"] is True, res2

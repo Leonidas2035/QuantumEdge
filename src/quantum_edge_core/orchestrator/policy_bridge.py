@@ -82,6 +82,7 @@ class PolicyBridgeResponseV1(BaseModel):
     guard_reason: str | None = None
     missing_fields: list[str] = Field(default_factory=list)
     plan_id: str | None = None
+    details: dict[str, Any] | None = None
 
 
 def _encode(obj: dict) -> bytes:
@@ -655,10 +656,10 @@ class DaemonPolicyBridgeServer:
         spread: float | None,
         dca_level_limit: int | None = None,
     ) -> dict[str, Any]:
-        def result(ok, code, order_status=None, detail=None, plan_id=None):
+        def result(ok, code, order_status=None, detail=None, plan_id=None, details=None):
             return PolicyBridgeResponseV1(
                 ok=ok, code=code, order_status=order_status,
-                detail=detail, guard_reason=detail, plan_id=plan_id,
+                detail=detail, guard_reason=detail, plan_id=plan_id, details=details,
             ).model_dump(exclude_none=True)
 
         clean_payload = {
@@ -722,11 +723,35 @@ class DaemonPolicyBridgeServer:
             pre_veto, pre_code = evaluate_deterministic_pre_veto(risk_brief)
             if pre_veto and pre_code:
                 self.deterministic_pre_vetos += 1
-                hint = " | Set |tp_price-entry| >= 1.8*|entry-sl|" if "NEG_EV" in pre_code else ""
+                hint = ""
+                err_details: dict[str, Any] | None = None
+                if "NEG_EV" in pre_code:
+                    sl_bps = float(risk_brief.get("sl_dist_bps") or 0.0)
+                    cost_bps = float(risk_brief.get("round_trip_cost_bps") or 0.0)
+                    target_tp_bps = max(1.85 * sl_bps, 1.05 * (sl_bps + cost_bps) + cost_bps)
+                    raw_min_tp = (
+                        float(entry) * (1.0 + target_tp_bps / 10_000.0)
+                        if side == "LONG"
+                        else float(entry) * (1.0 - target_tp_bps / 10_000.0)
+                    )
+                    if raw_min_tp > 0.0:
+                        min_tp_price = self.venue.quantize_price(
+                            req.symbol,
+                            raw_min_tp,
+                            "CEIL" if side == "LONG" else "FLOOR",
+                        )
+                        op = ">=" if side == "LONG" else "<="
+                        hint = f" | Set tp_price {op} {min_tp_price} and retry"
+                        err_details = {
+                            "min_tp_price": min_tp_price,
+                            "net_r_multiple": risk_brief.get("net_r_multiple"),
+                            "side": side,
+                        }
                 return result(
                     False,
                     pre_code,
                     detail=f"{pre_code}: liq_before_sl={risk_brief.get('liq_before_sl')}, positive_ev_after_costs={risk_brief.get('positive_ev_after_costs')}, net_r_multiple={risk_brief.get('net_r_multiple')}{hint}",
+                    details=err_details,
                 )
             if self.drift_alert_active and decision.get("margin_vst") is not None:
                 drift_cap = round(self.budget_envelope.pair_budget_vst * self.budget_envelope.core_margin_cap_pct * 0.5, 4)
@@ -803,10 +828,10 @@ class DaemonPolicyBridgeServer:
         )
 
     def _apply(self, req):
-        def result(ok, code, order_status=None, detail=None, plan_id=None):
+        def result(ok, code, order_status=None, detail=None, plan_id=None, details=None):
             return PolicyBridgeResponseV1(
                 ok=ok, code=code, order_status=order_status,
-                detail=detail, guard_reason=detail, plan_id=plan_id,
+                detail=detail, guard_reason=detail, plan_id=plan_id, details=details,
             ).model_dump(exclude_none=True)
 
         if req.symbol and req.symbol not in self.allowed_symbols:
