@@ -690,6 +690,8 @@ class DaemonPolicyBridgeServer:
             return result(False, reason.split("(", 1)[0], detail=reason)
         decision = intent.to_lean_decision_dict(decision_id, active_position_side=side)
         legs = [p for p in status.get("open_positions") or [] if p.get("symbol") == req.symbol]
+        auto_sized = False
+        risk_at_sl_vst: float | None = None
         if opening:
             entry = decision.get("entry_price") if intent.order_type == "LIMIT" else ref
             entry = entry or ref
@@ -700,8 +702,40 @@ class DaemonPolicyBridgeServer:
                     "INVALID_ENTRY_BRACKET",
                     detail=f"Invalid {side} bracket around entry={entry}: sl_price={intent.sl_price}, tp_price={intent.tp_price}",
                 )
-            # Hard Deterministic Pre-Veto (LIQ_BEFORE_SL + NEG_EV) before LeanExecutor
             eff_lev = int(intent.leverage or guard.config.max_leverage or 25)
+            sl_frac = max(abs(float(entry) - float(intent.sl_price)) / float(entry), 1e-6)
+            if intent.margin_vst is None or float(intent.margin_vst) <= 25.0:
+                pair_budget = float(guard.config.pair_capital_budget_vst or self.budget_envelope.pair_budget_vst or 1000.0)
+                min_risk = float(getattr(guard.config, "min_risk_per_trade_vst", 25.0) or 25.0)
+                max_risk = float(getattr(guard.config, "max_risk_per_trade_vst", 40.0) or 40.0)
+                r_pct = float(getattr(guard.config, "risk_per_trade_r_pct", 0.05) or 0.05)
+                cppi_raw = ((self._snapshot or {}).get("cppi_status") or {}).get("multiplier", 1.0)
+                try:
+                    cppi_mult = min(1.0, max(0.25, float(cppi_raw)))
+                except (TypeError, ValueError):
+                    cppi_mult = 1.0
+                base_risk = max(min_risk, min(max_risk, pair_budget * r_pct))
+                target_risk_vst = max(10.0, base_risk * cppi_mult)
+                max_notional = min(
+                    float(getattr(guard.config, "max_notional_per_pair_vst", 10_000.0) or 10_000.0),
+                    pair_budget * float(getattr(guard.config, "max_effective_leverage_per_pair", 10.0) or 10.0),
+                )
+                notional = min(target_risk_vst / sl_frac, max_notional)
+                max_lev = int(guard.config.max_leverage or 25)
+                max_margin = min(
+                    float(guard.config.max_margin_vst or 400.0),
+                    pair_budget * float(self.budget_envelope.core_margin_cap_pct or 0.40),
+                )
+                if notional > max_margin * max_lev:
+                    notional = max_margin * max_lev
+                req_lev = int(intent.leverage or 10)
+                eff_lev = min(max_lev, max(req_lev, int(math.ceil(notional / max(max_margin, 1e-6)))))
+                auto_margin = round(max(10.0, min(max_margin, notional / max(eff_lev, 1))), 2)
+                decision["margin_vst"] = auto_margin
+                decision["leverage"] = eff_lev
+                auto_sized = True
+                risk_at_sl_vst = round(auto_margin * eff_lev * sl_frac, 2)
+            # Hard Deterministic Pre-Veto (LIQ_BEFORE_SL + NEG_EV) before LeanExecutor
             risk_brief = build_deterministic_risk_brief(
                 symbol=req.symbol,
                 side=side,
@@ -825,6 +859,18 @@ class DaemonPolicyBridgeServer:
             order.status,
             order.error,
             plan_id=plan_id,
+            details={
+                "action": intent.action,
+                "order_type": intent.order_type,
+                "entry_price": decision.get("entry_price"),
+                "sl_price": decision.get("sl_price"),
+                "tp_price": decision.get("tp_price"),
+                "margin_vst": decision.get("margin_vst"),
+                "leverage": decision.get("leverage"),
+                "exchange_order_id": order.exchange_order_id or order.client_order_id,
+                "auto_sized": auto_sized,
+                **({"risk_at_sl_vst": risk_at_sl_vst} if risk_at_sl_vst is not None else {}),
+            } if accepted else None,
         )
 
     def _apply(self, req):

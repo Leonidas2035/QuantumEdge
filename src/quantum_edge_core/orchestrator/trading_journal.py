@@ -137,6 +137,16 @@ class TradingJournal:
             validated = entry.model_copy(update={"updated_at_utc": _utc_now_iso()})
         else:
             data = dict(entry)
+            plan_id = str(data.get("plan_id") or "").strip()
+            existing = self._entries.get(plan_id) if plan_id else None
+            if existing is not None:
+                prev = existing.model_dump(mode="json")
+                for keep_none in ("entry_price", "sl_price", "tp_price", "order_id", "side"):
+                    if data.get(keep_none) is None and prev.get(keep_none) is not None:
+                        data[keep_none] = prev[keep_none]
+                for keep_str in ("tp_plan", "entry_thesis", "contingency_plan", "outcome_notes"):
+                    if not str(data.get(keep_str) or "").strip() and str(prev.get(keep_str) or "").strip():
+                        data[keep_str] = prev[keep_str]
             data["symbol"] = str(data.get("symbol") or "").strip().upper()
             data["updated_at_utc"] = _utc_now_iso()
             validated = JournalEntry.model_validate(data)
@@ -151,6 +161,8 @@ class TradingJournal:
         merged = existing.model_dump(mode="json")
         for key, val in updates.items():
             if val is not None and key in JournalEntry.model_fields:
+                if key in ("tp_plan", "entry_thesis", "contingency_plan", "outcome_notes", "order_id", "side") and isinstance(val, str) and not val.strip() and merged.get(key):
+                    continue
                 merged[key] = val
         merged["updated_at_utc"] = _utc_now_iso()
         updated = JournalEntry.model_validate(merged)
@@ -198,29 +210,40 @@ class TradingJournal:
             return []
         if "open_positions" not in status or "open_orders" not in status:
             return []
-        active_syms: set[str] = set()
+        active_pos_syms: set[str] = set()
         for pos in status.get("open_positions") or []:
             if isinstance(pos, Mapping):
                 sym = str(pos.get("symbol") or "").strip().upper()
                 qty = pos.get("qty", pos.get("contracts", pos.get("positionAmt", 0)))
                 try:
                     if sym and abs(float(qty or 0)) > 0:
-                        active_syms.add(sym)
+                        active_pos_syms.add(sym)
                 except (TypeError, ValueError):
                     if sym:
-                        active_syms.add(sym)
+                        active_pos_syms.add(sym)
+        active_entry_order_syms: set[str] = set()
+        all_order_syms: set[str] = set()
         for order in status.get("open_orders") or []:
             if isinstance(order, Mapping):
                 sym = str(order.get("symbol") or "").strip().upper()
                 if sym:
-                    active_syms.add(sym)
+                    all_order_syms.add(sym)
+                    is_ro = bool(order.get("reduceOnly") or order.get("ro"))
+                    if not is_ro:
+                        active_entry_order_syms.add(sym)
 
         now_dt = datetime.now(timezone.utc)
         reconciled: list[str] = []
         for entry in list(self.list_active_entries()):
             sym = entry.symbol.strip().upper()
-            if sym in active_syms:
-                continue
+            if entry.status == "PENDING_LIMIT":
+                if sym in active_entry_order_syms:
+                    continue
+                note = f"RECONCILED_FLAT_PENDING: 0 open non-reduceOnly entry orders for {sym}"
+            else:
+                if sym in active_pos_syms or sym in all_order_syms:
+                    continue
+                note = f"RECONCILED_FLAT: provider_truth pos=0, ord=0 for {sym}"
             if grace_sec > 0.0:
                 try:
                     updated_dt = datetime.fromisoformat(entry.updated_at_utc)
@@ -232,9 +255,7 @@ class TradingJournal:
                     pass
             merged = entry.model_dump(mode="json")
             merged["status"] = "CANCELLED"
-            merged["outcome_notes"] = (
-                f"RECONCILED_FLAT: provider_truth pos=0, ord=0 for {sym}"
-            )
+            merged["outcome_notes"] = note
             merged["updated_at_utc"] = _utc_now_iso()
             self._entries[entry.plan_id] = JournalEntry.model_validate(merged)
             reconciled.append(entry.plan_id)

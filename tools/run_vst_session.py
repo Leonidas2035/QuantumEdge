@@ -479,6 +479,24 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         lines.append("- No watcher mutations triggered.")
     lines.append(f"- **Exit Cleanup:** `{json.dumps(summary.get('exit_cleanup') or {}, sort_keys=True)}`")
 
+    policy_actions = list(summary.get("policy_executed_actions") or [])
+    lines.extend(["", "## PolicyBridge Executed Actions"])
+    if not policy_actions:
+        lines.append("- No PolicyBridge trade mutations executed.")
+    else:
+        lines.append("| UTC | Kind | Symbol | Action | Entry / SL / TP | Margin / Lev | Order ID | Status |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        for pa in policy_actions:
+            d = pa.get("details") if isinstance(pa.get("details"), dict) else pa
+            esl_tp = f"{d.get('entry_price') or '-'} / {d.get('sl_price') or '-'} / {d.get('tp_price') or '-'}"
+            m_lev = f"{d.get('margin_vst') or '-'} / {d.get('leverage') or '-'}x"
+            oid = d.get("exchange_order_id") or pa.get("order_id") or "-"
+            act = d.get("action") or pa.get("action") or "-"
+            lines.append(
+                f"| `{pa.get('ts_utc', '-')}` | `{pa.get('kind', '-')}` | `{pa.get('symbol', '-')}` | "
+                f"`{act}` | `{esl_tp}` | `{m_lev}` | `{oid}` | `{pa.get('order_status') or pa.get('code') or '-'}` |"
+            )
+
     lines.extend(["", "## 6. Cycle Errors, Rate-Limit Retries & Crash Traceback"])
     lines.append(f"- **Total Cycle Errors:** `{len(errors)}` | **BingX Rate-Limit Retries:** `{api.get('rate_limit_retries', 0)}`")
     for err in errors:
@@ -1208,13 +1226,27 @@ async def run_persistent_session(
 
     from quantum_edge_core.evaluation.alpha_attribution import StandardizedPageHinkley
 
+    policy_executed_actions: list[dict[str, Any]] = []
+
+    def _handle_bridge_event(kind: str, payload: dict[str, Any]) -> None:
+        _append_durable_event(event_log_path, kind, payload)
+        if kind == "DIRECTOR_MUTATION" and payload.get("ok") is True and payload.get("kind") in (
+            "SUBMIT_TRADE_INTENT",
+            "PYRAMID_ADD",
+            "MANAGE_LIMIT_ORDER",
+        ):
+            policy_executed_actions.append({
+                "ts_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                **payload,
+            })
+
     drift_detector = StandardizedPageHinkley()
     policy_bridge = DaemonPolicyBridgeServer(
         port=policy_port, token_file=getattr(args, "policy_bridge_token_file", "/dev/shm/quantumedge/policy_bridge.token"),
         allowed_symbols=symbols, bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue_profile,
         watcher=watcher, mode=director_mode, dry_run=dry_run,
         snapshot_max_age_sec=max(15, min(180, float(args.cycle_interval_sec) * 1.5)),
-        event_sink=lambda kind, payload: _append_durable_event(event_log_path, kind, payload),
+        event_sink=_handle_bridge_event,
         snapshot_format=snapshot_format,
         assembler=assembler,
         trading_journal=TradingJournal(ram_dir=args.journal_path.parent),
@@ -1481,6 +1513,7 @@ async def run_persistent_session(
             "dual_router_telemetry": (
                 dual_router.telemetry_snapshot() if dual_router is not None else None
             ),
+            "policy_executed_actions": list(policy_executed_actions),
         }
 
     async def _flush_incremental_outputs(

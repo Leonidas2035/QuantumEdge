@@ -203,6 +203,7 @@ class PositionProtectionWatcher:
         self._harvest_pending: set[tuple[str, str]] = set()
         self._last_feed_ts = time.time()
         self._be_moved_positions: dict[tuple[str, str], float] = {}
+        self._trailing_tier_by_pos: dict[tuple[str, str], tuple[float, int]] = {}
         self._position_first_seen_ts: dict[tuple[str, str], float] = {}
         self.last_mode: Literal["ACTIVE", "IDLE"] = "IDLE"
         self.next_sleep_sec: float = self.interval_sec
@@ -787,6 +788,8 @@ class PositionProtectionWatcher:
         self._harvest_pending.intersection_update(active_pos_keys)
         for stale_key in [k for k in self._be_moved_positions if k not in active_pos_keys]:
             del self._be_moved_positions[stale_key]
+        for stale_key in [k for k in self._trailing_tier_by_pos if k not in active_pos_keys]:
+            del self._trailing_tier_by_pos[stale_key]
         for stale_ptp in [k for k in self._partial_tp_done if k not in active_pos_keys]:
             del self._partial_tp_done[stale_ptp]
         for stale_seen in [k for k in self._position_first_seen_ts if k not in active_pos_keys]:
@@ -1324,8 +1327,6 @@ class PositionProtectionWatcher:
             pos_side = "LONG" if is_long else "SHORT"
             pos_key = (sym, pos_side)
             rounded_entry = round(entry, 6)
-            if self._be_moved_positions.get(pos_key) == rounded_entry:
-                continue
 
             fav_move_pct = (
                 (mark - entry) / entry * 100.0
@@ -1333,16 +1334,39 @@ class PositionProtectionWatcher:
                 else (entry - mark) / entry * 100.0
             )
             orphan_profit = sym in getattr(self, "_dual_lock_symbols", set()) and fav_move_pct > 0
-            if fav_move_pct < self.breakeven_trigger_pct and not orphan_profit:
+
+            # Determine initial 1R risk distance for stepped trailing SL
+            init_sl = self._planned_sl_by_pos.get(pos_key)
+            r_dist = abs(entry - init_sl) if (init_sl is not None and abs(entry - init_sl) > 1e-9) else 0.0
+            current_r = (((mark - entry) if is_long else (entry - mark)) / r_dist) if r_dist > 0.0 else 0.0
+
+            if r_dist > 0.0 and current_r >= 2.2:
+                tier_level, lock_r, step_tag = 3, 1.4, "TRAILED_SL_R22"
+            elif r_dist > 0.0 and current_r >= 1.5:
+                tier_level, lock_r, step_tag = 2, 0.75, "TRAILED_SL_R15"
+            elif r_dist > 0.0 and current_r >= 1.0:
+                tier_level, lock_r, step_tag = 1, 0.25, "TRAILED_SL_R1"
+            elif fav_move_pct >= self.breakeven_trigger_pct or orphan_profit:
+                tier_level, lock_r, step_tag = 0, None, "MOVED_BE_SL"
+            else:
                 continue
 
-            raw_target_be = (
-                entry * (1.0 + self.breakeven_offset_pct / 100.0)
-                if is_long
-                else entry * (1.0 - self.breakeven_offset_pct / 100.0)
-            )
+            if tier_level == 0 and self._be_moved_positions.get(pos_key) == rounded_entry:
+                continue
+            prev_tier = self._trailing_tier_by_pos.get(pos_key)
+            if prev_tier is not None and prev_tier[0] == rounded_entry and prev_tier[1] >= tier_level:
+                continue
+
+            if lock_r is not None:
+                raw_target_be = (entry + lock_r * r_dist) if is_long else (entry - lock_r * r_dist)
+            else:
+                raw_target_be = (
+                    entry * (1.0 + self.breakeven_offset_pct / 100.0)
+                    if is_long
+                    else entry * (1.0 - self.breakeven_offset_pct / 100.0)
+                )
             target_be_sl = self._quantize_price(sym, raw_target_be, pos_side)
-            # Ensure target breakeven stop stays strictly behind current mark price
+            # Ensure target stop stays strictly behind current mark price
             if (is_long and target_be_sl >= mark) or (is_short and target_be_sl <= mark):
                 continue
 
@@ -1361,8 +1385,8 @@ class PositionProtectionWatcher:
             if has_sl and not managed_sl_orders:
                 continue
 
-            # If a qe-be-* SL order already exists on exchange for this position, mark idempotent and skip
-            if any(
+            # If a qe-be-* SL order already exists on exchange for BE tier, mark idempotent and skip
+            if tier_level == 0 and any(
                 str(
                     sl_ord.get("clientOrderId")
                     or (sl_ord.get("info") or {}).get("clientOrderId")
@@ -1374,6 +1398,7 @@ class PositionProtectionWatcher:
                 for sl_ord in managed_sl_orders
             ):
                 self._be_moved_positions[pos_key] = rounded_entry
+                self._trailing_tier_by_pos[pos_key] = (rounded_entry, 0)
                 continue
 
             old_sl_id: str | None = None
@@ -1419,7 +1444,9 @@ class PositionProtectionWatcher:
                     continue
 
             if self.dry_run:
-                actions_taken.append(f"DRY_WOULD_MOVE_BE_SL:{sym}->{target_be_sl}")
+                self._trailing_tier_by_pos[pos_key] = (rounded_entry, tier_level)
+                dry_tag = "DRY_WOULD_MOVE_BE_SL" if tier_level == 0 else f"DRY_{step_tag}"
+                actions_taken.append(f"{dry_tag}:{sym}->{target_be_sl}")
             else:
                 await asyncio.to_thread(
                     move_vst_stop_loss,
@@ -1433,7 +1460,8 @@ class PositionProtectionWatcher:
                     decision_id=f"{int(now_ts)}",
                 )
                 self._be_moved_positions[pos_key] = rounded_entry
-                actions_taken.append(f"MOVED_BE_SL:{sym}->{target_be_sl}")
+                self._trailing_tier_by_pos[pos_key] = (rounded_entry, tier_level)
+                actions_taken.append(f"{step_tag}:{sym}->{target_be_sl}")
 
         remaining_orders_list = [
             o

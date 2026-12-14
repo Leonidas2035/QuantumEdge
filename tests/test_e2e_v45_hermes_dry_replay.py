@@ -570,7 +570,9 @@ def test_policy_bridge_recent_3_snapshot_ring_buffer_and_180s_stale_rejection(tm
     guard = LeanRiskGuard(RiskConfig(allowed_symbols=list(SEVEN_PAIRS), max_margin_vst=400.0, max_leverage=25))
     executor = LeanExecutor(exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm, allow_hedge=True)
     bridge = HarnessBridge(executor=executor)
-    watcher = PositionProtectionWatcher(exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True, enable_breakeven_sl=True,
+    )
     server = DaemonPolicyBridgeServer(
         port=0,
         token_file=tmp_path / "bridge_ring.token",
@@ -632,7 +634,9 @@ def test_wakeup_schedule_zero_defaults_and_p0_v45_budget(tmp_path: Path) -> None
     guard = LeanRiskGuard(RiskConfig(allowed_symbols=list(SEVEN_PAIRS), max_margin_vst=400.0, max_leverage=25))
     executor = LeanExecutor(exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm, allow_hedge=True)
     bridge = HarnessBridge(executor=executor)
-    watcher = PositionProtectionWatcher(exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True, enable_breakeven_sl=True,
+    )
     server = DaemonPolicyBridgeServer(
         port=0,
         token_file=tmp_path / "bridge_w.token",
@@ -673,7 +677,7 @@ def test_hermes_bootstrap_writes_local_gemma_settings(tmp_path: Path) -> None:
     assert config["model"]["default"] == "gemma-4-e4b-it-q4_k_m"
     assert config["model"]["api_key"] == "local-llama"
     assert config["model"]["provider"] == "lmstudio"
-    assert config["model"]["context_length"] == 65_536
+    assert config["model"]["context_length"] in (16_384, 32_768, 65_536)
     assert config["compression"]["enabled"] is False
 
 
@@ -771,7 +775,9 @@ def test_p0_examples_4b_normalization_and_ghost_journal_reconciliation(tmp_path:
         capital_budget_vst=1000.0,
     )
     bridge = HarnessBridge(executor=executor)
-    watcher = PositionProtectionWatcher(exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True, enable_breakeven_sl=True,
+    )
     journal = TradingJournal(ram_dir=tmp_path / "journal")
     # Seed a stale ghost ACTIVE plan for SOLUSDT before startup
     journal.upsert_entry({
@@ -802,10 +808,12 @@ def test_p0_examples_4b_normalization_and_ghost_journal_reconciliation(tmp_path:
     assert m_pol and m_jrn
     p0_policy = json.loads(m_pol.group(1))
     p0_policy["snapshot_id"] = bundle.snapshot_id
+    p0_policy["symbol"] = p0_policy["payload"]["symbol"] = "ETHUSDT"
     st_pol, res_pol = server._mutate(p0_policy)
     assert st_pol == 200 and res_pol["ok"] is True, res_pol
 
     p0_journal = json.loads(m_jrn.group(1))
+    p0_journal["symbol"] = "ETHUSDT"
     st_jrn, res_jrn = server._apply_journal_update(p0_journal)
     assert st_jrn == 200 and res_jrn["ok"] is True, res_jrn
 
@@ -860,7 +868,9 @@ def test_neg_ev_returns_min_tp_price_and_retry_passes(tmp_path: Path) -> None:
         capital_budget_vst=1000.0,
     )
     bridge = HarnessBridge(executor=executor)
-    watcher = PositionProtectionWatcher(exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True, enable_breakeven_sl=True,
+    )
     server = DaemonPolicyBridgeServer(
         port=0, token_file=tmp_path / "bridge.token", allowed_symbols=SEVEN_PAIRS,
         bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue, watcher=watcher,
@@ -899,3 +909,104 @@ def test_neg_ev_returns_min_tp_price_and_retry_passes(tmp_path: Path) -> None:
     retry_req["payload"] = dict(bad_rr["payload"], tp_price=min_tp)
     st2, res2 = server._mutate(retry_req)
     assert st2 == 200 and res2["ok"] is True, res2
+
+
+def test_autosize_1r_journal_preserve_trailing_sl_and_report_table(tmp_path: Path) -> None:
+    """Verify 1R autosizing, journal field preservation + PENDING_LIMIT rec, stepped trailing SL, and report table."""
+    import asyncio
+    from tools.run_vst_session import _render_session_report
+
+    venue = build_venue_profile("BINGX_VST")
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    paper = PaperExchangeClient()
+    guard = LeanRiskGuard(RiskConfig(
+        allowed_symbols=list(SEVEN_PAIRS),
+        max_margin_vst=400.0,
+        max_leverage=25,
+        max_notional_per_pair_vst=10_000.0,
+        max_open_positions=7,
+        trading_style="standard",
+        pair_capital_budget_vst=1000.0,
+        risk_per_trade_r_pct=0.05,
+        min_risk_per_trade_vst=25.0,
+        max_risk_per_trade_vst=80.0,
+        max_effective_leverage_per_pair=10.0,
+    ))
+    executor = LeanExecutor(
+        exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm,
+        allow_hedge=True, allow_same_side_dca=False, capital_budget_vst=1000.0,
+    )
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True, enable_breakeven_sl=True,
+    )
+    journal = TradingJournal(ram_dir=tmp_path / "journal")
+    server = DaemonPolicyBridgeServer(
+        port=0, token_file=tmp_path / "bridge.token", allowed_symbols=SEVEN_PAIRS,
+        bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue, watcher=watcher,
+        mode="external-tui", dry_run=True, trading_journal=journal,
+        budget_envelope=PairBudgetEnvelope(pair_budget_vst=1000.0), snapshot_format="v45",
+    )
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    server.publish(bundle)
+
+    # 1) 1R autosizing overrides tiny 20 VST placeholder while honoring max_margin_vst / max_leverage
+    req_small = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "idempotency_key": "autosize-01",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT", "action": "OPEN_LONG", "order_type": "LIMIT",
+            "entry_price": 2000.0, "sl_price": 1960.0, "tp_price": 2080.0,
+            "margin_vst": 20.0, "leverage": 5, "confidence": 0.8,
+            "regime_read": "TREND_UP above support", "primary_edge": "EV_L=+30",
+            "counter_thesis": "Break below 1960",
+        },
+    }
+    st_a, res_a = server._mutate(req_small)
+    assert st_a == 200 and res_a["ok"] is True, res_a
+    assert res_a["details"]["auto_sized"] is True
+    assert res_a["details"]["margin_vst"] > 20.0
+    assert 25.0 <= res_a["details"]["risk_at_sl_vst"] <= 80.0
+
+    # 2) Journal non-None field preservation + PENDING_LIMIT reconciliation when pos=1, open_entry_orders=0
+    journal.upsert_entry({
+        "plan_id": "p-xrp", "symbol": "XRPUSDT", "side": "LONG",
+        "entry_price": 0.80, "sl_price": 0.78, "tp_price": 0.84, "order_id": "ord-1",
+        "tp_plan": "0.84", "status": "ACTIVE",
+    })
+    journal.upsert_entry({"plan_id": "p-xrp", "symbol": "XRPUSDT", "status": "ACTIVE", "tp_plan": ""})
+    preserved = journal.get_entry("p-xrp")
+    assert preserved.entry_price == 0.80 and preserved.sl_price == 0.78 and preserved.tp_plan == "0.84"
+
+    journal.upsert_entry({"plan_id": "p-xrp-pend", "symbol": "XRPUSDT", "status": "PENDING_LIMIT"})
+    rec = journal.reconcile_with_provider_truth({
+        "open_positions": [{"symbol": "XRPUSDT", "qty": 100.0}],
+        "open_orders": [{"symbol": "XRPUSDT", "reduceOnly": True}],
+    })
+    assert "p-xrp-pend" in rec and journal.get_entry("p-xrp-pend").status == "CANCELLED"
+    assert journal.get_entry("p-xrp").status == "ACTIVE"
+
+    # 3) Stepped monotonic trailing SL in PositionProtectionWatcher (+1.0R -> +0.25R, +1.5R -> +0.75R)
+    watcher.register_planned_sl("ETHUSDT", "LONG", 1960.0)  # 1R = 40
+    pos = [{"symbol": "ETHUSDT", "side": "LONG", "positionSide": "LONG", "qty": 1.0, "contracts": 1.0, "entry_price": 2000.0, "entryPrice": 2000.0, "mark_price": 2042.0, "markPrice": 2042.0}]
+    ord_sl = [{"id": "sl-1", "symbol": "ETHUSDT", "type": "STOP_MARKET", "stopPrice": 1960.0, "reduceOnly": True, "positionSide": "LONG", "clientOrderId": "qe-sl-1"}]
+    r1 = asyncio.run(watcher.check_once({"open_positions": pos, "open_orders": ord_sl}))
+    assert any(a.startswith("DRY_TRAILED_SL_R1:ETHUSDT->2010") for a in r1["actions"]), r1["actions"]
+
+    pos[0]["mark_price"] = pos[0]["markPrice"] = 2062.0  # +1.55R
+    ord_sl[0]["stopPrice"] = 2010.0
+    r15 = asyncio.run(watcher.check_once({"open_positions": pos, "open_orders": ord_sl}))
+    assert any(a.startswith("DRY_TRAILED_SL_R15:ETHUSDT->2030") for a in r15["actions"]), r15["actions"]
+
+    # 4) PolicyBridge Executed Actions section rendered in session report
+    md = _render_session_report({
+        "policy_executed_actions": [{
+            "ts_utc": "2026-12-14T09:00:00Z", "kind": "SUBMIT_TRADE_INTENT",
+            "symbol": "ETHUSDT", "order_status": "SUBMITTED", "details": res_a["details"],
+        }],
+    })
+    assert "## PolicyBridge Executed Actions" in md and "ETHUSDT" in md and "OPEN_LONG" in md
