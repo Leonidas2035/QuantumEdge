@@ -523,3 +523,57 @@ def test_public_signal_oi_parser_accepts_aliases_and_list_wrapping() -> None:
     assert PublicSignalFeedClient._oi_value({"open_interest": "8"}) == "8"
     assert PublicSignalFeedClient._oi_value([{"sumOpenInterest": "4"}]) == "4"
     assert PublicSignalFeedClient._oi_value([]) is None
+
+
+def test_scenario_engine_trend_dn_alignment_and_t5m_wire_budget() -> None:
+    """Verify ScenarioEngine never emits falling-knife evL>+15 in TREND_DN and T5M fits <2000 SP tokens."""
+    from quantum_edge_core.contracts.optimization import ForecastBundleV1
+    from quantum_edge_core.execution.venue_profile import build_venue_profile
+    from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
+
+    engine = ScenarioEngine(venue=build_venue_profile("BINGX_VST"))
+    fc = ForecastBundleV1(
+        symbol="ETHUSDT",
+        regime_probs={"UP": 0.05, "RANGE": 0.08, "DOWN": 0.87},
+        regime_maturity="ESTABLISHED",
+        regime_entropy=0.45,
+        barrier_probs={"up_first": 0.30, "down_first": 0.48, "neither": 0.22},
+        return_quantiles_bps={"q10": -90.0, "q50": -18.0, "q90": 45.0},
+        expected_mfe_bps={"q50": 55.0, "q90": 95.0},
+        expected_mae_bps={"q50": 65.0, "q90": 110.0},
+        cond_vol_bps=40.0,
+        vol_zscore=0.5,
+    )
+    scenarios = engine.evaluate_from_bundle(
+        symbol="ETHUSDT",
+        forecast=fc,
+        live_spread_bps=2.5,
+        atr_15m_bps=40.0,
+        features={"regime": "TREND_DN", "ker20": 0.52, "vwap_z": -1.5, "resid_alpha_4h_bps": -45.0},
+        range_long_edge_bps=80.0,  # would previously cause falling-knife evL>+15
+        range_short_edge_bps=0.0,
+    )
+    assert scenarios.short_eval.best_ev_bps > scenarios.long_eval.best_ev_bps, scenarios
+    assert scenarios.long_eval.best_ev_bps <= 15.0, scenarios.long_eval
+    assert scenarios.short_eval.best_ev_bps > 0.0, scenarios.short_eval
+
+    # Verify T5M segment appears on PAIR_V2 and 7-pair snapshot stays < 2000 SP tokens
+    bars_5m = [
+        [1_700_000_000_000 + i * 300_000, 2000.0 - i * 0.5, 2002.0 - i * 0.5, 1997.0 - i * 0.5, 1999.0 - i * 0.5, 120.0 + i]
+        for i in range(20)
+    ]
+    ctx = {
+        "market_snapshot": {"last_price": 1989.5, "spread_bps": 2.5},
+        "ohlcv_by_tf": {"5m": bars_5m, "15m": bars_5m},
+        "orderbook": {"bids": [[1989.0, 12.0], [1988.5, 18.0]], "asks": [[1990.0, 10.0], [1990.5, 10.0]]},
+        "microstructure_and_liquidity": {"institutional_features": {"regime": "TREND_DN", "ker20": 0.52, "vwap_z": -1.5}},
+    }
+    rows = [
+        format_pair_v2_wire(sym, ctx, forecast=fc, scenario=scenarios, session="US")
+        for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "LINKUSDT", "AAVEUSDT")
+    ]
+    for row in rows:
+        for tok in ("|T5M:", "vw=", "e9=", "bb=", "sw=", "m5=", "ob=60"):
+            assert tok in row, f"Missing {tok} in {row}"
+    total_sp = estimate_gemini_sp_tokens("\n".join(rows))
+    assert total_sp < 2000, f"7-pair v45_p2_dynamic with T5M exceeded budget: {total_sp}"

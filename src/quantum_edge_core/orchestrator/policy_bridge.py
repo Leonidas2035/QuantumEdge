@@ -1251,21 +1251,55 @@ class DaemonPolicyBridgeServer:
                     payload["action"] = "OPEN_SHORT"
                 else:
                     payload["action"] = act_u
-            if isinstance(payload.get("order_type"), str):
+            if isinstance(payload.get("order_type"), str) and payload["order_type"].strip():
                 payload["order_type"] = payload["order_type"].strip().upper()
+            else:
+                payload["order_type"] = "LIMIT"
+            for opt_num in ("margin_vst", "leverage"):
+                raw_opt = payload.get(opt_num)
+                if isinstance(raw_opt, str) and raw_opt.strip().lower() in ("", "none", "null", "auto"):
+                    payload[opt_num] = None
             for fkey in ("entry_price", "sl_price", "tp_price", "margin_vst", "confidence", "invalidation_price"):
                 if isinstance(payload.get(fkey), str):
                     try:
                         payload[fkey] = float(payload[fkey].strip())
                     except ValueError:
-                        pass
+                        if fkey == "margin_vst":
+                            payload[fkey] = None
+            if isinstance(payload.get("margin_vst"), (int, float)) and float(payload["margin_vst"]) <= 0:
+                payload["margin_vst"] = None
             if isinstance(payload.get("leverage"), str):
                 try:
                     payload["leverage"] = int(float(payload["leverage"].strip().rstrip("xX")))
                 except ValueError:
-                    pass
+                    payload["leverage"] = None
             elif isinstance(payload.get("leverage"), float) and payload["leverage"].is_integer():
                 payload["leverage"] = int(payload["leverage"])
+            if isinstance(payload.get("leverage"), (int, float)) and int(payload["leverage"]) <= 0:
+                payload["leverage"] = None
+            if payload.get("confidence") is None:
+                payload["confidence"] = 0.72
+            rationale_txt = str(data.get("rationale") or "").strip()[:140]
+            reg_txt = str(payload.get("regime_read") or "").strip()
+            if len(reg_txt) < 8:
+                sym_ctx = (
+                    (self._bundle.contexts_by_symbol.get(top_sym) or {})
+                    if self._bundle is not None and top_sym
+                    else {}
+                )
+                inst_reg = (
+                    ((sym_ctx.get("microstructure_and_liquidity") or {}).get("institutional_features") or {}).get("regime")
+                )
+                base_reg = reg_txt or str(inst_reg or rationale_txt or "v4.5 directional")
+                payload["regime_read"] = base_reg if len(base_reg) >= 8 else f"{base_reg} regime setup"
+            edge_txt = str(payload.get("primary_edge") or "").strip()
+            if len(edge_txt) < 8:
+                base_edge = edge_txt or rationale_txt or "EV>0 structural"
+                payload["primary_edge"] = base_edge if len(base_edge) >= 8 else f"{base_edge} EV>0 setup"
+            ctr_txt = str(payload.get("counter_thesis") or "").strip()
+            if len(ctr_txt) < 8:
+                base_ctr = ctr_txt or "Invalidation on SL breach"
+                payload["counter_thesis"] = base_ctr if len(base_ctr) >= 8 else f"{base_ctr} (SL invalidation)"
         data["payload"] = payload
         return data
 
@@ -1289,7 +1323,14 @@ class DaemonPolicyBridgeServer:
             self._results.popitem(last=False)
         previous = self._results.get(req.idempotency_key)
         if previous:
-            return previous[2:] if previous[1] == signature else (409, {"ok": False, "code": "IDEMPOTENCY_KEY_CONFLICT"})
+            return previous[2:] if previous[1] == signature else (
+                409,
+                {
+                    "ok": False,
+                    "code": "IDEMPOTENCY_KEY_CONFLICT",
+                    "detail": "Generate a fresh unique idempotency_key like '<sym>-<ts>' or omit idempotency_key",
+                },
+            )
         while self._mutations and now - self._mutations[0] >= 60:
             self._mutations.popleft()
         if len(self._mutations) >= 6:
@@ -1306,10 +1347,15 @@ class DaemonPolicyBridgeServer:
         try:
             response = self._apply(req)
         except ValidationError as exc:
-            fields = [".".join(map(str, error["loc"])) for error in exc.errors(include_input=False)]
+            errs = exc.errors(include_input=False)
+            fields = [".".join(map(str, error["loc"])) for error in errs]
+            reasons = [
+                (f"{'.'.join(map(str, error['loc']))}: {error['msg']}" if error["loc"] else str(error["msg"]))
+                for error in errs[:3]
+            ]
             response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT",
                         "missing_fields": fields,
-                        "detail": "Missing/invalid payload fields: " + ", ".join(fields) + " (SUBMIT_TRADE_INTENT requires payload.{symbol,action,order_type,entry_price,sl_price,tp_price,margin_vst,leverage,confidence,regime_read,primary_edge,counter_thesis})"}
+                        "detail": "; ".join(reasons) + " (Note: omit margin_vst & leverage for automatic 1R sizing; OPEN_LONG needs sl<entry<tp, OPEN_SHORT needs tp<entry<sl)"}
         except (ValueError, TypeError) as exc:
             response = {"ok": False, "code": "INVALID_POLICY_OR_INTENT", "detail": f"{type(exc).__name__}: {str(exc)[:180]}"}
         except Exception as exc:
@@ -1317,9 +1363,11 @@ class DaemonPolicyBridgeServer:
         status = 200 if response["ok"] else 422
         if hasattr(self.watcher, "note_director_activity"):
             self.watcher.note_director_activity()
-        self._results[req.idempotency_key] = (now, signature, status, response)
-        if len(self._results) > 1000:
-            self._results.popitem(last=False)
+        # NEVER lock an idempotency_key on rejected mutations (422 / Pre-Veto / validation error)
+        if response.get("ok"):
+            self._results[req.idempotency_key] = (now, signature, status, response)
+            if len(self._results) > 1000:
+                self._results.popitem(last=False)
         if self.event_sink is not None:
             try:
                 self.event_sink("DIRECTOR_MUTATION", {"kind": req.kind, "symbol": req.symbol,

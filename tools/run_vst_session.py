@@ -1576,8 +1576,6 @@ async def run_persistent_session(
                 watcher.touch_feed_heartbeat()
 
                 forecasts = await asyncio.to_thread(forecast_provider.build_forecasts, bundle)
-                for symbol, forecast in forecasts.items():
-                    bundle.scenarios_by_symbol[symbol] = orchestrator.evaluate_symbol_scenario(bundle, symbol, forecast)
                 drift_active = False
                 if snapshot_format == "v45":
                     drift_active = await asyncio.to_thread(
@@ -1586,6 +1584,8 @@ async def run_persistent_session(
                         signal_client=signal_feed_client,
                         drift_detector=drift_detector,
                     )
+                for symbol, forecast in forecasts.items():
+                    bundle.scenarios_by_symbol[symbol] = orchestrator.evaluate_symbol_scenario(bundle, symbol, forecast)
                 regime_sig = _derive_regime_signature(
                     forecasts, bundle.contexts_by_symbol, serializer
                 )

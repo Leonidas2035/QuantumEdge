@@ -374,19 +374,19 @@ class HermesLiveDirectorOrchestrator:
             return (
                 f"[BOOTSTRAP EPOCH #{self.epoch} | SESSION={self.current_session_id} | WAKE_REASON={wake_reason}]{alarms_line}\n"
                 f"{p0_v45}\n\n"
-                "Спершу виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `v45_p2_dynamic` (`PAIR_V2`) та `pairs_summary`.\n"
-                "ВАЖЛИВО: `Active Plans: 0` / `pos=0` означає ВІЛЬНИЙ КАПІТАЛ (FLAT) — НЕ пропускай вхід через 0 активних планів!\n"
-                "Якщо є пара з позитивним EV (`evL >= 10` -> `OPEN_LONG`, `evS >= 10` -> `OPEN_SHORT`, `R:R >= 1.8:1`, `LIMIT` у межах 0..15 bps від `px`) і `entry_cutoff_active=false`, "
-                "негайно подай ордер через `qe_submit_policy` (`SUBMIT_TRADE_INTENT`). Не викликай `qe_journal_update`, якщо угоду не відкрито. "
-                "Наприкінці виклич `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`).\n\n"
+                "На початку епохи завантаж/опиши ОДРАЗУ всі 3 MCP-тули (`qe_get_snapshot`, `qe_submit_policy`, `qe_schedule_wakeup`), потім виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `v45_p2_dynamic` (`PAIR_V2` + `T5M`).\n"
+                "ВАЖЛИВО: `Active Plans: 0` / `pos=0` означає ВІЛЬНИЙ КАПІТАЛ (FLAT) — НЕ пропускай вхід!\n"
+                "КРИТИЧНЕ ПРАВИЛО: НІКОЛИ не завершуй хід фразою 'Далі викликаю qe_submit_policy' і НІКОЛИ не пиши 'Подано ордер' без реального виклику `qe_submit_policy`! "
+                "Якщо є пара з `evL >= 10` (`OPEN_LONG`) або `evS >= 10` (`OPEN_SHORT`), `entry_cutoff_active=false` — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` 0..15 bps від `px`, SL за `T5M sw`, `R:R >= 1.8:1`, без `margin_vst`/`leverage`/`idempotency_key`). "
+                "Після відповіді `qe_submit_policy` виклич `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`) і у звіті вкажи реальний `exchange_order_id` або `code`. Не викликай `qe_journal_update`, якщо угоду не відкрито.\n\n"
                 f"{journal_md}"
             )
         return (
             f"[ALARM WAKEUP #{self.total_wakeups + 1} | EPOCH={self.epoch} | WAKE_REASON={wake_reason}]{alarms_line}\n"
-            "Виклич `qe_get_snapshot`, проскануй УСІ 7 пар у `PAIR_V2` (`evL`/`evS`), `provider_truth` і `cppi_status`.\n"
-            "Якщо `pos=0` і `ord=0` та є пара з `evL >= 10` або `evS >= 10` (`entry_cutoff_active=false`) — відкрий угоду через `qe_submit_policy` (`LIMIT` у межах 0..15 bps від `px`, `R:R >= 1.8:1`).\n"
+            "Виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `PAIR_V2` (`evL`/`evS` + `T5M`), `provider_truth` і `cppi_status`.\n"
+            "Якщо `pos=0` і `ord=0` та є пара з `evL >= 10` (`OPEN_LONG`) або `evS >= 10` (`OPEN_SHORT`), `entry_cutoff_active=false` — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` 0..15 bps від `px`, SL за `T5M sw`, `R:R >= 1.8:1`, без `margin_vst`/`leverage`/`idempotency_key`). НІКОЛИ не пиши 'Далі викликаю qe_submit_policy' або 'Відкрито угоду' без фактичного tool call!\n"
             "Якщо є `LIMIT_RUNAWAY`, виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
-            "Не викликай `qe_journal_update` при HOLD без `plan_id`. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`)."
+            "Не викликай `qe_journal_update` при HOLD. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`)."
         )
 
     def maybe_compact_context(self) -> dict[str, Any] | None:

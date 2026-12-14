@@ -103,6 +103,7 @@ def _compact_pair_wire(wire: str) -> tuple[str, list[str]]:
             ("P3:", ("oiq", "fz"), False),
             ("P4:", ("abs", "oid", "wB", "wA"), False),
             ("P5:", ("spr", "msl", "evL", "evS", "tb"), False),
+            ("T5M:", ("vw", "e9", "bb", "sw", "m5", "ob"), False),
         ):
             segment = next((p for p in parts if p.startswith(prefix)), None)
             if segment is None:

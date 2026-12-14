@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Sequence
 import hashlib
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -904,6 +905,147 @@ def _extract_l2_wall_bps(ctx: Mapping[str, Any], last_px: Any) -> tuple[float | 
     return w_bid, w_ask
 
 
+def _v45_px(val: Any) -> str:
+    """Format a price compactly without scientific notation (e.g. 60200, 618.5, 14.75, 0.6712)."""
+    if val is None:
+        return "NA"
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return "NA"
+    if not math.isfinite(v) or v <= 0:
+        return "NA"
+    if v >= 1000.0:
+        return f"{v:.0f}"
+    if v >= 100.0:
+        return f"{v:.1f}".rstrip("0").rstrip(".")
+    if v >= 10.0:
+        return f"{v:.2f}".rstrip("0").rstrip(".")
+    if v >= 1.0:
+        return f"{v:.3f}".rstrip("0").rstrip(".")
+    return f"{v:.4f}".rstrip("0").rstrip(".")
+
+
+def _v45_c(val: Any, fmt: str = ".2f") -> str:
+    """Compact numeric formatter stripping redundant leading 0 and trailing 0s."""
+    s = _v45_f(val, fmt)
+    if s == "NA":
+        return s
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+        if s in ("", "+", "-"):
+            return "0"
+    if s.startswith("0."):
+        return s[1:]
+    if s.startswith("+0."):
+        return "+" + s[2:]
+    if s.startswith("-0."):
+        return "-" + s[2:]
+    return s
+
+
+def _format_t5m_segment(ctx: Mapping[str, Any], last_px: Any) -> str:
+    """Build compact 5m tactical market-structure & price-level wire segment (T5M).
+
+    Gives local 8B/4B reasoning models exact intraday levels so SL/TP placement
+    never collapses onto entry price:
+      |T5M:vwap=<px>,ema9=<px>,bb=<lo>/<hi>,sw=<lo>/<hi>,m5=<dir>:<ret15>bps:<UDUD>,obB=<pct>%
+    """
+    ohlcv = ctx.get("ohlcv_by_tf") or {}
+    raw_bars = ohlcv.get("5m") or ohlcv.get("15m") or []
+    parsed: list[tuple[float, float, float, float, float]] = []
+    for bar in raw_bars[-24:]:
+        try:
+            if isinstance(bar, Mapping):
+                o = float(bar.get("open", 0.0))
+                h = float(bar.get("high", 0.0))
+                l_val = float(bar.get("low", 0.0))
+                c = float(bar.get("close", 0.0))
+                v = float(bar.get("volume", 0.0))
+            elif isinstance(bar, (list, tuple)) and len(bar) >= 5:
+                o = float(bar[1])
+                h = float(bar[2])
+                l_val = float(bar[3])
+                c = float(bar[4])
+                v = float(bar[5]) if len(bar) >= 6 else 0.0
+            else:
+                continue
+            if c > 0 and h >= l_val > 0:
+                parsed.append((o, h, l_val, c, max(0.0, v)))
+        except (TypeError, ValueError):
+            continue
+
+    ob = ctx.get("orderbook") or {}
+    bids = ob.get("bids") or []
+    asks = ob.get("asks") or []
+    ob_bid_pct: str = "NA"
+    if bids and asks:
+        try:
+            bid_vol = sum(float(x[1]) for x in bids[:10] if isinstance(x, (list, tuple)) and len(x) >= 2)
+            ask_vol = sum(float(x[1]) for x in asks[:10] if isinstance(x, (list, tuple)) and len(x) >= 2)
+            tot_vol = bid_vol + ask_vol
+            if tot_vol > 0:
+                ob_bid_pct = f"{int(round(bid_vol / tot_vol * 100.0))}%"
+        except (TypeError, ValueError):
+            ob_bid_pct = "NA"
+
+    if not parsed and ob_bid_pct == "NA":
+        return ""
+
+    if not parsed:
+        return f"|T5M:ob={ob_bid_pct}"
+
+    window = parsed[-20:]
+    closes = [x[3] for x in window]
+    n = len(closes)
+
+    # Rolling 20-bar VWAP (fallback to structural_levels or mean close)
+    vol_sum = sum(x[4] for x in window)
+    if vol_sum > 0:
+        vwap = sum(((x[1] + x[2] + x[3]) / 3.0) * x[4] for x in window) / vol_sum
+    else:
+        struct = ctx.get("structural_levels") or (ctx.get("microstructure_and_liquidity") or {}).get("structural_levels") or {}
+        vwap_val = (struct.get("vwap_metrics") or {}).get("vwap")
+        vwap = float(vwap_val) if isinstance(vwap_val, (int, float)) and vwap_val > 0 else (sum(closes) / n)
+
+    # 9-period EMA on 5m closes
+    alpha = 2.0 / 10.0
+    ema9 = closes[0]
+    for c in closes[1:]:
+        ema9 = alpha * c + (1.0 - alpha) * ema9
+
+    # 20-bar Bollinger Band (mean +/- 2*std)
+    mean_c = sum(closes) / n
+    var_c = sum((c - mean_c) ** 2 for c in closes) / max(1, n)
+    std_c = math.sqrt(max(0.0, var_c))
+    bb_lo = max(0.0, mean_c - 2.0 * std_c)
+    bb_hi = mean_c + 2.0 * std_c
+
+    # 12-bar (~1h of 5m) swing low/high
+    sw_slice = parsed[-12:]
+    sw_lo = min(x[2] for x in sw_slice)
+    sw_hi = max(x[1] for x in sw_slice)
+
+    # Last 3-bar (~15m) return and last 4 candle direction string
+    base_c = closes[max(0, n - 4)]
+    ret15 = int(round((closes[-1] / base_c - 1.0) * 10_000.0)) if base_c > 0 else 0
+    m5_dir = "U" if ret15 >= 8 else ("D" if ret15 <= -8 else "F")
+    ud_str = "".join("U" if x[3] >= x[0] else "D" for x in parsed[-4:])
+
+    ref_px = float(last_px) if isinstance(last_px, (int, float)) and last_px > 0 else closes[-1]
+    e9_bps = int(round((ema9 / ref_px - 1.0) * 10_000.0)) if ref_px > 0 else 0
+    bb_lo_bps = int(round((bb_lo / ref_px - 1.0) * 10_000.0)) if ref_px > 0 else 0
+    bb_hi_bps = int(round((bb_hi / ref_px - 1.0) * 10_000.0)) if ref_px > 0 else 0
+
+    ob_part = f",ob={ob_bid_pct.rstrip('%')}" if ob_bid_pct != "NA" else ""
+    return (
+        f"|T5M:vw={_v45_px(vwap)},e9={e9_bps:+d},"
+        f"bb={bb_lo_bps}/{bb_hi_bps},"
+        f"sw={_v45_px(sw_lo)}/{_v45_px(sw_hi)},"
+        f"m5={m5_dir}{ret15:+d}:{ud_str}{ob_part}"
+    )
+
+
 def format_pair_v2_wire(
     symbol: str,
     ctx: Mapping[str, Any],
@@ -1043,13 +1185,32 @@ def format_pair_v2_wire(
     pym_state = str(pos_h.get("pym", "OFF") or "OFF").upper()
     be_state = str(pos_h.get("be", "OFF") or "OFF").upper()
 
+    t5m_part = _format_t5m_segment(ctx, last_px)
+
+    p3_fields = [f"oiq={oi_quad_str}", f"fz={_v45_c(cs_fz, '+.1f')}"]
+    if ps_div is not None:
+        p3_fields.append(f"psd={_v45_f(ps_div, '+.0f')}")
+    p3_fields.append(f"fw={fund_win_str}")
+
+    p4_fields: list[str] = []
+    if absorb is not None:
+        p4_fields.append(f"abs={_v45_c(absorb, '.1f')}")
+    if ac1 is not None:
+        p4_fields.append(f"ac1={_v45_c(ac1, '+.1f')}")
+    if oi_depth2 is not None:
+        p4_fields.append(f"oid={_v45_c(oi_depth2, '.1f')}")
+    p4_fields.append(f"wB={_v45_f(w_bid, '.0f')}")
+    p4_fields.append(f"wA={_v45_f(w_ask, '.0f')}")
+    p4_body = ",".join(p4_fields)
+
     return (
-        f"PAIR_V2|{sym_u}|px={_v45_f(last_px, '.5g')}"
-        f"|P1:b={_v45_f(btc_beta, '.2f')},ra={_v45_f(ra4h, '+.0f')},s={eff_session}"
-        f"|P2:{reg},vr4={_v45_f(vr4, '.2f')},pe={_v45_f(pe3, '.2f')},h={_v45_f(h_dfa, '.2f')},ker={_v45_f(ker20, '.2f')},hmm={hmm_str}"
-        f"|P3:oiq={oi_quad_str},fz={_v45_f(cs_fz, '+.1f')},psd={_v45_f(ps_div, '+.0f')},fw={fund_win_str}"
-        f"|P4:abs={_v45_f(absorb, '.2f')},ac1={_v45_f(ac1, '+.2f')},oid={_v45_f(oi_depth2, '.1f')},wB={_v45_f(w_bid, '.0f')},wA={_v45_f(w_ask, '.0f')}"
-        f"|P5:spr={_v45_f(spr_bps, '.1f')},msl={_v45_f(min_sl, '.0f')},atr={_v45_f(atr_15m, '.0f')},sqz={_v45_f(sqz, '.2f')},bns={_v45_f(bns, '.2f')},kl={_v45_f(kl, '.1f')},cus={_v45_f(cus, '+.1f')},vz={_v45_f(vwap_z, '+.2f')},evL={_v45_f(ev_l, '+.0f')},evS={_v45_f(ev_s, '+.0f')},tb={tb_str}{comp_part}"
+        f"PAIR_V2|{sym_u}|px={_v45_px(last_px)}"
+        f"|P1:b={_v45_c(btc_beta, '.1f')},ra={_v45_f(ra4h, '+.0f')},s={eff_session}"
+        f"|P2:{reg},vr4={_v45_f(vr4, '.2f')},pe={_v45_c(pe3, '.1f')},h={_v45_c(h_dfa, '.2f')},ker={_v45_c(ker20, '.1f')},hmm={hmm_str}"
+        f"|P3:{','.join(p3_fields)}"
+        f"|P4:{p4_body}"
+        f"|P5:spr={_v45_c(spr_bps, '.1f')},msl={_v45_f(min_sl, '.0f')},atr={_v45_f(atr_15m, '.0f')},sqz={_v45_c(sqz, '.1f')},bns={_v45_c(bns, '.1f')},kl={_v45_c(kl, '.1f')},cus={_v45_c(cus, '+.1f')},vz={_v45_f(vwap_z, '+.2f')},evL={_v45_f(ev_l, '+.0f')},evS={_v45_f(ev_s, '+.0f')},tb={tb_str}{comp_part}"
+        f"{t5m_part}"
         f"|EX:div=EXIT_CAUTION_ONLY({div_state}),pym={pym_state},be={be_state}"
     )
 

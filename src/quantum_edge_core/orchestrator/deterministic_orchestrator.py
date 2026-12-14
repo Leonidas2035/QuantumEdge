@@ -435,8 +435,25 @@ def _range_edge_bps(
         return 0.0, 0.0
     asof_ms = datetime.fromisoformat(str(asof)).timestamp() * 1000
     fc = forecast.model_dump() if isinstance(forecast, ForecastBundleV1) else forecast
+    rp = fc.get("regime_probs") or {}
+    inst = ((context.get("microstructure_and_liquidity") or {}).get("institutional_features") or {})
+    inst_reg = str(inst.get("regime") or "").strip().upper()
+    ker20 = inst.get("ker20", inst.get("ker_20"))
+    vz = inst.get("vwap_z")
+    p_hmm_dn = float(rp.get("DOWN", 0.0) or 0.0)
+    p_hmm_up = float(rp.get("UP", 0.0) or 0.0)
+    block_long_bounce = (
+        inst_reg == "TREND_DN"
+        or p_hmm_dn >= 0.45
+        or (isinstance(ker20, (int, float)) and ker20 >= 0.30 and isinstance(vz, (int, float)) and vz < -0.5)
+    )
+    block_short_bounce = (
+        inst_reg == "TREND_UP"
+        or p_hmm_up >= 0.45
+        or (isinstance(ker20, (int, float)) and ker20 >= 0.30 and isinstance(vz, (int, float)) and vz > 0.5)
+    )
     p_side = (fc.get("barrier_probs") or {}).get(
-        "neither", (fc.get("regime_probs") or {}).get("RANGE", 0.0)
+        "neither", rp.get("RANGE", 0.0)
     )
     bars = context.get("ohlcv_by_tf") or {}
     for tf, step_ms in (("15m", 900_000), ("1h", 3_600_000)):
@@ -457,9 +474,9 @@ def _range_edge_bps(
         range_fraction = (price - low) / (high - low)
         drift_bps = abs((high + low) / 2.0 - price) / price * 10_000
         if range_fraction <= 0.25:
-            return drift_bps, 0.0
+            return (0.0 if block_long_bounce else drift_bps), 0.0
         if range_fraction >= 0.75:
-            return 0.0, drift_bps
+            return 0.0, (0.0 if block_short_bounce else drift_bps)
         return 0.0, 0.0
     return 0.0, 0.0
 
@@ -1405,6 +1422,14 @@ class DeterministicTradingOrchestrator:
                     features["di_" + tf] = profile["di_diff"]
         features.update(context.get("indicators") or {})
         features.update(snapshot.get("indicators") or {})
+        inst_feats = micro.get("institutional_features") or {}
+        for k in ("regime", "ker20", "vwap_z", "resid_alpha_4h_bps"):
+            if inst_feats.get(k) is not None:
+                features[k] = inst_feats[k]
+        if features.get("vwap_z") is None:
+            vwap_m = (context.get("structural_levels") or micro.get("structural_levels") or {}).get("vwap_metrics") or {}
+            if vwap_m.get("vwap_z") is not None:
+                features["vwap_z"] = vwap_m["vwap_z"]
         features["imbalance_top10"] = ((micro.get("orderflow") or {}).get("metrics") or {}).get("imbalance_top10", 0)
         return self.scenario_engine.evaluate_from_bundle(
             symbol=symbol,

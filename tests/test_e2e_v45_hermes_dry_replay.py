@@ -1010,3 +1010,91 @@ def test_autosize_1r_journal_preserve_trailing_sl_and_report_table(tmp_path: Pat
         }],
     })
     assert "## PolicyBridge Executed Actions" in md and "ETHUSDT" in md and "OPEN_LONG" in md
+
+
+def test_mistral_idempotency_never_locks_on_rejection_and_normalizes_omitted_fields(tmp_path: Path) -> None:
+    """Verify Mistral fixes: rejected requests never lock idempotency_key, omitted fields auto-fill & 1R autosize runs."""
+    venue = build_venue_profile("BINGX_VST")
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    paper = PaperExchangeClient()
+    guard = LeanRiskGuard(RiskConfig(
+        allowed_symbols=list(SEVEN_PAIRS),
+        max_margin_vst=400.0,
+        max_leverage=25,
+        max_notional_per_pair_vst=10_000.0,
+        max_open_positions=7,
+        trading_style="standard",
+    ))
+    executor = LeanExecutor(
+        exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm,
+        allow_hedge=True, allow_same_side_dca=False, capital_budget_vst=1000.0,
+    )
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper, bridge=bridge, allowed_symbols=SEVEN_PAIRS, dry_run=True, enable_breakeven_sl=True,
+    )
+    server = DaemonPolicyBridgeServer(
+        port=0, token_file=tmp_path / "bridge.token", allowed_symbols=SEVEN_PAIRS,
+        bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue, watcher=watcher,
+        mode="external-tui", dry_run=True, budget_envelope=PairBudgetEnvelope(pair_budget_vst=1000.0),
+        snapshot_format="v45",
+    )
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    server.publish(bundle)
+
+    # 1) Rejected request (NEG_EV: 1:1 R:R) MUST NOT lock idempotency_key "m-retry-1"
+    bad_req = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "idempotency_key": "m-retry-1",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT", "action": "OPEN_LONG",
+            "entry_price": 2000.0, "sl_price": 1960.0, "tp_price": 2020.0,
+        },
+        "rationale": "Testing retry after NEG_EV",
+    }
+    st_bad, res_bad = server._mutate(bad_req)
+    assert st_bad == 422 and res_bad["ok"] is False
+
+    # 2) Retry with SAME idempotency_key, omitted regime_read/primary_edge/counter_thesis/confidence/margin_vst/leverage
+    fixed_req = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "idempotency_key": "m-retry-1",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT", "action": "OPEN_LONG",
+            "entry_price": 2000.0, "sl_price": 1960.0, "tp_price": 2090.0,
+            "margin_vst": None, "leverage": None,
+        },
+        "rationale": "TREND_UP pullback with 2.25R",
+    }
+    st_ok, res_ok = server._mutate(fixed_req)
+    assert st_ok == 200 and res_ok["ok"] is True, res_ok
+    assert res_ok["details"]["auto_sized"] is True
+    assert res_ok["details"]["margin_vst"] > 25.0
+
+    # 3) Reusing an ACCEPTED key with a DIFFERENT payload returns 409 with helpful hint
+    conflict_req = dict(fixed_req)
+    conflict_req["payload"] = dict(fixed_req["payload"], tp_price=2100.0)
+    st_conf, res_conf = server._mutate(conflict_req)
+    assert st_conf == 409 and res_conf["code"] == "IDEMPOTENCY_KEY_CONFLICT"
+    assert "unique idempotency_key" in res_conf.get("detail", "")
+
+    # 4) Omitting idempotency_key + short (<8 char) regime_read/primary_edge/counter_thesis succeeds cleanly
+    no_key_req = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "SOLUSDT",
+        "payload": {
+            "symbol": "SOLUSDT", "action": "OPEN_LONG",
+            "entry_price": 99.0, "sl_price": 97.0, "tp_price": 103.5,
+            "regime_read": "RANGE", "primary_edge": "evL=+15", "counter_thesis": "SL",
+        },
+    }
+    st_nk, res_nk = server._mutate(no_key_req)
+    assert st_nk == 200 and res_nk["ok"] is True, res_nk
+    assert res_nk["details"]["margin_vst"] > 25.0
