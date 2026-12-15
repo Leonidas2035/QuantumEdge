@@ -12,12 +12,15 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
+import threading
 import time
 import uuid
 from typing import Any, Literal, Mapping
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from quantum_edge_core.contracts.lean import TradeDecision
@@ -93,6 +96,259 @@ def _number(value):
     return round(value, 8) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    m = re.search(r"\{[^{}]*\}", raw, flags=re.DOTALL)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+class LocalCpuRiskCritic:
+    """Optional CPU Adversarial Risk Critic (:8082 qwen3.5-4b) guarded by shared cpu_llm_lock.
+
+    Strictly fail-open on timeout, HTTP error, or malformed JSON. Triggers ONLY on
+    OPEN_LONG, OPEN_SHORT, and PYRAMID_ADD (never on HOLD/CLOSE/MOVE_SL/CANCEL).
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str = "qwen3.5-4b",
+        timeout_sec: float = 8.0,
+        cpu_llm_lock: asyncio.Lock | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.model = str(model or "qwen3.5-4b").strip()
+        self.timeout_sec = max(1.0, float(timeout_sec))
+        self.cpu_llm_lock = cpu_llm_lock if cpu_llm_lock is not None else asyncio.Lock()
+        self._thread_lock = threading.Lock()
+        self._transport = transport
+        self.stats: dict[str, int] = {
+            "total": 0,
+            "approved": 0,
+            "downsized": 0,
+            "vetoed": 0,
+            "errors": 0,
+        }
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.base_url)
+
+    def _build_trade_prompt(
+        self,
+        *,
+        symbol: str,
+        action: str,
+        entry_price: float,
+        sl_price: float,
+        tp_price: float,
+        spread_bps: float,
+        atr_15m_bps: float,
+        btc_context: str,
+        htf_line: str,
+        p4_line: str,
+        rationale: str = "",
+    ) -> str:
+        sl_bps = abs(entry_price - sl_price) / max(entry_price, 1e-9) * 10_000.0
+        tp_bps = abs(tp_price - entry_price) / max(entry_price, 1e-9) * 10_000.0
+        rr = tp_bps / max(sl_bps, 1e-6)
+        return (
+            "You are the Adversarial Risk Critic for QuantumEdge perpetual futures. "
+            "Evaluate this candidate order on 4 checks: "
+            "(a) entry vs HTF 1h/4h/24h resistance/support, "
+            "(b) BTC trend alignment, "
+            "(c) SL distance vs spread & ATR, "
+            "(d) P4 orderflow (cvd5/abs/ob).\n"
+            f"ORDER: {symbol} {action} entry={entry_price} sl={sl_price} ({sl_bps:.1f}bps) tp={tp_price} ({tp_bps:.1f}bps) R:R={rr:.2f}\n"
+            f"FRICTION: spread={spread_bps:.1f}bps atr15m={atr_15m_bps:.1f}bps\n"
+            f"BTC: {btc_context or 'NA'}\n"
+            f"HTF: {htf_line or 'NA'}\n"
+            f"P4: {p4_line or 'NA'}\n"
+            f"RATIONALE: {rationale[:160]}\n"
+            'Respond STRICT JSON ONLY: {"verdict":"APPROVE"|"DOWNSIZE"|"VETO","size_mult":1.0|0.5|0.0,"reason":"<=18 words"}'
+        )
+
+    def _parse_verdict(self, raw_content: str) -> dict[str, Any]:
+        obj = _extract_json_object(raw_content)
+        if not isinstance(obj, dict):
+            raise ValueError(f"Unparseable critic JSON: {raw_content[:120]!r}")
+        verdict = str(obj.get("verdict") or "APPROVE").strip().upper()
+        if verdict not in ("APPROVE", "DOWNSIZE", "VETO"):
+            raise ValueError(f"Invalid critic verdict: {verdict!r}")
+        raw_mult = obj.get("size_mult")
+        if raw_mult is None:
+            size_mult = 0.0 if verdict == "VETO" else (0.5 if verdict == "DOWNSIZE" else 1.0)
+        else:
+            size_mult = float(raw_mult)
+        if verdict == "VETO":
+            size_mult = 0.0
+        elif verdict == "DOWNSIZE":
+            size_mult = min(0.75, max(0.25, size_mult if size_mult > 0 else 0.5))
+        else:
+            size_mult = 1.0
+        reason = str(obj.get("reason") or verdict)[:180]
+        return {"verdict": verdict, "size_mult": size_mult, "reason": reason, "error": False}
+
+    def _call_chat_sync(self, prompt: str) -> str:
+        url = f"{self.base_url}/chat/completions"
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": "Strict JSON risk critic. Output JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 160,
+        }
+        client_kwargs: dict[str, Any] = {"timeout": self.timeout_sec}
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+        with httpx.Client(**client_kwargs) as client:
+            resp = client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            raise ValueError("Empty choices from local CPU critic")
+        msg = choices[0].get("message") or {}
+        return str(msg.get("content") or msg.get("reasoning_content") or "")
+
+    def evaluate_trade_sync(
+        self,
+        *,
+        symbol: str,
+        action: str,
+        entry_price: float,
+        sl_price: float,
+        tp_price: float,
+        spread_bps: float,
+        atr_15m_bps: float,
+        btc_context: str = "",
+        htf_line: str = "",
+        p4_line: str = "",
+        rationale: str = "",
+    ) -> dict[str, Any]:
+        if not self.enabled:
+            return {"verdict": "APPROVE", "size_mult": 1.0, "reason": "CRITIC_DISABLED", "error": False}
+        prompt = self._build_trade_prompt(
+            symbol=symbol,
+            action=action,
+            entry_price=entry_price,
+            sl_price=sl_price,
+            tp_price=tp_price,
+            spread_bps=spread_bps,
+            atr_15m_bps=atr_15m_bps,
+            btc_context=btc_context,
+            htf_line=htf_line,
+            p4_line=p4_line,
+            rationale=rationale,
+        )
+        t0 = time.monotonic()
+        self.stats["total"] += 1
+        try:
+            with self._thread_lock:
+                raw = self._call_chat_sync(prompt)
+            res = self._parse_verdict(raw)
+            res["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+            if res["verdict"] == "VETO":
+                self.stats["vetoed"] += 1
+            elif res["verdict"] == "DOWNSIZE":
+                self.stats["downsized"] += 1
+            else:
+                self.stats["approved"] += 1
+            return res
+        except Exception as exc:
+            self.stats["errors"] += 1
+            return {
+                "verdict": "APPROVE",
+                "size_mult": 1.0,
+                "reason": f"FAIL_OPEN:{type(exc).__name__}:{str(exc)[:80]}",
+                "error": True,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            }
+
+    async def evaluate_trade_async(self, **kwargs: Any) -> dict[str, Any]:
+        async with self.cpu_llm_lock:
+            return await asyncio.to_thread(self.evaluate_trade_sync, **kwargs)
+
+    def precheck_candidates(
+        self,
+        *,
+        active_positions: list[dict[str, Any]],
+        top_setups: list[dict[str, Any]],
+        btc_context: str = "",
+    ) -> list[dict[str, Any]]:
+        """Lightweight precheck of active positions + top 2-3 setups for Hourly Strategist dossier."""
+        if not self.enabled:
+            return []
+        notes: list[dict[str, Any]] = []
+        items: list[tuple[str, dict[str, Any]]] = (
+            [("ACTIVE_POS", p) for p in list(active_positions or [])[:3]]
+            + [("CANDIDATE", s) for s in list(top_setups or [])[:3]]
+        )
+        for tag, item in items:
+            sym = str(item.get("symbol") or "").upper()
+            if not sym:
+                continue
+            prompt = (
+                "You are the Adversarial Risk Critic prechecking a symbol for the Chief Strategist. "
+                f"TYPE={tag} SYMBOL={sym} BTC={btc_context or 'NA'} DATA={json.dumps(item, default=str)[:320]}\n"
+                'Respond STRICT JSON ONLY: {"verdict":"APPROVE"|"DOWNSIZE"|"VETO","size_mult":1.0|0.5|0.0,"reason":"<=18 words"}'
+            )
+            t0 = time.monotonic()
+            try:
+                with self._thread_lock:
+                    raw = self._call_chat_sync(prompt)
+                parsed = self._parse_verdict(raw)
+                parsed["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                notes.append({"type": tag, "symbol": sym, **parsed})
+            except Exception as exc:
+                notes.append({
+                    "type": tag,
+                    "symbol": sym,
+                    "verdict": "APPROVE",
+                    "size_mult": 1.0,
+                    "reason": f"FAIL_OPEN:{type(exc).__name__}",
+                    "error": True,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                })
+        return notes
+
+    async def precheck_candidates_async(
+        self,
+        *,
+        active_positions: list[dict[str, Any]],
+        top_setups: list[dict[str, Any]],
+        btc_context: str = "",
+    ) -> list[dict[str, Any]]:
+        async with self.cpu_llm_lock:
+            return await asyncio.to_thread(
+                self.precheck_candidates,
+                active_positions=active_positions,
+                top_setups=top_setups,
+                btc_context=btc_context,
+            )
+
+
 class DaemonPolicyBridgeServer:
     """Serialize director mutations in the same event loop as the watcher."""
 
@@ -118,6 +374,12 @@ class DaemonPolicyBridgeServer:
         drift_alert_active: bool = False,
         snapshot_format: Literal["v45", "legacy"] = "v45",
         assembler: PrefixContextAssembler | None = None,
+        local_critic_url: str = "",
+        local_critic_model: str = "qwen3.5-4b",
+        local_critic_timeout_sec: float = 8.0,
+        cpu_llm_lock: asyncio.Lock | None = None,
+        local_critic: LocalCpuRiskCritic | None = None,
+        hourly_strategist: Any = None,
     ):
         self.port = port
         self.token_file = Path(token_file)
@@ -138,7 +400,28 @@ class DaemonPolicyBridgeServer:
         self.drift_alert_active = bool(drift_alert_active)
         self.snapshot_format: Literal["v45", "legacy"] = snapshot_format
         self._v45_assembler = assembler or PrefixContextAssembler(snapshot_format="v45")
+        if self.watcher is not None and getattr(self.watcher, "trading_journal", None) is None:
+            try:
+                self.watcher.trading_journal = self.journal
+            except Exception:
+                pass
         self.deterministic_pre_vetos: int = 0
+        self.cpu_llm_lock: asyncio.Lock = cpu_llm_lock if cpu_llm_lock is not None else asyncio.Lock()
+        self.local_critic: LocalCpuRiskCritic | None = (
+            local_critic
+            if local_critic is not None
+            else (
+                LocalCpuRiskCritic(
+                    base_url=local_critic_url,
+                    model=local_critic_model,
+                    timeout_sec=local_critic_timeout_sec,
+                    cpu_llm_lock=self.cpu_llm_lock,
+                )
+                if str(local_critic_url or "").strip()
+                else None
+            )
+        )
+        self.hourly_strategist: Any = hourly_strategist
         self.entries_paused = False
         self.entry_cutoff_active = False
         self.entry_cutoff_reason: str | None = None
@@ -536,6 +819,12 @@ class DaemonPolicyBridgeServer:
                 deribit_vol=getattr(self._bundle, "deribit_vol", None),
                 alarms_5s=alarms_5s,
                 journal_cards=j_cards,
+                recent_lessons=self.journal.recent_lessons(3),
+                strategist_line=(
+                    self.hourly_strategist.compact_wire_line()
+                    if self.hourly_strategist is not None and hasattr(self.hourly_strategist, "compact_wire_line")
+                    else None
+                ),
                 account_risk_ctx={
                     "equity_vst": real_equity,
                     "pair_cap_vst": self.budget_envelope.pair_budget_vst,
@@ -582,33 +871,66 @@ class DaemonPolicyBridgeServer:
         default_order_type: str = "LIMIT",
         side: str | None = None,
         order_id: str | None = None,
+        execution_truth: Mapping[str, Any] | None = None,
+        opening: bool = True,
     ) -> str | None:
+        exec_t = dict(execution_truth or {})
         j_card = payload.get("journal_entry")
-        if not isinstance(j_card, Mapping):
+        if not opening:
             plan_id = payload.get("plan_id")
-            if isinstance(plan_id, str) and plan_id.strip() and self.journal.get_entry(plan_id.strip()):
+            target = (
+                self.journal.get_entry(plan_id.strip())
+                if isinstance(plan_id, str) and plan_id.strip()
+                else self.journal.find_latest_active(symbol, side=side)
+            )
+            if target is not None:
                 self.journal.update_entry(
-                    plan_id.strip(),
+                    target.plan_id,
+                    owner="system",
                     status=default_status,
                     order_type=default_order_type,
-                    order_id=order_id,
-                    outcome_notes=payload.get("outcome_notes"),
+                    order_id=order_id or target.order_id,
+                    exit_cause=str(exec_t.get("exit_cause") or "DIRECTOR_CLOSE"),
+                    outcome_notes=payload.get("outcome_notes") or f"Closed via PolicyBridge ({default_status})",
                 )
-                return plan_id.strip()
+                return target.plan_id
             return None
-        merged = dict(j_card)
-        merged.setdefault("plan_id", f"plan-{symbol.lower()}-{int(time.time())}")
+
+        merged: dict[str, Any] = dict(j_card) if isinstance(j_card, Mapping) else {}
+        if not merged.get("plan_id") and isinstance(payload.get("plan_id"), str) and payload["plan_id"].strip():
+            merged["plan_id"] = payload["plan_id"].strip()
+        existing_active = self.journal.find_latest_active(symbol, side=side)
+        if not merged.get("plan_id"):
+            if existing_active is not None and default_status == "PYRAMIDED":
+                merged["plan_id"] = existing_active.plan_id
+            else:
+                merged["plan_id"] = f"auto-{symbol.lower()}-{int(time.time())}-{uuid.uuid4().hex[:4]}"
         merged["symbol"] = symbol
-        merged.setdefault("status", default_status)
-        merged.setdefault("order_type", default_order_type)
+        merged["status"] = default_status
+        merged["order_type"] = default_order_type
         if side in ("LONG", "SHORT"):
-            merged.setdefault("side", side)
+            merged["side"] = side
         if order_id:
             merged["order_id"] = order_id
-        for p_key in ("entry_price", "sl_price", "tp_price"):
-            if payload.get(p_key) is not None and merged.get(p_key) is None:
-                merged[p_key] = payload[p_key]
-        entry = self.journal.upsert_entry(merged)
+        for k in (
+            "entry_price", "avg_fill_price", "qty", "margin_vst", "leverage",
+            "risk_1r_vst", "initial_sl", "live_sl", "live_tp", "sl_price", "tp_price", "opened_utc",
+        ):
+            if exec_t.get(k) is not None:
+                merged[k] = exec_t[k]
+            elif k in ("entry_price", "sl_price", "tp_price") and payload.get(k) is not None and merged.get(k) is None:
+                merged[k] = payload[k]
+        if not str(merged.get("entry_thesis") or "").strip():
+            merged["entry_thesis"] = str(payload.get("primary_edge") or payload.get("rationale") or "")[:600]
+        if not str(merged.get("counter_thesis") or "").strip():
+            merged["counter_thesis"] = str(payload.get("counter_thesis") or "")[:300]
+        if not str(merged.get("regime_read") or "").strip():
+            merged["regime_read"] = str(payload.get("regime_read") or "")[:300]
+        if not str(merged.get("tp_plan") or "").strip() and merged.get("live_tp") is not None:
+            merged["tp_plan"] = str(merged["live_tp"])
+        if not str(merged.get("contingency_plan") or "").strip() and merged.get("initial_sl") is not None:
+            merged["contingency_plan"] = f"SL={merged['initial_sl']} | {merged.get('counter_thesis') or 'invalidation'}"
+        entry = self.journal.upsert_entry(merged, owner="system")
         return entry.plan_id
 
     def _cancel_resting_limit(self, symbol: str, order_id: str, status: dict[str, Any]) -> tuple[bool, str]:
@@ -702,6 +1024,48 @@ class DaemonPolicyBridgeServer:
                     "INVALID_ENTRY_BRACKET",
                     detail=f"Invalid {side} bracket around entry={entry}: sl_price={intent.sl_price}, tp_price={intent.tp_price}",
                 )
+            # Wave 1: Deterministic Minimum-SL Guard vs Spread & 15m ATR (prevents spread-tick stop-outs & 1R notional blowup)
+            live_spread_bps = (
+                float(spread)
+                if spread is not None and float(spread) >= 0.0
+                else float(self.venue.get_spec(req.symbol).typical_spread_bps)
+            )
+            micro_ctx = ctx.get("microstructure_and_liquidity") or {}
+            inst_ctx = micro_ctx.get("institutional_features") or {}
+            struct_ctx = ctx.get("structural_levels") or micro_ctx.get("structural_levels") or {}
+            raw_atr_bps = _number(inst_ctx.get("atr_15m_bps")) or _number(struct_ctx.get("atr_15m_bps")) or 0.0
+            eff_atr_15m_bps = min(max(0.0, float(raw_atr_bps)), 250.0)
+            min_sl_bps = max(1.8 * live_spread_bps, 0.85 * eff_atr_15m_bps, 25.0)
+            sl_dist_bps = abs(float(entry) - float(intent.sl_price)) / float(entry) * 10_000.0
+            if sl_dist_bps + 1e-6 < min_sl_bps:
+                self.deterministic_pre_vetos += 1
+                raw_min_sl = (
+                    float(entry) * (1.0 - min_sl_bps / 10_000.0)
+                    if side == "LONG"
+                    else float(entry) * (1.0 + min_sl_bps / 10_000.0)
+                )
+                min_sl_price = self.venue.quantize_price(
+                    req.symbol,
+                    max(raw_min_sl, 1e-8),
+                    "FLOOR" if side == "LONG" else "CEIL",
+                )
+                op = "<=" if side == "LONG" else ">="
+                return result(
+                    False,
+                    "DETERMINISTIC_PRE_VETO_TIGHT_SL",
+                    detail=(
+                        f"DETERMINISTIC_PRE_VETO_TIGHT_SL: sl_dist_bps={sl_dist_bps:.1f} < min_sl_bps={min_sl_bps:.1f} "
+                        f"(spread={live_spread_bps:.1f}, atr15m={eff_atr_15m_bps:.1f}) | Set sl_price {op} {min_sl_price} and retry"
+                    ),
+                    details={
+                        "min_sl_price": min_sl_price,
+                        "min_sl_bps": round(min_sl_bps, 2),
+                        "sl_dist_bps": round(sl_dist_bps, 2),
+                        "live_spread_bps": round(live_spread_bps, 2),
+                        "atr_15m_bps": round(eff_atr_15m_bps, 2),
+                        "side": side,
+                    },
+                )
             eff_lev = int(intent.leverage or guard.config.max_leverage or 25)
             sl_frac = max(abs(float(entry) - float(intent.sl_price)) / float(entry), 1e-6)
             if intent.margin_vst is None or float(intent.margin_vst) <= 25.0:
@@ -790,6 +1154,39 @@ class DaemonPolicyBridgeServer:
             if self.drift_alert_active and decision.get("margin_vst") is not None:
                 drift_cap = round(self.budget_envelope.pair_budget_vst * self.budget_envelope.core_margin_cap_pct * 0.5, 4)
                 decision["margin_vst"] = min(float(decision["margin_vst"]), drift_cap)
+            # Wave 1: Optional CPU Adversarial Risk Critic (:8082 qwen3.5-4b) — OPEN_LONG/OPEN_SHORT/PYRAMID_ADD ONLY
+            if self.local_critic is not None and self.local_critic.enabled:
+                btc_leader = (self._bundle.market_leader or {}) if self._bundle is not None else {}
+                btc_ctx = f"px={btc_leader.get('px')} 4h={btc_leader.get('btc_4h_regime')} chg4h={btc_leader.get('chg_4h_bps')}bps"
+                p2_wire = str((self._snapshot or {}).get("v45_p2_dynamic") or "")
+                sym_wire = next((ln for ln in p2_wire.splitlines() if ln.startswith(f"PAIR_V2|{req.symbol}|")), "")
+                htf_seg = next((p for p in sym_wire.split("|") if p.startswith("HTF:")), "")
+                p4_seg = next((p for p in sym_wire.split("|") if p.startswith("P4:")), "")
+                critic_res = self.local_critic.evaluate_trade_sync(
+                    symbol=req.symbol,
+                    action=("PYRAMID_ADD" if dca_level_limit is not None else intent.action),
+                    entry_price=float(entry),
+                    sl_price=float(intent.sl_price),
+                    tp_price=float(intent.tp_price),
+                    spread_bps=live_spread_bps,
+                    atr_15m_bps=eff_atr_15m_bps,
+                    btc_context=btc_ctx,
+                    htf_line=htf_seg,
+                    p4_line=p4_seg,
+                    rationale=str(req.rationale or intent.primary_edge or ""),
+                )
+                if critic_res.get("verdict") == "VETO" or float(critic_res.get("size_mult", 1.0)) <= 0.0:
+                    return result(
+                        False,
+                        "LOCAL_CRITIC_VETO",
+                        detail=f"LOCAL_CRITIC_VETO: {critic_res.get('reason', 'vetoed')}",
+                        details=critic_res,
+                    )
+                c_mult = float(critic_res.get("size_mult", 1.0))
+                if 0.0 < c_mult < 1.0 and decision.get("margin_vst") is not None:
+                    decision["margin_vst"] = round(max(10.0, float(decision["margin_vst"]) * c_mult), 2)
+                    if risk_at_sl_vst is not None:
+                        risk_at_sl_vst = round(float(risk_at_sl_vst) * c_mult, 2)
             if hasattr(self.watcher, "register_planned_sl"):
                 self.watcher.register_planned_sl(req.symbol, side, float(intent.sl_price))
             if guard.config.trading_style == "shark-lock-ddn" and not legs and self.mode != "external-tui":
@@ -845,6 +1242,16 @@ class DaemonPolicyBridgeServer:
                 if dca_level_limit is not None
                 else ("CLOSED" if not opening else ("PENDING_LIMIT" if intent.order_type == "LIMIT" else "ACTIVE"))
             )
+            exec_entry_px = decision.get("entry_price") if intent.order_type == "LIMIT" else ref
+            exec_sl_px = decision.get("sl_price")
+            exec_tp_px = decision.get("tp_price")
+            exec_margin = decision.get("margin_vst")
+            exec_lev = decision.get("leverage")
+            exec_qty = (
+                round((float(exec_margin) * float(exec_lev)) / float(exec_entry_px), 6)
+                if opening and exec_margin and exec_lev and exec_entry_px and float(exec_entry_px) > 0
+                else None
+            )
             plan_id = self._sync_journal_from_payload(
                 symbol=req.symbol,
                 payload=trade_payload,
@@ -852,6 +1259,21 @@ class DaemonPolicyBridgeServer:
                 default_order_type=intent.order_type,
                 side=side,
                 order_id=order.exchange_order_id or order.client_order_id,
+                opening=opening,
+                execution_truth={
+                    "entry_price": exec_entry_px,
+                    "avg_fill_price": (exec_entry_px if intent.order_type == "MARKET" else None),
+                    "qty": exec_qty,
+                    "margin_vst": exec_margin,
+                    "leverage": exec_lev,
+                    "risk_1r_vst": risk_at_sl_vst,
+                    "initial_sl": exec_sl_px,
+                    "live_sl": exec_sl_px,
+                    "live_tp": exec_tp_px,
+                    "sl_price": exec_sl_px,
+                    "tp_price": exec_tp_px,
+                    "opened_utc": datetime.now(timezone.utc).isoformat() if opening else None,
+                },
             )
         return result(
             accepted,
@@ -1146,12 +1568,12 @@ class DaemonPolicyBridgeServer:
         try:
             if plan_id and self.journal.get_entry(plan_id) is not None and "symbol" not in payload:
                 updates = {k: v for k, v in payload.items() if k != "plan_id"}
-                entry = self.journal.update_entry(plan_id, **updates)
+                entry = self.journal.update_entry(plan_id, owner="llm", **updates)
             else:
                 if not plan_id:
                     sym_slug = str(payload.get("symbol") or "pair").lower()
                     payload["plan_id"] = f"plan-{sym_slug}-{int(time.time())}"
-                entry = self.journal.upsert_entry(payload)
+                entry = self.journal.upsert_entry(payload, owner="llm")
         except (ValidationError, KeyError, ValueError, TypeError) as exc:
             return 422, {
                 "ok": False,
@@ -1401,18 +1823,45 @@ class DaemonPolicyBridgeServer:
             return (200, snapshot) if snapshot is not None else (503, {"ok": False, "code": "SNAPSHOT_NOT_READY"})
         if (method, path) == ("GET", "/v1/wakeup"):
             return 200, {"ok": True, "wake_reason": self.wake_reason, "wakeup_schedule": dict(self.wakeup_schedule)}
-        if method == "POST" and path in ("/v1/policy", "/v1/journal", "/v1/wakeup"):
+        if method == "POST" and path in ("/v1/policy", "/v1/journal", "/v1/wakeup", "/v1/consult_strategist"):
             size = int(headers.get("content-length", 0))
             if not 0 < size <= MAX_BODY or "transfer-encoding" in headers:
                 raise ValueError("Invalid request size")
             raw = await reader.readexactly(size)
             body_obj = json.loads(raw)
             if path == "/v1/policy":
+                if self.local_critic is not None and self.local_critic.enabled:
+                    async with self.cpu_llm_lock:
+                        return await asyncio.to_thread(self._mutate, body_obj)
                 return self._mutate(body_obj)
             if path == "/v1/journal":
                 return self._apply_journal_update(body_obj)
+            if path == "/v1/consult_strategist":
+                return await self._apply_consult_strategist(body_obj)
             return self._apply_wakeup_schedule(body_obj)
         return 404, {"ok": False, "code": "NOT_FOUND"}
+
+    async def _apply_consult_strategist(self, data: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        if self.hourly_strategist is None:
+            return 200, {"ok": True, "code": "STRATEGIST_DISABLED", "detail": "Hourly strategist not configured (fail-open)"}
+        notes = str((data or {}).get("director_notes") or "")[:400] if isinstance(data, Mapping) else ""
+        try:
+            snap = self.snapshot() or {}
+            plan_res = await self.hourly_strategist.consult_async(
+                bundle=self._bundle,
+                snapshot=snap,
+                journal=self.journal,
+                trigger="DIRECTOR_MCP_CONSULT",
+                director_notes=notes,
+                local_critic=self.local_critic,
+            )
+            return 200, {"ok": True, "code": plan_res.get("code", "STRATEGIST_OK"), **plan_res}
+        except Exception as exc:
+            return 200, {
+                "ok": True,
+                "code": "STRATEGIST_FAIL_OPEN",
+                "detail": f"Fail-open on strategist error: {type(exc).__name__}: {str(exc)[:140]}",
+            }
 
     async def _handle_connection(self, reader, writer):
         self._connections.add(writer)

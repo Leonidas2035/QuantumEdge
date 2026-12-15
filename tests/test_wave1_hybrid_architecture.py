@@ -1,0 +1,434 @@
+"""Wave 1 Hybrid Architecture offline unit tests (0 cloud calls, 0 live exchange calls)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from quantum_edge_core.execution.harness_bridge import HarnessBridge, PaperExchangeClient
+from quantum_edge_core.execution.lean_executor import LeanExecutor
+from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderLedger, OrderThesisFSMStore
+from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
+from quantum_edge_core.execution.risk_guard import LeanRiskGuard, RiskConfig
+from quantum_edge_core.execution.venue_profile import build_venue_profile
+from quantum_edge_core.orchestrator.chart_renderer import render_hourly_chart_pack, render_symbol_multitf_chart
+from quantum_edge_core.orchestrator.hourly_strategist import HourlyStrategicPlanV1, HourlyStrategist
+from quantum_edge_core.orchestrator.policy_bridge import DaemonPolicyBridgeServer, LocalCpuRiskCritic
+from quantum_edge_core.orchestrator.prefix_context_assembler import PrefixContextAssembler
+from quantum_edge_core.orchestrator.trade_management import PairBudgetEnvelope
+from quantum_edge_core.orchestrator.trading_journal import TradingJournal
+from tests.test_e2e_v45_hermes_dry_replay import SEVEN_PAIRS, _make_dry_bundle
+from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
+from tools.qe_hermes_mcp_server import compact_v45_snapshot
+
+
+def _build_bridge(
+    tmp_path: Path,
+    *,
+    local_critic: LocalCpuRiskCritic | None = None,
+    hourly_strategist: HourlyStrategist | None = None,
+) -> tuple[DaemonPolicyBridgeServer, PositionProtectionWatcher, TradingJournal]:
+    venue = build_venue_profile("BINGX_VST")
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    paper = PaperExchangeClient()
+    guard = LeanRiskGuard(RiskConfig(
+        allowed_symbols=list(SEVEN_PAIRS),
+        max_margin_vst=400.0,
+        max_leverage=25,
+        max_notional_per_pair_vst=10_000.0,
+        max_open_positions=7,
+        trading_style="standard",
+    ))
+    executor = LeanExecutor(
+        exchange_client=paper,
+        risk_guard=guard,
+        ledger=ledger,
+        order_fsm=fsm,
+        allow_hedge=True,
+        allow_same_side_dca=False,
+        capital_budget_vst=1000.0,
+    )
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper,
+        bridge=bridge,
+        allowed_symbols=SEVEN_PAIRS,
+        dry_run=True,
+        enable_breakeven_sl=True,
+    )
+    journal = TradingJournal(ram_dir=tmp_path / "journal")
+    server = DaemonPolicyBridgeServer(
+        port=0,
+        token_file=tmp_path / "bridge.token",
+        allowed_symbols=SEVEN_PAIRS,
+        bridge=bridge,
+        lock_ledger=lock_ledger,
+        venue_profile=venue,
+        watcher=watcher,
+        mode="external-tui",
+        dry_run=True,
+        trading_journal=journal,
+        budget_envelope=PairBudgetEnvelope(pair_budget_vst=1000.0),
+        snapshot_format="v45",
+        local_critic=local_critic,
+        hourly_strategist=hourly_strategist,
+    )
+    return server, watcher, journal
+
+
+def test_wave1_min_sl_guard_rejects_tight_sl_and_accepts_quantized_retry(tmp_path: Path) -> None:
+    server, _watcher, _journal = _build_bridge(tmp_path)
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    # Set wide BingX VST alt spread = 25 bps -> min_sl_bps >= max(1.8*25=45, 25) = 45 bps
+    bundle.contexts_by_symbol["ETHUSDT"]["market_snapshot"]["spread_bps"] = 25.0
+    server.publish(bundle)
+
+    # Tight SL at 10 bps (1998.0 on 2000.0) MUST be rejected with DETERMINISTIC_PRE_VETO_TIGHT_SL
+    tight_req = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 2000.0,
+            "sl_price": 1998.0,
+            "tp_price": 2050.0,
+        },
+        "rationale": "Test tight SL rejection",
+    }
+    st_bad, res_bad = server._mutate(tight_req)
+    assert st_bad == 422 and res_bad["ok"] is False
+    assert res_bad["code"] == "DETERMINISTIC_PRE_VETO_TIGHT_SL"
+    min_sl_px = float(res_bad["details"]["min_sl_price"])
+    assert min_sl_px <= 1991.0  # >= 45 bps below 2000
+    assert f"Set sl_price <= {min_sl_px} and retry" in res_bad["detail"]
+
+    # Retry using quantized details.min_sl_price + >= 2R TP MUST succeed
+    retry_req = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 2000.0,
+            "sl_price": min_sl_px,
+            "tp_price": 2050.0,
+        },
+        "rationale": "Retry with min_sl_price",
+    }
+    st_ok, res_ok = server._mutate(retry_req)
+    assert st_ok == 200 and res_ok["ok"] is True, res_ok
+
+
+def test_wave1_auto_journal_ownership_watcher_sync_and_llm_guard(tmp_path: Path) -> None:
+    server, watcher, journal = _build_bridge(tmp_path)
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    server.publish(bundle)
+
+    # 1) OPEN_LONG WITHOUT journal_entry auto-creates JournalEntry with immutable execution truth + thesis
+    open_req = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 2000.0,
+            "sl_price": 1960.0,
+            "tp_price": 2090.0,
+            "regime_read": "TREND_UP breakout",
+            "primary_edge": "VWAP reclaim + positive CVD5",
+            "counter_thesis": "Loss of 1960 5m swing low",
+        },
+    }
+    st, res = server._mutate(open_req)
+    assert st == 200 and res["ok"] is True, res
+    plan_id = res["plan_id"]
+    assert plan_id
+    entry = journal.get_entry(plan_id)
+    assert entry is not None
+    assert entry.status == "PENDING_LIMIT"
+    assert entry.entry_price == 2000.0
+    assert entry.initial_sl == 1960.0
+    assert entry.live_sl == 1960.0
+    assert entry.live_tp == 2090.0
+    assert entry.margin_vst is not None and entry.margin_vst > 25.0
+    assert entry.leverage is not None and entry.leverage >= 1
+    assert "VWAP reclaim" in entry.entry_thesis
+    assert "1960" in entry.counter_thesis
+
+    orig_margin = entry.margin_vst
+    orig_lev = entry.leverage
+    orig_oid = entry.order_id
+
+    # 2) LLM qe_journal_update enriches notes/lesson but CANNOT overwrite immutable execution truth
+    st_j, res_j = server._apply_journal_update({
+        "plan_id": plan_id,
+        "symbol": "ETHUSDT",
+        "notes": "Watching 1h high resistance at 2085",
+        "lesson": "Respect 1.8x spread floor",
+        "entry_price": 1234.0,
+        "margin_vst": 1.0,
+        "leverage": 1,
+        "initial_sl": 1000.0,
+        "order_id": "FAKE-LLM-ID",
+    })
+    assert st_j == 200 and res_j["ok"] is True
+    after_llm = journal.get_entry(plan_id)
+    assert after_llm.notes == "Watching 1h high resistance at 2085"
+    assert after_llm.lesson == "Respect 1.8x spread floor"
+    assert after_llm.entry_price == 2000.0
+    assert after_llm.margin_vst == orig_margin
+    assert after_llm.leverage == orig_lev
+    assert after_llm.initial_sl == 1960.0
+    assert after_llm.order_id == orig_oid
+
+    # 3) 5s Watcher syncs fill + stepped trailing SL + MFE_R without wiping LLM thesis/notes
+    watcher.register_planned_sl("ETHUSDT", "LONG", 1960.0)
+    pos = [{
+        "symbol": "ETHUSDT", "side": "LONG", "positionSide": "LONG",
+        "qty": 1.25, "contracts": 1.25,
+        "entry_price": 2000.0, "entryPrice": 2000.0,
+        "mark_price": 2044.0, "markPrice": 2044.0,  # +1.1R -> trails SL to +0.25R (2010)
+    }]
+    ord_sl = [{
+        "id": "sl-1", "symbol": "ETHUSDT", "type": "STOP_MARKET",
+        "stopPrice": 1960.0, "reduceOnly": True, "positionSide": "LONG", "clientOrderId": "qe-sl-1",
+    }]
+    asyncio.run(watcher.check_once({"open_positions": pos, "open_orders": ord_sl}))
+    after_watch = journal.get_entry(plan_id)
+    assert after_watch.status == "ACTIVE"
+    assert after_watch.mfe_r >= 1.0
+    assert after_watch.live_sl == 2010.0
+    assert after_watch.notes == "Watching 1h high resistance at 2085"
+    assert "VWAP reclaim" in after_watch.entry_thesis
+
+
+def test_wave1_p4_orderflow_htf_and_strat1h_within_budget(tmp_path: Path) -> None:
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    asm = PrefixContextAssembler(snapshot_format="v45")
+    res = asm.assemble_v45_snapshot(
+        bundle=bundle,
+        recent_lessons=["ETHUSDT(+1.4R):Trail SL after +1R"],
+        strategist_line="STRAT_1H|bias=BTC_BEAR_BELOW_47k|posture=DEFENSIVE|dir=NONE|setups=BTCUSDT:S@46900(sl=47200,tp=46200)|avoid=AAVEUSDT,LINKUSDT",
+    )
+    p2 = res.p2_dynamic
+    for sym in SEVEN_PAIRS:
+        line = next(ln for ln in p2.splitlines() if ln.startswith(f"PAIR_V2|{sym}|"))
+        assert "cvd5=" in line and "abs=" in line and "ac1=" in line, line
+        assert "|HTF:" in line and "h1=" in line and "h4=" in line and "d1=" in line, line
+        assert "abs=NA" not in line and "ac1=NA" not in line, line
+    assert "STRAT_1H|bias=BTC_BEAR_BELOW_47k" in p2
+    assert "JOURNAL_LESSONS|ETHUSDT(+1.4R)" in p2
+
+    p2_tokens = estimate_gemini_sp_tokens(p2)
+    assert p2_tokens <= 2250, f"v45_p2_dynamic exceeded 2250 SP token budget: {p2_tokens}"
+
+    # Verify MCP compact snapshot preserves P4 (cvd5/abs/ac1), HTF, and STRAT_1H
+    compact = compact_v45_snapshot({"snapshot_format": "v45", "snapshot_id": "s1", "wake_reason": "T", "v45_p2_dynamic": p2})
+    cp2 = compact["v45_p2_dynamic"]
+    assert "cvd5=" in cp2 and "HTF:" in cp2 and "STRAT_1H|" in cp2
+
+
+def test_wave1_cpu_risk_critic_lock_verdicts_and_fail_open(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+    mode = {"verdict": "DOWNSIZE"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode("utf-8")))
+        if mode["verdict"] == "TIMEOUT":
+            raise httpx.ReadTimeout("simulated cpu timeout")
+        if mode["verdict"] == "VETO":
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"verdict":"VETO","size_mult":0.0,"reason":"Buying into 4h resistance"}'}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"verdict":"DOWNSIZE","size_mult":0.5,"reason":"Elevated spread near h1 high"}'}}]})
+
+    shared_lock = asyncio.Lock()
+    critic = LocalCpuRiskCritic(
+        base_url="http://127.0.0.1:8082/v1",
+        model="qwen3.5-4b",
+        timeout_sec=2.0,
+        cpu_llm_lock=shared_lock,
+        transport=httpx.MockTransport(_handler),
+    )
+    server, _watcher, _journal = _build_bridge(tmp_path, local_critic=critic)
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    server.publish(bundle)
+
+    # 1) HOLD_ACK must NOT invoke CPU critic (0 calls)
+    st_h, res_h = server._mutate({
+        "kind": "HOLD_ACK",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {"hold_blocker_code": "NEGATIVE_EV_NET"},
+        "rationale": "All pairs negative EV",
+    })
+    assert st_h == 200 and res_h["ok"] is True
+    assert len(calls) == 0
+
+    # 2) DOWNSIZE scales margin by 0.5x
+    mode["verdict"] = "DOWNSIZE"
+    st_d, res_d = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT", "action": "OPEN_LONG", "order_type": "LIMIT",
+            "entry_price": 2000.0, "sl_price": 1960.0, "tp_price": 2090.0,
+        },
+    })
+    assert st_d == 200 and res_d["ok"] is True
+    assert len(calls) == 1 and critic.stats["downsized"] == 1
+    assert res_d["details"]["risk_at_sl_vst"] <= 25.0  # halved from ~40-50 VST
+
+    # 3) VETO blocks with LOCAL_CRITIC_VETO
+    mode["verdict"] = "VETO"
+    st_v, res_v = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "SOLUSDT",
+        "payload": {
+            "symbol": "SOLUSDT", "action": "OPEN_LONG", "order_type": "LIMIT",
+            "entry_price": 99.0, "sl_price": 97.0, "tp_price": 104.0,
+        },
+    })
+    assert st_v == 422 and res_v["ok"] is False and res_v["code"] == "LOCAL_CRITIC_VETO"
+    assert critic.stats["vetoed"] == 1
+
+    # 4) Timeout MUST fail-open (APPROVE) and allow trade execution
+    mode["verdict"] = "TIMEOUT"
+    st_t, res_t = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "SOLUSDT",
+        "payload": {
+            "symbol": "SOLUSDT", "action": "OPEN_LONG", "order_type": "LIMIT",
+            "entry_price": 99.0, "sl_price": 97.0, "tp_price": 104.0,
+        },
+    })
+    assert st_t == 200 and res_t["ok"] is True, res_t
+    assert critic.stats["errors"] == 1
+
+    # 5) precheck_candidates_async acquires shared cpu_llm_lock
+    mode["verdict"] = "DOWNSIZE"
+    pre = asyncio.run(critic.precheck_candidates_async(
+        active_positions=[{"symbol": "ETHUSDT", "side": "LONG"}],
+        top_setups=[{"symbol": "BTCUSDT", "evS": 18.0}],
+        btc_context="px=46800 4h=DOWN",
+    ))
+    assert len(pre) == 2 and all(item["verdict"] == "DOWNSIZE" for item in pre)
+
+
+def test_wave1_hourly_strategist_cli_schedule_charts_rollover_and_fail_open(tmp_path: Path) -> None:
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    journal = TradingJournal(ram_dir=tmp_path / "journal")
+    invoked_cmds: list[list[str]] = []
+    fail_mode = {"fail": False}
+
+    def _mock_runner(cmd: list[str], prompt: str, cwd: Path) -> tuple[int, str, str]:
+        invoked_cmds.append(list(cmd))
+        if fail_mode["fail"]:
+            return 1, "", "quota exceeded"
+        plan = {
+            "market_regime_bias": "BTC_BEAR_BELOW_47000",
+            "btc_key_levels": {"resistance": 47000, "support": 46200},
+            "risk_posture": "DEFENSIVE",
+            "position_directives": [],
+            "top_setups": [{
+                "symbol": "BTCUSDT",
+                "direction": "SHORT",
+                "entry_zone": "46850-46950",
+                "sl": 47200.0,
+                "tp1": 46250.0,
+                "tp2": 45800.0,
+                "invalidation": "1h close above 47200",
+                "tactical_steps": ["Place passive LIMIT SHORT near 46900", "Trail SL after +1R"],
+            }],
+            "avoid_symbols": ["AAVEUSDT", "LINKUSDT"],
+            "executor_playbook_notes": "Prioritize BTC short; avoid wide-spread alts.",
+            "valid_until_utc": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        }
+        return 0, json.dumps({"conversation_id": "conv-strat-001", "response": plan}), ""
+
+    strat = HourlyStrategist(
+        workspace_dir=tmp_path / "ws",
+        charts_root=tmp_path / "charts",
+        cooldown_sec=3300.0,
+        min_post_init_hourly_sec=600.0,
+        max_turns_per_session=2,
+        subprocess_runner=_mock_runner,
+    )
+    server, _watcher, _journal = _build_bridge(tmp_path, hourly_strategist=strat)
+    server.publish(bundle)
+    snap = server.snapshot()
+    assert snap is not None
+
+    # 1) Schedule check: STRAT_INIT triggers first
+    t0_utc = datetime(2026, 12, 15, 10, 40, 0, tzinfo=timezone.utc)
+    assert strat.should_trigger_scheduled(t0_utc, now_mono=1000.0) == "STRAT_INIT"
+
+    # Turn 1 (STRAT_INIT): no --resume, renders valid multi-TF PNGs (> 5 KB, < 300 KB)
+    r1 = asyncio.run(strat.consult_async(
+        bundle=bundle, snapshot=snap, journal=journal, trigger="STRAT_INIT", now_utc=t0_utc, now_mono=1000.0,
+    ))
+    assert r1["code"] == "STRATEGIST_PLAN_UPDATED"
+    assert r1["conversation_id"] == "conv-strat-001"
+    assert "--model" in invoked_cmds[0] and "gemini-4-carbon" in invoked_cmds[0]
+    assert "--effort" in invoked_cmds[0] and "high" in invoked_cmds[0]
+    assert "--mode" in invoked_cmds[0] and "plan" in invoked_cmds[0]
+    assert "--disable-slash-commands" in invoked_cmds[0]
+    assert "--resume" not in invoked_cmds[0]
+    assert len(r1["charts"]) >= 1
+    for ch_path in r1["charts"]:
+        sz = Path(ch_path).stat().st_size
+        assert 5_000 < sz < 300_000, f"Chart size out of bounds: {sz}"
+
+    # Inject STRAT_1H into v45_p2_dynamic
+    snap_after = server.snapshot()
+    assert "STRAT_1H|bias=BTC_BEAR_BELOW_47000|posture=DEFENSIVE" in snap_after["v45_p2_dynamic"]
+
+    # 2) Cooldown blocks immediate re-consult
+    r_cd = asyncio.run(strat.consult_async(
+        bundle=bundle, snapshot=snap, journal=journal, trigger="DIRECTOR_MCP_CONSULT", now_utc=t0_utc, now_mono=1100.0,
+    ))
+    assert r_cd["code"] == "STRATEGIST_COOLDOWN"
+
+    # 3) Wall-clock HH:00:25Z triggers HOURLY_CANDLE_CLOSED after >= 600s post-init and uses --resume
+    t1_early = datetime(2026, 12, 15, 11, 0, 10, tzinfo=timezone.utc)
+    assert strat.should_trigger_scheduled(t1_early, now_mono=2200.0) is None
+    t1_ready = datetime(2026, 12, 15, 11, 0, 25, tzinfo=timezone.utc)
+    assert strat.should_trigger_scheduled(t1_ready, now_mono=2200.0) == "HOURLY_CANDLE_CLOSED"
+
+    r2 = asyncio.run(strat.consult_async(
+        bundle=bundle, snapshot=snap, journal=journal, trigger="HOURLY_CANDLE_CLOSED", now_utc=t1_ready, now_mono=2200.0,
+    ))
+    assert r2["code"] == "STRATEGIST_PLAN_UPDATED" and r2["turn_count"] == 2
+    assert "--resume" in invoked_cmds[1] and "conv-strat-001" in invoked_cmds[1]
+
+    # 4) Turn rollover after max_turns_per_session=2 starts a fresh Turn-1 session (no --resume)
+    t2_ready = datetime(2026, 12, 15, 12, 0, 30, tzinfo=timezone.utc)
+    r3 = asyncio.run(strat.consult_async(
+        bundle=bundle, snapshot=snap, journal=journal, trigger="HOURLY_CANDLE_CLOSED", now_utc=t2_ready, now_mono=5800.0,
+    ))
+    assert r3["code"] == "STRATEGIST_PLAN_UPDATED" and r3["rolled_over"] is True
+    assert "--resume" not in invoked_cmds[2]
+
+    # 5) Fail-open on CLI error preserves previous plan
+    fail_mode["fail"] = True
+    t3_ready = datetime(2026, 12, 15, 13, 0, 30, tzinfo=timezone.utc)
+    r4 = asyncio.run(strat.consult_async(
+        bundle=bundle, snapshot=snap, journal=journal, trigger="HOURLY_CANDLE_CLOSED", now_utc=t3_ready, now_mono=9500.0,
+    ))
+    assert r4["code"] == "STRATEGIST_FAIL_OPEN"
+    assert strat.last_plan is not None and strat.last_plan.market_regime_bias == "BTC_BEAR_BELOW_47000"

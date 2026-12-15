@@ -178,7 +178,8 @@ def test_e2e_v45_hermes_5step_dry_replay(tmp_path: Path) -> None:
     p0_tok = estimate_gemini_sp_tokens(build_p0_v45_constitution())
     p1_tok = estimate_gemini_sp_tokens(snap.get("v45_p1_slow", ""))
     p2_tok = estimate_gemini_sp_tokens(snap["v45_p2_dynamic"])
-    assert (p0_tok + p1_tok + p2_tok) <= 3500
+    assert p2_tok <= 2250
+    assert (p0_tok + p1_tok + p2_tok) <= 3850
 
     # --- STEP 2: NEG_EV & LIQ_BEFORE_SL -> instant deterministic Pre-Veto (0 orders in LeanExecutor) ---
     neg_ev_req = PolicyBridgeRequestV1(

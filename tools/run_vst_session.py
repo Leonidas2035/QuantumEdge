@@ -55,6 +55,7 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
     fetch_vst_watcher_bbo,
 )
 from quantum_edge_core.market_data.hub_bridge import HubSnapshotBridge
+from quantum_edge_core.orchestrator.hourly_strategist import HourlyStrategist
 from quantum_edge_core.orchestrator.policy_bridge import DaemonPolicyBridgeServer
 from quantum_edge_core.orchestrator.trading_journal import TradingJournal
 from quantum_edge_core.market_data.config import CANONICAL_7_SYMBOLS
@@ -1241,6 +1242,18 @@ async def run_persistent_session(
             })
 
     drift_detector = StandardizedPageHinkley()
+    hourly_strategist = (
+        HourlyStrategist(
+            cooldown_sec=float(getattr(args, "strategist_cooldown_sec", 3300.0) or 3300.0),
+        )
+        if getattr(args, "enable_hourly_strategist", False)
+        else None
+    )
+    bridge_critic_url = (
+        str(getattr(args, "local_critic_url", "") or "").strip()
+        if getattr(args, "enable_local_critic", False)
+        else ""
+    )
     policy_bridge = DaemonPolicyBridgeServer(
         port=policy_port, token_file=getattr(args, "policy_bridge_token_file", "/dev/shm/quantumedge/policy_bridge.token"),
         allowed_symbols=symbols, bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue_profile,
@@ -1250,6 +1263,10 @@ async def run_persistent_session(
         snapshot_format=snapshot_format,
         assembler=assembler,
         trading_journal=TradingJournal(ram_dir=args.journal_path.parent),
+        local_critic_url=bridge_critic_url,
+        local_critic_model=str(getattr(args, "local_critic_model", "qwen3.5-4b") or "qwen3.5-4b"),
+        local_critic_timeout_sec=float(getattr(args, "local_critic_timeout_sec", 8.0) or 8.0),
+        hourly_strategist=hourly_strategist,
     ) if policy_port else None
 
     replay_arg = getattr(args, "record_replay", None)
@@ -1599,6 +1616,19 @@ async def run_persistent_session(
                     policy_bridge.entry_cutoff_reason = cutoff_reason if in_entry_cutoff else None
                     policy_bridge.drift_alert_active = drift_active
                     policy_bridge.publish(bundle, forecasts_by_symbol=forecasts)
+                    if hourly_strategist is not None:
+                        strat_trigger = hourly_strategist.should_trigger_scheduled()
+                        if strat_trigger is not None:
+                            try:
+                                await hourly_strategist.consult_async(
+                                    bundle=bundle,
+                                    snapshot=policy_bridge.snapshot() or {},
+                                    journal=policy_bridge.journal,
+                                    trigger=strat_trigger,
+                                    local_critic=policy_bridge.local_critic,
+                                )
+                            except Exception:
+                                pass
                     shm.write_atomic("director_snapshot", policy_bridge.snapshot())
                 if external_director:
                     audit = DecisionAuditV1(
@@ -2263,6 +2293,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--local-llm-url", default=None, help="Optional local GPU llama-server URL (e.g. http://127.0.0.1:8081/v1) for 0-IECU Stage-1/Vision")
     parser.add_argument("--local-critic-url", default="http://127.0.0.1:8082/v1", help="Local CPU llama-server URL for text-only Adversarial Critic / Operator (default: http://127.0.0.1:8082/v1)")
+    parser.add_argument("--local-critic-model", default="qwen3.5-4b", help="Local CPU Adversarial Risk Critic model alias (default: qwen3.5-4b)")
+    parser.add_argument("--local-critic-timeout-sec", type=float, default=8.0, help="Local CPU Adversarial Risk Critic HTTP timeout in seconds (default: 8.0)")
+    parser.add_argument("--enable-hourly-strategist", action="store_true", default=False, help="Enable Hourly Cloud Strategist (gemini-4-carbon via agy --print) with multi-TF charts")
+    parser.add_argument("--strategist-cooldown-sec", type=float, default=3300.0, help="Cooldown in seconds between Hourly Strategist consultations (default: 3300.0)")
     parser.add_argument("--local-gpu-model", default="gemma-4-e4b-it-q4_k_m", help="Local GPU model alias for Stage-1 / Vision (default: gemma-4-e4b-it-q4_k_m)")
     parser.add_argument("--local-cpu-model", default="qwen3.5-4b", help="Local CPU model alias for Adversarial Critic / Operator (default: qwen3.5-4b)")
     parser.add_argument("--local-llm-model", default="qwen3.5-4b-q4_k_m", help="Legacy single local llama-server model alias (default: qwen3.5-4b-q4_k_m)")

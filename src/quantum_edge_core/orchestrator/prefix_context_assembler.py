@@ -944,6 +944,112 @@ def _v45_c(val: Any, fmt: str = ".2f") -> str:
     return s
 
 
+def _parse_ohlcv_rows(raw_bars: Any, limit: int = 32) -> list[tuple[float, float, float, float, float]]:
+    parsed: list[tuple[float, float, float, float, float]] = []
+    for bar in list(raw_bars or [])[-limit:]:
+        try:
+            if isinstance(bar, Mapping):
+                o = float(bar.get("open", 0.0))
+                h = float(bar.get("high", 0.0))
+                l_val = float(bar.get("low", 0.0))
+                c = float(bar.get("close", 0.0))
+                v = float(bar.get("volume", 0.0))
+            elif isinstance(bar, (list, tuple)) and len(bar) >= 5:
+                o = float(bar[1])
+                h = float(bar[2])
+                l_val = float(bar[3])
+                c = float(bar[4])
+                v = float(bar[5]) if len(bar) >= 6 else 0.0
+            else:
+                continue
+            if c > 0 and h >= l_val > 0:
+                parsed.append((o, h, l_val, c, max(0.0, v)))
+        except (TypeError, ValueError):
+            continue
+    return parsed
+
+
+def _compute_p4_orderflow(
+    ctx: Mapping[str, Any],
+    inst: Mapping[str, Any],
+) -> tuple[float | None, float | None, float | None]:
+    """Compute live P4 orderflow (cvd5, absorption, ac1) from hub/orderflow with OHLCV fallback."""
+    micro = ctx.get("microstructure_and_liquidity") or {}
+    of_sec = micro.get("orderflow") or {}
+    of_m = of_sec.get("metrics") or {}
+
+    def _f(v: Any) -> float | None:
+        if v is None:
+            return None
+        try:
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        except (TypeError, ValueError):
+            return None
+
+    cvd5 = _f(inst.get("cvd5", of_m.get("cvd5_norm", of_m.get("cvd_norm"))))
+    absorb = _f(inst.get("absorb", inst.get("absorption_score", of_m.get("absorption_score"))))
+    ac1 = _f(inst.get("ac1", inst.get("trade_sign_ac1", of_m.get("trade_sign_ac1"))))
+
+    ohlcv = ctx.get("ohlcv_by_tf") or {}
+    bars = _parse_ohlcv_rows(ohlcv.get("5m") or ohlcv.get("1m") or ohlcv.get("15m") or [], limit=24)
+    if not bars:
+        return cvd5, absorb, ac1
+
+    if cvd5 is None:
+        recent = bars[-6:]
+        num = 0.0
+        den = 0.0
+        for o, h, l_val, c, v in recent:
+            rng = max(h - l_val, 1e-9)
+            vol_w = v if v > 0 else 1.0
+            clv = (2.0 * c - h - l_val) / rng
+            num += clv * vol_w
+            den += vol_w
+        if den > 0:
+            cvd5 = max(-1.0, min(1.0, num / den))
+
+    if absorb is None:
+        vols = [b[4] for b in bars]
+        mean_v = (sum(vols) / len(vols)) if vols else 0.0
+        o, h, l_val, c, v = bars[-1]
+        rng = max(h - l_val, 1e-9)
+        body_ratio = min(1.0, abs(c - o) / rng)
+        rel_vol = (v / mean_v) if mean_v > 0 else 1.0
+        absorb = max(0.0, min(1.0, (rel_vol / (rel_vol + 1.0)) * (1.0 - 0.65 * body_ratio)))
+
+    if ac1 is None and len(bars) >= 4:
+        signs = [1.0 if b[3] >= b[0] else -1.0 for b in bars[-12:]]
+        pairs = len(signs) - 1
+        if pairs >= 2:
+            ac1 = max(-1.0, min(1.0, sum(signs[i] * signs[i + 1] for i in range(pairs)) / pairs))
+
+    return cvd5, absorb, ac1
+
+
+def _format_htf_segment(ctx: Mapping[str, Any]) -> str:
+    """Build compact HTF range levels: |HTF:h1=<lo>/<hi>,h4=<lo>/<hi>,d1=<lo>/<hi>."""
+    ohlcv = ctx.get("ohlcv_by_tf") or {}
+    parts: list[str] = []
+
+    b1h = _parse_ohlcv_rows(ohlcv.get("1h") or [], limit=24)
+    b4h = _parse_ohlcv_rows(ohlcv.get("4h") or [], limit=12)
+    b1d = _parse_ohlcv_rows(ohlcv.get("1d") or [], limit=4)
+
+    if b1h:
+        parts.append(f"h1={_v45_px(b1h[-1][2])}/{_v45_px(b1h[-1][1])}")
+    if b4h:
+        parts.append(f"h4={_v45_px(b4h[-1][2])}/{_v45_px(b4h[-1][1])}")
+    elif len(b1h) >= 4:
+        parts.append(f"h4={_v45_px(min(x[2] for x in b1h[-4:]))}/{_v45_px(max(x[1] for x in b1h[-4:]))}")
+    if b1d:
+        parts.append(f"d1={_v45_px(b1d[-1][2])}/{_v45_px(b1d[-1][1])}")
+    elif len(b1h) >= 6:
+        parts.append(f"d1={_v45_px(min(x[2] for x in b1h[-24:]))}/{_v45_px(max(x[1] for x in b1h[-24:]))}")
+
+    return ("|HTF:" + ",".join(parts)) if parts else ""
+
+
 def _format_t5m_segment(ctx: Mapping[str, Any], last_px: Any) -> str:
     """Build compact 5m tactical market-structure & price-level wire segment (T5M).
 
@@ -1117,11 +1223,10 @@ def format_pair_v2_wire(
             fund_win = "NORM"
     fund_win_str = str(fund_win)
 
-    # Pillar 4: Microstructure (honest NA when orderbook/Track-2 absent; real BBO/walls when present)
+    # Pillar 4: Microstructure (live orderflow cvd5/abs/ac1 with OHLCV fallback; honest wB/wA when L2 absent)
     l2_src = str(of_m.get("l2_source", inst.get("l2_source", "")) or "").upper()
     has_track2_l2 = l2_src in ("TRACK2_LIVE", "LIVE_L2", "WS_L2") or bool(inst.get("has_track2_l2"))
-    absorb = inst.get("absorb", inst.get("absorption_score")) if has_track2_l2 or inst.get("absorb") is not None else None
-    ac1 = inst.get("ac1", inst.get("trade_sign_ac1"))
+    cvd5, absorb, ac1 = _compute_p4_orderflow(ctx, inst)
     oi_depth2 = inst.get("oi_depth2", inst.get("oi_to_depth2_ratio")) if has_track2_l2 or inst.get("oi_depth2") is not None else None
     w_bid = inst.get("wB", inst.get("bid_wall_bps"))
     w_ask = inst.get("wA", inst.get("ask_wall_bps"))
@@ -1186,6 +1291,7 @@ def format_pair_v2_wire(
     be_state = str(pos_h.get("be", "OFF") or "OFF").upper()
 
     t5m_part = _format_t5m_segment(ctx, last_px)
+    htf_part = _format_htf_segment(ctx)
 
     p3_fields = [f"oiq={oi_quad_str}", f"fz={_v45_c(cs_fz, '+.1f')}"]
     if ps_div is not None:
@@ -1193,6 +1299,8 @@ def format_pair_v2_wire(
     p3_fields.append(f"fw={fund_win_str}")
 
     p4_fields: list[str] = []
+    if cvd5 is not None:
+        p4_fields.append(f"cvd5={_v45_c(cvd5, '+.1f')}")
     if absorb is not None:
         p4_fields.append(f"abs={_v45_c(absorb, '.1f')}")
     if ac1 is not None:
@@ -1203,15 +1311,21 @@ def format_pair_v2_wire(
     p4_fields.append(f"wA={_v45_f(w_ask, '.0f')}")
     p4_body = ",".join(p4_fields)
 
+    ex_tail = (
+        ""
+        if (pym_state == "OFF" and be_state == "OFF")
+        else f",pym={pym_state},be={be_state}"
+    )
+
     return (
         f"PAIR_V2|{sym_u}|px={_v45_px(last_px)}"
         f"|P1:b={_v45_c(btc_beta, '.1f')},ra={_v45_f(ra4h, '+.0f')},s={eff_session}"
-        f"|P2:{reg},vr4={_v45_f(vr4, '.2f')},pe={_v45_c(pe3, '.1f')},h={_v45_c(h_dfa, '.2f')},ker={_v45_c(ker20, '.1f')},hmm={hmm_str}"
+        f"|P2:{reg},vr4={_v45_f(vr4, '.2f')},pe={_v45_c(pe3, '.1f')},h={_v45_c(h_dfa, '.1f')},ker={_v45_c(ker20, '.1f')},hmm={hmm_str}"
         f"|P3:{','.join(p3_fields)}"
         f"|P4:{p4_body}"
         f"|P5:spr={_v45_c(spr_bps, '.1f')},msl={_v45_f(min_sl, '.0f')},atr={_v45_f(atr_15m, '.0f')},sqz={_v45_c(sqz, '.1f')},bns={_v45_c(bns, '.1f')},kl={_v45_c(kl, '.1f')},cus={_v45_c(cus, '+.1f')},vz={_v45_f(vwap_z, '+.2f')},evL={_v45_f(ev_l, '+.0f')},evS={_v45_f(ev_s, '+.0f')},tb={tb_str}{comp_part}"
-        f"{t5m_part}"
-        f"|EX:div=EXIT_CAUTION_ONLY({div_state}),pym={pym_state},be={be_state}"
+        f"{t5m_part}{htf_part}"
+        f"|EX:div=EXIT_CAUTION_ONLY({div_state}){ex_tail}"
     )
 
 
@@ -1452,6 +1566,8 @@ class PrefixContextAssembler:
         deribit_vol: Mapping[str, Any] | None = None,
         alarms_5s: Sequence[str] = (),
         journal_cards: Sequence[Mapping[str, Any]] = (),
+        recent_lessons: Sequence[str] = (),
+        strategist_line: str | None = None,
         account_risk_ctx: Mapping[str, Any] | None = None,
         position_hints_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
         current_seq: int = 0,
@@ -1555,6 +1671,16 @@ class PrefixContextAssembler:
             p2_lines.append("JOURNAL_ACTIVE|" + (";".join(j_items) if j_items else "NONE"))
         else:
             p2_lines.append("JOURNAL_ACTIVE|NONE")
+
+        if recent_lessons:
+            compact_lessons = ";".join(str(x)[:72] for x in list(recent_lessons)[:3])
+            p2_lines.append(f"JOURNAL_LESSONS|{compact_lessons}")
+
+        if strategist_line and str(strategist_line).strip():
+            s_line = str(strategist_line).strip()
+            if not s_line.startswith("STRAT_1H|"):
+                s_line = f"STRAT_1H|{s_line}"
+            p2_lines.append(s_line[:420])
 
         acc = account_risk_ctx if isinstance(account_risk_ctx, Mapping) else (getattr(bundle, "account_risk_ctx", None) or {})
         vst_st = getattr(bundle, "vst_status", None) or {}

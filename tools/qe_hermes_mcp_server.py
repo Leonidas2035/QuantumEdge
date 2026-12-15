@@ -39,10 +39,8 @@ TOOLS = [
                 "payload": {
                     "type": "object",
                     "description": (
-                        "TRADE: symbol,action(OPEN_LONG|OPEN_SHORT|CLOSE_*),order_type(LIMIT|MARKET),entry_price,sl_price,tp_price,margin_vst,leverage,confidence,regime_read,primary_edge,counter_thesis,journal_entry. "
-                        "LIMIT: directive(KEEP|REPLACE|CANCEL_AND_MARKET|CANCEL)_LIMIT,order_id,trade_intent. "
-                        "PYRAMID: action,sl_price,tp_price,base_current_sl_price,tactic,conviction_tier. "
-                        "LOCK: lock_id,sequence,expires_at_ms,mode. HOLD: hold_blocker_code. PAUSE: paused."
+                        "TRADE: symbol,action,order_type,entry_price,sl_price,tp_price,confidence,regime_read,primary_edge,counter_thesis. "
+                        "LIMIT: directive,order_id,trade_intent. PYRAMID: action,sl_price,tp_price. LOCK: lock_id,mode. HOLD: hold_blocker_code."
                     ),
                 },
                 "rationale": {"type": "string", "maxLength": 220},
@@ -53,7 +51,7 @@ TOOLS = [
     },
     {
         "name": "qe_journal_update",
-        "description": "Journal: plan_id,symbol,tactic(T1_TREND_PULLBACK|T2_BREAKOUT_INTERCEPT|T3_RANGE_SWEEP),tier(TIER_A|B|C),pillars_passed,status(PENDING_LIMIT|ACTIVE|PYRAMIDED|CLOSED|CANCELLED),entry_thesis,tp_plan,contingency_plan.",
+        "description": "Journal: plan_id,symbol,tactic,conviction_tier,pillars_passed,status,entry_thesis,tp_plan,notes,lesson.",
         "inputSchema": {
             "type": "object",
             "properties": {"plan_id": {"type": "string"}},
@@ -71,12 +69,23 @@ TOOLS = [
             "additionalProperties": True,
         },
     },
+    {
+        "name": "qe_consult_hourly_strategist",
+        "description": "Consult 1h Strategist (cooldown, fail-open).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"director_notes": {"type": "string"}},
+            "required": [],
+            "additionalProperties": True,
+        },
+    },
 ]
 TOOL_ROUTES = {
     "qe_get_snapshot": ("/v1/snapshot", False),
     "qe_submit_policy": ("/v1/policy", True),
     "qe_journal_update": ("/v1/journal", True),
     "qe_schedule_wakeup": ("/v1/wakeup", True),
+    "qe_consult_hourly_strategist": ("/v1/consult_strategist", True),
 }
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_LINE_BYTES = 24_576
@@ -91,6 +100,9 @@ def _compact_pair_wire(wire: str) -> tuple[str, list[str]]:
             raw = line.split("|", 1)[1]
             alarms.extend([] if raw == "NONE" else [x for x in re.split(r"[;,]", raw) if x])
             continue
+        if line.startswith("STRAT_1H|") or line.startswith("JOURNAL_LESSONS|"):
+            rows.append(line)
+            continue
         if not line.startswith("PAIR_V2|"):
             continue
         parts = line.split("|")
@@ -101,9 +113,10 @@ def _compact_pair_wire(wire: str) -> tuple[str, list[str]]:
             ("P1:", ("b", "ra"), False),
             ("P2:", ("vr4", "hmm"), True),
             ("P3:", ("oiq", "fz"), False),
-            ("P4:", ("abs", "oid", "wB", "wA"), False),
+            ("P4:", ("cvd5", "abs", "ac1", "oid", "wB", "wA"), False),
             ("P5:", ("spr", "msl", "evL", "evS", "tb"), False),
             ("T5M:", ("vw", "e9", "bb", "sw", "m5", "ob"), False),
+            ("HTF:", ("h1", "h4", "d1"), False),
         ):
             segment = next((p for p in parts if p.startswith(prefix)), None)
             if segment is None:

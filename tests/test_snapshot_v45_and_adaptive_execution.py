@@ -135,8 +135,8 @@ def test_hermes_v45_snapshot_budget_and_pruned_features(tmp_path: Path) -> None:
 
     assert p0_tok <= 800
     assert p1_tok <= 750
-    assert p2_tok <= 1950
-    assert total_tok <= 3500
+    assert p2_tok <= 2250
+    assert total_tok <= 3850
 
     # Byte-stable P0 & hourly P1 cache reuse
     assert res1.p0_static == build_p0_v45_constitution()
@@ -357,7 +357,7 @@ def test_snapshot_v45_ablation_mock_end_to_end(tmp_path: Path) -> None:
 
     _, _, leg_tok, v45_tok = build_paired_prompts(cases[0])
     assert leg_tok > 5000
-    assert v45_tok <= 3500
+    assert v45_tok <= 3950
 
     out_dir = tmp_path / "ablation_out"
     rep = asyncio.run(
@@ -369,7 +369,7 @@ def test_snapshot_v45_ablation_mock_end_to_end(tmp_path: Path) -> None:
         )
     )
     assert rep["real_trading"] is False
-    assert rep["v45"]["sp_tokens_avg"] <= 3500.0
+    assert rep["v45"]["sp_tokens_avg"] <= 3950.0
     assert rep["v45"]["token_reduction_pct"] >= 50.0
     assert rep["v45"]["false_veto_rate_pct"] <= 12.0
     assert rep["v45"]["true_veto_recall_pct"] == 100.0

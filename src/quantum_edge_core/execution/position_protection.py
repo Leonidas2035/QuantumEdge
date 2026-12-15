@@ -173,6 +173,7 @@ class PositionProtectionWatcher:
         self.dry_run = dry_run
         self.allow_hedge = allow_hedge
         self.margin_mode = margin_mode
+        self.trading_journal: Any = None
         self.shark = trading_style == "shark-cross-hedge"
         if self.shark and (margin_mode != "CROSS" or not allow_hedge or not self.venue_profile.is_sandbox):
             raise ValueError("Shark watcher requires VST CROSS hedge mode")
@@ -1340,6 +1341,20 @@ class PositionProtectionWatcher:
             r_dist = abs(entry - init_sl) if (init_sl is not None and abs(entry - init_sl) > 1e-9) else 0.0
             current_r = (((mark - entry) if is_long else (entry - mark)) / r_dist) if r_dist > 0.0 else 0.0
 
+            # Sync live fill / MFE / MAE into Auto-Journal without wiping LLM thesis fields
+            if self.trading_journal is not None and hasattr(self.trading_journal, "sync_from_watcher"):
+                try:
+                    self.trading_journal.sync_from_watcher(
+                        sym,
+                        side=pos_side,
+                        avg_fill_price=entry,
+                        qty=qty,
+                        mark_price=mark,
+                        status="ACTIVE",
+                    )
+                except Exception:
+                    pass
+
             if r_dist > 0.0 and current_r >= 2.2:
                 tier_level, lock_r, step_tag = 3, 1.4, "TRAILED_SL_R22"
             elif r_dist > 0.0 and current_r >= 1.5:
@@ -1447,6 +1462,13 @@ class PositionProtectionWatcher:
                 self._trailing_tier_by_pos[pos_key] = (rounded_entry, tier_level)
                 dry_tag = "DRY_WOULD_MOVE_BE_SL" if tier_level == 0 else f"DRY_{step_tag}"
                 actions_taken.append(f"{dry_tag}:{sym}->{target_be_sl}")
+                if self.trading_journal is not None and hasattr(self.trading_journal, "sync_from_watcher"):
+                    try:
+                        self.trading_journal.sync_from_watcher(
+                            sym, side=pos_side, live_sl=target_be_sl, mark_price=mark, status="ACTIVE",
+                        )
+                    except Exception:
+                        pass
             else:
                 await asyncio.to_thread(
                     move_vst_stop_loss,
@@ -1462,6 +1484,13 @@ class PositionProtectionWatcher:
                 self._be_moved_positions[pos_key] = rounded_entry
                 self._trailing_tier_by_pos[pos_key] = (rounded_entry, tier_level)
                 actions_taken.append(f"{step_tag}:{sym}->{target_be_sl}")
+                if self.trading_journal is not None and hasattr(self.trading_journal, "sync_from_watcher"):
+                    try:
+                        self.trading_journal.sync_from_watcher(
+                            sym, side=pos_side, live_sl=target_be_sl, mark_price=mark, status="ACTIVE",
+                        )
+                    except Exception:
+                        pass
 
         remaining_orders_list = [
             o

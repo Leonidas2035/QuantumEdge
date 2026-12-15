@@ -69,6 +69,44 @@ class JournalEntry(BaseModel):
     sl_price: float | None = None
     tp_price: float | None = None
     order_id: str | None = None
+    # Wave 1: Immutable execution truth & post-trade telemetry (system-owned)
+    avg_fill_price: float | None = None
+    qty: float | None = None
+    margin_vst: float | None = None
+    leverage: int | None = None
+    risk_1r_vst: float | None = None
+    initial_sl: float | None = None
+    live_sl: float | None = None
+    live_tp: float | None = None
+    opened_utc: str | None = None
+    mfe_r: float = 0.0
+    mae_r: float = 0.0
+    exit_cause: str = Field(default="", max_length=120)
+    result_r: float | None = None
+    mfe_capture_pct: float | None = None
+    # Semantic / LLM-enrichable fields
+    lesson: str = Field(default="", max_length=300)
+    hourly_directive: str = Field(default="", max_length=240)
+    notes: str = Field(default="", max_length=400)
+    invalidation_trigger: str = Field(default="", max_length=240)
+    regime_read: str = Field(default="", max_length=300)
+    counter_thesis: str = Field(default="", max_length=300)
+
+
+IMMUTABLE_EXECUTION_FIELDS: frozenset[str] = frozenset({
+    "entry_price",
+    "avg_fill_price",
+    "qty",
+    "margin_vst",
+    "leverage",
+    "risk_1r_vst",
+    "initial_sl",
+    "live_sl",
+    "live_tp",
+    "order_id",
+    "side",
+    "opened_utc",
+})
 
 
 class TradingJournal:
@@ -132,7 +170,12 @@ class TradingJournal:
         if sync_backup and self.backup_dir is not None:
             self.backup_to_reports(self.backup_dir)
 
-    def upsert_entry(self, entry: JournalEntry | Mapping[str, Any]) -> JournalEntry:
+    def upsert_entry(
+        self,
+        entry: JournalEntry | Mapping[str, Any],
+        *,
+        owner: Literal["system", "llm"] = "system",
+    ) -> JournalEntry:
         if isinstance(entry, JournalEntry):
             validated = entry.model_copy(update={"updated_at_utc": _utc_now_iso()})
         else:
@@ -141,10 +184,23 @@ class TradingJournal:
             existing = self._entries.get(plan_id) if plan_id else None
             if existing is not None:
                 prev = existing.model_dump(mode="json")
-                for keep_none in ("entry_price", "sl_price", "tp_price", "order_id", "side"):
-                    if data.get(keep_none) is None and prev.get(keep_none) is not None:
-                        data[keep_none] = prev[keep_none]
-                for keep_str in ("tp_plan", "entry_thesis", "contingency_plan", "outcome_notes"):
+                if owner == "llm":
+                    # Strict write ownership: LLM can NEVER overwrite non-None execution truth
+                    for imm_key in IMMUTABLE_EXECUTION_FIELDS:
+                        if prev.get(imm_key) is not None:
+                            data[imm_key] = prev[imm_key]
+                    for keep_sys in ("mfe_r", "mae_r", "exit_cause", "result_r", "mfe_capture_pct"):
+                        if prev.get(keep_sys) not in (None, "", 0.0) and data.get(keep_sys) in (None, "", 0.0):
+                            data[keep_sys] = prev[keep_sys]
+                else:
+                    for keep_none in IMMUTABLE_EXECUTION_FIELDS | {"sl_price", "tp_price"}:
+                        if data.get(keep_none) is None and prev.get(keep_none) is not None:
+                            data[keep_none] = prev[keep_none]
+                for keep_str in (
+                    "tp_plan", "entry_thesis", "contingency_plan", "outcome_notes",
+                    "lesson", "hourly_directive", "notes", "invalidation_trigger",
+                    "regime_read", "counter_thesis",
+                ):
                     if not str(data.get(keep_str) or "").strip() and str(prev.get(keep_str) or "").strip():
                         data[keep_str] = prev[keep_str]
             data["symbol"] = str(data.get("symbol") or "").strip().upper()
@@ -154,14 +210,26 @@ class TradingJournal:
         self._persist()
         return validated
 
-    def update_entry(self, plan_id: str, **updates: Any) -> JournalEntry:
+    def update_entry(
+        self,
+        plan_id: str,
+        *,
+        owner: Literal["system", "llm"] = "system",
+        **updates: Any,
+    ) -> JournalEntry:
         existing = self._entries.get(plan_id)
         if existing is None:
             raise KeyError(f"Unknown journal plan_id: {plan_id!r}")
         merged = existing.model_dump(mode="json")
         for key, val in updates.items():
             if val is not None and key in JournalEntry.model_fields:
-                if key in ("tp_plan", "entry_thesis", "contingency_plan", "outcome_notes", "order_id", "side") and isinstance(val, str) and not val.strip() and merged.get(key):
+                if owner == "llm" and key in IMMUTABLE_EXECUTION_FIELDS and merged.get(key) is not None:
+                    continue
+                if key in (
+                    "tp_plan", "entry_thesis", "contingency_plan", "outcome_notes",
+                    "order_id", "side", "lesson", "hourly_directive", "notes",
+                    "invalidation_trigger", "regime_read", "counter_thesis",
+                ) and isinstance(val, str) and not val.strip() and merged.get(key):
                     continue
                 merged[key] = val
         merged["updated_at_utc"] = _utc_now_iso()
@@ -169,6 +237,83 @@ class TradingJournal:
         self._entries[plan_id] = updated
         self._persist()
         return updated
+
+    def find_latest_active(self, symbol: str, side: str | None = None) -> JournalEntry | None:
+        sym_u = str(symbol or "").strip().upper()
+        side_u = str(side or "").strip().upper() if side else None
+        candidates = [
+            e for e in self._entries.values()
+            if e.symbol == sym_u and e.status in ("PENDING_LIMIT", "ACTIVE", "PYRAMIDED")
+            and (side_u is None or e.side is None or e.side == side_u)
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda e: e.updated_at_utc, reverse=True)
+        return candidates[0]
+
+    def sync_from_watcher(
+        self,
+        symbol: str,
+        *,
+        side: str | None = None,
+        avg_fill_price: float | None = None,
+        qty: float | None = None,
+        live_sl: float | None = None,
+        mark_price: float | None = None,
+        status: JournalStatus | None = None,
+    ) -> JournalEntry | None:
+        """System-owned 5s Watcher sync: updates fill/SL/MFE/MAE without wiping thesis fields."""
+        entry = self.find_latest_active(symbol, side=side)
+        if entry is None:
+            return None
+        updates: dict[str, Any] = {}
+        if avg_fill_price is not None and avg_fill_price > 0:
+            updates["avg_fill_price"] = round(float(avg_fill_price), 8)
+            if entry.entry_price is None:
+                updates["entry_price"] = round(float(avg_fill_price), 8)
+        if qty is not None and qty > 0:
+            updates["qty"] = round(float(qty), 8)
+        if live_sl is not None and live_sl > 0:
+            updates["live_sl"] = round(float(live_sl), 8)
+            updates["sl_price"] = round(float(live_sl), 8)
+        if status is not None:
+            updates["status"] = status
+        ref_entry = avg_fill_price or entry.avg_fill_price or entry.entry_price
+        ref_sl = entry.initial_sl or entry.sl_price or live_sl
+        eff_side = (side or entry.side or "").upper()
+        if (
+            mark_price is not None
+            and mark_price > 0
+            and ref_entry is not None
+            and ref_sl is not None
+            and abs(float(ref_entry) - float(ref_sl)) > 1e-9
+            and eff_side in ("LONG", "SHORT")
+        ):
+            r_dist = abs(float(ref_entry) - float(ref_sl))
+            cur_r = (
+                (float(mark_price) - float(ref_entry)) / r_dist
+                if eff_side == "LONG"
+                else (float(ref_entry) - float(mark_price)) / r_dist
+            )
+            if cur_r > entry.mfe_r:
+                updates["mfe_r"] = round(cur_r, 3)
+            if cur_r < entry.mae_r:
+                updates["mae_r"] = round(cur_r, 3)
+        if not updates:
+            return entry
+        return self.update_entry(entry.plan_id, owner="system", **updates)
+
+    def recent_lessons(self, limit: int = 3) -> list[str]:
+        closed = [
+            e for e in sorted(self._entries.values(), key=lambda x: x.updated_at_utc, reverse=True)
+            if e.status in ("CLOSED", "CANCELLED") and (e.lesson.strip() or e.outcome_notes.strip())
+        ]
+        out: list[str] = []
+        for e in closed[: max(0, int(limit))]:
+            txt = (e.lesson.strip() or e.outcome_notes.strip())[:72]
+            r_tag = f"{e.result_r:+.1f}R" if e.result_r is not None else e.status[:3]
+            out.append(f"{e.symbol}({r_tag}):{txt}")
+        return out
 
     def get_entry(self, plan_id: str) -> JournalEntry | None:
         return self._entries.get(plan_id)
