@@ -46,6 +46,7 @@ async def generate_preview(
     local_critic_url: str = "http://127.0.0.1:8082/v1",
     local_critic_model: str = "qwen3.5-4b",
     offline_mock: bool = False,
+    img_format: str = "webp",
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     charts_dir = out_dir / "charts"
@@ -163,7 +164,7 @@ async def generate_preview(
         run_id="preview",
         open_positions=snapshot["provider_truth"]["open_positions"],
         max_charts=2,
-        image_format="webp",
+        image_format=img_format,
     )
 
     journal = TradingJournal(ram_dir=out_dir / "_tmp_journal")
@@ -228,6 +229,7 @@ def main() -> int:
     parser.add_argument("--local-critic-url", default="http://127.0.0.1:8082/v1")
     parser.add_argument("--local-critic-model", default="qwen3.5-4b")
     parser.add_argument("--offline-mock", action="store_true", default=False)
+    parser.add_argument("--img-format", choices=("webp", "png", "jpeg"), default="webp")
     args = parser.parse_args()
 
     summary = asyncio.run(
@@ -236,6 +238,7 @@ def main() -> int:
             local_critic_url=args.local_critic_url,
             local_critic_model=args.local_critic_model,
             offline_mock=args.offline_mock,
+            img_format=args.img_format,
         )
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))

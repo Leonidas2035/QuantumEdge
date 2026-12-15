@@ -1242,11 +1242,19 @@ async def run_persistent_session(
             })
 
     drift_detector = StandardizedPageHinkley()
+    shared_cpu_llm_lock = asyncio.Lock()
+    strategist_transport = str(getattr(args, "strategist_transport", "local-vision-http") or "local-vision-http")
+    strategist_model = str(getattr(args, "strategist_model", "") or (
+        "gemini-4-hydrogen-high" if strategist_transport == "agy-cli" else "ministral-3-8b-instruct-vision"
+    ))
     hourly_strategist = (
         HourlyStrategist(
-            model=str(getattr(args, "strategist_model", "gemini-4-carbon-high") or "gemini-4-carbon-high"),
-            cooldown_sec=float(getattr(args, "strategist_cooldown_sec", 3300.0) or 3300.0),
+            transport=strategist_transport,
+            url=str(getattr(args, "strategist_url", "http://127.0.0.1:8083/v1") or "http://127.0.0.1:8083/v1"),
+            model=strategist_model,
+            cooldown_sec=float(getattr(args, "strategist_cooldown_sec", None) or (3300.0 if strategist_transport == "agy-cli" else 1800.0)),
             include_charts=bool(getattr(args, "strategist_include_charts", True)),
+            cpu_llm_lock=shared_cpu_llm_lock,
         )
         if getattr(args, "enable_hourly_strategist", False)
         else None
@@ -1270,6 +1278,7 @@ async def run_persistent_session(
         local_critic_model=str(getattr(args, "local_critic_model", "qwen3.5-4b") or "qwen3.5-4b"),
         local_critic_timeout_sec=float(getattr(args, "local_critic_timeout_sec", 8.0) or 8.0),
         hourly_strategist=hourly_strategist,
+        cpu_llm_lock=shared_cpu_llm_lock,
     ) if policy_port else None
 
     replay_arg = getattr(args, "record_replay", None)
@@ -2301,10 +2310,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-critic-url", default="http://127.0.0.1:8082/v1", help="Local CPU llama-server URL for text-only Adversarial Critic / Operator (default: http://127.0.0.1:8082/v1)")
     parser.add_argument("--local-critic-model", default="qwen3.5-4b", help="Local CPU Adversarial Risk Critic model alias (default: qwen3.5-4b)")
     parser.add_argument("--local-critic-timeout-sec", type=float, default=8.0, help="Local CPU Adversarial Risk Critic HTTP timeout in seconds (default: 8.0)")
-    parser.add_argument("--enable-hourly-strategist", action="store_true", default=False, help="Enable Hourly Cloud Strategist (gemini-4-carbon-high via agy --print) with multi-TF WebP charts")
-    parser.add_argument("--strategist-model", default="gemini-4-carbon-high", help="Model ID for Hourly Cloud Strategist (default: gemini-4-carbon-high)")
+    parser.add_argument("--enable-hourly-strategist", action="store_true", default=False, help="Enable the hourly strategy planner")
+    parser.add_argument("--strategist-transport", choices=("local-vision-http", "agy-cli"), default="local-vision-http")
+    parser.add_argument("--strategist-url", default="http://127.0.0.1:8083/v1")
+    parser.add_argument("--strategist-model", default=None, help="Defaults to Ministral local vision, or gemini-4-hydrogen-high for agy-cli")
     parser.add_argument("--strategist-include-charts", action="store_true", default=True, help="Attach multi-TF WebP charts to Hourly Cloud Strategist (default: True)")
-    parser.add_argument("--strategist-cooldown-sec", type=float, default=3300.0, help="Cooldown in seconds between Hourly Strategist consultations (default: 3300.0)")
+    parser.add_argument("--strategist-cooldown-sec", type=float, default=None, help="Strategist cooldown (default: 1800 local, 3300 agy-cli)")
     parser.add_argument("--local-gpu-model", default="gemma-4-e4b-it-q4_k_m", help="Local GPU model alias for Stage-1 / Vision (default: gemma-4-e4b-it-q4_k_m)")
     parser.add_argument("--local-cpu-model", default="qwen3.5-4b", help="Local CPU model alias for Adversarial Critic / Operator (default: qwen3.5-4b)")
     parser.add_argument("--local-llm-model", default="qwen3.5-4b-q4_k_m", help="Legacy single local llama-server model alias (default: qwen3.5-4b-q4_k_m)")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -362,6 +363,7 @@ def test_wave1_hourly_strategist_cli_schedule_charts_rollover_and_fail_open(tmp_
         return 0, json.dumps({"conversation_id": "conv-strat-001", "response": plan}), ""
 
     strat = HourlyStrategist(
+        transport="agy-cli",
         workspace_dir=tmp_path / "ws",
         charts_root=tmp_path / "charts",
         cooldown_sec=3300.0,
@@ -384,7 +386,7 @@ def test_wave1_hourly_strategist_cli_schedule_charts_rollover_and_fail_open(tmp_
     ))
     assert r1["code"] == "STRATEGIST_PLAN_UPDATED"
     assert r1["conversation_id"] == "conv-strat-001"
-    assert "--model" in invoked_cmds[0] and "gemini-4-carbon-high" in invoked_cmds[0]
+    assert "--model" in invoked_cmds[0] and "gemini-4-hydrogen-high" in invoked_cmds[0]
     assert "--dangerously-skip-permissions" in invoked_cmds[0]
     assert "--disable-slash-commands" in invoked_cmds[0]
     assert "--resume" not in invoked_cmds[0]
@@ -533,11 +535,11 @@ def test_wave2_htf_distinct_hd_chart_aave_ratchet_alarms_and_ttl(tmp_path: Path)
     server, _w, journal = _build_bridge(tmp_path / "ttl_b", hourly_strategist=strat)
 
     strat.last_consult_utc = (now_utc - timedelta(minutes=40)).isoformat()
-    assert server.evaluate_strategist_ttl(now_utc) == ("NOMINAL", 0.8)
+    assert server.evaluate_strategist_ttl(now_utc) == ("NOMINAL", 0.8, True)
     strat.last_consult_utc = (now_utc - timedelta(minutes=90)).isoformat()
-    assert server.evaluate_strategist_ttl(now_utc) == ("CONSERVATIVE_DEGRADED", 0.4)
+    assert server.evaluate_strategist_ttl(now_utc) == ("CONSERVATIVE_DEGRADED", 0.4, True)
     strat.last_consult_utc = (now_utc - timedelta(minutes=130)).isoformat()
-    assert server.evaluate_strategist_ttl(now_utc) == ("HARD_EXPIRED_SAFE_HOLD", 0.0)
+    assert server.evaluate_strategist_ttl(now_utc) == ("LOCAL_FALLBACK_OPEN", 0.75, True)
 
     # Verify JPOS compact formatting <= 120 SP tokens per trade
     journal.upsert_entry({
@@ -549,3 +551,123 @@ def test_wave2_htf_distinct_hd_chart_aave_ratchet_alarms_and_ttl(tmp_path: Path)
     assert len(jpos_lines) == 1 and jpos_lines[0].startswith("JPOS|ETHUSDT:L:")
     assert estimate_gemini_sp_tokens(jpos_lines[0]) <= 120
 
+
+
+def test_wave3_strat_init_failure_backoff_and_quota_reset(tmp_path: Path) -> None:
+    """A failed STRAT_INIT must NOT retry every 60s cycle; quota 'Resets in' extends the backoff."""
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    runner_calls: list[int] = []
+
+    def _quota_runner(cmd: list[str], prompt: str, cwd: Path) -> tuple[int, str, str]:
+        runner_calls.append(1)
+        return 3, "", "error: Individual quota reached. Please upgrade. Resets in 2h45m14s."
+
+    strat = HourlyStrategist(
+        transport="agy-cli",
+        workspace_dir=tmp_path / "ws", charts_root=tmp_path / "charts",
+        cooldown_sec=3300.0, subprocess_runner=_quota_runner, include_charts=False,
+    )
+    assert strat.model == "gemini-4-hydrogen-high"
+    assert HourlyStrategist.parse_quota_reset_sec("Resets in 2h45m14s.") == 2 * 3600 + 45 * 60 + 14
+    assert HourlyStrategist.parse_quota_reset_sec("random timeout") is None
+
+    snap = {"v45_p2_dynamic": "", "provider_truth": {}, "cppi_status": {}}
+    t0 = datetime(2026, 12, 15, 10, 0, 0, tzinfo=timezone.utc)
+    assert strat.should_trigger_scheduled(t0, now_mono=1000.0) == "STRAT_INIT"
+    r1 = asyncio.run(strat.consult_async(
+        bundle=bundle, snapshot=snap, journal=None, trigger="STRAT_INIT", now_utc=t0, now_mono=1000.0,
+    ))
+    assert r1["code"] == "STRATEGIST_FAIL_OPEN" and len(runner_calls) == 1
+    reset_sec = 2 * 3600 + 45 * 60 + 14
+    assert r1["backoff_sec"] >= reset_sec + 60.0
+
+    # 60s-cycle polls over the next 2h must trigger ZERO retries
+    for k in range(1, 121):
+        assert strat.should_trigger_scheduled(t0 + timedelta(seconds=60 * k), now_mono=1000.0 + 60 * k) is None
+    r2 = asyncio.run(strat.consult_async(
+        bundle=bundle, snapshot=snap, journal=None, trigger="STRAT_INIT", now_utc=t0, now_mono=1000.0 + 60,
+    ))
+    assert r2["code"] == "STRATEGIST_COOLDOWN" and len(runner_calls) == 1
+
+    # After reset + 60s the strategist may retry
+    after = 1000.0 + reset_sec + 61.0
+    assert strat.should_trigger_scheduled(t0, now_mono=after) == "STRAT_INIT"
+
+    # Non-quota failure still enforces the full cooldown_sec
+    def _timeout_runner(cmd: list[str], prompt: str, cwd: Path) -> tuple[int, str, str]:
+        runner_calls.append(1)
+        return 3, "", "print timeout after 2m0s"
+
+    strat2 = HourlyStrategist(
+        transport="agy-cli",
+        workspace_dir=tmp_path / "ws2", charts_root=tmp_path / "charts2",
+        cooldown_sec=3300.0, subprocess_runner=_timeout_runner, include_charts=False,
+    )
+    r3 = asyncio.run(strat2.consult_async(
+        bundle=bundle, snapshot=snap, journal=None, trigger="STRAT_INIT", now_utc=t0, now_mono=500.0,
+    ))
+    assert r3["backoff_sec"] == 3300.0
+    assert strat2.should_trigger_scheduled(t0, now_mono=500.0 + 3000.0) is None
+    assert strat2.should_trigger_scheduled(t0, now_mono=500.0 + 3301.0) == "STRAT_INIT"
+
+
+def test_wave3_plan_schema_truncates_verbose_llm_strings() -> None:
+    plan = HourlyStrategicPlanV1.model_validate({
+        "reasoning_chain": {"btc_regime_read": "x" * 900, "open_positions_audit": "ok", "setup_selection_rationale": "y" * 900},
+        "market_regime_bias": "BEAR",
+        "executor_playbook_notes": "z" * 900,
+        "top_setups": [{"symbol": "BTCUSDT", "direction": "SHORT", "entry_zone": "e" * 300, "sl": 1.0, "tp1": 0.9}],
+    })
+    assert len(plan.reasoning_chain.btc_regime_read) <= 320
+    assert len(plan.top_setups[0].entry_zone) <= 80
+    assert len(plan.executor_playbook_notes) <= 360
+
+
+def test_local_vision_http_payload_and_shared_lock(tmp_path: Path, monkeypatch) -> None:
+    strat = HourlyStrategist(workspace_dir=tmp_path / "vision", include_charts=False)
+    chart = tmp_path / "btcusdt.jpeg"
+    chart.write_bytes(b"jpeg-chart")
+    plan_json = json.dumps({"market_regime_bias": "BTC_NEUTRAL", "risk_posture": "NORMAL", "top_setups": []})
+    active = 0
+    peak = 0
+    requests: list[dict[str, Any]] = []
+
+    class _Response:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": plan_json}}]}).encode()
+
+    def _urlopen(req, timeout):
+        nonlocal active, peak
+        assert timeout == 180
+        payload = json.loads(req.data)
+        requests.append(payload)
+        active += 1
+        peak = max(peak, active)
+        import time as _time
+        _time.sleep(0.03)
+        active -= 1
+        return _Response()
+
+    monkeypatch.setattr("urllib.request.urlopen", _urlopen)
+    async def _both():
+        return await asyncio.gather(
+            strat._local_vision_call("analyze", [chart]),
+            strat._local_vision_call("analyze", [chart]),
+        )
+    outputs = asyncio.run(_both())
+    assert peak == 1
+    assert all(json.loads(out)["market_regime_bias"] == "BTC_NEUTRAL" for out in outputs)
+    image = requests[0]["messages"][0]["content"][0]
+    assert image["type"] == "image_url"
+    assert image["image_url"]["url"] == "data:image/jpeg;base64," + base64.b64encode(b"jpeg-chart").decode()
+    assert strat.model == "ministral-3-8b-instruct-vision"
+
+
+def test_strategist_startup_fail_open_allows_new_entries(tmp_path: Path) -> None:
+    strategist = HourlyStrategist(workspace_dir=tmp_path / "startup")
+    bridge, _watcher, _journal = _build_bridge(tmp_path / "bridge", hourly_strategist=strategist)
+    assert bridge.evaluate_strategist_ttl(datetime.now(timezone.utc)) == ("LOCAL_FALLBACK_OPEN", 0.75, True)

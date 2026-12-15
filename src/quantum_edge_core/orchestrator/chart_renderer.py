@@ -345,7 +345,7 @@ def render_symbol_multitf_chart(
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     fmt = str(image_format or out.suffix.lstrip(".") or "webp").strip().lower()
-    if fmt not in ("webp", "png"):
+    if fmt not in ("webp", "png", "jpeg", "jpg"):
         fmt = "webp"
 
     ohlcv = ctx.get("ohlcv_by_tf") or {}
@@ -408,6 +408,9 @@ def render_symbol_multitf_chart(
     save_kwargs: dict[str, Any] = {"format": fmt, "facecolor": _BG_FIG, "dpi": 120}
     if fmt == "webp":
         save_kwargs["pil_kwargs"] = {"quality": int(webp_quality), "method": 4}
+    elif fmt in ("jpeg", "jpg"):
+        save_kwargs["format"] = "jpeg"
+        save_kwargs["pil_kwargs"] = {"quality": 88, "optimize": True}
     fig.savefig(out, **save_kwargs)
     plt.close(fig)
     return out
@@ -465,7 +468,8 @@ def render_hourly_chart_pack(
     """Render up to max_charts (default 3) multi-TF WebP (or PNG) charts in RAM."""
     base = Path(out_dir) if out_dir is not None else (get_ram_tmp_dir("charts") / run_id)
     base.mkdir(parents=True, exist_ok=True)
-    ext = "png" if str(image_format or "webp").lower() == "png" else "webp"
+    fmt = str(image_format or "webp").lower()
+    ext = "jpeg" if fmt in ("jpeg", "jpg") else ("png" if fmt == "png" else "webp")
     contexts = getattr(bundle, "contexts_by_symbol", None) or {}
     pos_by_sym = {
         str(p.get("symbol") or "").upper(): p

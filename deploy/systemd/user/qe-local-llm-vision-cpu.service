@@ -1,0 +1,35 @@
+[Unit]
+Description=QuantumEdge local Ministral vision strategist inference on CPU (rootless)
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/QuantumEdge
+Nice=5
+Environment=QE_VISION_HOST=127.0.0.1
+Environment=QE_VISION_PORT=8083
+Environment=QE_VISION_MODEL=%h/QuantumEdge/models/Ministral-3-8B-Instruct-2512-Q4_K_M.gguf
+Environment=QE_VISION_MMPROJ=%h/QuantumEdge/models/Ministral-3-8B-Instruct-2512-mmproj-BF16.gguf
+ExecStartPre=/usr/bin/mkdir -p /dev/shm/quantumedge
+ExecStart=/home/layman/.local/bin/llama-server \
+  --host ${QE_VISION_HOST} \
+  --port ${QE_VISION_PORT} \
+  --model ${QE_VISION_MODEL} \
+  --alias ministral-3-8b-instruct-vision \
+  --mmproj ${QE_VISION_MMPROJ} \
+  --n-gpu-layers 0 --device none --no-op-offload --no-mmproj-offload \
+  --ctx-size 8192 --parallel 1 --threads 8 \
+  --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+  --cache-ram 0 --metrics --no-webui
+ExecStartPost=/bin/bash -c 'for i in {1..120}; do /usr/bin/curl --max-time 1 -sf http://127.0.0.1:8083/health >/dev/null && exit 0; sleep 0.5; done; exit 1'
+StandardOutput=append:/dev/shm/quantumedge/qe-local-llm-vision-cpu.log
+StandardError=append:/dev/shm/quantumedge/qe-local-llm-vision-cpu.log
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=65s
+TimeoutStopSec=20s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=qe-local-llm-dual.target

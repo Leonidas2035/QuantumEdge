@@ -998,7 +998,7 @@ class DaemonPolicyBridgeServer:
                 pass
         return True, "CANCELLED"
 
-    def evaluate_strategist_ttl(self, now_utc: datetime | None = None) -> tuple[str, float]:
+    def evaluate_strategist_ttl(self, now_utc: datetime | None = None) -> tuple[str, float, bool]:
         """Evaluate Hourly Strategist freshness TTL when enabled.
 
         <= 75m: NOMINAL (plan.risk_mult)
@@ -1007,23 +1007,23 @@ class DaemonPolicyBridgeServer:
         """
         strat = self.hourly_strategist
         if strat is None or not self.enforce_strategist_ttl:
-            return "DISABLED", 1.0
+            return "DISABLED", 1.0, True
         plan = getattr(strat, "last_plan", None)
         last_utc_str = getattr(strat, "last_consult_utc", None)
         if plan is None or not last_utc_str:
-            return "NOMINAL", 1.0
+            return "LOCAL_FALLBACK_OPEN", 0.75, True
         base_mult = float(getattr(plan, "risk_mult", 1.0) or 1.0)
         try:
             last_dt = datetime.fromisoformat(str(last_utc_str))
             now = now_utc or datetime.now(timezone.utc)
             age_min = max(0.0, (now - last_dt).total_seconds() / 60.0)
         except Exception:
-            return "NOMINAL", base_mult
+            return "LOCAL_FALLBACK_OPEN", 0.75, True
         if age_min > 120.0:
-            return "HARD_EXPIRED_SAFE_HOLD", 0.0
+            return "LOCAL_FALLBACK_OPEN", 0.75, True
         if age_min > 75.0:
-            return "CONSERVATIVE_DEGRADED", round(base_mult * 0.5, 4)
-        return "NOMINAL", base_mult
+            return "CONSERVATIVE_DEGRADED", round(base_mult * 0.5, 4), True
+        return "NOMINAL", base_mult, True
 
     def validate_monotonic_sl_edit(
         self,
@@ -1090,13 +1090,18 @@ class DaemonPolicyBridgeServer:
         auto_sized = False
         risk_at_sl_vst: float | None = None
         if opening:
-            ttl_state, ttl_risk_mult = self.evaluate_strategist_ttl()
-            if ttl_state == "HARD_EXPIRED_SAFE_HOLD":
+            ttl_state, ttl_risk_mult, ttl_allow_new_entries = self.evaluate_strategist_ttl()
+            active_plan = getattr(self.hourly_strategist, "last_plan", None)
+            explicit_flat = active_plan is not None and (
+                getattr(active_plan, "risk_posture", None) == "FLAT_ONLY"
+                or getattr(active_plan, "market_regime_bias", None) == "FLAT_ONLY"
+            )
+            if not ttl_allow_new_entries or explicit_flat:
                 return result(
                     False,
-                    "STRATEGIST_TTL_EXPIRED_SAFE_HOLD",
-                    detail="Hourly Strategist plan expired (>120m); new entries paused while protection remains active",
-                    details={"ttl_state": ttl_state, "risk_mult": 0.0},
+                    "STRATEGIST_FLAT_ONLY",
+                    detail="Active Hourly Strategist directive explicitly requires FLAT_ONLY",
+                    details={"ttl_state": ttl_state, "risk_mult": ttl_risk_mult},
                 )
             entry = decision.get("entry_price") if intent.order_type == "LIMIT" else ref
             entry = entry or ref

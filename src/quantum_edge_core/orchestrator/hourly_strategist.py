@@ -9,6 +9,7 @@ for Turns 2..12 within the same 24h session). Strictly fail-open on CLI/quota/ne
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -16,14 +17,15 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Literal, Mapping, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir
 from quantum_edge_core.orchestrator.chart_renderer import render_hourly_chart_pack
 from quantum_edge_core.orchestrator.trading_journal import TradingJournal
 
 DEFAULT_AGY_BIN = "/home/layman/.local/bin/agy"
-DEFAULT_STRATEGIST_MODEL = "gemini-4-carbon-high"
+DEFAULT_STRATEGIST_MODEL = "ministral-3-8b-instruct-vision"
+DEFAULT_STRATEGIST_URL = "http://127.0.0.1:8083/v1"
 
 
 def _utc_now() -> datetime:
@@ -34,7 +36,28 @@ def _utc_now_iso() -> str:
     return _utc_now().isoformat()
 
 
-class PositionDirectiveV1(BaseModel):
+class _ClipStrModel(BaseModel):
+    """Base model that truncates over-long LLM strings instead of rejecting the whole plan."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clip_long_strings(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for name, field in cls.model_fields.items():
+            val = out.get(name)
+            if not isinstance(val, str):
+                continue
+            for meta in field.metadata:
+                limit = getattr(meta, "max_length", None)
+                if isinstance(limit, int) and len(val) > limit:
+                    val = val[: max(0, limit - 1)].rstrip() + "…"
+            out[name] = val
+        return out
+
+
+class PositionDirectiveV1(_ClipStrModel):
     """Explicit hourly directive for an active position or pending limit order."""
 
     model_config = ConfigDict(extra="ignore")
@@ -46,7 +69,7 @@ class PositionDirectiveV1(BaseModel):
     rationale: str = Field(default="", max_length=220)
 
 
-class StrategicSetupV1(BaseModel):
+class StrategicSetupV1(_ClipStrModel):
     """Actionable 60-minute setup for the local GPU tactical executor."""
 
     model_config = ConfigDict(extra="ignore")
@@ -61,7 +84,7 @@ class StrategicSetupV1(BaseModel):
     tactical_steps: list[str] = Field(default_factory=list, max_length=6)
 
 
-class ReasoningChainV1(BaseModel):
+class ReasoningChainV1(_ClipStrModel):
     """Explicit 3-part reasoning chain emitted FIRST before risk posture and setups."""
 
     model_config = ConfigDict(extra="ignore")
@@ -71,7 +94,7 @@ class ReasoningChainV1(BaseModel):
     setup_selection_rationale: str = Field(default="", max_length=360)
 
 
-class HourlyStrategicPlanV1(BaseModel):
+class HourlyStrategicPlanV1(_ClipStrModel):
     """Structured strategic guidance returned by the Hourly Cloud Strategist."""
 
     model_config = ConfigDict(extra="ignore")
@@ -96,11 +119,13 @@ class HourlyStrategist:
         self,
         *,
         agy_bin: str = DEFAULT_AGY_BIN,
-        model: str = DEFAULT_STRATEGIST_MODEL,
+        model: str | None = None,
+        transport: Literal["local-vision-http", "agy-cli"] = "local-vision-http",
+        url: str = DEFAULT_STRATEGIST_URL,
         effort: str = "high",
         workspace_dir: Path | str | None = None,
         charts_root: Path | str | None = None,
-        cooldown_sec: float = 3300.0,
+        cooldown_sec: float = 1800.0,
         min_post_init_hourly_sec: float = 600.0,
         max_turns_per_session: int = 12,
         max_session_age_hours: float = 24.0,
@@ -109,9 +134,13 @@ class HourlyStrategist:
         include_charts: bool = True,
         max_charts: int = 2,
         subprocess_runner: Callable[..., Any] | None = None,
+        cpu_llm_lock: asyncio.Lock | None = None,
     ) -> None:
         self.agy_bin = str(agy_bin or DEFAULT_AGY_BIN)
-        self.model = str(model or DEFAULT_STRATEGIST_MODEL)
+        self.transport = str(transport or "local-vision-http")
+        self.model = str(model or ("gemini-4-hydrogen-high" if self.transport == "agy-cli" else DEFAULT_STRATEGIST_MODEL))
+        self.url = str(url or DEFAULT_STRATEGIST_URL).rstrip("/")
+        self.cpu_llm_lock = cpu_llm_lock or asyncio.Lock()
         self.effort = str(effort or "high")
         self.workspace_dir = Path(workspace_dir) if workspace_dir is not None else get_ram_tmp_dir("agy_strategist_ws")
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -134,6 +163,8 @@ class HourlyStrategist:
         self.created_utc: str | None = None
         self.last_plan: HourlyStrategicPlanV1 | None = None
         self.last_consult_mono: float = 0.0
+        self._last_attempt_mono: float = 0.0
+        self._fail_until_mono: float = 0.0
         self.last_consult_utc: str | None = None
         self.last_trigger: str | None = None
         self.last_hourly_bucket: str | None = None
@@ -282,6 +313,8 @@ class HourlyStrategist:
         """Return 'STRAT_INIT' after Cycle #1, or 'HOURLY_CANDLE_CLOSED' at HH:00:25Z."""
         now = now_utc or _utc_now()
         mono = time.monotonic() if now_mono is None else float(now_mono)
+        if mono < self._fail_until_mono:
+            return None
         if not self.init_completed:
             return "STRAT_INIT"
         bucket = now.strftime("%Y-%m-%dT%H")
@@ -302,8 +335,30 @@ class HourlyStrategist:
             return None
         return "HOURLY_CANDLE_CLOSED"
 
+    @staticmethod
+    def parse_quota_reset_sec(error_text: str) -> float | None:
+        """Parse 'Resets in 2h45m14s' style quota reset durations from agy errors."""
+        import re as _re
+
+        txt = str(error_text or "")
+        if "quota reached" not in txt.lower() and "resets in" not in txt.lower():
+            return None
+        m = _re.search(r"resets in\s+((?:\d+\s*[dhms]\s*)+)", txt, flags=_re.IGNORECASE)
+        if not m:
+            return None
+        total = 0.0
+        for val, unit in _re.findall(r"(\d+)\s*([dhms])", m.group(1), flags=_re.IGNORECASE):
+            total += int(val) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[unit.lower()]
+        return total if total > 0 else None
+
     def check_cooldown(self, *, trigger: str, now_mono: float | None = None) -> tuple[bool, float]:
         mono = time.monotonic() if now_mono is None else float(now_mono)
+        if mono < self._fail_until_mono:
+            return False, round(self._fail_until_mono - mono, 1)
+        if trigger == "STRAT_INIT" and self._last_attempt_mono > 0:
+            elapsed = mono - self._last_attempt_mono
+            if elapsed < self.cooldown_sec:
+                return False, round(self.cooldown_sec - elapsed, 1)
         if trigger == "STRAT_INIT" or self.last_consult_mono <= 0:
             return True, 0.0
         elapsed = mono - self.last_consult_mono
@@ -392,6 +447,11 @@ class HourlyStrategist:
         )
         digest_sec = f"\n## PREVIOUS SESSION ROLLOVER DIGEST\n{daily_digest}\n" if daily_digest else ""
         notes_sec = f"\n## LOCAL DIRECTOR NOTES\n{director_notes}\n" if director_notes else ""
+        chart_instructions = (
+            "Inspect the image charts attached directly to this request; do not use tools.\n"
+            if self.transport == "local-vision-http"
+            else "STRICT TOOL RULE: Call ONLY `read_file` on the `.webp` chart paths below (in parallel). NEVER call other tools.\n"
+        )
         return (
             "# ROLE & MISSION: CHIEF PERPETUAL FUTURES STRATEGIST — QUANTUMEDGE HYBRID\n"
             "You are the Chief Perpetual Futures Strategist guiding a local 8B tactical execution agent "
@@ -421,10 +481,9 @@ class HourlyStrategist:
             "`risk_posture` (`AGGRESSIVE | NORMAL | DEFENSIVE | FLAT_ONLY`).\n"
             f"{digest_sec}{notes_sec}\n"
             "## ATTACHED MULTI-TF CHARTS (4h / 1h / 15m / 5m WebP — INSPECT WITH VISION)\n"
-            "STRICT TOOL RULE: Call ONLY `read_file` on the `.webp` chart paths below (in parallel). "
-            "NEVER call `invoke_subagent`, `run_command`, `grep_search`, `find_by_name`, or any other tool! "
+            f"{chart_instructions}"
             "The complete `HourlyStrategicPlanV1` JSON schema is embedded at the bottom of this prompt — "
-            "immediately after reading the `.webp` charts, output ONLY the valid JSON object.\n"
+            "output ONLY the valid JSON object after visual review.\n"
             f"{charts_block}\n\n"
             f"## LIVE P1 MACRO CONTEXT\n{p1_macro or 'NA'}\n\n"
             f"## LIVE P2 MARKET WIRE (PAIR_V2 + P4 ORDERFLOW + T5M + HTF + ACC_RISK)\n{p2_dyn or 'NA'}\n\n"
@@ -533,6 +592,44 @@ class HourlyStrategist:
                 return HourlyStrategicPlanV1.model_validate(envelope), (str(conv_id) if conv_id else None)
         raise ValueError(f"Unrecognized agy strategist JSON envelope: {raw[:180]!r}")
 
+    async def _local_vision_call(
+        self,
+        prompt: str,
+        chart_paths: Sequence[Path],
+        *,
+        response_schema: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Send at most two JPEG charts to the local OpenAI-compatible CPU server."""
+        import urllib.request
+
+        content: list[dict[str, Any]] = []
+        for path in list(chart_paths)[:2]:
+            mime = "image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+            content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+        content.append({"type": "text", "text": prompt})
+        response_format: dict[str, Any] = {"type": "json_object"}
+        if response_schema is not None:
+            response_format = {"type": "json_schema", "json_schema": {
+                "name": "HourlyStrategicPlanV1", "strict": True, "schema": dict(response_schema),
+            }}
+        payload = json.dumps({"model": self.model, "messages": [{"role": "user", "content": content}],
+                              "temperature": 0.1, "max_tokens": 1800,
+                              "response_format": response_format}).encode("utf-8")
+
+        def _post() -> str:
+            req = urllib.request.Request(f"{self.url}/chat/completions", data=payload,
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=180) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            body = data["choices"][0]["message"]["content"]
+            if isinstance(body, list):
+                body = "\n".join(str(part.get("text", "")) for part in body if isinstance(part, dict))
+            return str(body)
+
+        async with self.cpu_llm_lock:
+            return await asyncio.to_thread(_post)
+
     async def consult_async(
         self,
         *,
@@ -559,6 +656,7 @@ class HourlyStrategist:
             }
 
         self.stats["calls"] += 1
+        self._last_attempt_mono = mono
         rolled_over = False
         daily_digest = ""
         if self.needs_rollover(now):
@@ -581,7 +679,7 @@ class HourlyStrategist:
                 run_id=run_tag,
                 open_positions=open_positions,
                 max_charts=eff_max,
-                image_format="webp",
+                image_format="jpeg" if self.transport == "local-vision-http" else "webp",
             )
         else:
             charts_dir.mkdir(parents=True, exist_ok=True)
@@ -649,7 +747,10 @@ class HourlyStrategist:
         )
 
         try:
-            if self._subprocess_runner is not None:
+            if self.transport == "local-vision-http":
+                stdout_text = await self._local_vision_call(prompt, chart_paths)
+                rc, stderr_text = 0, ""
+            elif self._subprocess_runner is not None:
                 res = self._subprocess_runner(cmd, prompt, self.workspace_dir)
                 if asyncio.iscoroutine(res):
                     res = await res
@@ -714,10 +815,18 @@ class HourlyStrategist:
             }
         except Exception as exc:
             self.stats["errors"] += 1
+            err_txt = f"{type(exc).__name__}: {str(exc)[:180]}"
+            backoff = self.cooldown_sec
+            reset_sec = self.parse_quota_reset_sec(str(exc))
+            if reset_sec is not None:
+                backoff = max(backoff, reset_sec + 60.0)
+            self._fail_until_mono = mono + backoff
+            self._last_attempt_mono = mono
             return {
                 "code": "STRATEGIST_FAIL_OPEN",
                 "trigger": trigger,
-                "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+                "error": err_txt,
+                "backoff_sec": round(backoff, 1),
                 "plan": self.last_plan.model_dump(mode="json") if self.last_plan else None,
                 "strat_wire": self.compact_wire_line(),
             }
