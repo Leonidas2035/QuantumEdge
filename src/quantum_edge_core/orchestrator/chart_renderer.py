@@ -340,7 +340,7 @@ def render_symbol_multitf_chart(
     image_format: str | None = None,
     webp_quality: int = 82,
 ) -> Path:
-    """Render a 1280x864 (dpi=120) institutional 2x2 (4h/1h/15m/5m) WebP (or PNG) chart."""
+    """Render a four-timeframe chart: compact 896x672 JPEG or 1280x864 WebP/PNG."""
     sym_u = str(symbol or "").strip().upper()
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -368,8 +368,10 @@ def render_symbol_multitf_chart(
     elif isinstance(raw_liq, list):
         liq_magnets.extend(m for m in raw_liq if isinstance(m, Mapping))
 
-    # 1280 x 864 px at dpi=120 (~80-115 KB crisp WebP)
-    fig = plt.figure(figsize=(1280 / 120.0, 864 / 120.0), dpi=120, facecolor=_BG_FIG)
+    # Local CPU vision uses a native 896x672 JPEG; cloud and archival formats retain 1280x864.
+    local_jpeg = fmt in ("jpeg", "jpg")
+    width, height, dpi = (896, 672, 100) if local_jpeg else (1280, 864, 120)
+    fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor=_BG_FIG)
     outer = fig.add_gridspec(2, 2, wspace=0.16, hspace=0.23, left=0.03, right=0.94, top=0.90, bottom=0.05)
 
     panels = [("4h", bars_4h, (0, 0)), ("1h", bars_1h, (0, 1)), ("15m", bars_15m, (1, 0)), ("5m", bars_5m, (1, 1))]
@@ -410,7 +412,8 @@ def render_symbol_multitf_chart(
         save_kwargs["pil_kwargs"] = {"quality": int(webp_quality), "method": 4}
     elif fmt in ("jpeg", "jpg"):
         save_kwargs["format"] = "jpeg"
-        save_kwargs["pil_kwargs"] = {"quality": 88, "optimize": True}
+        save_kwargs["dpi"] = 100
+        save_kwargs["pil_kwargs"] = {"quality": 85, "optimize": True}
     fig.savefig(out, **save_kwargs)
     plt.close(fig)
     return out
@@ -465,7 +468,7 @@ def render_hourly_chart_pack(
     max_charts: int = 3,
     image_format: str = "webp",
 ) -> list[Path]:
-    """Render up to max_charts (default 3) multi-TF WebP (or PNG) charts in RAM."""
+    """Render up to max_charts multi-timeframe charts in RAM."""
     base = Path(out_dir) if out_dir is not None else (get_ram_tmp_dir("charts") / run_id)
     base.mkdir(parents=True, exist_ok=True)
     fmt = str(image_format or "webp").lower()

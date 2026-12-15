@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -187,13 +188,13 @@ class HourlyStrategist:
                 "reasoning_chain": {
                     "type": "object",
                     "properties": {
-                        "btc_regime_read": {"type": "string"},
-                        "open_positions_audit": {"type": "string"},
-                        "setup_selection_rationale": {"type": "string"},
+                        "btc_regime_read": {"type": "string", "maxLength": 160},
+                        "open_positions_audit": {"type": "string", "maxLength": 160},
+                        "setup_selection_rationale": {"type": "string", "maxLength": 180},
                     },
                     "required": ["btc_regime_read", "open_positions_audit", "setup_selection_rationale"],
                 },
-                "strategy_epoch_id": {"type": "string"},
+                "strategy_epoch_id": {"type": "string", "maxLength": 32},
                 "market_regime_bias": {"type": "string", "enum": list(MARKET_REGIME_BIASES)},
                 "btc_key_levels": {
                     "type": "object",
@@ -208,6 +209,7 @@ class HourlyStrategist:
                 "position_directives": {
                     "type": "array",
                     "maxItems": 5,
+                    "maxItems": 5,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -215,7 +217,7 @@ class HourlyStrategist:
                             "action": {"type": "string", "enum": ["HOLD", "TIGHTEN_SL", "TRIM_50", "CLOSE_NOW", "CANCEL_LIMIT"]},
                             "trigger_price": {"type": "number"},
                             "new_sl": {"type": "number"},
-                            "rationale": {"type": "string"},
+                            "rationale": {"type": "string", "maxLength": 120},
                         },
                         "required": ["symbol", "action", "rationale"],
                     },
@@ -229,19 +231,19 @@ class HourlyStrategist:
                         "properties": {
                             "symbol": {"type": "string"},
                             "direction": {"type": "string", "enum": ["LONG", "SHORT"]},
-                            "entry_zone": {"type": "string"},
+                            "entry_zone": {"type": "string", "maxLength": 80},
                             "sl": {"type": "number"},
                             "tp1": {"type": "number"},
                             "tp2": {"type": "number"},
-                            "invalidation": {"type": "string"},
-                            "tactical_steps": {"type": "array", "items": {"type": "string"}},
+                            "invalidation": {"type": "string", "maxLength": 120},
+                            "tactical_steps": {"type": "array", "maxItems": 6, "items": {"type": "string", "maxLength": 80}},
                         },
                         "required": ["symbol", "direction", "entry_zone", "sl", "tp1", "tp2", "invalidation", "tactical_steps"],
                     },
                 },
                 "avoid_symbols": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
-                "executor_playbook_notes": {"type": "string"},
-                "valid_until_utc": {"type": "string"},
+                "executor_playbook_notes": {"type": "string", "maxLength": 180},
+                "valid_until_utc": {"type": "string", "maxLength": 40},
             },
             "required": [
                 "reasoning_chain",
@@ -294,8 +296,14 @@ class HourlyStrategist:
             "last_plan": self.last_plan.model_dump(mode="json") if self.last_plan is not None else None,
         }
         tmp = self.session_state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
         os.replace(tmp, self.session_state_path)
+
+    @staticmethod
+    def _json_safe_plan(plan: HourlyStrategicPlanV1 | None) -> dict[str, Any] | None:
+        if plan is None:
+            return None
+        return json.loads(json.dumps(plan.model_dump(mode="json"), ensure_ascii=False, default=str))
 
     def needs_rollover(self, now_utc: datetime | None = None) -> bool:
         if not self.conversation_id:
@@ -603,12 +611,137 @@ class HourlyStrategist:
                 return HourlyStrategicPlanV1.model_validate(envelope), (str(conv_id) if conv_id else None)
         raise ValueError(f"Unrecognized agy strategist JSON envelope: {raw[:180]!r}")
 
+    def _local_vision_response_schema(self, active_symbols: Sequence[str] = ()) -> dict[str, Any]:
+        schema = json.loads(self.schema_path.read_text(encoding="utf-8"))
+        props = schema["properties"]
+        props["position_directives"]["maxItems"] = min(len(set(active_symbols)), 5)
+        props["top_setups"]["maxItems"] = 2
+        return schema
+
+    @staticmethod
+    def _extract_spread_atr_by_symbol(bundle: Any, snapshot: Mapping[str, Any]) -> dict[str, dict[str, float]]:
+        result: dict[str, dict[str, float]] = {}
+        contexts = getattr(bundle, "contexts_by_symbol", None) or {}
+        inst_by_sym = getattr(bundle, "institutional_by_symbol", None) or {}
+        for symbol, ctx in contexts.items():
+            if not isinstance(ctx, Mapping):
+                continue
+            market = ctx.get("market_snapshot") or {}
+            micro = ctx.get("microstructure_and_liquidity") or {}
+            inst = micro.get("institutional_features") or inst_by_sym.get(symbol) or {}
+            structural = ctx.get("structural_levels") or {}
+            spread = market.get("spread_bps")
+            atr = inst.get("atr_15m_bps") if isinstance(inst, Mapping) else None
+            atr = atr or structural.get("atr_15m_bps")
+            row: dict[str, float] = {}
+            try:
+                if spread is not None:
+                    row["spread_bps"] = float(spread)
+                if atr is not None:
+                    row["atr_15m_bps"] = float(atr)
+            except (TypeError, ValueError):
+                row = {}
+            if row:
+                result[str(symbol).upper()] = row
+
+        import re
+        for line in str(snapshot.get("v45_p2_dynamic") or "").splitlines():
+            if not line.startswith("PAIR_V2|"):
+                continue
+            fields = line.split("|")
+            symbol = fields[1].strip().upper() if len(fields) > 1 else ""
+            row = result.setdefault(symbol, {})
+            for key in ("spr", "msl", "atr"):
+                match = re.search(rf"(?:^|[,|:]){key}=([-+]?\d*\.?\d+)", line)
+                if match:
+                    row[{"spr": "spread_bps", "atr": "atr_15m_bps", "msl": "min_sl_bps"}[key]] = float(match.group(1))
+        return result
+
+    @staticmethod
+    def _sanitize_plan(
+        plan: HourlyStrategicPlanV1,
+        *,
+        active_symbols: set[str],
+        spread_atr_by_symbol: Mapping[str, Mapping[str, float]],
+    ) -> tuple[HourlyStrategicPlanV1, list[dict[str, Any]]]:
+        """Deterministically remove phantom directives and geometrically invalid setups."""
+        active = {str(s).strip().upper() for s in active_symbols if str(s).strip()}
+        plan.position_directives = [d for d in plan.position_directives if d.symbol.upper() in active][:5]
+        if plan.market_regime_bias == "RANGE_CHOP" and plan.risk_posture == "AGGRESSIVE":
+            plan.risk_posture = "DEFENSIVE" if plan.risk_mult <= 0.55 else "NORMAL"
+        if plan.risk_posture == "FLAT_ONLY":
+            plan.risk_mult = 0.0
+        elif plan.risk_posture == "DEFENSIVE":
+            plan.risk_mult = min(plan.risk_mult, 0.65)
+        elif plan.risk_posture == "NORMAL":
+            plan.risk_mult = min(plan.risk_mult, 1.0)
+
+        import re
+        kept: list[StrategicSetupV1] = []
+        dropped: list[dict[str, Any]] = []
+        for setup in plan.top_setups:
+            reason = ""
+            nums = re.findall(r"\d+(?:\.\d+)?", str(setup.entry_zone))
+            if not nums:
+                reason = "entry_zone_has_no_numeric_price"
+            else:
+                entry = (float(nums[0]) + float(nums[1])) / 2.0 if len(nums) >= 2 else float(nums[0])
+                sl, tp1 = float(setup.sl), float(setup.tp1)
+                tp2 = float(setup.tp2) if setup.tp2 is not None else None
+                if tp2 is None:
+                    reason = "tp2_missing"
+                elif setup.direction == "LONG" and not (sl < entry < tp1 <= tp2):
+                    reason = "invalid_long_price_geometry"
+                elif setup.direction == "SHORT" and not (tp2 <= tp1 < entry < sl):
+                    reason = "invalid_short_price_geometry"
+                else:
+                    stop_dist = abs(entry - sl)
+                    rr1 = abs(tp1 - entry) / stop_dist if stop_dist > 0 else 0.0
+                    rr2 = abs(tp2 - entry) / stop_dist if stop_dist > 0 else 0.0
+                    risk = spread_atr_by_symbol.get(setup.symbol.upper(), {})
+                    min_sl = risk.get("min_sl_bps")
+                    if min_sl is None and (risk.get("spread_bps") is not None or risk.get("atr_15m_bps") is not None):
+                        min_sl = max(1.8 * float(risk.get("spread_bps", 0.0)), 0.85 * float(risk.get("atr_15m_bps", 0.0)), 25.0)
+                    stop_bps = stop_dist / max(entry, 1e-12) * 10_000.0
+                    if min_sl is not None and stop_bps < float(min_sl):
+                        reason = "stop_inside_min_sl_bps"
+                    elif not (rr1 >= 1.8 or (rr1 >= 1.2 and rr2 >= 1.8)):
+                        reason = "reward_risk_below_1.8"
+            if reason:
+                dropped.append({"symbol": setup.symbol, "direction": setup.direction, "entry_zone": setup.entry_zone, "reason": reason})
+            else:
+                kept.append(setup)
+        plan.top_setups = kept[:3]
+        return plan, dropped
+
+    def _build_local_prompt(self, snapshot: Mapping[str, Any]) -> str:
+        """Compact local-only prompt with the live pair wire and account risk line."""
+        wire_lines = [
+            line for line in str(snapshot.get("v45_p2_dynamic") or "").splitlines()
+            if line.startswith("PAIR_V2|") or line.startswith("ACC_RISK|")
+        ]
+        truth = snapshot.get("provider_truth") or {}
+        positions = truth.get("open_positions") or []
+        orders = truth.get("open_orders") or []
+        compact_truth = {"open_positions": positions, "open_orders": orders}
+        prompt = (
+            "You are the QuantumEdge hourly VST strategist. Inspect both attached 4h/1h/15m/5m charts and use only their prices plus the live wire. "
+            "Choose market_regime_bias from the JSON enum. Give 1–2 setups only when structure clears spread/min_sl_bps and RR. "
+            "LONG: tp1 >= entry + 1.8*(entry-sl); SHORT: tp1 <= entry - 1.8*(sl-entry). "
+            "A partial tp1 may be >=1.2R only when tp2 is >=1.8R. Otherwise leave top_setups empty, list avoid_symbols, and give exact unlock triggers in executor_playbook_notes. "
+            "Never issue directives for symbols absent from open_positions/open_orders. Return only the schema-valid plan JSON.\n"
+            "LIVE WIRE:\n" + "\n".join(wire_lines) + "\nACTIVE TRUTH:\n"
+            + json.dumps(compact_truth, ensure_ascii=False, default=str, separators=(",", ":"))
+        )
+        return prompt[:6500]
+
     async def _local_vision_call(
         self,
         prompt: str,
         chart_paths: Sequence[Path],
         *,
         response_schema: Mapping[str, Any] | None = None,
+        active_symbols: Sequence[str] = (),
     ) -> str:
         """Send at most two JPEG charts to the local OpenAI-compatible CPU server."""
         import urllib.request
@@ -620,14 +753,12 @@ class HourlyStrategist:
             content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
         content.append({"type": "text", "text": prompt})
         response_format: dict[str, Any] = {"type": "json_object"}
-        schema = dict(response_schema) if response_schema is not None else json.loads(
-            self.schema_path.read_text(encoding="utf-8")
-        )
+        schema = copy.deepcopy(dict(response_schema)) if response_schema is not None else self._local_vision_response_schema(active_symbols)
         response_format = {"type": "json_schema", "json_schema": {
             "name": "HourlyStrategicPlanV1", "strict": True, "schema": schema,
         }}
         payload = json.dumps({"model": self.model, "messages": [{"role": "user", "content": content}],
-                              "temperature": 0.1, "max_tokens": 1200,
+                              "temperature": 0.1, "max_tokens": 480,
                               "response_format": response_format}).encode("utf-8")
 
         def _post() -> str:
@@ -664,7 +795,7 @@ class HourlyStrategist:
             return {
                 "code": "STRATEGIST_COOLDOWN",
                 "cooldown_remaining_sec": rem_sec,
-                "plan": self.last_plan.model_dump(mode="json") if self.last_plan else None,
+                "plan": self._json_safe_plan(self.last_plan),
                 "strat_wire": self.compact_wire_line(),
             }
 
@@ -680,7 +811,15 @@ class HourlyStrategist:
             rolled_over = True
             self.stats["rollovers"] += 1
 
-        open_positions = ((snapshot.get("provider_truth") or {}).get("open_positions") or [])
+        truth = snapshot.get("provider_truth") or {}
+        open_positions = truth.get("open_positions") or []
+        open_orders = truth.get("open_orders") or []
+        active_symbols = {
+            str(item.get("symbol") or "").strip().upper()
+            for item in [*open_positions, *open_orders]
+            if isinstance(item, Mapping) and item.get("symbol")
+        }
+        spread_atr_by_symbol = self._extract_spread_atr_by_symbol(bundle, snapshot)
         run_tag = now.strftime("%Y%m%d_%H%M%S")
         charts_dir = self.charts_root / run_tag
         if self.include_charts:
@@ -752,6 +891,8 @@ class HourlyStrategist:
                 daily_digest=daily_digest,
                 director_notes=director_notes,
             )
+        if self.transport == "local-vision-http":
+            prompt = self._build_local_prompt(snapshot)
 
         cmd = self.build_cli_command(
             charts_dir=charts_dir,
@@ -761,7 +902,12 @@ class HourlyStrategist:
 
         try:
             if self.transport == "local-vision-http":
-                stdout_text = await self._local_vision_call(prompt, chart_paths)
+                stdout_text = await self._local_vision_call(
+                    prompt,
+                    chart_paths,
+                    response_schema=self._local_vision_response_schema(sorted(active_symbols)),
+                    active_symbols=sorted(active_symbols),
+                )
                 rc, stderr_text = 0, ""
             elif self._subprocess_runner is not None:
                 res = self._subprocess_runner(cmd, prompt, self.workspace_dir)
@@ -788,6 +934,11 @@ class HourlyStrategist:
                 raise RuntimeError(f"agy exited rc={rc}: {stderr_text[:200]}")
 
             plan, new_conv_id = self._parse_agy_json_output(stdout_text)
+            plan, dropped_setups = self._sanitize_plan(
+                plan,
+                active_symbols=active_symbols,
+                spread_atr_by_symbol=spread_atr_by_symbol,
+            )
             if new_conv_id:
                 self.conversation_id = new_conv_id
             if not self.created_utc:
@@ -823,7 +974,8 @@ class HourlyStrategist:
                 "conversation_id": self.conversation_id,
                 "rolled_over": rolled_over,
                 "charts": [str(p) for p in chart_paths],
-                "plan": plan.model_dump(mode="json"),
+                "plan": self._json_safe_plan(plan),
+                "dropped_setups": dropped_setups,
                 "strat_wire": self.compact_wire_line(),
             }
         except Exception as exc:
@@ -840,7 +992,7 @@ class HourlyStrategist:
                 "trigger": trigger,
                 "error": err_txt,
                 "backoff_sec": round(backoff, 1),
-                "plan": self.last_plan.model_dump(mode="json") if self.last_plan else None,
+                "plan": self._json_safe_plan(self.last_plan),
                 "strat_wire": self.compact_wire_line(),
             }
 

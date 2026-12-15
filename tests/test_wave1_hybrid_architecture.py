@@ -400,7 +400,7 @@ def test_wave1_hourly_strategist_cli_schedule_charts_rollover_and_fail_open(tmp_
     # Inject STRAT_1H into v45_p2_dynamic
     snap_after = server.snapshot()
     assert "STRAT_1H|epoch=" in snap_after["v45_p2_dynamic"]
-    assert "|bias=BEAR_TREND|posture=DEFENSIVE|rm=1.00|" in snap_after["v45_p2_dynamic"]
+    assert "|bias=BEAR_TREND|posture=DEFENSIVE|rm=0.65|" in snap_after["v45_p2_dynamic"]
 
     # 2) Cooldown blocks immediate re-consult
     r_cd = asyncio.run(strat.consult_async(
@@ -668,17 +668,17 @@ def test_local_vision_http_payload_and_shared_lock(tmp_path: Path, monkeypatch) 
     assert image["image_url"]["url"] == "data:image/jpeg;base64," + base64.b64encode(b"jpeg-chart").decode()
     assert strat.model == "ministral-3-8b-instruct-vision"
     request = requests[0]
-    assert request["temperature"] == 0.1 and request["max_tokens"] >= 1024
+    assert request["temperature"] == 0.1 and request["max_tokens"] == 480
     props = request["response_format"]["json_schema"]["schema"]["properties"]
     assert props["market_regime_bias"]["enum"] == [
         "BULL_TREND", "BEAR_TREND", "RANGE_CHOP", "BULL_PULLBACK", "BEAR_BOUNCE", "VOLATILE_REVERSAL",
     ]
     setup = props["top_setups"]
-    assert setup["minItems"] == 0 and setup["maxItems"] >= 2
+    assert setup["minItems"] == 0 and setup["maxItems"] == 2
     assert {"symbol", "direction", "entry_zone", "sl", "tp1", "tp2", "invalidation", "tactical_steps"}.issubset(setup["items"]["properties"])
     assert setup["items"]["properties"]["direction"]["enum"] == ["LONG", "SHORT"]
     assert props["avoid_symbols"]["maxItems"] == 5
-    assert props["position_directives"]["maxItems"] == 5
+    assert props["position_directives"]["maxItems"] == 0
 
 
 def test_market_regime_bias_rejects_schema_placeholders(tmp_path: Path) -> None:
@@ -686,6 +686,43 @@ def test_market_regime_bias_rejects_schema_placeholders(tmp_path: Path) -> None:
     for placeholder in ("btc_regime_read", "string", "N/A"):
         with pytest.raises(ValidationError):
             HourlyStrategicPlanV1.model_validate({"market_regime_bias": placeholder})
+
+
+def test_strategist_sanitizer_drops_phantoms_and_bad_rr(tmp_path: Path) -> None:
+    strat = HourlyStrategist(workspace_dir=tmp_path / "sanitize")
+    plan = HourlyStrategicPlanV1.model_validate({
+        "market_regime_bias": "RANGE_CHOP",
+        "risk_posture": "AGGRESSIVE",
+        "risk_mult": 0.5,
+        "position_directives": [{"symbol": "AAVEUSDT", "action": "TRIM_50", "rationale": "phantom"}],
+        "top_setups": [
+            {"symbol": "SOLUSDT", "direction": "LONG", "entry_zone": "55.60", "sl": 55.11, "tp1": 55.98, "tp2": 56.17},
+            {"symbol": "BTCUSDT", "direction": "LONG", "entry_zone": "100.00", "sl": 98.5, "tp1": 102.7, "tp2": 104.0},
+        ],
+    })
+    sanitized, dropped = strat._sanitize_plan(
+        plan,
+        active_symbols=set(),
+        spread_atr_by_symbol={"SOLUSDT": {"min_sl_bps": 61.0}, "BTCUSDT": {"min_sl_bps": 50.0}},
+    )
+    assert sanitized.position_directives == []
+    assert sanitized.risk_posture == "DEFENSIVE" and sanitized.risk_mult == 0.5
+    assert [s.symbol for s in sanitized.top_setups] == ["BTCUSDT"]
+    assert dropped == [{"symbol": "SOLUSDT", "direction": "LONG", "entry_zone": "55.60", "reason": "reward_risk_below_1.8"}]
+    assert strat._local_vision_response_schema(active_symbols=[])["properties"]["position_directives"]["maxItems"] == 0
+    assert strat._local_vision_response_schema(active_symbols=["BTCUSDT"])["properties"]["position_directives"]["maxItems"] == 1
+    assert json.loads(json.dumps({"plan": strat._json_safe_plan(sanitized), "dropped_setups": dropped}, default=str))["plan"]["market_regime_bias"] == "RANGE_CHOP"
+
+
+def test_local_vision_jpeg_dimensions_and_quality(tmp_path: Path) -> None:
+    from PIL import Image
+
+    bundle = _make_dry_bundle()
+    paths = render_hourly_chart_pack(bundle, tmp_path / "jpeg", max_charts=1, image_format="jpeg")
+    assert len(paths) == 1
+    with Image.open(paths[0]) as image:
+        assert image.format == "JPEG" and image.size == (896, 672)
+    assert paths[0].stat().st_size < 140_000
 
 
 def test_strategist_startup_fail_open_allows_new_entries(tmp_path: Path) -> None:
