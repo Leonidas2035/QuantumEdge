@@ -466,14 +466,15 @@ def test_wave2_htf_distinct_hd_chart_aave_ratchet_alarms_and_ttl(tmp_path: Path)
     htf_seg = next(p for p in wire.split("|") if p.startswith("HTF:"))
     assert "h1=99/101" in htf_seg and "h4=90/110" in htf_seg and "d1=91/106" in htf_seg
 
-    # 3) HD 1600x1080 PNG chart rendering
-    chart_out = tmp_path / "aave_hd.png"
+    # 3) HD 1280x864 WebP chart rendering (~80-150 KB)
+    from PIL import Image
+    chart_out = tmp_path / "aave_hd.webp"
     render_symbol_multitf_chart("AAVEUSDT", ctx_htf, chart_out)
-    raw_png = chart_out.read_bytes()
-    assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
-    w, h = struct.unpack(">II", raw_png[16:24])
-    assert (w, h) == (1600, 1080)
-    assert 5_000 < len(raw_png) < 450_000
+    raw_webp = chart_out.read_bytes()
+    assert raw_webp[:4] == b"RIFF" and raw_webp[8:12] == b"WEBP"
+    with Image.open(chart_out) as im:
+        assert im.size == (1280, 864)
+    assert 5_000 < len(raw_webp) < 250_000
 
     # 4) 3-Stage Net-Zero Partial TP + Hybrid Chandelier Ratchet + Strict Monotonic SL
     # Stage A (peak_mfe >= 0.80R, pre-partial)

@@ -106,6 +106,8 @@ class HourlyStrategist:
         max_session_age_hours: float = 24.0,
         print_timeout_sec: int = 120,
         pass_json_schema: bool = False,
+        include_charts: bool = True,
+        max_charts: int = 2,
         subprocess_runner: Callable[..., Any] | None = None,
     ) -> None:
         self.agy_bin = str(agy_bin or DEFAULT_AGY_BIN)
@@ -123,6 +125,8 @@ class HourlyStrategist:
         self.max_session_age_hours = max(1.0, float(max_session_age_hours))
         self.print_timeout_sec = max(15, int(print_timeout_sec))
         self.pass_json_schema = bool(pass_json_schema)
+        self.include_charts = bool(include_charts)
+        self.max_charts = max(1, min(3, int(max_charts)))
         self._subprocess_runner = subprocess_runner
 
         self.conversation_id: str | None = None
@@ -416,11 +420,11 @@ class HourlyStrategist:
             "4. **Avoid List & Risk Posture:** Explicitly list `avoid_symbols` (wide spread, chop, counter-trend traps) and overall "
             "`risk_posture` (`AGGRESSIVE | NORMAL | DEFENSIVE | FLAT_ONLY`).\n"
             f"{digest_sec}{notes_sec}\n"
-            "## ATTACHED MULTI-TF CHARTS (4h / 1h / 15m / 5m PNGs — INSPECT WITH VISION)\n"
-            "STRICT TOOL RULE: Call ONLY `read_file` on the PNG paths below (in parallel). "
+            "## ATTACHED MULTI-TF CHARTS (4h / 1h / 15m / 5m WebP — INSPECT WITH VISION)\n"
+            "STRICT TOOL RULE: Call ONLY `read_file` on the `.webp` chart paths below (in parallel). "
             "NEVER call `invoke_subagent`, `run_command`, `grep_search`, `find_by_name`, or any other tool! "
             "The complete `HourlyStrategicPlanV1` JSON schema is embedded at the bottom of this prompt — "
-            "immediately after reading the PNGs, output ONLY the valid JSON object.\n"
+            "immediately after reading the `.webp` charts, output ONLY the valid JSON object.\n"
             f"{charts_block}\n\n"
             f"## LIVE P1 MACRO CONTEXT\n{p1_macro or 'NA'}\n\n"
             f"## LIVE P2 MARKET WIRE (PAIR_V2 + P4 ORDERFLOW + T5M + HTF + ACC_RISK)\n{p2_dyn or 'NA'}\n\n"
@@ -463,7 +467,7 @@ class HourlyStrategist:
             "updated charts, and journal changes. Keep continuity with your prior thesis unless invalidated.\n"
             f"{notes_line}\n"
             f"## NEW MULTI-TF CHARTS (INSPECT)\n"
-            "STRICT TOOL RULE: Call ONLY `read_file` on any new PNGs below. NEVER call `invoke_subagent`, `run_command`, or search tools. Output ONLY raw valid JSON conforming to `HourlyStrategicPlanV1`.\n"
+            "STRICT TOOL RULE: Call ONLY `read_file` on the `.webp` chart(s) below. NEVER call `invoke_subagent`, `run_command`, or search tools. Output ONLY raw valid JSON conforming to `HourlyStrategicPlanV1`.\n"
             f"{charts_block}\n\n"
             f"## UPDATED MARKET WIRE (PAIR_V2 + P4 + T5M + HTF)\n{p2_dyn or 'NA'}\n\n"
             f"## CPPI & PROVIDER TRUTH DELTA\n"
@@ -568,14 +572,20 @@ class HourlyStrategist:
         open_positions = ((snapshot.get("provider_truth") or {}).get("open_positions") or [])
         run_tag = now.strftime("%Y%m%d_%H%M%S")
         charts_dir = self.charts_root / run_tag
-        chart_paths = await asyncio.to_thread(
-            render_hourly_chart_pack,
-            bundle,
-            charts_dir,
-            run_id=run_tag,
-            open_positions=open_positions,
-            max_charts=4,
-        )
+        if self.include_charts:
+            eff_max = min(3, max(self.max_charts, 1 + len(open_positions)))
+            chart_paths = await asyncio.to_thread(
+                render_hourly_chart_pack,
+                bundle,
+                charts_dir,
+                run_id=run_tag,
+                open_positions=open_positions,
+                max_charts=eff_max,
+                image_format="webp",
+            )
+        else:
+            charts_dir.mkdir(parents=True, exist_ok=True)
+            chart_paths = []
 
         critic_precheck: list[dict[str, Any]] = []
         if local_critic is not None and getattr(local_critic, "enabled", False):

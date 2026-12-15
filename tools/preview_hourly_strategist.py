@@ -156,13 +156,14 @@ async def generate_preview(
         )
         critic_latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
-    # Render real 4h/1h/15m/5m PNG charts
+    # Render real 4h/1h/15m/5m WebP charts (max 2-3: BTCUSDT + active positions / top candidate)
     chart_paths = render_hourly_chart_pack(
         bundle,
         charts_dir,
         run_id="preview",
         open_positions=snapshot["provider_truth"]["open_positions"],
-        max_charts=4,
+        max_charts=2,
+        image_format="webp",
     )
 
     journal = TradingJournal(ram_dir=out_dir / "_tmp_journal")

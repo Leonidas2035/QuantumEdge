@@ -239,11 +239,15 @@ def _draw_tf_panel(
     ax_price.scatter([sw_hi_idx], [highs[sw_hi_idx]], marker="v", s=22, color=_DN, zorder=6)
     ax_price.scatter([sw_lo_idx], [lows[sw_lo_idx]], marker="^", s=22, color=_UP, zorder=6)
 
-    # 24h H/L lines with right-axis tags
+    # 24h H/L lines with right-edge inside-plot tags (ha="right", compact dark bbox so prices never clip)
+    tag_bbox = dict(boxstyle="round,pad=0.18", facecolor=_BG_FIG, edgecolor="none", alpha=0.82)
     for lvl, tag in ((d1_hi, "24hH"), (d1_lo, "24hL")):
         if lvl is not None and (p_lo - pad * 1.8) <= lvl <= (p_hi + pad * 1.8):
             ax_price.axhline(lvl, color=_D1, linewidth=0.75, linestyle=":", alpha=0.85)
-            ax_price.text(n - 0.3, lvl, f" {tag} {lvl:.5g}", color=_D1, fontsize=5.8, va="center", clip_on=True)
+            ax_price.text(
+                n - 0.5, lvl, f"{tag} {lvl:.5g}", color=_D1, fontsize=5.8,
+                ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
+            )
 
     # LiqMap S/L magnets (if present and in view)
     for mag in list(liq_magnets or [])[:4]:
@@ -253,7 +257,10 @@ def _draw_tf_panel(
             m_col = _LIQ_S if "SHORT" in m_side or m_side == "S" else _LIQ_L
             m_lbl = "LiqS" if m_col == _LIQ_S else "LiqL"
             ax_price.axhline(float(m_px), color=m_col, linewidth=0.65, linestyle=":", alpha=0.75)
-            ax_price.text(0.2, float(m_px), f"{m_lbl} {float(m_px):.5g}", color=m_col, fontsize=5.5, va="bottom", clip_on=True)
+            ax_price.text(
+                0.3, float(m_px), f"{m_lbl} {float(m_px):.5g}", color=m_col, fontsize=5.5,
+                ha="left", va="bottom", bbox=tag_bbox, clip_on=True, zorder=7,
+            )
 
     # Open position overlays
     if isinstance(position, Mapping):
@@ -261,7 +268,10 @@ def _draw_tf_panel(
             val = position.get(key)
             if isinstance(val, (int, float)) and val > 0:
                 ax_price.axhline(float(val), color=col, linewidth=1.0, linestyle="--", alpha=0.92)
-                ax_price.text(n - 0.3, float(val), f" {lbl} {float(val):.5g}", color=col, fontsize=6.0, va="center", clip_on=True)
+                ax_price.text(
+                    n - 0.5, float(val), f"{lbl} {float(val):.5g}", color=col, fontsize=6.0,
+                    ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=8,
+                )
 
     rsi_vals = _rsi14(closes, 14)
     mh_vals = _macd_hist(closes)
@@ -269,7 +279,7 @@ def _draw_tf_panel(
     last_rsi = rsi_vals[-1] if rsi_vals else 50.0
     last_mh = mh_vals[-1] if mh_vals else 0.0
 
-    ax_price.set_xlim(-0.8, n + 4.0)
+    ax_price.set_xlim(-0.8, n + 0.6)
     ax_price.set_ylim(p_lo - pad, p_hi + pad)
     ax_price.yaxis.tick_right()
     ax_price.tick_params(labelbottom=False)
@@ -309,15 +319,16 @@ def _draw_tf_panel(
     for sp in ax_macd.spines.values():
         sp.set_visible(False)
 
-    # Real UTC time labels on X-axis
-    step = max(1, n // 5)
-    tick_idxs = list(range(0, n, step))
-    if (n - 1) not in tick_idxs:
+    # Real UTC time labels on X-axis (5-6 evenly spaced ticks with minimum gap before final bar)
+    min_gap = max(3, int(n * 0.14))
+    step = max(min_gap, n // 5)
+    tick_idxs = [idx for idx in range(0, n, step) if (n - 1 - idx) >= min_gap]
+    if not tick_idxs or tick_idxs[-1] != (n - 1):
         tick_idxs.append(n - 1)
     tick_labels = [_fmt_ts_label(bars[idx][0], tf_label) for idx in tick_idxs]
     ax_osc.set_xticks(tick_idxs)
     ax_osc.set_xticklabels(tick_labels, fontsize=6.0, color=_MUTED)
-    ax_osc.set_xlim(-0.8, n + 4.0)
+    ax_osc.set_xlim(-0.8, n + 0.6)
 
 
 def render_symbol_multitf_chart(
@@ -326,11 +337,16 @@ def render_symbol_multitf_chart(
     out_path: Path | str,
     *,
     position: Mapping[str, Any] | None = None,
+    image_format: str | None = None,
+    webp_quality: int = 82,
 ) -> Path:
-    """Render a 1600x1080 (dpi=150) institutional 2x2 (4h/1h/15m/5m) PNG chart."""
+    """Render a 1280x864 (dpi=120) institutional 2x2 (4h/1h/15m/5m) WebP (or PNG) chart."""
     sym_u = str(symbol or "").strip().upper()
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    fmt = str(image_format or out.suffix.lstrip(".") or "webp").strip().lower()
+    if fmt not in ("webp", "png"):
+        fmt = "webp"
 
     ohlcv = ctx.get("ohlcv_by_tf") or {}
     bars_4h = _extract_ohlcv(ohlcv.get("4h") or [], limit=48)
@@ -352,9 +368,9 @@ def render_symbol_multitf_chart(
     elif isinstance(raw_liq, list):
         liq_magnets.extend(m for m in raw_liq if isinstance(m, Mapping))
 
-    # 1600 x 1080 px at dpi=150
-    fig = plt.figure(figsize=(1600 / 150.0, 1080 / 150.0), dpi=150, facecolor=_BG_FIG)
-    outer = fig.add_gridspec(2, 2, wspace=0.14, hspace=0.22, left=0.03, right=0.95, top=0.90, bottom=0.05)
+    # 1280 x 864 px at dpi=120 (~80-115 KB crisp WebP)
+    fig = plt.figure(figsize=(1280 / 120.0, 864 / 120.0), dpi=120, facecolor=_BG_FIG)
+    outer = fig.add_gridspec(2, 2, wspace=0.16, hspace=0.23, left=0.03, right=0.94, top=0.90, bottom=0.05)
 
     panels = [("4h", bars_4h, (0, 0)), ("1h", bars_1h, (0, 1)), ("15m", bars_15m, (1, 0)), ("5m", bars_5m, (1, 1))]
     for tf_lbl, bars, (r, c) in panels:
@@ -389,7 +405,10 @@ def render_symbol_multitf_chart(
         fontsize=7.3,
         ha="center",
     )
-    fig.savefig(out, format="png", facecolor=_BG_FIG, dpi=150)
+    save_kwargs: dict[str, Any] = {"format": fmt, "facecolor": _BG_FIG, "dpi": 120}
+    if fmt == "webp":
+        save_kwargs["pil_kwargs"] = {"quality": int(webp_quality), "method": 4}
+    fig.savefig(out, **save_kwargs)
     plt.close(fig)
     return out
 
@@ -440,11 +459,13 @@ def render_hourly_chart_pack(
     *,
     run_id: str = "hourly",
     open_positions: Sequence[Mapping[str, Any]] = (),
-    max_charts: int = 4,
+    max_charts: int = 3,
+    image_format: str = "webp",
 ) -> list[Path]:
-    """Render up to max_charts (default 4) HD multi-TF PNGs in RAM and return their file paths."""
+    """Render up to max_charts (default 3) multi-TF WebP (or PNG) charts in RAM."""
     base = Path(out_dir) if out_dir is not None else (get_ram_tmp_dir("charts") / run_id)
     base.mkdir(parents=True, exist_ok=True)
+    ext = "png" if str(image_format or "webp").lower() == "png" else "webp"
     contexts = getattr(bundle, "contexts_by_symbol", None) or {}
     pos_by_sym = {
         str(p.get("symbol") or "").upper(): p
@@ -456,8 +477,8 @@ def render_hourly_chart_pack(
         ctx = contexts.get(sym)
         if not isinstance(ctx, Mapping):
             continue
-        out_file = base / f"{sym.lower()}_multitf.png"
-        paths.append(render_symbol_multitf_chart(sym, ctx, out_file, position=pos_by_sym.get(sym)))
+        out_file = base / f"{sym.lower()}_multitf.{ext}"
+        paths.append(render_symbol_multitf_chart(sym, ctx, out_file, position=pos_by_sym.get(sym), image_format=ext))
     return paths
 
 

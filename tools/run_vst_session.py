@@ -1244,14 +1244,17 @@ async def run_persistent_session(
     drift_detector = StandardizedPageHinkley()
     hourly_strategist = (
         HourlyStrategist(
+            model=str(getattr(args, "strategist_model", "gemini-4-carbon-high") or "gemini-4-carbon-high"),
             cooldown_sec=float(getattr(args, "strategist_cooldown_sec", 3300.0) or 3300.0),
+            include_charts=bool(getattr(args, "strategist_include_charts", True)),
         )
         if getattr(args, "enable_hourly_strategist", False)
         else None
     )
+    strategist_task: asyncio.Task[Any] | None = None
     bridge_critic_url = (
         str(getattr(args, "local_critic_url", "") or "").strip()
-        if getattr(args, "enable_local_critic", False)
+        if (getattr(args, "enable_local_critic", False) or getattr(args, "enable_hourly_strategist", False))
         else ""
     )
     policy_bridge = DaemonPolicyBridgeServer(
@@ -1616,19 +1619,22 @@ async def run_persistent_session(
                     policy_bridge.entry_cutoff_reason = cutoff_reason if in_entry_cutoff else None
                     policy_bridge.drift_alert_active = drift_active
                     policy_bridge.publish(bundle, forecasts_by_symbol=forecasts)
-                    if hourly_strategist is not None:
+                    if hourly_strategist is not None and (strategist_task is None or strategist_task.done()):
                         strat_trigger = hourly_strategist.should_trigger_scheduled()
                         if strat_trigger is not None:
-                            try:
-                                await hourly_strategist.consult_async(
-                                    bundle=bundle,
-                                    snapshot=policy_bridge.snapshot() or {},
-                                    journal=policy_bridge.journal,
-                                    trigger=strat_trigger,
-                                    local_critic=policy_bridge.local_critic,
-                                )
-                            except Exception:
-                                pass
+                            async def _run_strat_bg(b_ref=bundle, s_ref=policy_bridge.snapshot() or {}, trig=strat_trigger) -> None:
+                                try:
+                                    res_s = await hourly_strategist.consult_async(
+                                        bundle=b_ref,
+                                        snapshot=s_ref,
+                                        journal=policy_bridge.journal,
+                                        trigger=trig,
+                                        local_critic=policy_bridge.local_critic,
+                                    )
+                                    print(f"[STRATEGIST] trigger={trig} code={res_s.get('code')} conv={res_s.get('conversation_id')} err={res_s.get('error')}", flush=True)
+                                except Exception as exc:
+                                    print(f"[STRATEGIST] trigger={trig} fail_open={type(exc).__name__}: {exc}", flush=True)
+                            strategist_task = asyncio.create_task(_run_strat_bg())
                     shm.write_atomic("director_snapshot", policy_bridge.snapshot())
                 if external_director:
                     audit = DecisionAuditV1(
@@ -2295,7 +2301,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-critic-url", default="http://127.0.0.1:8082/v1", help="Local CPU llama-server URL for text-only Adversarial Critic / Operator (default: http://127.0.0.1:8082/v1)")
     parser.add_argument("--local-critic-model", default="qwen3.5-4b", help="Local CPU Adversarial Risk Critic model alias (default: qwen3.5-4b)")
     parser.add_argument("--local-critic-timeout-sec", type=float, default=8.0, help="Local CPU Adversarial Risk Critic HTTP timeout in seconds (default: 8.0)")
-    parser.add_argument("--enable-hourly-strategist", action="store_true", default=False, help="Enable Hourly Cloud Strategist (gemini-4-carbon via agy --print) with multi-TF charts")
+    parser.add_argument("--enable-hourly-strategist", action="store_true", default=False, help="Enable Hourly Cloud Strategist (gemini-4-carbon-high via agy --print) with multi-TF WebP charts")
+    parser.add_argument("--strategist-model", default="gemini-4-carbon-high", help="Model ID for Hourly Cloud Strategist (default: gemini-4-carbon-high)")
+    parser.add_argument("--strategist-include-charts", action="store_true", default=True, help="Attach multi-TF WebP charts to Hourly Cloud Strategist (default: True)")
     parser.add_argument("--strategist-cooldown-sec", type=float, default=3300.0, help="Cooldown in seconds between Hourly Strategist consultations (default: 3300.0)")
     parser.add_argument("--local-gpu-model", default="gemma-4-e4b-it-q4_k_m", help="Local GPU model alias for Stage-1 / Vision (default: gemma-4-e4b-it-q4_k_m)")
     parser.add_argument("--local-cpu-model", default="qwen3.5-4b", help="Local CPU model alias for Adversarial Critic / Operator (default: qwen3.5-4b)")
