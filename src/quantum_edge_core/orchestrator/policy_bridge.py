@@ -171,14 +171,15 @@ class LocalCpuRiskCritic:
         sl_bps = abs(entry_price - sl_price) / max(entry_price, 1e-9) * 10_000.0
         tp_bps = abs(tp_price - entry_price) / max(entry_price, 1e-9) * 10_000.0
         rr = tp_bps / max(sl_bps, 1e-6)
+        side_dir = "LONG" if "LONG" in str(action or "").upper() else ("SHORT" if "SHORT" in str(action or "").upper() else str(action))
         return (
             "You are the Adversarial Risk Critic for QuantumEdge perpetual futures. "
-            "Evaluate this candidate order on 4 checks: "
+            f"Evaluate STRICTLY the submitted {side_dir} direction ({action}) on 4 checks: "
             "(a) entry vs HTF 1h/4h/24h resistance/support, "
             "(b) BTC trend alignment, "
             "(c) SL distance vs spread & ATR, "
-            "(d) P4 orderflow (cvd5/abs/ob).\n"
-            f"ORDER: {symbol} {action} entry={entry_price} sl={sl_price} ({sl_bps:.1f}bps) tp={tp_price} ({tp_bps:.1f}bps) R:R={rr:.2f}\n"
+            "(d) P4 orderflow (cvd5/abs/ob). Do NOT cite the opposite direction's EV.\n"
+            f"ORDER: {symbol} {action} ({side_dir}) entry={entry_price} sl={sl_price} ({sl_bps:.1f}bps) tp={tp_price} ({tp_bps:.1f}bps) R:R={rr:.2f}\n"
             f"FRICTION: spread={spread_bps:.1f}bps atr15m={atr_15m_bps:.1f}bps\n"
             f"BTC: {btc_context or 'NA'}\n"
             f"HTF: {htf_line or 'NA'}\n"
@@ -309,9 +310,32 @@ class LocalCpuRiskCritic:
             sym = str(item.get("symbol") or "").upper()
             if not sym:
                 continue
+            ev_l = item.get("evL")
+            ev_s = item.get("evS")
+            intended_dir = str(item.get("direction") or item.get("side") or "").upper()
+            if intended_dir not in ("LONG", "SHORT"):
+                if isinstance(ev_l, (int, float)) and isinstance(ev_s, (int, float)):
+                    intended_dir = "LONG" if float(ev_l) >= float(ev_s) else "SHORT"
+                elif isinstance(ev_l, (int, float)):
+                    intended_dir = "LONG"
+                elif isinstance(ev_s, (int, float)):
+                    intended_dir = "SHORT"
+                else:
+                    intended_dir = "LONG"
+            ev_chosen = item.get("ev_chosen")
+            if ev_chosen is None:
+                ev_chosen = ev_l if intended_dir == "LONG" else ev_s
+            focused_item = {
+                "symbol": sym,
+                "direction": intended_dir,
+                "ev_chosen_bps": ev_chosen,
+                **{k: v for k, v in item.items() if k not in ("evL", "evS") and v is not None},
+            }
             prompt = (
                 "You are the Adversarial Risk Critic prechecking a symbol for the Chief Strategist. "
-                f"TYPE={tag} SYMBOL={sym} BTC={btc_context or 'NA'} DATA={json.dumps(item, default=str)[:320]}\n"
+                f"Evaluate ONLY the intended direction {intended_dir} (ev_chosen_bps={ev_chosen}); "
+                "do NOT cite the opposite direction's EV.\n"
+                f"TYPE={tag} SYMBOL={sym} DIR={intended_dir} BTC={btc_context or 'NA'} DATA={json.dumps(focused_item, default=str)[:360]}\n"
                 'Respond STRICT JSON ONLY: {"verdict":"APPROVE"|"DOWNSIZE"|"VETO","size_mult":1.0|0.5|0.0,"reason":"<=18 words"}'
             )
             t0 = time.monotonic()
@@ -320,11 +344,13 @@ class LocalCpuRiskCritic:
                     raw = self._call_chat_sync(prompt)
                 parsed = self._parse_verdict(raw)
                 parsed["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
-                notes.append({"type": tag, "symbol": sym, **parsed})
+                notes.append({"type": tag, "symbol": sym, "direction": intended_dir, "ev_chosen_bps": ev_chosen, **parsed})
             except Exception as exc:
                 notes.append({
                     "type": tag,
                     "symbol": sym,
+                    "direction": intended_dir,
+                    "ev_chosen_bps": ev_chosen,
                     "verdict": "APPROVE",
                     "size_mult": 1.0,
                     "reason": f"FAIL_OPEN:{type(exc).__name__}",
@@ -380,6 +406,7 @@ class DaemonPolicyBridgeServer:
         cpu_llm_lock: asyncio.Lock | None = None,
         local_critic: LocalCpuRiskCritic | None = None,
         hourly_strategist: Any = None,
+        enforce_strategist_ttl: bool = True,
     ):
         self.port = port
         self.token_file = Path(token_file)
@@ -422,6 +449,7 @@ class DaemonPolicyBridgeServer:
             )
         )
         self.hourly_strategist: Any = hourly_strategist
+        self.enforce_strategist_ttl: bool = bool(enforce_strategist_ttl)
         self.entries_paused = False
         self.entry_cutoff_active = False
         self.entry_cutoff_reason: str | None = None
@@ -800,6 +828,9 @@ class DaemonPolicyBridgeServer:
                 f"{e.get('runaway_bps', 0.0)}bps:kz={e.get('kyle_lambda_z', 0.0)}:ttl={e.get('adaptive_review_ttl_min', 12.0)}m"
                 for e in escalations[:4]
             ]
+            for d_alm in list(getattr(self.watcher, "active_decay_alarms", []) or [])[:4]:
+                if d_alm not in alarms_5s:
+                    alarms_5s.append(str(d_alm))
             j_cards = [
                 {
                     "symbol": e.symbol,
@@ -967,6 +998,50 @@ class DaemonPolicyBridgeServer:
                 pass
         return True, "CANCELLED"
 
+    def evaluate_strategist_ttl(self, now_utc: datetime | None = None) -> tuple[str, float]:
+        """Evaluate Hourly Strategist freshness TTL when enabled.
+
+        <= 75m: NOMINAL (plan.risk_mult)
+        75-120m: CONSERVATIVE_DEGRADED (plan.risk_mult * 0.5)
+        > 120m: HARD_EXPIRED_SAFE_HOLD (0.0 -> pause new entries; closes/protection remain active)
+        """
+        strat = self.hourly_strategist
+        if strat is None or not self.enforce_strategist_ttl:
+            return "DISABLED", 1.0
+        plan = getattr(strat, "last_plan", None)
+        last_utc_str = getattr(strat, "last_consult_utc", None)
+        if plan is None or not last_utc_str:
+            return "NOMINAL", 1.0
+        base_mult = float(getattr(plan, "risk_mult", 1.0) or 1.0)
+        try:
+            last_dt = datetime.fromisoformat(str(last_utc_str))
+            now = now_utc or datetime.now(timezone.utc)
+            age_min = max(0.0, (now - last_dt).total_seconds() / 60.0)
+        except Exception:
+            return "NOMINAL", base_mult
+        if age_min > 120.0:
+            return "HARD_EXPIRED_SAFE_HOLD", 0.0
+        if age_min > 75.0:
+            return "CONSERVATIVE_DEGRADED", round(base_mult * 0.5, 4)
+        return "NOMINAL", base_mult
+
+    def validate_monotonic_sl_edit(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        requested_sl: float,
+        atr_15m_px: float = 0.0,
+    ) -> tuple[bool, str]:
+        from quantum_edge_core.execution.position_protection import check_monotonic_sl_update
+
+        active = self.journal.find_latest_active(symbol, side=side)
+        live_sl = (active.live_sl or active.sl_price) if active is not None else None
+        tick = float(self.venue.get_spec(symbol).tick_size)
+        return check_monotonic_sl_update(
+            side, live_sl, float(requested_sl), tick_size=tick, atr_15m_px=atr_15m_px
+        )
+
     def _submit_validated_trade_payload(
         self,
         *,
@@ -1015,6 +1090,14 @@ class DaemonPolicyBridgeServer:
         auto_sized = False
         risk_at_sl_vst: float | None = None
         if opening:
+            ttl_state, ttl_risk_mult = self.evaluate_strategist_ttl()
+            if ttl_state == "HARD_EXPIRED_SAFE_HOLD":
+                return result(
+                    False,
+                    "STRATEGIST_TTL_EXPIRED_SAFE_HOLD",
+                    detail="Hourly Strategist plan expired (>120m); new entries paused while protection remains active",
+                    details={"ttl_state": ttl_state, "risk_mult": 0.0},
+                )
             entry = decision.get("entry_price") if intent.order_type == "LIMIT" else ref
             entry = entry or ref
             if not (intent.sl_price < entry < intent.tp_price if side == "LONG"
@@ -1154,6 +1237,8 @@ class DaemonPolicyBridgeServer:
             if self.drift_alert_active and decision.get("margin_vst") is not None:
                 drift_cap = round(self.budget_envelope.pair_budget_vst * self.budget_envelope.core_margin_cap_pct * 0.5, 4)
                 decision["margin_vst"] = min(float(decision["margin_vst"]), drift_cap)
+            if ttl_state == "CONSERVATIVE_DEGRADED" and decision.get("margin_vst") is not None and 0.0 < ttl_risk_mult < 1.0:
+                decision["margin_vst"] = round(max(10.0, float(decision["margin_vst"]) * ttl_risk_mult), 2)
             # Wave 1: Optional CPU Adversarial Risk Critic (:8082 qwen3.5-4b) — OPEN_LONG/OPEN_SHORT/PYRAMID_ADD ONLY
             if self.local_critic is not None and self.local_critic.enabled:
                 btc_leader = (self._bundle.market_leader or {}) if self._bundle is not None else {}

@@ -174,6 +174,7 @@ class PositionProtectionWatcher:
         self.allow_hedge = allow_hedge
         self.margin_mode = margin_mode
         self.trading_journal: Any = None
+        self.active_decay_alarms: list[str] = []
         self.shark = trading_style == "shark-cross-hedge"
         if self.shark and (margin_mode != "CROSS" or not allow_hedge or not self.venue_profile.is_sandbox):
             raise ValueError("Shark watcher requires VST CROSS hedge mode")
@@ -1774,3 +1775,194 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
     return dict(fills_applied=fills_applied, funding_applied=funding_applied,
                 quarantined_fills_count=quarantined, new_quarantined_fills_count=newly_quarantined,
                 last_reconciled_ts_ms=group.get("last_reconciled_ts_ms",0))
+
+
+def check_monotonic_sl_update(
+    side: str,
+    live_sl: float | None,
+    requested_sl: float,
+    *,
+    tick_size: float = 0.01,
+    atr_15m_px: float = 0.0,
+) -> tuple[bool, str]:
+    """Enforce strict Monotonic SL Tightening Invariant.
+
+    Returns (allowed, code):
+      - (False, "REJECT_MONOTONIC_SL_VIOLATION") if requested_sl widens risk vs live_sl
+      - (False, "NOOP_ALREADY_MORE_PROTECTIVE") if live_sl is already within min_step
+      - (True, "OK") if requested_sl strictly tightens by >= min_step
+    """
+    if live_sl is None or float(live_sl) <= 0:
+        return True, "OK"
+    s_u = str(side or "").strip().upper()
+    live = float(live_sl)
+    req = float(requested_sl)
+    min_step = max(2.0 * max(float(tick_size), 1e-8), 0.15 * max(float(atr_15m_px), 0.0))
+    if "LONG" in s_u:
+        if req < live - 1e-9:
+            return False, "REJECT_MONOTONIC_SL_VIOLATION"
+        if req < live + min_step - 1e-9:
+            return False, "NOOP_ALREADY_MORE_PROTECTIVE"
+        return True, "OK"
+    if "SHORT" in s_u:
+        if req > live + 1e-9:
+            return False, "REJECT_MONOTONIC_SL_VIOLATION"
+        if req > live - min_step + 1e-9:
+            return False, "NOOP_ALREADY_MORE_PROTECTIVE"
+        return True, "OK"
+    return False, "INVALID_SIDE"
+
+
+def compute_3stage_ratchet_plan(
+    *,
+    side: str,
+    entry_price: float,
+    initial_sl: float,
+    live_sl: float,
+    mark_price: float,
+    peak_mfe_r: float,
+    partial_done: bool,
+    atr_15m_bps: float = 40.0,
+    spread_bps: float = 20.0,
+    cost_buffer_bps: float = 12.0,
+    tick_size: float = 0.01,
+) -> dict[str, Any]:
+    """DeepResearch 3-Stage Net-Zero Partial TP + Hybrid Chandelier Ratchet.
+
+    - Stage A (peak_mfe >= +0.80R, pre-partial): tighten SL to max(entry - 0.45R, peak_mfe_px - max(2.4*ATR15m, 1.8*spread)).
+    - Stage B (uR >= +1.0R, partial not done): trigger PARTIAL_TP_35_R1 (35% reduce) and move runner SL to entry -/+ 0.20R.
+    - Stage C (partial_done & peak_mfe > +1.0R): SL = max_protective(StepFloor, Chandelier).
+    """
+    is_long = "LONG" in str(side or "").upper()
+    entry = float(entry_price)
+    r_dist = abs(entry - float(initial_sl))
+    if entry <= 0 or r_dist <= 1e-9:
+        return {"stage": "NONE", "action": "HOLD", "new_sl": None, "partial_tp_pct": 0.0}
+
+    u_r = ((float(mark_price) - entry) / r_dist) if is_long else ((entry - float(mark_price)) / r_dist)
+    eff_peak_r = max(float(peak_mfe_r), u_r)
+    peak_px = (entry + eff_peak_r * r_dist) if is_long else (entry - eff_peak_r * r_dist)
+    atr_px = entry * max(0.0, float(atr_15m_bps)) / 10_000.0
+    spr_px = entry * max(0.0, float(spread_bps)) / 10_000.0
+    cost_px = entry * max(0.0, float(cost_buffer_bps)) / 10_000.0
+
+    stage = "NONE"
+    action = "HOLD"
+    partial_pct = 0.0
+    target_sl: float | None = None
+
+    if not partial_done and u_r >= 1.0:
+        stage = "STAGE_B"
+        action = "PARTIAL_TP_35_R1"
+        partial_pct = 0.35
+        target_sl = (entry - 0.20 * r_dist) if is_long else (entry + 0.20 * r_dist)
+    elif not partial_done and eff_peak_r >= 0.80:
+        stage = "STAGE_A"
+        action = "TIGHTEN_SL_STAGE_A"
+        buf = max(2.4 * atr_px, 1.8 * spr_px)
+        if is_long:
+            target_sl = max(entry - 0.45 * r_dist, peak_px - buf)
+        else:
+            target_sl = min(entry + 0.45 * r_dist, peak_px + buf)
+    elif partial_done and eff_peak_r > 1.0:
+        stage = "STAGE_C"
+        action = "CHANDELIER_RATCHET"
+        k_mult = 1.65 if eff_peak_r >= 1.85 else 2.25
+        chan_buf = max(k_mult * atr_px, 1.7 * spr_px)
+        chand_sl = (peak_px - chan_buf) if is_long else (peak_px + chan_buf)
+        if eff_peak_r >= 2.30:
+            step_sl = (entry + 1.25 * r_dist) if is_long else (entry - 1.25 * r_dist)
+        elif eff_peak_r >= 1.85:
+            step_sl = (entry + 0.70 * r_dist) if is_long else (entry - 0.70 * r_dist)
+        elif eff_peak_r >= 1.40:
+            step_sl = (entry + cost_px) if is_long else (entry - cost_px)
+        else:
+            step_sl = (entry - 0.20 * r_dist) if is_long else (entry + 0.20 * r_dist)
+        target_sl = max(step_sl, chand_sl) if is_long else min(step_sl, chand_sl)
+
+    if target_sl is None:
+        return {"stage": stage, "action": action, "new_sl": None, "partial_tp_pct": partial_pct, "u_r": round(u_r, 3)}
+
+    # Keep SL strictly behind mark price
+    if is_long and target_sl >= float(mark_price):
+        target_sl = float(mark_price) - max(2.0 * tick_size, spr_px)
+    elif (not is_long) and target_sl <= float(mark_price):
+        target_sl = float(mark_price) + max(2.0 * tick_size, spr_px)
+
+    allowed, mono_code = check_monotonic_sl_update(
+        side, live_sl, target_sl, tick_size=tick_size, atr_15m_px=atr_px
+    )
+    return {
+        "stage": stage,
+        "action": action if (allowed or partial_pct > 0) else mono_code,
+        "new_sl": round(target_sl, 8) if allowed else None,
+        "monotonic_code": mono_code,
+        "partial_tp_pct": partial_pct,
+        "u_r": round(u_r, 3),
+        "peak_mfe_r": round(eff_peak_r, 3),
+    }
+
+
+def evaluate_thesis_decay_alarms(
+    *,
+    symbol: str,
+    side: str,
+    entry_price: float,
+    initial_sl: float,
+    mark_price: float,
+    mfe_r: float,
+    age_minutes: float,
+    age_since_peak_mfe_min: float = 0.0,
+    atr_15m_bps: float = 40.0,
+    spread_bps: float = 20.0,
+    btc_15m_bps: float = 0.0,
+    beta_to_btc: float = 1.0,
+    closed_15m_close: float | None = None,
+    invalidation_price: float | None = None,
+    cvd5: float | None = None,
+) -> list[dict[str, Any]]:
+    """Compute the 4 deterministic Thesis-Decay Alarms (`ALMQ`)."""
+    sym_u = str(symbol or "").strip().upper()
+    is_long = "LONG" in str(side or "").upper()
+    r_dist = abs(float(entry_price) - float(initial_sl))
+    if r_dist <= 1e-9 or float(entry_price) <= 0:
+        return []
+    u_r = ((float(mark_price) - float(entry_price)) / r_dist) if is_long else ((float(entry_price) - float(mark_price)) / r_dist)
+    alarms: list[dict[str, Any]] = []
+
+    # 1) TIME_STOP_WARN / TIME_STOP_AUTOCLOSE
+    if sym_u == "BTCUSDT":
+        ts_warn_min = 210.0
+    elif sym_u in ("ETHUSDT", "BNBUSDT"):
+        ts_warn_min = 180.0
+    else:
+        ts_warn_min = 150.0
+    if float(age_minutes) >= ts_warn_min + 30.0 and float(mfe_r) < 0.35 and u_r < 0.05:
+        alarms.append({"code": "TIME_STOP_AUTOCLOSE", "symbol": sym_u, "age_min": round(age_minutes, 1), "u_r": round(u_r, 2)})
+    elif float(age_minutes) >= ts_warn_min and float(mfe_r) < 0.35 and u_r < 0.05:
+        alarms.append({"code": "TIME_STOP_WARN", "symbol": sym_u, "age_min": round(age_minutes, 1), "u_r": round(u_r, 2)})
+
+    # 2) MFE_STALL
+    if float(mfe_r) >= 0.80 and float(age_since_peak_mfe_min) >= 60.0 and (0.20 < u_r < 0.55 * float(mfe_r)):
+        tight_dist = float(mark_price) * max(1.4 * max(atr_15m_bps, 0.0), 1.7 * max(spread_bps, 0.0)) / 10_000.0
+        rec_sl = (float(mark_price) - tight_dist) if is_long else (float(mark_price) + tight_dist)
+        alarms.append({"code": "MFE_STALL", "symbol": sym_u, "mfe_r": round(mfe_r, 2), "u_r": round(u_r, 2), "recommended_sl": round(rec_sl, 6)})
+
+    # 3) BTC_BOS_AGAINST (altcoin adverse BTC break)
+    if sym_u != "BTCUSDT" and u_r <= -0.55:
+        adverse_btc = (-float(btc_15m_bps)) if is_long else float(btc_15m_bps)
+        thresh_bps = max(20.0, min(32.0, 24.0 / max(float(beta_to_btc), 0.5)))
+        if adverse_btc >= thresh_bps:
+            alarms.append({"code": "BTC_BOS_AGAINST", "symbol": sym_u, "btc_15m_bps": round(btc_15m_bps, 1), "u_r": round(u_r, 2)})
+
+    # 4) INV_BREACHED / CVD_FLIP_AGAINST
+    if closed_15m_close is not None and invalidation_price is not None and float(invalidation_price) > 0:
+        breached = (float(closed_15m_close) < float(invalidation_price)) if is_long else (float(closed_15m_close) > float(invalidation_price))
+        if breached:
+            alarms.append({"code": "INV_BREACHED", "symbol": sym_u, "close_15m": float(closed_15m_close), "invalidation_price": float(invalidation_price)})
+    if cvd5 is not None and u_r <= -0.45:
+        adverse_cvd = (-float(cvd5)) if is_long else float(cvd5)
+        if adverse_cvd >= 0.45:
+            alarms.append({"code": "CVD_FLIP_AGAINST", "symbol": sym_u, "cvd5": round(float(cvd5), 2), "u_r": round(u_r, 2)})
+
+    return alarms

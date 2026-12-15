@@ -1028,24 +1028,28 @@ def _compute_p4_orderflow(
 
 
 def _format_htf_segment(ctx: Mapping[str, Any]) -> str:
-    """Build compact HTF range levels: |HTF:h1=<lo>/<hi>,h4=<lo>/<hi>,d1=<lo>/<hi>."""
+    """Build compact distinct HTF range levels: |HTF:h1=<6h lo/hi>,h4=<48h lo/hi>,d1=<24h lo/hi>."""
     ohlcv = ctx.get("ohlcv_by_tf") or {}
     parts: list[str] = []
 
-    b1h = _parse_ohlcv_rows(ohlcv.get("1h") or [], limit=24)
-    b4h = _parse_ohlcv_rows(ohlcv.get("4h") or [], limit=12)
+    b1h = _parse_ohlcv_rows(ohlcv.get("1h") or [], limit=48)
+    b4h = _parse_ohlcv_rows(ohlcv.get("4h") or [], limit=24)
     b1d = _parse_ohlcv_rows(ohlcv.get("1d") or [], limit=4)
 
     if b1h:
-        parts.append(f"h1={_v45_px(b1h[-1][2])}/{_v45_px(b1h[-1][1])}")
+        h1_win = b1h[-6:]
+        parts.append(f"h1={_v45_px(min(x[2] for x in h1_win))}/{_v45_px(max(x[1] for x in h1_win))}")
     if b4h:
-        parts.append(f"h4={_v45_px(b4h[-1][2])}/{_v45_px(b4h[-1][1])}")
-    elif len(b1h) >= 4:
-        parts.append(f"h4={_v45_px(min(x[2] for x in b1h[-4:]))}/{_v45_px(max(x[1] for x in b1h[-4:]))}")
+        h4_win = b4h[-12:]
+        parts.append(f"h4={_v45_px(min(x[2] for x in h4_win))}/{_v45_px(max(x[1] for x in h4_win))}")
+    elif len(b1h) >= 12:
+        h4_win = b1h[-48:]
+        parts.append(f"h4={_v45_px(min(x[2] for x in h4_win))}/{_v45_px(max(x[1] for x in h4_win))}")
     if b1d:
         parts.append(f"d1={_v45_px(b1d[-1][2])}/{_v45_px(b1d[-1][1])}")
     elif len(b1h) >= 6:
-        parts.append(f"d1={_v45_px(min(x[2] for x in b1h[-24:]))}/{_v45_px(max(x[1] for x in b1h[-24:]))}")
+        d1_win = b1h[-24:]
+        parts.append(f"d1={_v45_px(min(x[2] for x in d1_win))}/{_v45_px(max(x[1] for x in d1_win))}")
 
     return ("|HTF:" + ",".join(parts)) if parts else ""
 

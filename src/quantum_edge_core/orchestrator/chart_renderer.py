@@ -1,12 +1,19 @@
-"""Headless Multi-TF Dark-Theme Candlestick Chart Renderer for Hourly Cloud Strategist.
+"""High-Res Institutional Multi-TF Dark-Theme Chart Renderer (`1600x1080`, `dpi=150`).
 
-Renders compact 2x2 (4h / 1h / 15m / 5m) PNG charts (< 250 KB each, < 1.0s per chart)
-into `/dev/shm/quantumedge/charts/<run_id>/` with EMA9, EMA20, Session VWAP, BB20,
-24h High/Low, volume+MACD sub-strip, and optional open position (ENTRY/SL/TP) overlays.
+Renders crisp 2x2 (4h / 1h / 15m / 5m) PNG charts (~220-380 KB each) into
+`/dev/shm/quantumedge/charts/<run_id>/` featuring:
+- Real UTC time labels on X-axis (`HH:MM` on 5m/15m, `MM-DD HH:00` on 1h/4h)
+- Compact color legend in figure header
+- Candlesticks, EMA9 (cyan), EMA20 (amber), EMA50 (white--), Session VWAP (magenta-.),
+  BB(20,2) subtle fill, 24h H/L (orange:), LiqMap S/L magnets with right-axis tags,
+  recent Swing H/L markers, and active position ENTRY/SL/TP overlays
+- Two clearly labeled sub-strips per panel: Volume (`Vol`) and RSI(14) (70/30 bands)
+  + MACD(12,26,9) green/red histogram, with numeric `RSI=.. MACD=.. ATR=..bp` in title.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -26,26 +33,34 @@ _TEXT = "#e6edf3"
 _MUTED = "#8b949e"
 _UP = "#26a69a"
 _DN = "#ef5350"
-_EMA9 = "#58a6ff"
+_EMA9 = "#39c5cf"
 _EMA20 = "#d29922"
-_VWAP = "#bc8cff"
+_EMA50 = "#e6edf3"
+_VWAP = "#d2a8ff"
 _BB = "#6e7681"
+_D1 = "#f0883e"
+_LIQ_S = "#56d364"
+_LIQ_L = "#ff7b72"
 _ENTRY = "#39d353"
 _SL = "#ff7b72"
 _TP = "#79c0ff"
+_RSI = "#79c0ff"
 
 
-def _extract_ohlcv(raw_bars: Any, limit: int = 48) -> list[tuple[float, float, float, float, float]]:
-    out: list[tuple[float, float, float, float, float]] = []
+def _extract_ohlcv(raw_bars: Any, limit: int = 56) -> list[tuple[float, float, float, float, float, float]]:
+    """Return list of (ts_ms, open, high, low, close, volume)."""
+    out: list[tuple[float, float, float, float, float, float]] = []
     for bar in list(raw_bars or [])[-limit:]:
         try:
             if isinstance(bar, Mapping):
+                ts = float(bar.get("ts") or bar.get("timestamp") or 0.0)
                 o = float(bar.get("open", 0.0))
                 h = float(bar.get("high", 0.0))
                 l_val = float(bar.get("low", 0.0))
                 c = float(bar.get("close", 0.0))
                 v = float(bar.get("volume", 0.0))
             elif isinstance(bar, (list, tuple)) and len(bar) >= 5:
+                ts = float(bar[0])
                 o = float(bar[1])
                 h = float(bar[2])
                 l_val = float(bar[3])
@@ -54,7 +69,7 @@ def _extract_ohlcv(raw_bars: Any, limit: int = 48) -> list[tuple[float, float, f
             else:
                 continue
             if c > 0 and h >= l_val > 0:
-                out.append((o, h, l_val, c, max(0.0, v)))
+                out.append((ts, o, h, l_val, c, max(0.0, v)))
         except (TypeError, ValueError):
             continue
     return out
@@ -83,17 +98,44 @@ def _bb20(values: Sequence[float], period: int = 20) -> tuple[list[float], list[
     return lo, hi
 
 
-def _rolling_vwap(bars: Sequence[tuple[float, float, float, float, float]]) -> list[float]:
+def _rolling_vwap(bars: Sequence[tuple[float, float, float, float, float, float]]) -> list[float]:
     res: list[float] = []
     cum_pv = 0.0
     cum_v = 0.0
-    for _o, h, l_val, c, v in bars:
+    for _ts, _o, h, l_val, c, v in bars:
         tp = (h + l_val + c) / 3.0
         w = v if v > 0 else 1.0
         cum_pv += tp * w
         cum_v += w
         res.append(cum_pv / max(cum_v, 1e-9))
     return res
+
+
+def _rsi14(closes: Sequence[float], period: int = 14) -> list[float]:
+    n = len(closes)
+    if n == 0:
+        return []
+    if n == 1:
+        return [50.0]
+    out = [50.0]
+    avg_gain = 0.0
+    avg_loss = 0.0
+    for i in range(1, n):
+        diff = float(closes[i]) - float(closes[i - 1])
+        gain = max(diff, 0.0)
+        loss = max(-diff, 0.0)
+        if i <= period:
+            avg_gain = ((avg_gain * (i - 1)) + gain) / i
+            avg_loss = ((avg_loss * (i - 1)) + loss) / i
+        else:
+            avg_gain = (avg_gain * (period - 1) + gain) / period
+            avg_loss = (avg_loss * (period - 1) + loss) / period
+        if avg_loss <= 1e-12:
+            out.append(100.0 if avg_gain > 0 else 50.0)
+        else:
+            rs = avg_gain / avg_loss
+            out.append(100.0 - 100.0 / (1.0 + rs))
+    return out
 
 
 def _macd_hist(closes: Sequence[float]) -> list[float]:
@@ -106,25 +148,51 @@ def _macd_hist(closes: Sequence[float]) -> list[float]:
     return [m - s for m, s in zip(macd, sig)]
 
 
+def _atr14_bps(bars: Sequence[tuple[float, float, float, float, float, float]]) -> float:
+    if len(bars) < 2:
+        return 0.0
+    trs: list[float] = []
+    for i in range(1, len(bars)):
+        prev_c = bars[i - 1][4]
+        h, l_val = bars[i][2], bars[i][3]
+        trs.append(max(h - l_val, abs(h - prev_c), abs(l_val - prev_c)))
+    win = trs[-14:]
+    atr = sum(win) / len(win) if win else 0.0
+    last_c = bars[-1][4]
+    return (atr / last_c * 10_000.0) if last_c > 0 else 0.0
+
+
+def _fmt_ts_label(ts_ms: float, tf_label: str) -> str:
+    if ts_ms <= 0:
+        return ""
+    sec = ts_ms / 1000.0 if ts_ms > 1e11 else ts_ms
+    try:
+        dt = datetime.fromtimestamp(sec, tz=timezone.utc)
+        if tf_label in ("5m", "15m"):
+            return dt.strftime("%H:%M")
+        return dt.strftime("%m-%d %H:00")
+    except Exception:
+        return ""
+
+
 def _draw_tf_panel(
     ax_price: Any,
-    ax_sub: Any,
+    ax_vol: Any,
+    ax_osc: Any,
     tf_label: str,
-    bars: list[tuple[float, float, float, float, float]],
+    bars: list[tuple[float, float, float, float, float, float]],
     *,
     d1_lo: float | None = None,
     d1_hi: float | None = None,
+    liq_magnets: Sequence[Mapping[str, Any]] = (),
     position: Mapping[str, Any] | None = None,
 ) -> None:
-    ax_price.set_facecolor(_BG_AX)
-    ax_sub.set_facecolor(_BG_AX)
-    ax_price.grid(True, color=_GRID, linewidth=0.5, alpha=0.8)
-    ax_sub.grid(True, color=_GRID, linewidth=0.4, alpha=0.6)
-
-    for ax in (ax_price, ax_sub):
+    for ax in (ax_price, ax_vol, ax_osc):
+        ax.set_facecolor(_BG_AX)
+        ax.grid(True, color=_GRID, linewidth=0.45, alpha=0.8)
         for spine in ax.spines.values():
             spine.set_color(_GRID)
-        ax.tick_params(colors=_MUTED, labelsize=7)
+        ax.tick_params(colors=_MUTED, labelsize=6.5)
 
     if not bars:
         ax_price.text(0.5, 0.5, f"{tf_label}: NO DATA", color=_MUTED, ha="center", va="center", transform=ax_price.transAxes)
@@ -132,71 +200,124 @@ def _draw_tf_panel(
 
     n = len(bars)
     xs = list(range(n))
-    closes = [b[3] for b in bars]
-    highs = [b[1] for b in bars]
-    lows = [b[2] for b in bars]
-    vols = [b[4] for b in bars]
+    closes = [b[4] for b in bars]
+    highs = [b[2] for b in bars]
+    lows = [b[3] for b in bars]
+    vols = [b[5] for b in bars]
 
     # Candlesticks
-    for i, (o, h, l_val, c, _v) in enumerate(bars):
+    for i, (_ts, o, h, l_val, c, _v) in enumerate(bars):
         col = _UP if c >= o else _DN
-        ax_price.plot([i, i], [l_val, h], color=col, linewidth=0.9, zorder=2)
+        ax_price.plot([i, i], [l_val, h], color=col, linewidth=0.85, zorder=2)
         body_lo = min(o, c)
         body_h = max(abs(c - o), (h - l_val) * 0.04, 1e-9)
-        ax_price.add_patch(Rectangle((i - 0.32, body_lo), 0.64, body_h, facecolor=col, edgecolor=col, linewidth=0.5, zorder=3))
+        ax_price.add_patch(Rectangle((i - 0.32, body_lo), 0.64, body_h, facecolor=col, edgecolor=col, linewidth=0.4, zorder=3))
 
     ema9 = _ema(closes, 9)
     ema20 = _ema(closes, 20)
     vwap = _rolling_vwap(bars)
     bb_lo, bb_hi = _bb20(closes, 20)
 
-    ax_price.plot(xs, ema9, color=_EMA9, linewidth=1.0, label="EMA9", zorder=4)
-    ax_price.plot(xs, ema20, color=_EMA20, linewidth=1.0, label="EMA20", zorder=4)
-    ax_price.plot(xs, vwap, color=_VWAP, linewidth=0.9, linestyle="-.", label="VWAP", zorder=4)
-    ax_price.plot(xs, bb_lo, color=_BB, linewidth=0.7, linestyle="--", alpha=0.8, zorder=3)
-    ax_price.plot(xs, bb_hi, color=_BB, linewidth=0.7, linestyle="--", alpha=0.8, zorder=3)
+    ax_price.fill_between(xs, bb_lo, bb_hi, color=_BB, alpha=0.10, zorder=1)
+    ax_price.plot(xs, bb_lo, color=_BB, linewidth=0.6, linestyle="--", alpha=0.65, zorder=2)
+    ax_price.plot(xs, bb_hi, color=_BB, linewidth=0.6, linestyle="--", alpha=0.65, zorder=2)
+    ax_price.plot(xs, ema9, color=_EMA9, linewidth=0.95, zorder=4)
+    ax_price.plot(xs, ema20, color=_EMA20, linewidth=0.95, zorder=4)
+    if n >= 15:
+        ema50 = _ema(closes, 50)
+        ax_price.plot(xs, ema50, color=_EMA50, linewidth=0.8, linestyle="--", alpha=0.75, zorder=4)
+    ax_price.plot(xs, vwap, color=_VWAP, linewidth=0.85, linestyle="-.", zorder=4)
 
     p_lo = min(lows)
     p_hi = max(highs)
-    pad = max((p_hi - p_lo) * 0.08, p_hi * 0.001)
+    pad = max((p_hi - p_lo) * 0.10, p_hi * 0.001)
 
-    if d1_lo is not None and p_lo - pad * 2 <= d1_lo <= p_hi + pad * 2:
-        ax_price.axhline(d1_lo, color="#f0883e", linewidth=0.7, linestyle=":", alpha=0.8)
-    if d1_hi is not None and p_lo - pad * 2 <= d1_hi <= p_hi + pad * 2:
-        ax_price.axhline(d1_hi, color="#f0883e", linewidth=0.7, linestyle=":", alpha=0.8)
+    # Recent Swing H/L markers (last 16 bars)
+    sw_start = max(0, n - 16)
+    sw_hi_idx = max(range(sw_start, n), key=lambda idx: highs[idx])
+    sw_lo_idx = min(range(sw_start, n), key=lambda idx: lows[idx])
+    ax_price.scatter([sw_hi_idx], [highs[sw_hi_idx]], marker="v", s=22, color=_DN, zorder=6)
+    ax_price.scatter([sw_lo_idx], [lows[sw_lo_idx]], marker="^", s=22, color=_UP, zorder=6)
 
+    # 24h H/L lines with right-axis tags
+    for lvl, tag in ((d1_hi, "24hH"), (d1_lo, "24hL")):
+        if lvl is not None and (p_lo - pad * 1.8) <= lvl <= (p_hi + pad * 1.8):
+            ax_price.axhline(lvl, color=_D1, linewidth=0.75, linestyle=":", alpha=0.85)
+            ax_price.text(n - 0.3, lvl, f" {tag} {lvl:.5g}", color=_D1, fontsize=5.8, va="center", clip_on=True)
+
+    # LiqMap S/L magnets (if present and in view)
+    for mag in list(liq_magnets or [])[:4]:
+        m_px = mag.get("price")
+        m_side = str(mag.get("side") or "").upper()
+        if isinstance(m_px, (int, float)) and (p_lo - pad * 1.5) <= float(m_px) <= (p_hi + pad * 1.5):
+            m_col = _LIQ_S if "SHORT" in m_side or m_side == "S" else _LIQ_L
+            m_lbl = "LiqS" if m_col == _LIQ_S else "LiqL"
+            ax_price.axhline(float(m_px), color=m_col, linewidth=0.65, linestyle=":", alpha=0.75)
+            ax_price.text(0.2, float(m_px), f"{m_lbl} {float(m_px):.5g}", color=m_col, fontsize=5.5, va="bottom", clip_on=True)
+
+    # Open position overlays
     if isinstance(position, Mapping):
         for key, col, lbl in (("entry_price", _ENTRY, "ENTRY"), ("sl_price", _SL, "SL"), ("tp_price", _TP, "TP")):
             val = position.get(key)
             if isinstance(val, (int, float)) and val > 0:
-                ax_price.axhline(float(val), color=col, linewidth=1.0, linestyle="--", alpha=0.9)
-                ax_price.text(n - 0.5, float(val), f" {lbl}", color=col, fontsize=6.5, va="center")
+                ax_price.axhline(float(val), color=col, linewidth=1.0, linestyle="--", alpha=0.92)
+                ax_price.text(n - 0.3, float(val), f" {lbl} {float(val):.5g}", color=col, fontsize=6.0, va="center", clip_on=True)
 
-    ax_price.set_xlim(-0.8, n + 0.5)
+    rsi_vals = _rsi14(closes, 14)
+    mh_vals = _macd_hist(closes)
+    atr_bp = _atr14_bps(bars)
+    last_rsi = rsi_vals[-1] if rsi_vals else 50.0
+    last_mh = mh_vals[-1] if mh_vals else 0.0
+
+    ax_price.set_xlim(-0.8, n + 4.0)
     ax_price.set_ylim(p_lo - pad, p_hi + pad)
-    ax_price.set_title(f"{tf_label} | C={closes[-1]:.5g} | EMA9={ema9[-1]:.5g} | VWAP={vwap[-1]:.5g}", color=_TEXT, fontsize=8, loc="left", pad=3)
+    ax_price.yaxis.tick_right()
     ax_price.tick_params(labelbottom=False)
+    ax_price.set_title(
+        f"{tf_label} | C={closes[-1]:.5g} | RSI={last_rsi:.1f} | MACD={last_mh:+.3g} | ATR={atr_bp:.0f}bp",
+        color=_TEXT,
+        fontsize=7.6,
+        loc="left",
+        pad=3,
+    )
 
-    # Sub-strip: Volume bars + MACD histogram overlay
+    # Strip 1: Volume
     max_v = max(vols) if vols and max(vols) > 0 else 1.0
-    vol_norm = [v / max_v for v in vols]
-    v_cols = [_UP if bars[i][3] >= bars[i][0] else _DN for i in range(n)]
-    ax_sub.bar(xs, vol_norm, width=0.65, color=v_cols, alpha=0.35, zorder=2)
+    v_cols = [_UP if bars[i][4] >= bars[i][1] else _DN for i in range(n)]
+    ax_vol.bar(xs, vols, width=0.65, color=v_cols, alpha=0.55, zorder=2)
+    ax_vol.set_ylim(0.0, max_v * 1.15)
+    ax_vol.set_yticks([])
+    ax_vol.tick_params(labelbottom=False)
+    ax_vol.text(0.01, 0.72, "Vol", color=_MUTED, fontsize=6.0, transform=ax_vol.transAxes)
 
-    mh = _macd_hist(closes)
-    max_m = max((abs(x) for x in mh), default=1.0) or 1.0
-    mh_norm = [x / max_m for x in mh]
-    ax_sub_m = ax_sub.twinx()
-    ax_sub_m.plot(xs, mh_norm, color="#f2cc60", linewidth=0.8, zorder=4)
-    ax_sub_m.axhline(0.0, color=_MUTED, linewidth=0.4, alpha=0.5)
-    ax_sub_m.set_ylim(-1.2, 1.2)
-    ax_sub_m.set_yticks([])
-    for sp in ax_sub_m.spines.values():
+    # Strip 2: RSI(14) + 70/30 bands + MACD(12,26,9) histogram
+    ax_osc.plot(xs, rsi_vals, color=_RSI, linewidth=0.9, zorder=4)
+    ax_osc.axhline(70.0, color=_DN, linewidth=0.5, linestyle="--", alpha=0.55)
+    ax_osc.axhline(30.0, color=_UP, linewidth=0.5, linestyle="--", alpha=0.55)
+    ax_osc.set_ylim(5.0, 95.0)
+    ax_osc.yaxis.tick_right()
+    ax_osc.set_yticks([30, 70])
+    ax_osc.text(0.01, 0.72, "RSI14 / MACD", color=_MUTED, fontsize=5.8, transform=ax_osc.transAxes)
+
+    max_m = max((abs(x) for x in mh_vals), default=1.0) or 1.0
+    ax_macd = ax_osc.twinx()
+    m_cols = [_UP if x >= 0 else _DN for x in mh_vals]
+    ax_macd.bar(xs, [x / max_m for x in mh_vals], width=0.55, color=m_cols, alpha=0.40, zorder=2)
+    ax_macd.axhline(0.0, color=_MUTED, linewidth=0.4, alpha=0.45)
+    ax_macd.set_ylim(-1.25, 1.25)
+    ax_macd.set_yticks([])
+    for sp in ax_macd.spines.values():
         sp.set_visible(False)
 
-    ax_sub.set_xlim(-0.8, n + 0.5)
-    ax_sub.set_ylim(0.0, 1.15)
-    ax_sub.set_yticks([])
+    # Real UTC time labels on X-axis
+    step = max(1, n // 5)
+    tick_idxs = list(range(0, n, step))
+    if (n - 1) not in tick_idxs:
+        tick_idxs.append(n - 1)
+    tick_labels = [_fmt_ts_label(bars[idx][0], tf_label) for idx in tick_idxs]
+    ax_osc.set_xticks(tick_idxs)
+    ax_osc.set_xticklabels(tick_labels, fontsize=6.0, color=_MUTED)
+    ax_osc.set_xlim(-0.8, n + 4.0)
 
 
 def render_symbol_multitf_chart(
@@ -206,30 +327,45 @@ def render_symbol_multitf_chart(
     *,
     position: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Render a 2x2 (4h / 1h / 15m / 5m) dark-theme PNG chart for one symbol (< 250 KB)."""
+    """Render a 1600x1080 (dpi=150) institutional 2x2 (4h/1h/15m/5m) PNG chart."""
     sym_u = str(symbol or "").strip().upper()
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     ohlcv = ctx.get("ohlcv_by_tf") or {}
-    bars_4h = _extract_ohlcv(ohlcv.get("4h") or [], limit=42)
-    bars_1h = _extract_ohlcv(ohlcv.get("1h") or [], limit=48)
-    bars_15m = _extract_ohlcv(ohlcv.get("15m") or [], limit=48)
-    bars_5m = _extract_ohlcv(ohlcv.get("5m") or ohlcv.get("15m") or [], limit=48)
+    bars_4h = _extract_ohlcv(ohlcv.get("4h") or [], limit=48)
+    bars_1h = _extract_ohlcv(ohlcv.get("1h") or [], limit=54)
+    bars_15m = _extract_ohlcv(ohlcv.get("15m") or [], limit=54)
+    bars_5m = _extract_ohlcv(ohlcv.get("5m") or ohlcv.get("15m") or [], limit=54)
     bars_1d = _extract_ohlcv(ohlcv.get("1d") or [], limit=3)
 
-    d1_lo = bars_1d[-1][2] if bars_1d else (min(b[2] for b in bars_1h[-24:]) if bars_1h else None)
-    d1_hi = bars_1d[-1][1] if bars_1d else (max(b[1] for b in bars_1h[-24:]) if bars_1h else None)
+    d1_lo = bars_1d[-1][3] if bars_1d else (min(b[3] for b in bars_1h[-24:]) if bars_1h else None)
+    d1_hi = bars_1d[-1][2] if bars_1d else (max(b[2] for b in bars_1h[-24:]) if bars_1h else None)
 
-    fig = plt.figure(figsize=(10.5, 7.0), dpi=100, facecolor=_BG_FIG)
-    outer = fig.add_gridspec(2, 2, wspace=0.14, hspace=0.22, left=0.06, right=0.97, top=0.92, bottom=0.05)
+    micro = ctx.get("microstructure_and_liquidity") or {}
+    raw_liq = micro.get("liqmap") or {}
+    liq_magnets: list[Mapping[str, Any]] = []
+    if isinstance(raw_liq, Mapping):
+        for k in ("clusters", "magnets", "levels"):
+            if isinstance(raw_liq.get(k), list):
+                liq_magnets.extend(m for m in raw_liq[k] if isinstance(m, Mapping))
+    elif isinstance(raw_liq, list):
+        liq_magnets.extend(m for m in raw_liq if isinstance(m, Mapping))
+
+    # 1600 x 1080 px at dpi=150
+    fig = plt.figure(figsize=(1600 / 150.0, 1080 / 150.0), dpi=150, facecolor=_BG_FIG)
+    outer = fig.add_gridspec(2, 2, wspace=0.14, hspace=0.22, left=0.03, right=0.95, top=0.90, bottom=0.05)
 
     panels = [("4h", bars_4h, (0, 0)), ("1h", bars_1h, (0, 1)), ("15m", bars_15m, (1, 0)), ("5m", bars_5m, (1, 1))]
     for tf_lbl, bars, (r, c) in panels:
-        inner = outer[r, c].subgridspec(2, 1, height_ratios=[4.0, 1.1], hspace=0.04)
+        inner = outer[r, c].subgridspec(3, 1, height_ratios=[4.4, 0.9, 1.3], hspace=0.05)
         ax_p = fig.add_subplot(inner[0])
-        ax_s = fig.add_subplot(inner[1], sharex=ax_p)
-        _draw_tf_panel(ax_p, ax_s, tf_lbl, bars, d1_lo=d1_lo, d1_hi=d1_hi, position=position)
+        ax_v = fig.add_subplot(inner[1], sharex=ax_p)
+        ax_o = fig.add_subplot(inner[2], sharex=ax_p)
+        _draw_tf_panel(
+            ax_p, ax_v, ax_o, tf_lbl, bars,
+            d1_lo=d1_lo, d1_hi=d1_hi, liq_magnets=liq_magnets, position=position,
+        )
 
     snap = ctx.get("market_snapshot") or {}
     px = snap.get("last_price")
@@ -239,13 +375,21 @@ def render_symbol_multitf_chart(
         pos_tag = f" | POS={position.get('side')}@{position.get('entry_price')} SL={position.get('sl_price')} TP={position.get('tp_price')}"
     d1_tag = f" | 24h={d1_lo:.5g}/{d1_hi:.5g}" if (d1_lo is not None and d1_hi is not None) else ""
     fig.suptitle(
-        f"QuantumEdge Multi-TF | {sym_u} | px={px} spr={spr}bps{d1_tag}{pos_tag}",
+        f"QuantumEdge Terminal | {sym_u} | px={px} spr={spr}bps{d1_tag}{pos_tag}",
         color=_TEXT,
         fontsize=10.5,
         fontweight="bold",
         y=0.975,
     )
-    fig.savefig(out, format="png", facecolor=_BG_FIG, dpi=100)
+    fig.text(
+        0.5,
+        0.935,
+        "Legend:  EMA9 cyan  |  EMA20 amber  |  EMA50 white--  |  VWAP magenta-.  |  BB20 shaded  |  24h H/L orange:  |  LiqMap S/L  |  Swings ▲▼",
+        color=_MUTED,
+        fontsize=7.3,
+        ha="center",
+    )
+    fig.savefig(out, format="png", facecolor=_BG_FIG, dpi=150)
     plt.close(fig)
     return out
 
@@ -298,7 +442,7 @@ def render_hourly_chart_pack(
     open_positions: Sequence[Mapping[str, Any]] = (),
     max_charts: int = 4,
 ) -> list[Path]:
-    """Render up to max_charts (default 4) multi-TF PNGs in RAM and return their file paths."""
+    """Render up to max_charts (default 4) HD multi-TF PNGs in RAM and return their file paths."""
     base = Path(out_dir) if out_dir is not None else (get_ram_tmp_dir("charts") / run_id)
     base.mkdir(parents=True, exist_ok=True)
     contexts = getattr(bundle, "contexts_by_symbol", None) or {}

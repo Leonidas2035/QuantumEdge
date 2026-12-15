@@ -384,19 +384,19 @@ def test_wave1_hourly_strategist_cli_schedule_charts_rollover_and_fail_open(tmp_
     ))
     assert r1["code"] == "STRATEGIST_PLAN_UPDATED"
     assert r1["conversation_id"] == "conv-strat-001"
-    assert "--model" in invoked_cmds[0] and "gemini-4-carbon" in invoked_cmds[0]
-    assert "--effort" in invoked_cmds[0] and "high" in invoked_cmds[0]
-    assert "--mode" in invoked_cmds[0] and "plan" in invoked_cmds[0]
+    assert "--model" in invoked_cmds[0] and "gemini-4-carbon-high" in invoked_cmds[0]
+    assert "--dangerously-skip-permissions" in invoked_cmds[0]
     assert "--disable-slash-commands" in invoked_cmds[0]
     assert "--resume" not in invoked_cmds[0]
     assert len(r1["charts"]) >= 1
     for ch_path in r1["charts"]:
         sz = Path(ch_path).stat().st_size
-        assert 5_000 < sz < 300_000, f"Chart size out of bounds: {sz}"
+        assert 5_000 < sz < 450_000, f"Chart size out of bounds: {sz}"
 
     # Inject STRAT_1H into v45_p2_dynamic
     snap_after = server.snapshot()
-    assert "STRAT_1H|bias=BTC_BEAR_BELOW_47000|posture=DEFENSIVE" in snap_after["v45_p2_dynamic"]
+    assert "STRAT_1H|epoch=" in snap_after["v45_p2_dynamic"]
+    assert "|bias=BTC_BEAR_BELOW_47000|posture=DEFENSIVE|rm=1.00|" in snap_after["v45_p2_dynamic"]
 
     # 2) Cooldown blocks immediate re-consult
     r_cd = asyncio.run(strat.consult_async(
@@ -432,3 +432,119 @@ def test_wave1_hourly_strategist_cli_schedule_charts_rollover_and_fail_open(tmp_
     ))
     assert r4["code"] == "STRATEGIST_FAIL_OPEN"
     assert strat.last_plan is not None and strat.last_plan.market_regime_bias == "BTC_BEAR_BELOW_47000"
+
+
+def test_wave2_htf_distinct_hd_chart_aave_ratchet_alarms_and_ttl(tmp_path: Path) -> None:
+    """Verify Phase 1 & Phase 2 DeepResearch upgrades: h1!=h4, 1600x1080 PNG, AAVEUSDT, 3-stage ratchet, alarms, TTL."""
+    from decimal import Decimal
+    import struct
+    from quantum_edge_core.execution.position_protection import (
+        check_monotonic_sl_update,
+        compute_3stage_ratchet_plan,
+        evaluate_thesis_decay_alarms,
+    )
+    from quantum_edge_core.orchestrator.prefix_context_assembler import format_pair_v2_wire
+
+    # 1) Canonical AAVEUSDT spec in venue_profile.py
+    venue = build_venue_profile("BINGX_VST")
+    aave_spec = venue.get_spec("AAVEUSDT")
+    assert aave_spec.tick_size == Decimal("0.01")
+    assert aave_spec.qty_step == Decimal("0.01")
+    assert aave_spec.max_leverage == 50
+    assert aave_spec.tier1_mmr == 0.005
+
+    # 2) HTF h1 != h4 when 1h (6h) and 4h (48h) ranges differ
+    base_ts = 1_797_000_000_000
+    bars_1h = [[base_ts + i * 3_600_000, 100.0, 101.0, 99.0, 100.5, 100.0] for i in range(12)]
+    bars_4h = [[base_ts + i * 14_400_000, 95.0, 110.0, 90.0, 102.0, 400.0] for i in range(12)]
+    bars_1d = [[base_ts, 92.0, 106.0, 91.0, 100.5, 1000.0]]
+    ctx_htf = {
+        "market_snapshot": {"last_price": 100.5, "spread_bps": 10.0},
+        "ohlcv_by_tf": {"5m": bars_1h, "15m": bars_1h, "1h": bars_1h, "4h": bars_4h, "1d": bars_1d},
+    }
+    wire = format_pair_v2_wire("AAVEUSDT", ctx_htf)
+    htf_seg = next(p for p in wire.split("|") if p.startswith("HTF:"))
+    assert "h1=99/101" in htf_seg and "h4=90/110" in htf_seg and "d1=91/106" in htf_seg
+
+    # 3) HD 1600x1080 PNG chart rendering
+    chart_out = tmp_path / "aave_hd.png"
+    render_symbol_multitf_chart("AAVEUSDT", ctx_htf, chart_out)
+    raw_png = chart_out.read_bytes()
+    assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
+    w, h = struct.unpack(">II", raw_png[16:24])
+    assert (w, h) == (1600, 1080)
+    assert 5_000 < len(raw_png) < 450_000
+
+    # 4) 3-Stage Net-Zero Partial TP + Hybrid Chandelier Ratchet + Strict Monotonic SL
+    # Stage A (peak_mfe >= 0.80R, pre-partial)
+    st_a = compute_3stage_ratchet_plan(
+        side="LONG", entry_price=100.0, initial_sl=96.0, live_sl=96.0,
+        mark_price=103.4, peak_mfe_r=0.85, partial_done=False, atr_15m_bps=30.0, spread_bps=15.0, tick_size=0.01,
+    )
+    assert st_a["stage"] == "STAGE_A" and st_a["new_sl"] is not None and st_a["new_sl"] > 98.0
+
+    # Stage B (uR >= +1.0R, pre-partial -> 35% partial TP + runner SL at entry - 0.20R = 99.2)
+    st_b = compute_3stage_ratchet_plan(
+        side="LONG", entry_price=100.0, initial_sl=96.0, live_sl=96.0,
+        mark_price=104.2, peak_mfe_r=1.05, partial_done=False, atr_15m_bps=30.0, spread_bps=15.0, tick_size=0.01,
+    )
+    assert st_b["stage"] == "STAGE_B" and st_b["action"] == "PARTIAL_TP_35_R1"
+    assert st_b["partial_tp_pct"] == 0.35 and st_b["new_sl"] == 99.2
+
+    # Stage C (partial_done & peak_mfe = +2.0R -> max_protective(StepFloor +0.70R=102.8, Chandelier))
+    st_c = compute_3stage_ratchet_plan(
+        side="LONG", entry_price=100.0, initial_sl=96.0, live_sl=99.2,
+        mark_price=108.0, peak_mfe_r=2.0, partial_done=True, atr_15m_bps=40.0, spread_bps=15.0, tick_size=0.01,
+    )
+    assert st_c["stage"] == "STAGE_C" and st_c["new_sl"] is not None and st_c["new_sl"] >= 102.8
+
+    # Monotonic SL invariant: widening -> REJECT, tiny step -> NOOP
+    ok_w, code_w = check_monotonic_sl_update("LONG", 99.2, 98.5, tick_size=0.01, atr_15m_px=0.40)
+    assert not ok_w and code_w == "REJECT_MONOTONIC_SL_VIOLATION"
+    ok_n, code_n = check_monotonic_sl_update("LONG", 99.2, 99.23, tick_size=0.01, atr_15m_px=0.40)
+    assert not ok_n and code_n == "NOOP_ALREADY_MORE_PROTECTIVE"
+
+    # 5) 4 Deterministic Thesis-Decay Alarms
+    a_ts = evaluate_thesis_decay_alarms(
+        symbol="SOLUSDT", side="LONG", entry_price=100.0, initial_sl=96.0, mark_price=99.8,
+        mfe_r=0.20, age_minutes=155.0,
+    )
+    assert any(a["code"] == "TIME_STOP_WARN" for a in a_ts)
+
+    a_mfe = evaluate_thesis_decay_alarms(
+        symbol="ETHUSDT", side="LONG", entry_price=2000.0, initial_sl=1960.0, mark_price=2014.0,
+        mfe_r=0.95, age_minutes=90.0, age_since_peak_mfe_min=65.0,
+    )
+    assert any(a["code"] == "MFE_STALL" for a in a_mfe)
+
+    a_btc_inv = evaluate_thesis_decay_alarms(
+        symbol="SOLUSDT", side="LONG", entry_price=100.0, initial_sl=96.0, mark_price=97.5,
+        mfe_r=0.10, age_minutes=30.0, btc_15m_bps=-30.0, beta_to_btc=1.1,
+        closed_15m_close=97.0, invalidation_price=97.5, cvd5=-0.60,
+    )
+    codes = {a["code"] for a in a_btc_inv}
+    assert {"BTC_BOS_AGAINST", "INV_BREACHED", "CVD_FLIP_AGAINST"}.issubset(codes)
+
+    # 6) Strategist Stale TTL (75m -> CONSERVATIVE_DEGRADED, 120m -> HARD_EXPIRED_SAFE_HOLD)
+    strat = HourlyStrategist(workspace_dir=tmp_path / "ws_ttl", charts_root=tmp_path / "ch_ttl")
+    strat.last_plan = HourlyStrategicPlanV1(market_regime_bias="BULL", risk_mult=0.8)
+    now_utc = datetime(2026, 12, 15, 14, 0, 0, tzinfo=timezone.utc)
+    server, _w, journal = _build_bridge(tmp_path / "ttl_b", hourly_strategist=strat)
+
+    strat.last_consult_utc = (now_utc - timedelta(minutes=40)).isoformat()
+    assert server.evaluate_strategist_ttl(now_utc) == ("NOMINAL", 0.8)
+    strat.last_consult_utc = (now_utc - timedelta(minutes=90)).isoformat()
+    assert server.evaluate_strategist_ttl(now_utc) == ("CONSERVATIVE_DEGRADED", 0.4)
+    strat.last_consult_utc = (now_utc - timedelta(minutes=130)).isoformat()
+    assert server.evaluate_strategist_ttl(now_utc) == ("HARD_EXPIRED_SAFE_HOLD", 0.0)
+
+    # Verify JPOS compact formatting <= 120 SP tokens per trade
+    journal.upsert_entry({
+        "plan_id": "jpos-1", "symbol": "ETHUSDT", "side": "LONG", "status": "ACTIVE",
+        "entry_price": 2000.0, "live_sl": 1980.0, "live_tp": 2080.0, "mfe_r": 0.9,
+        "partial_tp_pct_done": 0.35, "active_alarms": ["MFE_STALL"], "strategy_epoch_id": "20261215T14Z",
+    })
+    jpos_lines = journal.format_jpos_lines()
+    assert len(jpos_lines) == 1 and jpos_lines[0].startswith("JPOS|ETHUSDT:L:")
+    assert estimate_gemini_sp_tokens(jpos_lines[0]) <= 120
+

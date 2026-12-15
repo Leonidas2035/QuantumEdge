@@ -129,13 +129,24 @@ async def generate_preview(
     if local_critic_url:
         critic = LocalCpuRiskCritic(base_url=local_critic_url, model=local_critic_model, timeout_sec=12.0)
         top_cands = []
+        p2_wire = str(v45_prompt.p2_dynamic or "")
         for sym, sc in sorted((bundle.scenarios_by_symbol or {}).items()):
+            l_ev = getattr(getattr(sc, "long_eval", None), "best_ev_bps", None)
+            s_ev = getattr(getattr(sc, "short_eval", None), "best_ev_bps", None)
+            intended_dir = "LONG" if float(l_ev if l_ev is not None else -999) >= float(s_ev if s_ev is not None else -999) else "SHORT"
+            ev_chosen = l_ev if intended_dir == "LONG" else s_ev
+            sym_wire = next((ln for ln in p2_wire.splitlines() if ln.startswith(f"PAIR_V2|{sym}|")), "")
             top_cands.append({
                 "symbol": sym,
-                "evL": getattr(getattr(sc, "long_eval", None), "best_ev_bps", None),
-                "evS": getattr(getattr(sc, "short_eval", None), "best_ev_bps", None),
+                "direction": intended_dir,
+                "ev_chosen": ev_chosen,
+                "evL": l_ev,
+                "evS": s_ev,
+                "htf": next((p for p in sym_wire.split("|") if p.startswith("HTF:")), ""),
+                "p4": next((p for p in sym_wire.split("|") if p.startswith("P4:")), ""),
+                "t5m": next((p for p in sym_wire.split("|") if p.startswith("T5M:")), ""),
             })
-        top_cands.sort(key=lambda x: max(float(x.get("evL") or -999), float(x.get("evS") or -999)), reverse=True)
+        top_cands.sort(key=lambda x: float(x.get("ev_chosen") if x.get("ev_chosen") is not None else -999), reverse=True)
         btc_leader = getattr(bundle, "market_leader", None) or {}
         t0 = time.monotonic()
         critic_precheck = await critic.precheck_candidates_async(

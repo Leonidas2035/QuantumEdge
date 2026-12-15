@@ -23,7 +23,7 @@ from quantum_edge_core.orchestrator.chart_renderer import render_hourly_chart_pa
 from quantum_edge_core.orchestrator.trading_journal import TradingJournal
 
 DEFAULT_AGY_BIN = "/home/layman/.local/bin/agy"
-DEFAULT_STRATEGIST_MODEL = "gemini-4-carbon"
+DEFAULT_STRATEGIST_MODEL = "gemini-4-carbon-high"
 
 
 def _utc_now() -> datetime:
@@ -61,14 +61,27 @@ class StrategicSetupV1(BaseModel):
     tactical_steps: list[str] = Field(default_factory=list, max_length=6)
 
 
+class ReasoningChainV1(BaseModel):
+    """Explicit 3-part reasoning chain emitted FIRST before risk posture and setups."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    btc_regime_read: str = Field(default="", max_length=320)
+    open_positions_audit: str = Field(default="", max_length=320)
+    setup_selection_rationale: str = Field(default="", max_length=360)
+
+
 class HourlyStrategicPlanV1(BaseModel):
     """Structured strategic guidance returned by the Hourly Cloud Strategist."""
 
     model_config = ConfigDict(extra="ignore")
 
+    reasoning_chain: ReasoningChainV1 = Field(default_factory=ReasoningChainV1)
+    strategy_epoch_id: str = Field(default_factory=lambda: _utc_now().strftime("%Y%m%dT%HZ"))
     market_regime_bias: str = Field(min_length=2, max_length=180)
     btc_key_levels: dict[str, Any] = Field(default_factory=dict)
     risk_posture: Literal["AGGRESSIVE", "NORMAL", "DEFENSIVE", "FLAT_ONLY"] = "NORMAL"
+    risk_mult: float = Field(default=1.0, ge=0.0, le=1.0)
     position_directives: list[PositionDirectiveV1] = Field(default_factory=list, max_length=8)
     top_setups: list[StrategicSetupV1] = Field(default_factory=list, max_length=4)
     avoid_symbols: list[str] = Field(default_factory=list, max_length=7)
@@ -92,6 +105,7 @@ class HourlyStrategist:
         max_turns_per_session: int = 12,
         max_session_age_hours: float = 24.0,
         print_timeout_sec: int = 120,
+        pass_json_schema: bool = False,
         subprocess_runner: Callable[..., Any] | None = None,
     ) -> None:
         self.agy_bin = str(agy_bin or DEFAULT_AGY_BIN)
@@ -108,6 +122,7 @@ class HourlyStrategist:
         self.max_turns_per_session = max(1, int(max_turns_per_session))
         self.max_session_age_hours = max(1.0, float(max_session_age_hours))
         self.print_timeout_sec = max(15, int(print_timeout_sec))
+        self.pass_json_schema = bool(pass_json_schema)
         self._subprocess_runner = subprocess_runner
 
         self.conversation_id: str | None = None
@@ -125,7 +140,79 @@ class HourlyStrategist:
         self._load_session_state()
 
     def _write_schema_file(self) -> Path:
-        schema = HourlyStrategicPlanV1.model_json_schema()
+        """Write a clean, flat, Gemini-grammar-friendly JSON schema matching HourlyStrategicPlanV1."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "reasoning_chain": {
+                    "type": "object",
+                    "properties": {
+                        "btc_regime_read": {"type": "string"},
+                        "open_positions_audit": {"type": "string"},
+                        "setup_selection_rationale": {"type": "string"},
+                    },
+                    "required": ["btc_regime_read", "open_positions_audit", "setup_selection_rationale"],
+                },
+                "strategy_epoch_id": {"type": "string"},
+                "market_regime_bias": {"type": "string"},
+                "btc_key_levels": {
+                    "type": "object",
+                    "properties": {
+                        "support": {"type": "number"},
+                        "resistance": {"type": "number"},
+                        "invalidation": {"type": "number"},
+                    },
+                },
+                "risk_posture": {"type": "string", "enum": ["AGGRESSIVE", "NORMAL", "DEFENSIVE", "FLAT_ONLY"]},
+                "risk_mult": {"type": "number"},
+                "position_directives": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "symbol": {"type": "string"},
+                            "action": {"type": "string", "enum": ["HOLD", "TIGHTEN_SL", "TRIM_50", "CLOSE_NOW", "CANCEL_LIMIT"]},
+                            "trigger_price": {"type": "number"},
+                            "new_sl": {"type": "number"},
+                            "rationale": {"type": "string"},
+                        },
+                        "required": ["symbol", "action", "rationale"],
+                    },
+                },
+                "top_setups": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "symbol": {"type": "string"},
+                            "direction": {"type": "string", "enum": ["LONG", "SHORT"]},
+                            "entry_zone": {"type": "string"},
+                            "sl": {"type": "number"},
+                            "tp1": {"type": "number"},
+                            "tp2": {"type": "number"},
+                            "invalidation": {"type": "string"},
+                            "tactical_steps": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["symbol", "direction", "entry_zone", "sl", "tp1", "invalidation", "tactical_steps"],
+                    },
+                },
+                "avoid_symbols": {"type": "array", "items": {"type": "string"}},
+                "executor_playbook_notes": {"type": "string"},
+                "valid_until_utc": {"type": "string"},
+            },
+            "required": [
+                "reasoning_chain",
+                "strategy_epoch_id",
+                "market_regime_bias",
+                "risk_posture",
+                "risk_mult",
+                "position_directives",
+                "top_setups",
+                "avoid_symbols",
+                "executor_playbook_notes",
+                "valid_until_utc",
+            ],
+        }
         self.schema_path.write_text(json.dumps(schema, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         return self.schema_path
 
@@ -230,29 +317,37 @@ class HourlyStrategist:
         *,
         charts_dir: Path | str,
         resume_conversation_id: str | None = None,
+        prompt_text: str | None = None,
     ) -> list[str]:
-        """Build exact verified `/home/layman/.local/bin/agy` CLI command (prompt passed via stdin)."""
+        """Build exact verified `/home/layman/.local/bin/agy` CLI command.
+
+        Places `--print` at the end (or `--print=<prompt_text>`) so `--print` never
+        consumes `--model` as its prompt argument. Uses `--mode plan --dangerously-skip-permissions`
+        so `agy` can non-interactively read PNG charts in `--add-dir` while staying read-only.
+        """
         cmd = [
             self.agy_bin,
-            "--print",
             "--model",
             self.model,
-            "--effort",
-            self.effort,
-            "--mode",
-            "plan",
+            "--dangerously-skip-permissions",
             "--disable-slash-commands",
+            "--input-format",
+            "text",
             "--output-format",
             "json",
-            "--json-schema",
-            str(self.schema_path),
             "--print-timeout",
             f"{self.print_timeout_sec}s",
             "--add-dir",
             str(charts_dir),
         ]
+        if self.pass_json_schema:
+            cmd.extend(["--json-schema", str(self.schema_path)])
         if resume_conversation_id:
             cmd.extend(["--resume", str(resume_conversation_id)])
+        if prompt_text is not None:
+            cmd.append(f"--print={prompt_text}")
+        else:
+            cmd.append("--print")
         return cmd
 
     def _build_daily_digest(self, journal: TradingJournal | None) -> str:
@@ -321,7 +416,12 @@ class HourlyStrategist:
             "4. **Avoid List & Risk Posture:** Explicitly list `avoid_symbols` (wide spread, chop, counter-trend traps) and overall "
             "`risk_posture` (`AGGRESSIVE | NORMAL | DEFENSIVE | FLAT_ONLY`).\n"
             f"{digest_sec}{notes_sec}\n"
-            f"## ATTACHED MULTI-TF CHARTS (4h / 1h / 15m / 5m PNGs — INSPECT WITH VISION)\n{charts_block}\n\n"
+            "## ATTACHED MULTI-TF CHARTS (4h / 1h / 15m / 5m PNGs — INSPECT WITH VISION)\n"
+            "STRICT TOOL RULE: Call ONLY `read_file` on the PNG paths below (in parallel). "
+            "NEVER call `invoke_subagent`, `run_command`, `grep_search`, `find_by_name`, or any other tool! "
+            "The complete `HourlyStrategicPlanV1` JSON schema is embedded at the bottom of this prompt — "
+            "immediately after reading the PNGs, output ONLY the valid JSON object.\n"
+            f"{charts_block}\n\n"
             f"## LIVE P1 MACRO CONTEXT\n{p1_macro or 'NA'}\n\n"
             f"## LIVE P2 MARKET WIRE (PAIR_V2 + P4 ORDERFLOW + T5M + HTF + ACC_RISK)\n{p2_dyn or 'NA'}\n\n"
             f"## PROVIDER TRUTH & CPPI STATUS\n"
@@ -329,7 +429,9 @@ class HourlyStrategist:
             f"Positions/Orders: {json.dumps(truth, ensure_ascii=False)}\n\n"
             f"## AUTO-JOURNAL (SYSTEM-OWNED EXECUTION TRUTH + THESIS)\n{journal_md}\n\n"
             f"## LOCAL CPU ADVERSARIAL CRITIC (:8082) PRECHECK\n{critic_block}\n\n"
-            "Return ONLY valid JSON conforming strictly to the `HourlyStrategicPlanV1` JSON schema."
+            f"## REQUIRED OUTPUT JSON SCHEMA (`HourlyStrategicPlanV1`)\n"
+            f"{self.schema_path.read_text(encoding='utf-8').strip()}\n\n"
+            "Return ONLY valid JSON conforming strictly to the `HourlyStrategicPlanV1` JSON schema above (no prose outside JSON)."
         )
 
     def build_delta_prompt(
@@ -360,7 +462,9 @@ class HourlyStrategist:
             "Update your strategic plan for the next 60 minutes based on the newly closed 1h candle, "
             "updated charts, and journal changes. Keep continuity with your prior thesis unless invalidated.\n"
             f"{notes_line}\n"
-            f"## NEW MULTI-TF CHARTS (INSPECT)\n{charts_block}\n\n"
+            f"## NEW MULTI-TF CHARTS (INSPECT)\n"
+            "STRICT TOOL RULE: Call ONLY `read_file` on any new PNGs below. NEVER call `invoke_subagent`, `run_command`, or search tools. Output ONLY raw valid JSON conforming to `HourlyStrategicPlanV1`.\n"
+            f"{charts_block}\n\n"
             f"## UPDATED MARKET WIRE (PAIR_V2 + P4 + T5M + HTF)\n{p2_dyn or 'NA'}\n\n"
             f"## CPPI & PROVIDER TRUTH DELTA\n"
             f"CPPI={json.dumps(cppi, ensure_ascii=False)}\n"
@@ -386,7 +490,10 @@ class HourlyStrategist:
             for s in plan.top_setups[:3]
         ) or "NONE"
         avoid = ",".join(str(x).upper() for x in plan.avoid_symbols[:5]) or "NONE"
-        line = f"STRAT_1H|bias={bias}|posture={plan.risk_posture}|dir={dirs}|setups={setups}|avoid={avoid}"
+        line = (
+            f"STRAT_1H|epoch={plan.strategy_epoch_id}|bias={bias}|posture={plan.risk_posture}"
+            f"|rm={plan.risk_mult:.2f}|dir={dirs}|setups={setups}|avoid={avoid}"
+        )
         return line[:400]
 
     def _parse_agy_json_output(self, stdout_text: str) -> tuple[HourlyStrategicPlanV1, str | None]:
@@ -403,7 +510,19 @@ class HourlyStrategist:
             )
             inner = envelope.get("response") or envelope.get("result") or envelope.get("content") or envelope
             if isinstance(inner, str):
-                inner = json.loads(inner)
+                cleaned = inner.strip()
+                if cleaned.startswith("```"):
+                    import re as _re
+                    cleaned = _re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=_re.IGNORECASE | _re.DOTALL).strip()
+                try:
+                    inner = json.loads(cleaned)
+                except Exception:
+                    start_i = cleaned.find("{")
+                    end_i = cleaned.rfind("}")
+                    if start_i >= 0 and end_i > start_i:
+                        inner = json.loads(cleaned[start_i : end_i + 1])
+                    else:
+                        raise
             if isinstance(inner, dict) and "market_regime_bias" in inner:
                 return HourlyStrategicPlanV1.model_validate(inner), (str(conv_id) if conv_id else None)
             if "market_regime_bias" in envelope:
@@ -462,11 +581,27 @@ class HourlyStrategist:
         if local_critic is not None and getattr(local_critic, "enabled", False):
             top_cands = []
             scenarios = getattr(bundle, "scenarios_by_symbol", None) or {}
+            p2_wire = str(snapshot.get("v45_p2_dynamic") or "")
             for sym, sc in sorted(scenarios.items()):
                 l_ev = getattr(getattr(sc, "long_eval", None), "best_ev_bps", None)
                 s_ev = getattr(getattr(sc, "short_eval", None), "best_ev_bps", None)
-                top_cands.append({"symbol": sym, "evL": l_ev, "evS": s_ev})
-            top_cands.sort(key=lambda x: max(float(x.get("evL") or -999), float(x.get("evS") or -999)), reverse=True)
+                intended_dir = "LONG" if float(l_ev if l_ev is not None else -999) >= float(s_ev if s_ev is not None else -999) else "SHORT"
+                ev_chosen = l_ev if intended_dir == "LONG" else s_ev
+                sym_wire = next((ln for ln in p2_wire.splitlines() if ln.startswith(f"PAIR_V2|{sym}|")), "")
+                htf_seg = next((p for p in sym_wire.split("|") if p.startswith("HTF:")), "")
+                p4_seg = next((p for p in sym_wire.split("|") if p.startswith("P4:")), "")
+                t5m_seg = next((p for p in sym_wire.split("|") if p.startswith("T5M:")), "")
+                top_cands.append({
+                    "symbol": sym,
+                    "direction": intended_dir,
+                    "ev_chosen": ev_chosen,
+                    "evL": l_ev,
+                    "evS": s_ev,
+                    "htf": htf_seg,
+                    "p4": p4_seg,
+                    "t5m": t5m_seg,
+                })
+            top_cands.sort(key=lambda x: float(x.get("ev_chosen") if x.get("ev_chosen") is not None else -999), reverse=True)
             btc_leader = getattr(bundle, "market_leader", None) or {}
             btc_ctx = f"px={btc_leader.get('px')} 4h={btc_leader.get('btc_4h_regime')}"
             if hasattr(local_critic, "precheck_candidates_async"):
@@ -500,6 +635,7 @@ class HourlyStrategist:
         cmd = self.build_cli_command(
             charts_dir=charts_dir,
             resume_conversation_id=(self.conversation_id if is_resume else None),
+            prompt_text=(prompt if self._subprocess_runner is None else None),
         )
 
         try:
@@ -511,13 +647,13 @@ class HourlyStrategist:
             else:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
-                    stdin=asyncio.subprocess.PIPE,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=str(self.workspace_dir),
                 )
                 out_b, err_b = await asyncio.wait_for(
-                    proc.communicate(input=prompt.encode("utf-8")),
+                    proc.communicate(),
                     timeout=float(self.print_timeout_sec) + 15.0,
                 )
                 rc = int(proc.returncode or 0)

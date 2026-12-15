@@ -91,6 +91,12 @@ class JournalEntry(BaseModel):
     invalidation_trigger: str = Field(default="", max_length=240)
     regime_read: str = Field(default="", max_length=300)
     counter_thesis: str = Field(default="", max_length=300)
+    # Wave 2 DeepResearch sync & thesis-decay tracking
+    pos_rev: int = 0
+    peak_mfe_ts_ms: int | None = None
+    partial_tp_pct_done: float = 0.0
+    active_alarms: list[str] = Field(default_factory=list)
+    strategy_epoch_id: str = Field(default="", max_length=32)
 
 
 IMMUTABLE_EXECUTION_FIELDS: frozenset[str] = frozenset({
@@ -232,6 +238,8 @@ class TradingJournal:
                 ) and isinstance(val, str) and not val.strip() and merged.get(key):
                     continue
                 merged[key] = val
+        if owner == "system" and any(k in updates for k in ("live_sl", "status", "partial_tp_pct_done")):
+            merged["pos_rev"] = int(merged.get("pos_rev") or 0) + 1
         merged["updated_at_utc"] = _utc_now_iso()
         updated = JournalEntry.model_validate(merged)
         self._entries[plan_id] = updated
@@ -297,11 +305,26 @@ class TradingJournal:
             )
             if cur_r > entry.mfe_r:
                 updates["mfe_r"] = round(cur_r, 3)
+                updates["peak_mfe_ts_ms"] = int(datetime.now(timezone.utc).timestamp() * 1000)
             if cur_r < entry.mae_r:
                 updates["mae_r"] = round(cur_r, 3)
         if not updates:
             return entry
         return self.update_entry(entry.plan_id, owner="system", **updates)
+
+    def format_jpos_lines(self, max_active: int = 4) -> list[str]:
+        """Render compact JPOS lines (<= 120 SP tokens per active trade) for v45_p2_dynamic."""
+        out: list[str] = []
+        for e in self.list_active_entries()[: max(0, int(max_active))]:
+            s_ch = (e.side or "?")[:1].upper()
+            alm = ",".join(e.active_alarms[:3]) if e.active_alarms else "NONE"
+            ep = f"|ep={e.strategy_epoch_id}" if e.strategy_epoch_id else ""
+            out.append(
+                f"JPOS|{e.symbol}:{s_ch}:rev={e.pos_rev}:st={e.status[:6]}"
+                f":px={e.avg_fill_price or e.entry_price}:sl={e.live_sl or e.sl_price}:tp={e.live_tp or e.tp_price}"
+                f":mfe={e.mfe_r:+.2f}R:ptp={int(round(e.partial_tp_pct_done * 100))}%:alm={alm}{ep}"
+            )
+        return out
 
     def recent_lessons(self, limit: int = 3) -> list[str]:
         closed = [
@@ -401,6 +424,7 @@ class TradingJournal:
             merged = entry.model_dump(mode="json")
             merged["status"] = "CANCELLED"
             merged["outcome_notes"] = note
+            merged["pos_rev"] = int(merged.get("pos_rev") or 0) + 1
             merged["updated_at_utc"] = _utc_now_iso()
             self._entries[entry.plan_id] = JournalEntry.model_validate(merged)
             reconciled.append(entry.plan_id)
