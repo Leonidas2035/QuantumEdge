@@ -26,6 +26,9 @@ from quantum_edge_core.orchestrator.trading_journal import TradingJournal
 DEFAULT_AGY_BIN = "/home/layman/.local/bin/agy"
 DEFAULT_STRATEGIST_MODEL = "ministral-3-8b-instruct-vision"
 DEFAULT_STRATEGIST_URL = "http://127.0.0.1:8083/v1"
+MARKET_REGIME_BIASES = (
+    "BULL_TREND", "BEAR_TREND", "RANGE_CHOP", "BULL_PULLBACK", "BEAR_BOUNCE", "VOLATILE_REVERSAL",
+)
 
 
 def _utc_now() -> datetime:
@@ -101,13 +104,15 @@ class HourlyStrategicPlanV1(_ClipStrModel):
 
     reasoning_chain: ReasoningChainV1 = Field(default_factory=ReasoningChainV1)
     strategy_epoch_id: str = Field(default_factory=lambda: _utc_now().strftime("%Y%m%dT%HZ"))
-    market_regime_bias: str = Field(min_length=2, max_length=180)
+    market_regime_bias: Literal[
+        "BULL_TREND", "BEAR_TREND", "RANGE_CHOP", "BULL_PULLBACK", "BEAR_BOUNCE", "VOLATILE_REVERSAL",
+    ]
     btc_key_levels: dict[str, Any] = Field(default_factory=dict)
     risk_posture: Literal["AGGRESSIVE", "NORMAL", "DEFENSIVE", "FLAT_ONLY"] = "NORMAL"
     risk_mult: float = Field(default=1.0, ge=0.0, le=1.0)
-    position_directives: list[PositionDirectiveV1] = Field(default_factory=list, max_length=8)
-    top_setups: list[StrategicSetupV1] = Field(default_factory=list, max_length=4)
-    avoid_symbols: list[str] = Field(default_factory=list, max_length=7)
+    position_directives: list[PositionDirectiveV1] = Field(default_factory=list, max_length=5)
+    top_setups: list[StrategicSetupV1] = Field(default_factory=list, max_length=3)
+    avoid_symbols: list[str] = Field(default_factory=list, max_length=5)
     executor_playbook_notes: str = Field(default="", max_length=360)
     valid_until_utc: str = Field(default_factory=lambda: (_utc_now() + timedelta(hours=1)).isoformat())
 
@@ -189,7 +194,7 @@ class HourlyStrategist:
                     "required": ["btc_regime_read", "open_positions_audit", "setup_selection_rationale"],
                 },
                 "strategy_epoch_id": {"type": "string"},
-                "market_regime_bias": {"type": "string"},
+                "market_regime_bias": {"type": "string", "enum": list(MARKET_REGIME_BIASES)},
                 "btc_key_levels": {
                     "type": "object",
                     "properties": {
@@ -202,6 +207,7 @@ class HourlyStrategist:
                 "risk_mult": {"type": "number"},
                 "position_directives": {
                     "type": "array",
+                    "maxItems": 5,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -216,6 +222,8 @@ class HourlyStrategist:
                 },
                 "top_setups": {
                     "type": "array",
+                    "minItems": 0,
+                    "maxItems": 3,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -228,10 +236,10 @@ class HourlyStrategist:
                             "invalidation": {"type": "string"},
                             "tactical_steps": {"type": "array", "items": {"type": "string"}},
                         },
-                        "required": ["symbol", "direction", "entry_zone", "sl", "tp1", "invalidation", "tactical_steps"],
+                        "required": ["symbol", "direction", "entry_zone", "sl", "tp1", "tp2", "invalidation", "tactical_steps"],
                     },
                 },
-                "avoid_symbols": {"type": "array", "items": {"type": "string"}},
+                "avoid_symbols": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
                 "executor_playbook_notes": {"type": "string"},
                 "valid_until_utc": {"type": "string"},
             },
@@ -479,6 +487,9 @@ class HourlyStrategist:
             "`tactical_steps` for the local GPU executor.\n"
             "4. **Avoid List & Risk Posture:** Explicitly list `avoid_symbols` (wide spread, chop, counter-trend traps) and overall "
             "`risk_posture` (`AGGRESSIVE | NORMAL | DEFENSIVE | FLAT_ONLY`).\n"
+            "Use `market_regime_bias` only from `BULL_TREND`, `BEAR_TREND`, `RANGE_CHOP`, `BULL_PULLBACK`, `BEAR_BOUNCE`, `VOLATILE_REVERSAL`. "
+            "If any of the 7 pairs has a clean structural setup beyond `min_sl_bps`, emit 1–2 `top_setups` with real prices from the wire/charts. "
+            "Otherwise list the symbols in `avoid_symbols` and state the price trigger that would unlock entry in `executor_playbook_notes`.\n"
             f"{digest_sec}{notes_sec}\n"
             "## ATTACHED MULTI-TF CHARTS (4h / 1h / 15m / 5m WebP — INSPECT WITH VISION)\n"
             f"{chart_instructions}"
@@ -609,12 +620,14 @@ class HourlyStrategist:
             content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
         content.append({"type": "text", "text": prompt})
         response_format: dict[str, Any] = {"type": "json_object"}
-        if response_schema is not None:
-            response_format = {"type": "json_schema", "json_schema": {
-                "name": "HourlyStrategicPlanV1", "strict": True, "schema": dict(response_schema),
-            }}
+        schema = dict(response_schema) if response_schema is not None else json.loads(
+            self.schema_path.read_text(encoding="utf-8")
+        )
+        response_format = {"type": "json_schema", "json_schema": {
+            "name": "HourlyStrategicPlanV1", "strict": True, "schema": schema,
+        }}
         payload = json.dumps({"model": self.model, "messages": [{"role": "user", "content": content}],
-                              "temperature": 0.1, "max_tokens": 1800,
+                              "temperature": 0.1, "max_tokens": 1200,
                               "response_format": response_format}).encode("utf-8")
 
         def _post() -> str:

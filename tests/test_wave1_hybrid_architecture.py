@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
+from pydantic import ValidationError
 
 from quantum_edge_core.execution.harness_bridge import HarnessBridge, PaperExchangeClient
 from quantum_edge_core.execution.lean_executor import LeanExecutor
@@ -342,7 +344,7 @@ def test_wave1_hourly_strategist_cli_schedule_charts_rollover_and_fail_open(tmp_
         if fail_mode["fail"]:
             return 1, "", "quota exceeded"
         plan = {
-            "market_regime_bias": "BTC_BEAR_BELOW_47000",
+            "market_regime_bias": "BEAR_TREND",
             "btc_key_levels": {"resistance": 47000, "support": 46200},
             "risk_posture": "DEFENSIVE",
             "position_directives": [],
@@ -398,7 +400,7 @@ def test_wave1_hourly_strategist_cli_schedule_charts_rollover_and_fail_open(tmp_
     # Inject STRAT_1H into v45_p2_dynamic
     snap_after = server.snapshot()
     assert "STRAT_1H|epoch=" in snap_after["v45_p2_dynamic"]
-    assert "|bias=BTC_BEAR_BELOW_47000|posture=DEFENSIVE|rm=1.00|" in snap_after["v45_p2_dynamic"]
+    assert "|bias=BEAR_TREND|posture=DEFENSIVE|rm=1.00|" in snap_after["v45_p2_dynamic"]
 
     # 2) Cooldown blocks immediate re-consult
     r_cd = asyncio.run(strat.consult_async(
@@ -433,7 +435,7 @@ def test_wave1_hourly_strategist_cli_schedule_charts_rollover_and_fail_open(tmp_
         bundle=bundle, snapshot=snap, journal=journal, trigger="HOURLY_CANDLE_CLOSED", now_utc=t3_ready, now_mono=9500.0,
     ))
     assert r4["code"] == "STRATEGIST_FAIL_OPEN"
-    assert strat.last_plan is not None and strat.last_plan.market_regime_bias == "BTC_BEAR_BELOW_47000"
+    assert strat.last_plan is not None and strat.last_plan.market_regime_bias == "BEAR_TREND"
 
 
 def test_wave2_htf_distinct_hd_chart_aave_ratchet_alarms_and_ttl(tmp_path: Path) -> None:
@@ -530,7 +532,7 @@ def test_wave2_htf_distinct_hd_chart_aave_ratchet_alarms_and_ttl(tmp_path: Path)
 
     # 6) Strategist Stale TTL (75m -> CONSERVATIVE_DEGRADED, 120m -> HARD_EXPIRED_SAFE_HOLD)
     strat = HourlyStrategist(workspace_dir=tmp_path / "ws_ttl", charts_root=tmp_path / "ch_ttl")
-    strat.last_plan = HourlyStrategicPlanV1(market_regime_bias="BULL", risk_mult=0.8)
+    strat.last_plan = HourlyStrategicPlanV1(market_regime_bias="BULL_TREND", risk_mult=0.8)
     now_utc = datetime(2026, 12, 15, 14, 0, 0, tzinfo=timezone.utc)
     server, _w, journal = _build_bridge(tmp_path / "ttl_b", hourly_strategist=strat)
 
@@ -614,7 +616,7 @@ def test_wave3_strat_init_failure_backoff_and_quota_reset(tmp_path: Path) -> Non
 def test_wave3_plan_schema_truncates_verbose_llm_strings() -> None:
     plan = HourlyStrategicPlanV1.model_validate({
         "reasoning_chain": {"btc_regime_read": "x" * 900, "open_positions_audit": "ok", "setup_selection_rationale": "y" * 900},
-        "market_regime_bias": "BEAR",
+        "market_regime_bias": "BEAR_TREND",
         "executor_playbook_notes": "z" * 900,
         "top_setups": [{"symbol": "BTCUSDT", "direction": "SHORT", "entry_zone": "e" * 300, "sl": 1.0, "tp1": 0.9}],
     })
@@ -627,7 +629,7 @@ def test_local_vision_http_payload_and_shared_lock(tmp_path: Path, monkeypatch) 
     strat = HourlyStrategist(workspace_dir=tmp_path / "vision", include_charts=False)
     chart = tmp_path / "btcusdt.jpeg"
     chart.write_bytes(b"jpeg-chart")
-    plan_json = json.dumps({"market_regime_bias": "BTC_NEUTRAL", "risk_posture": "NORMAL", "top_setups": []})
+    plan_json = json.dumps({"market_regime_bias": "RANGE_CHOP", "risk_posture": "NORMAL", "top_setups": []})
     active = 0
     peak = 0
     requests: list[dict[str, Any]] = []
@@ -660,11 +662,30 @@ def test_local_vision_http_payload_and_shared_lock(tmp_path: Path, monkeypatch) 
         )
     outputs = asyncio.run(_both())
     assert peak == 1
-    assert all(json.loads(out)["market_regime_bias"] == "BTC_NEUTRAL" for out in outputs)
+    assert all(json.loads(out)["market_regime_bias"] == "RANGE_CHOP" for out in outputs)
     image = requests[0]["messages"][0]["content"][0]
     assert image["type"] == "image_url"
     assert image["image_url"]["url"] == "data:image/jpeg;base64," + base64.b64encode(b"jpeg-chart").decode()
     assert strat.model == "ministral-3-8b-instruct-vision"
+    request = requests[0]
+    assert request["temperature"] == 0.1 and request["max_tokens"] >= 1024
+    props = request["response_format"]["json_schema"]["schema"]["properties"]
+    assert props["market_regime_bias"]["enum"] == [
+        "BULL_TREND", "BEAR_TREND", "RANGE_CHOP", "BULL_PULLBACK", "BEAR_BOUNCE", "VOLATILE_REVERSAL",
+    ]
+    setup = props["top_setups"]
+    assert setup["minItems"] == 0 and setup["maxItems"] >= 2
+    assert {"symbol", "direction", "entry_zone", "sl", "tp1", "tp2", "invalidation", "tactical_steps"}.issubset(setup["items"]["properties"])
+    assert setup["items"]["properties"]["direction"]["enum"] == ["LONG", "SHORT"]
+    assert props["avoid_symbols"]["maxItems"] == 5
+    assert props["position_directives"]["maxItems"] == 5
+
+
+def test_market_regime_bias_rejects_schema_placeholders(tmp_path: Path) -> None:
+    strategist = HourlyStrategist(workspace_dir=tmp_path / "invalid_bias")
+    for placeholder in ("btc_regime_read", "string", "N/A"):
+        with pytest.raises(ValidationError):
+            HourlyStrategicPlanV1.model_validate({"market_regime_bias": placeholder})
 
 
 def test_strategist_startup_fail_open_allows_new_entries(tmp_path: Path) -> None:
