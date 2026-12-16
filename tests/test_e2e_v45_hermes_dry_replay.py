@@ -904,8 +904,9 @@ def test_neg_ev_returns_min_tp_price_and_retry_passes(tmp_path: Path) -> None:
     st1, res1 = server._mutate(bad_rr)
     assert st1 == 200 and res1["ok"] is True, res1
     assert res1["details"]["audit_tag"] == "AUTO_CLAMPED_SL_TP"
+    clamped_sl = float(res1["details"]["sl_price"])
     clamped_tp = float(res1["details"]["tp_price"])
-    assert clamped_tp >= 1555.0 and (clamped_tp - 1467.4) / (1467.4 - 1400.0) >= 1.30
+    assert clamped_tp > 1467.4 and (clamped_tp - 1467.4) / (1467.4 - clamped_sl) >= 1.30
 
 
 def test_autosize_1r_journal_preserve_trailing_sl_and_report_table(tmp_path: Path) -> None:

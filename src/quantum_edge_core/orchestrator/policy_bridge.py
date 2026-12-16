@@ -1159,7 +1159,7 @@ class DaemonPolicyBridgeServer:
                     "INVALID_ENTRY_BRACKET",
                     detail=f"Invalid {side} bracket around entry={entry}: sl_price={intent.sl_price}, tp_price={intent.tp_price}",
                 )
-            # Deterministic AUTO_CLAMP_SL_TP: auto-widen tight SL to min_sl_price (preserving liquidation & risk caps)
+            # Deterministic AUTO_CLAMP_SL_TP & tight-spread MARKET promotion
             live_spread_bps = (
                 float(spread)
                 if spread is not None and float(spread) >= 0.0
@@ -1173,6 +1173,14 @@ class DaemonPolicyBridgeServer:
                     detail=f"DETERMINISTIC_PRE_VETO_TOXIC_SPREAD: live_spread_bps={live_spread_bps:.1f} > 32.0",
                     details={"live_spread_bps": round(live_spread_bps, 2), "max_spread_bps": 32.0},
                 )
+            auto_clamped_sl_tp = False
+            clamp_notes: list[str] = []
+            if str(decision.get("order_type") or intent.order_type).upper() == "LIMIT" and req.symbol.upper() == "BTCUSDT" and live_spread_bps <= 6.0 and ref is not None and float(ref) > 0.0:
+                decision["order_type"] = "MARKET"
+                decision["entry_price"] = None
+                entry = float(ref)
+                auto_clamped_sl_tp = True
+                clamp_notes.append("PROMOTED_TO_MARKET_TIGHT_SPREAD")
             micro_ctx = ctx.get("microstructure_and_liquidity") or {}
             inst_ctx = micro_ctx.get("institutional_features") or {}
             struct_ctx = ctx.get("structural_levels") or micro_ctx.get("structural_levels") or {}
@@ -1181,9 +1189,9 @@ class DaemonPolicyBridgeServer:
             min_sl_bps = max(1.8 * live_spread_bps, 0.85 * eff_atr_15m_bps, 25.0)
             eff_sl = float(intent.sl_price)
             eff_tp = float(intent.tp_price)
-            auto_clamped_sl_tp = False
-            clamp_notes: list[str] = []
             sl_dist_bps = abs(float(entry) - eff_sl) / float(entry) * 10_000.0
+            min_sl_dist = float(entry) * (min_sl_bps / 10_000.0)
+            max_sl_dist = max(2.0 * min_sl_dist, 0.0085 * float(entry))
             if sl_dist_bps + 1e-6 < min_sl_bps:
                 raw_min_sl = (
                     float(entry) * (1.0 - min_sl_bps / 10_000.0)
@@ -1199,6 +1207,41 @@ class DaemonPolicyBridgeServer:
                 decision["sl_price"] = eff_sl
                 auto_clamped_sl_tp = True
                 clamp_notes.append(f"SL:{intent.sl_price}->{eff_sl}(min_sl_bps={min_sl_bps:.1f})")
+            elif abs(float(entry) - eff_sl) > max_sl_dist:
+                # Preserve hard LIQ_BEFORE_SL pre-veto when explicit leverage is provided
+                if intent.leverage is not None:
+                    req_lev_chk = int(intent.leverage)
+                    raw_brief = build_deterministic_risk_brief(
+                        symbol=req.symbol,
+                        side=side,
+                        entry_price=float(entry),
+                        sl_price=eff_sl,
+                        tp_price=eff_tp,
+                        leverage=req_lev_chk,
+                        venue_id=self.venue.venue_id,
+                        observed_spread_bps=live_spread_bps,
+                    )
+                    if raw_brief.get("liq_before_sl"):
+                        self.deterministic_pre_vetos += 1
+                        return result(
+                            False,
+                            "DETERMINISTIC_PRE_VETO_LIQ_BEFORE_SL",
+                            detail=f"DETERMINISTIC_PRE_VETO_LIQ_BEFORE_SL: requested sl={eff_sl} breaches {req_lev_chk}x liquidation distance",
+                        )
+                raw_max_sl = (
+                    float(entry) - max_sl_dist
+                    if side == "LONG"
+                    else float(entry) + max_sl_dist
+                )
+                max_sl_price = self.venue.quantize_price(
+                    req.symbol,
+                    max(raw_max_sl, 1e-8),
+                    "CEIL" if side == "LONG" else "FLOOR",
+                )
+                eff_sl = float(max_sl_price)
+                decision["sl_price"] = eff_sl
+                auto_clamped_sl_tp = True
+                clamp_notes.append(f"SL_CAPPED_MAX:{intent.sl_price}->{eff_sl}")
 
             eff_lev = int(intent.leverage or guard.config.max_leverage or 25)
             sl_frac = max(abs(float(entry) - eff_sl) / float(entry), 1e-6)
@@ -1276,49 +1319,51 @@ class DaemonPolicyBridgeServer:
                 except (TypeError, ValueError):
                     pass
             pre_veto, pre_code = evaluate_deterministic_pre_veto(risk_brief)
-            # Auto-widen TP when SL was clamped or TP fails min_tp / 1.30R micro-scalp target (~$30 net at $24 risk)
+            # Auto-clamp TP into [1.30R, 1.45R] micro-scalp band (~$30-$35 net at $24 risk)
             eff_sl_dist = abs(float(entry) - eff_sl)
             eff_tp_dist = abs(eff_tp - float(entry))
-            if (
-                not risk_brief.get("liq_before_sl")
-                and not explicit_neg_ev
-                and (
-                    auto_clamped_sl_tp
-                    or (pre_veto and pre_code and "NEG_EV" in pre_code)
-                    or eff_tp_dist + 1e-9 < 1.30 * eff_sl_dist
-                )
-            ):
-                sl_bps_eff = float(risk_brief.get("sl_dist_bps") or (sl_frac * 10_000.0))
-                cost_bps_eff = float(risk_brief.get("round_trip_cost_bps") or (live_spread_bps + 10.0))
-                target_tp_bps = max(1.30 * sl_bps_eff, 1.02 * (sl_bps_eff + cost_bps_eff) + cost_bps_eff)
-                target_tp_dist = max(eff_tp_dist, float(entry) * (target_tp_bps / 10_000.0), 1.30 * eff_sl_dist)
-                raw_clamped_tp = (
-                    float(entry) + target_tp_dist
-                    if side == "LONG"
-                    else max(float(entry) - target_tp_dist, 1e-8)
-                )
-                clamped_tp = self.venue.quantize_price(
-                    req.symbol,
-                    raw_clamped_tp,
-                    "CEIL" if side == "LONG" else "FLOOR",
-                )
-                if (side == "LONG" and clamped_tp > eff_tp) or (side == "SHORT" and clamped_tp < eff_tp):
-                    clamp_notes.append(f"TP:{eff_tp}->{clamped_tp}")
-                    eff_tp = float(clamped_tp)
-                    decision["tp_price"] = eff_tp
-                    auto_clamped_sl_tp = True
-                    risk_brief = build_deterministic_risk_brief(
-                        symbol=req.symbol,
-                        side=side,
-                        entry_price=float(entry),
-                        sl_price=eff_sl,
-                        tp_price=eff_tp,
-                        leverage=eff_lev,
-                        venue_id=self.venue.venue_id,
-                        observed_spread_bps=float(spread) if spread is not None and float(spread) >= 0.0 else None,
-                        scenario_eval=trade_payload.get("scenario_eval"),
+            sl_bps_eff = float(risk_brief.get("sl_dist_bps") or (sl_frac * 10_000.0))
+            cost_bps_eff = float(risk_brief.get("round_trip_cost_bps") or (live_spread_bps + 10.0))
+            min_tp_bps_floor = max(1.30 * sl_bps_eff, 1.02 * (sl_bps_eff + cost_bps_eff) + cost_bps_eff)
+            min_tp_dist_floor = max(float(entry) * (min_tp_bps_floor / 10_000.0), 1.30 * eff_sl_dist)
+            max_tp_dist_cap = max(1.45 * eff_sl_dist, min_tp_dist_floor)
+            if not risk_brief.get("liq_before_sl") and not explicit_neg_ev:
+                new_tp_dist: float | None = None
+                tp_tag = ""
+                if eff_tp_dist + 1e-9 < min_tp_dist_floor or (pre_veto and pre_code and "NEG_EV" in pre_code):
+                    new_tp_dist = min_tp_dist_floor
+                    tp_tag = "TP"
+                elif eff_tp_dist > max_tp_dist_cap:
+                    new_tp_dist = max_tp_dist_cap
+                    tp_tag = "TP_CAPPED_SCALP"
+                if new_tp_dist is not None:
+                    raw_clamped_tp = (
+                        float(entry) + new_tp_dist
+                        if side == "LONG"
+                        else max(float(entry) - new_tp_dist, 1e-8)
                     )
-                    pre_veto, pre_code = evaluate_deterministic_pre_veto(risk_brief)
+                    clamped_tp = self.venue.quantize_price(
+                        req.symbol,
+                        raw_clamped_tp,
+                        ("CEIL" if side == "LONG" else "FLOOR") if tp_tag == "TP" else ("FLOOR" if side == "LONG" else "CEIL"),
+                    )
+                    if float(clamped_tp) != eff_tp:
+                        clamp_notes.append(f"{tp_tag}:{eff_tp}->{clamped_tp}")
+                        eff_tp = float(clamped_tp)
+                        decision["tp_price"] = eff_tp
+                        auto_clamped_sl_tp = True
+                        risk_brief = build_deterministic_risk_brief(
+                            symbol=req.symbol,
+                            side=side,
+                            entry_price=float(entry),
+                            sl_price=eff_sl,
+                            tp_price=eff_tp,
+                            leverage=eff_lev,
+                            venue_id=self.venue.venue_id,
+                            observed_spread_bps=float(spread) if spread is not None and float(spread) >= 0.0 else None,
+                            scenario_eval=trade_payload.get("scenario_eval"),
+                        )
+                        pre_veto, pre_code = evaluate_deterministic_pre_veto(risk_brief)
             if pre_veto and pre_code:
                 self.deterministic_pre_vetos += 1
                 hint = ""
@@ -1458,13 +1503,14 @@ class DaemonPolicyBridgeServer:
         )
         accepted = order.status not in ("REJECTED", "UNKNOWN", "FAILED")
         plan_id = None
+        eff_order_type = str(decision.get("order_type") or intent.order_type).upper()
         if accepted:
             j_status = (
                 "PYRAMIDED"
                 if dca_level_limit is not None
-                else ("CLOSED" if not opening else ("PENDING_LIMIT" if intent.order_type == "LIMIT" else "ACTIVE"))
+                else ("CLOSED" if not opening else ("PENDING_LIMIT" if eff_order_type == "LIMIT" else "ACTIVE"))
             )
-            exec_entry_px = decision.get("entry_price") if intent.order_type == "LIMIT" else ref
+            exec_entry_px = decision.get("entry_price") if eff_order_type == "LIMIT" else ref
             exec_sl_px = decision.get("sl_price")
             exec_tp_px = decision.get("tp_price")
             exec_margin = decision.get("margin_vst")
@@ -1478,13 +1524,13 @@ class DaemonPolicyBridgeServer:
                 symbol=req.symbol,
                 payload=trade_payload,
                 default_status=j_status,
-                default_order_type=intent.order_type,
+                default_order_type=eff_order_type,
                 side=side,
                 order_id=order.exchange_order_id or order.client_order_id,
                 opening=opening,
                 execution_truth={
                     "entry_price": exec_entry_px,
-                    "avg_fill_price": (exec_entry_px if intent.order_type == "MARKET" else None),
+                    "avg_fill_price": (exec_entry_px if eff_order_type == "MARKET" else None),
                     "qty": exec_qty,
                     "margin_vst": exec_margin,
                     "leverage": exec_lev,
@@ -1505,7 +1551,7 @@ class DaemonPolicyBridgeServer:
             plan_id=plan_id,
             details={
                 "action": intent.action,
-                "order_type": intent.order_type,
+                "order_type": eff_order_type,
                 "entry_price": decision.get("entry_price"),
                 "sl_price": decision.get("sl_price"),
                 "tp_price": decision.get("tp_price"),

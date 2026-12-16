@@ -184,9 +184,9 @@ def test_wave1_auto_journal_ownership_watcher_sync_and_llm_guard(tmp_path: Path)
     assert entry is not None
     assert entry.status == "PENDING_LIMIT"
     assert entry.entry_price == 2000.0
-    assert entry.initial_sl == 1960.0
-    assert entry.live_sl == 1960.0
-    assert entry.live_tp == 2090.0
+    assert entry.initial_sl == 1983.0  # capped to 85 bps max_sl_dist
+    assert entry.live_sl == 1983.0
+    assert 2022.0 <= entry.live_tp <= 2026.0  # capped to 1.45R scalp target
     assert entry.margin_vst is not None and entry.margin_vst > 25.0
     assert entry.leverage is not None and entry.leverage >= 1
     assert "VWAP reclaim" in entry.entry_thesis
@@ -215,7 +215,7 @@ def test_wave1_auto_journal_ownership_watcher_sync_and_llm_guard(tmp_path: Path)
     assert after_llm.entry_price == 2000.0
     assert after_llm.margin_vst == orig_margin
     assert after_llm.leverage == orig_lev
-    assert after_llm.initial_sl == 1960.0
+    assert after_llm.initial_sl == 1983.0
     assert after_llm.order_id == orig_oid
 
     # 3) 5s Watcher syncs fill + stepped trailing SL + MFE_R without wiping LLM thesis/notes
@@ -956,7 +956,7 @@ def test_ref_brackets_in_v45_snapshot_and_director_prompt_budgets() -> None:
     assert estimate_gemini_sp_tokens(p0_text) <= 800
     assert estimate_gemini_sp_tokens(assembled.p2_dynamic) <= 2250
     assert "NEVER divide SL/TP" in p0_text
-    assert "NEVER at 5m vw" in p0_text
+    assert "Copy exact sl and tp from REF_BRACKETS" in p0_text
     assert "evL>=10" not in p0_text and "evS>=10" not in p0_text
 
 
@@ -1257,3 +1257,42 @@ def test_micro_scalp_30tp_ref_brackets_risk24_critic_reversal_and_fast_cadence(t
         elapsed_sleep_sec=45.0,
     )
     assert fired is True
+
+
+def test_auto_clamp_caps_extreme_sl_tp_and_promotes_tight_spread_limit_to_market(tmp_path: Path) -> None:
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    bundle.contexts_by_symbol["BTCUSDT"]["market_snapshot"]["last_price"] = 43905.0
+    bundle.contexts_by_symbol["BTCUSDT"]["market_snapshot"]["spread_bps"] = 0.3
+    bundle.contexts_by_symbol["BTCUSDT"]["structural_levels"] = {"atr_15m_bps": 40.0}
+    server, _watcher, _journal = _build_bridge(tmp_path / "upper_cap_market")
+    server.publish(bundle)
+
+    # Exact regression from live order 2133300111963328512: entry=43865, sl=41452.25 (-5.5%), tp=67990.75 (+55%)
+    st, res = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "BTCUSDT",
+        "payload": {
+            "symbol": "BTCUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 43865.0,
+            "sl_price": 41452.25,
+            "tp_price": 67990.75,
+        },
+    })
+    assert st == 200 and res["ok"] is True, res
+    details = res["details"]
+    assert details["order_type"] == "MARKET"
+    assert details["entry_price"] is None
+    assert "PROMOTED_TO_MARKET_TIGHT_SPREAD" in details["clamp_notes"]
+    assert any(n.startswith("SL_CAPPED_MAX:") for n in details["clamp_notes"])
+    assert any(n.startswith("TP_CAPPED_SCALP:") for n in details["clamp_notes"])
+    sl_px = float(details["sl_price"])
+    tp_px = float(details["tp_price"])
+    ref_px = 43905.0
+    sl_bps = (ref_px - sl_px) / ref_px * 10_000.0
+    rr = (tp_px - ref_px) / (ref_px - sl_px)
+    assert 25.0 <= sl_bps <= 85.5
+    assert 1.30 <= rr <= 1.46
+    assert details["risk_at_sl_vst"] <= 24.0
