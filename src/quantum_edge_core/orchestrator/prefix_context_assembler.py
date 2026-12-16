@@ -1166,14 +1166,32 @@ def _fmt_ref_px(val: float) -> str:
     return f"{val:.4f}".rstrip("0").rstrip(".")
 
 
+def _parse_strat_wire_meta(strategist_line: str | None) -> tuple[set[str], str]:
+    """Extract (avoid_symbols, bias) from a STRAT_1H|... wire line."""
+    avoid: set[str] = set()
+    bias = ""
+    if not strategist_line:
+        return avoid, bias
+    for part in str(strategist_line).strip().split("|"):
+        if part.startswith("avoid="):
+            raw = part.split("=", 1)[1].strip()
+            if raw and raw.upper() != "NONE":
+                avoid = {s.strip().upper() for s in raw.split(",") if s.strip()}
+        elif part.startswith("bias="):
+            bias = part.split("=", 1)[1].strip().upper()
+    return avoid, bias
+
+
 def build_ref_brackets_line(
     bundle: Any,
     *,
     institutional_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    avoid_symbols: Sequence[str] | set[str] = (),
+    strat_bias: str = "",
     max_pairs: int = 3,
     rr_target: float = 2.2,
 ) -> str | None:
-    """Build compact deterministic 2.2R reference SL/TP brackets clearing spread & ATR guards."""
+    """Build compact deterministic 2.2R reference SL/TP brackets for tradable (non-avoided) pairs."""
     from quantum_edge_core.execution.venue_profile import build_venue_profile
 
     contexts = getattr(bundle, "contexts_by_symbol", None) or {}
@@ -1181,10 +1199,15 @@ def build_ref_brackets_line(
     inst_map = institutional_by_symbol or getattr(bundle, "institutional_by_symbol", None) or {}
     if not contexts:
         return None
+    avoid_set = {str(s).strip().upper() for s in (avoid_symbols or ()) if str(s).strip()}
+    bias_u = str(strat_bias or "").strip().upper()
     venue = build_venue_profile("BINGX_VST")
 
     candidates: list[tuple[float, str, str, float, float, float]] = []
     for sym in sorted(contexts.keys()):
+        sym_u = str(sym).upper()
+        if sym_u in avoid_set:
+            continue
         ctx = contexts.get(sym)
         if not isinstance(ctx, Mapping):
             continue
@@ -1192,7 +1215,7 @@ def build_ref_brackets_line(
         px = float(market.get("last_price") or 0.0)
         if px <= 0.0:
             continue
-        spec = venue.get_spec(sym)
+        spec = venue.get_spec(sym_u)
         spread_bps = float(market.get("spread_bps") or spec.typical_spread_bps or 5.0)
         micro = ctx.get("microstructure_and_liquidity") or {}
         inst = micro.get("institutional_features") or inst_map.get(sym) or {}
@@ -1207,38 +1230,54 @@ def build_ref_brackets_line(
         s_ev = getattr(getattr(sc, "short_eval", None), "best_ev_bps", None) if sc is not None else None
         l_val = float(l_ev) if isinstance(l_ev, (int, float)) else -999.0
         s_val = float(s_ev) if isinstance(s_ev, (int, float)) else -999.0
-        if l_val >= s_val:
-            side_code, best_ev = "L", l_val
+        best_ev = max(l_val, s_val)
+        if best_ev > 0.0:
+            side_code = "L" if l_val >= s_val else "S"
+        elif bias_u.startswith("BULL"):
+            side_code = "L"
+        elif bias_u.startswith("BEAR"):
+            side_code = "S"
         else:
-            side_code, best_ev = "S", s_val
-        candidates.append((best_ev, str(sym).upper(), side_code, px, spread_bps, atr_bps))
+            side_code = "L" if l_val >= s_val else "S"
+        candidates.append((best_ev, sym_u, side_code, px, spread_bps, atr_bps))
 
     if not candidates:
         return None
-    pos_cands = [c for c in candidates if c[0] > 0.0]
-    if not pos_cands:
-        # Only emit fallback brackets when scenarios exist; avoid bloating flat/empty-scenario snapshots
-        if not scenarios:
-            return None
-        chosen = sorted(candidates, key=lambda x: (-x[0], x[1]))[:1]
-    else:
-        chosen = sorted(pos_cands, key=lambda x: (-x[0], x[1]))[: max(1, int(max_pairs))]
+    if not scenarios and not bias_u:
+        return None
+
+    limit = max(1, int(max_pairs))
+    chosen: list[tuple[float, str, str, float, float, float]] = []
+    btc_row = next((c for c in candidates if c[1] == "BTCUSDT"), None)
+    if btc_row is not None:
+        chosen.append(btc_row)
+    remaining = [c for c in candidates if c[1] != "BTCUSDT"]
+    remaining.sort(key=lambda x: (-x[0], x[1]))
+    for row in remaining:
+        if len(chosen) >= limit:
+            break
+        chosen.append(row)
 
     items: list[str] = []
     for _ev, sym, side_code, px, spread_bps, atr_bps in chosen:
-        # Guaranteed to clear PolicyBridge min_sl_bps = max(1.8*spread, 0.85*atr, 25.0)
-        sl_dist_bps = max(1.85 * spread_bps, 0.90 * atr_bps, 26.0)
+        # 5% buffer above PolicyBridge min_sl_bps = max(1.8*spread, 0.85*atr, 25.0)
+        sl_dist_bps = max(1.85 * spread_bps, 0.90 * atr_bps, 26.0) * 1.05
         sl_dist = px * (sl_dist_bps / 10_000.0)
+        cost_bps = spread_bps + 10.0
+        min_tp_bps = max(rr_target * sl_dist_bps, 1.05 * (sl_dist_bps + cost_bps) + cost_bps)
+        min_tp_dist = px * (min_tp_bps / 10_000.0)
         e_q = venue.quantize_price(sym, px, rounding_mode="NEAREST")
         if side_code == "L":
             sl_q = venue.quantize_price(sym, max(e_q - sl_dist, e_q * 0.5), rounding_mode="FLOOR")
             real_risk = max(e_q - sl_q, sl_dist)
-            tp_q = venue.quantize_price(sym, e_q + rr_target * real_risk, rounding_mode="CEIL")
+            tp_dist = max(rr_target * real_risk, min_tp_dist)
+            tp_q = venue.quantize_price(sym, e_q + tp_dist, rounding_mode="CEIL")
             rr_eff = (tp_q - e_q) / max(e_q - sl_q, 1e-12)
         else:
             sl_q = venue.quantize_price(sym, e_q + sl_dist, rounding_mode="CEIL")
             real_risk = max(sl_q - e_q, sl_dist)
-            tp_q = venue.quantize_price(sym, max(e_q - rr_target * real_risk, e_q * 0.1), rounding_mode="FLOOR")
+            tp_dist = max(rr_target * real_risk, min_tp_dist)
+            tp_q = venue.quantize_price(sym, max(e_q - tp_dist, e_q * 0.1), rounding_mode="FLOOR")
             rr_eff = (e_q - tp_q) / max(sl_q - e_q, 1e-12)
         items.append(
             f"{sym}:{side_code}(e={_fmt_ref_px(e_q)},sl={_fmt_ref_px(sl_q)},tp={_fmt_ref_px(tp_q)},rr={rr_eff:.1f})"
@@ -1747,9 +1786,12 @@ class PrefixContextAssembler:
                 )
             )
 
+        strat_avoid, strat_bias = _parse_strat_wire_meta(strategist_line)
         ref_brackets_line = build_ref_brackets_line(
             bundle,
             institutional_by_symbol=inst_map,
+            avoid_symbols=strat_avoid,
+            strat_bias=strat_bias,
             max_pairs=3,
         )
         if ref_brackets_line:
@@ -1800,18 +1842,14 @@ class PrefixContextAssembler:
         p2_lines.append("OUT:JSON_ONLY")
 
         p2_dynamic = "\n".join(p2_lines)
-        # Keep v45_p2_dynamic compact by trimming REF_BRACKETS from 3 -> 2 -> 1 pairs if over 2,240 SP tokens,
-        # but NEVER drop REF_BRACKETS completely when positive-EV setups exist.
+        # Keep v45_p2_dynamic compact by trimming REF_BRACKETS from 3 -> 2 pairs if over 2,240 SP tokens,
+        # but NEVER drop below 2 tradable pairs (e.g. BTCUSDT + top non-avoided alt).
         if ref_brackets_line and _estimate_sp_tokens_cached(p2_dynamic) > 2240:
             ref_idx = p2_lines.index(ref_brackets_line)
             parts = ref_brackets_line.split("|")
-            for keep_n in (2, 1):
-                if len(parts) - 1 > keep_n:
-                    cand = "|".join(parts[: 1 + keep_n])
-                    p2_lines[ref_idx] = cand
-                    p2_dynamic = "\n".join(p2_lines)
-                    if _estimate_sp_tokens_cached(p2_dynamic) <= 2240:
-                        break
+            if len(parts) - 1 > 2:
+                p2_lines[ref_idx] = "|".join(parts[:3])
+                p2_dynamic = "\n".join(p2_lines)
         prefix_hash = hashlib.sha256((p0_v45 + "\n" + p1_slow).encode("utf-8")).hexdigest()[:16]
         context_hash = hashlib.sha256((prefix_hash + "\n" + p2_dynamic).encode("utf-8")).hexdigest()[:16]
         return AssembledPrompt(

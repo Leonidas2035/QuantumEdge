@@ -902,14 +902,10 @@ def test_neg_ev_returns_min_tp_price_and_retry_passes(tmp_path: Path) -> None:
         },
     }
     st1, res1 = server._mutate(bad_rr)
-    assert st1 == 422 and res1["ok"] is False and res1["code"] == "DETERMINISTIC_PRE_VETO_NEG_EV", res1
-    min_tp = res1["details"]["min_tp_price"]
-    assert min_tp >= 1592.0 and f"Set tp_price >= {min_tp} and retry" in res1["detail"]
-
-    retry_req = dict(bad_rr, idempotency_key="neg-ev-retry-ok")
-    retry_req["payload"] = dict(bad_rr["payload"], tp_price=min_tp)
-    st2, res2 = server._mutate(retry_req)
-    assert st2 == 200 and res2["ok"] is True, res2
+    assert st1 == 200 and res1["ok"] is True, res1
+    assert res1["details"]["audit_tag"] == "AUTO_CLAMPED_SL_TP"
+    clamped_tp = float(res1["details"]["tp_price"])
+    assert clamped_tp >= 1592.0 and (clamped_tp - 1467.4) / (1467.4 - 1400.0) >= 2.0
 
 
 def test_autosize_1r_journal_preserve_trailing_sl_and_report_table(tmp_path: Path) -> None:
@@ -1054,6 +1050,7 @@ def test_mistral_idempotency_never_locks_on_rejection_and_normalizes_omitted_fie
         "payload": {
             "symbol": "ETHUSDT", "action": "OPEN_LONG",
             "entry_price": 2000.0, "sl_price": 1960.0, "tp_price": 2020.0,
+            "ev_net_bps": -10.0,
         },
         "rationale": "Testing retry after NEG_EV",
     }

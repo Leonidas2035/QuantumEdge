@@ -126,7 +126,7 @@ def build_local_vision_json_schema(
             },
             "avoid_symbols": {
                 "type": "array",
-                "maxItems": 5,
+                "maxItems": 3,
                 "items": {"type": "string", "enum": sym_enum},
             },
             "executor_playbook_notes": {"type": "string", "maxLength": 100},

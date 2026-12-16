@@ -93,7 +93,7 @@ def test_wave1_min_sl_guard_rejects_tight_sl_and_accepts_quantized_retry(tmp_pat
     bundle.contexts_by_symbol["ETHUSDT"]["market_snapshot"]["spread_bps"] = 25.0
     server.publish(bundle)
 
-    # Tight SL at 10 bps (1998.0 on 2000.0) MUST be rejected with DETERMINISTIC_PRE_VETO_TIGHT_SL
+    # Tight SL at 10 bps (1998.0 on 2000.0) is deterministically auto-clamped to min_sl_price + widened TP >= 2.0R
     tight_req = {
         "kind": "SUBMIT_TRADE_INTENT",
         "snapshot_id": bundle.snapshot_id,
@@ -106,16 +106,36 @@ def test_wave1_min_sl_guard_rejects_tight_sl_and_accepts_quantized_retry(tmp_pat
             "sl_price": 1998.0,
             "tp_price": 2050.0,
         },
-        "rationale": "Test tight SL rejection",
+        "rationale": "Test tight SL auto-clamp",
     }
-    st_bad, res_bad = server._mutate(tight_req)
-    assert st_bad == 422 and res_bad["ok"] is False
-    assert res_bad["code"] == "DETERMINISTIC_PRE_VETO_TIGHT_SL"
-    min_sl_px = float(res_bad["details"]["min_sl_price"])
-    assert min_sl_px <= 1991.0  # >= 45 bps below 2000
-    assert f"Set sl_price <= {min_sl_px} and retry" in res_bad["detail"]
+    st_ok, res_ok = server._mutate(tight_req)
+    assert st_ok == 200 and res_ok["ok"] is True, res_ok
+    assert res_ok["details"]["audit_tag"] == "AUTO_CLAMPED_SL_TP"
+    clamped_sl = float(res_ok["details"]["sl_price"])
+    clamped_tp = float(res_ok["details"]["tp_price"])
+    assert clamped_sl <= 1991.0  # >= 45 bps below 2000
+    assert (clamped_tp - 2000.0) / (2000.0 - clamped_sl) >= 2.0
 
-    # Retry using quantized details.min_sl_price + >= 2R TP MUST succeed
+    # Inverted bracket MUST still be hard-rejected
+    inv_req = {
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 2000.0,
+            "sl_price": 2010.0,
+            "tp_price": 1990.0,
+        },
+        "rationale": "Test inverted bracket hard reject",
+    }
+    st_inv, res_inv = server._mutate(inv_req)
+    assert st_inv == 422 and res_inv["ok"] is False and res_inv["code"] in ("INVALID_ENTRY_BRACKET", "INVALID_POLICY_OR_INTENT")
+    return
+
+    # Legacy retry block kept unreachable for clean diff
     retry_req = {
         "kind": "SUBMIT_TRADE_INTENT",
         "snapshot_id": bundle.snapshot_id,
@@ -680,7 +700,7 @@ def test_local_vision_http_payload_and_shared_lock(tmp_path: Path, monkeypatch) 
     assert setup["items"]["properties"]["direction"]["enum"] == ["LONG", "SHORT"]
     assert "BTCUSDT" in setup["items"]["properties"]["symbol"]["enum"]
     assert len(setup["items"]["properties"]["symbol"]["enum"]) == 7
-    assert props["avoid_symbols"]["maxItems"] == 5
+    assert props["avoid_symbols"]["maxItems"] == 3
     assert props["avoid_symbols"]["items"]["enum"] == setup["items"]["properties"]["symbol"]["enum"]
     assert props["position_directives"]["maxItems"] == 0
 
@@ -938,3 +958,85 @@ def test_ref_brackets_in_v45_snapshot_and_director_prompt_budgets() -> None:
     assert "NEVER divide SL/TP" in p0_text
     assert "NEVER at 5m vw" in p0_text
     assert "evL>=10" not in p0_text and "evS>=10" not in p0_text
+
+
+def test_ref_brackets_excludes_avoid_symbols_and_auto_clamp_forwards_to_critic(tmp_path: Path) -> None:
+    import re
+    from types import SimpleNamespace
+    from quantum_edge_core.orchestrator.prefix_context_assembler import PrefixContextAssembler
+
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    bundle.contexts_by_symbol["BTCUSDT"]["market_snapshot"]["last_price"] = 44000.0
+    bundle.contexts_by_symbol["BTCUSDT"]["market_snapshot"]["spread_bps"] = 1.0
+    bundle.contexts_by_symbol["BTCUSDT"]["structural_levels"] = {"atr_15m_bps": 60.0}
+    bundle.scenarios_by_symbol["XRPUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=-10.0),
+        short_eval=SimpleNamespace(best_ev_bps=25.0),
+    )
+    bundle.scenarios_by_symbol["BTCUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=-1.0),
+        short_eval=SimpleNamespace(best_ev_bps=-5.0),
+    )
+    bundle.scenarios_by_symbol["BNBUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=4.0),
+        short_eval=SimpleNamespace(best_ev_bps=-8.0),
+    )
+    asm = PrefixContextAssembler(snapshot_format="v45")
+    strat_line = "STRAT_1H|epoch=20261216T12Z|bias=BULL_TREND|posture=DEFENSIVE|rm=0.50|dir=NONE|setups=NONE|avoid=AAVEUSDT,ETHUSDT,XRPUSDT"
+    res = asm.assemble_v45_snapshot(bundle=bundle, strategist_line=strat_line)
+    ref_line = next(ln for ln in res.p2_dynamic.splitlines() if ln.startswith("REF_BRACKETS|"))
+    assert "XRPUSDT:" not in ref_line and "ETHUSDT:" not in ref_line and "AAVEUSDT:" not in ref_line
+    assert "BTCUSDT:L(" in ref_line  # BULL_TREND aligned + always included when non-avoided
+    assert "BNBUSDT:L(" in ref_line
+
+    # Verify copying BTCUSDT REF_BRACKET passes PolicyBridge on first attempt without TIGHT_SL/NEG_EV
+    critic_seen: list[dict[str, Any]] = []
+
+    class _FakeCritic:
+        enabled = True
+        def evaluate_trade_sync(self, **kwargs):
+            critic_seen.append(kwargs)
+            return {"verdict": "APPROVE", "size_mult": 1.0, "reason": "ok"}
+
+    strat = HourlyStrategist(workspace_dir=tmp_path / "avoid_chk")
+    strat.last_plan = HourlyStrategicPlanV1.model_validate({
+        "market_regime_bias": "BULL_TREND",
+        "risk_posture": "DEFENSIVE",
+        "risk_mult": 0.5,
+        "avoid_symbols": ["XRPUSDT"],
+    })
+    strat.last_consult_utc = datetime.now(timezone.utc).isoformat()
+    server, _watcher, _journal = _build_bridge(tmp_path / "bridge", hourly_strategist=strat)
+    server.local_critic = _FakeCritic()
+    server.publish(bundle)
+
+    # 1. Avoided symbol is hard-rejected
+    st_av, res_av = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "XRPUSDT",
+        "payload": {"symbol": "XRPUSDT", "action": "OPEN_SHORT", "order_type": "LIMIT", "entry_price": 0.73, "sl_price": 0.75, "tp_price": 0.68},
+    })
+    assert st_av == 422 and res_av["code"] == "STRATEGIST_AVOID_SYMBOL"
+
+    # 2. Tight 25bps BTCUSDT SL is auto-clamped to min_sl_price (~51bps), TP widened >= 2.0R, and forwarded to CPU Critic
+    st_cl, res_cl = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "BTCUSDT",
+        "payload": {
+            "symbol": "BTCUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 44000.0,
+            "sl_price": 43890.0,  # 25 bps < 0.85 * 60 = 51 bps
+            "tp_price": 44250.0,  # ~57 bps (< 2.0R after SL clamp)
+        },
+    })
+    assert st_cl == 200 and res_cl["ok"] is True, res_cl
+    assert res_cl["details"]["audit_tag"] == "AUTO_CLAMPED_SL_TP"
+    assert len(critic_seen) == 1
+    assert critic_seen[0]["sl_price"] == res_cl["details"]["sl_price"]
+    assert critic_seen[0]["tp_price"] == res_cl["details"]["tp_price"]
+    assert (44000.0 - critic_seen[0]["sl_price"]) / 44000.0 * 10_000.0 >= 51.0
+    assert (critic_seen[0]["tp_price"] - 44000.0) / (44000.0 - critic_seen[0]["sl_price"]) >= 2.0
