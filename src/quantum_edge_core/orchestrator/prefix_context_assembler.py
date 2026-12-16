@@ -1189,9 +1189,9 @@ def build_ref_brackets_line(
     avoid_symbols: Sequence[str] | set[str] = (),
     strat_bias: str = "",
     max_pairs: int = 3,
-    rr_target: float = 2.2,
+    rr_target: float = 1.35,
 ) -> str | None:
-    """Build compact deterministic 2.2R reference SL/TP brackets for tradable (non-avoided) pairs."""
+    """Build compact deterministic 1.35R micro-scalp SL/TP brackets for tradable (non-avoided, spread<=30bps) pairs."""
     from quantum_edge_core.execution.venue_profile import build_venue_profile
 
     contexts = getattr(bundle, "contexts_by_symbol", None) or {}
@@ -1217,6 +1217,8 @@ def build_ref_brackets_line(
             continue
         spec = venue.get_spec(sym_u)
         spread_bps = float(market.get("spread_bps") or spec.typical_spread_bps or 5.0)
+        if spread_bps > 30.0:
+            continue
         micro = ctx.get("microstructure_and_liquidity") or {}
         inst = micro.get("institutional_features") or inst_map.get(sym) or {}
         structural = ctx.get("structural_levels") or {}
@@ -1252,7 +1254,7 @@ def build_ref_brackets_line(
     if btc_row is not None:
         chosen.append(btc_row)
     remaining = [c for c in candidates if c[1] != "BTCUSDT"]
-    remaining.sort(key=lambda x: (-x[0], x[1]))
+    remaining.sort(key=lambda x: (-x[0], x[4], x[1]))
     for row in remaining:
         if len(chosen) >= limit:
             break
@@ -1261,10 +1263,10 @@ def build_ref_brackets_line(
     items: list[str] = []
     for _ev, sym, side_code, px, spread_bps, atr_bps in chosen:
         # 5% buffer above PolicyBridge min_sl_bps = max(1.8*spread, 0.85*atr, 25.0)
-        sl_dist_bps = max(1.85 * spread_bps, 0.90 * atr_bps, 26.0) * 1.05
+        sl_dist_bps = max(1.85 * spread_bps, 0.85 * atr_bps, 26.0) * 1.05
         sl_dist = px * (sl_dist_bps / 10_000.0)
         cost_bps = spread_bps + 10.0
-        min_tp_bps = max(rr_target * sl_dist_bps, 1.05 * (sl_dist_bps + cost_bps) + cost_bps)
+        min_tp_bps = max(rr_target * sl_dist_bps, spread_bps + 12.0, 1.02 * (sl_dist_bps + cost_bps) + cost_bps)
         min_tp_dist = px * (min_tp_bps / 10_000.0)
         e_q = venue.quantize_price(sym, px, rounding_mode="NEAREST")
         if side_code == "L":
@@ -1280,7 +1282,7 @@ def build_ref_brackets_line(
             tp_q = venue.quantize_price(sym, max(e_q - tp_dist, e_q * 0.1), rounding_mode="FLOOR")
             rr_eff = (e_q - tp_q) / max(sl_q - e_q, 1e-12)
         items.append(
-            f"{sym}:{side_code}(e={_fmt_ref_px(e_q)},sl={_fmt_ref_px(sl_q)},tp={_fmt_ref_px(tp_q)},rr={rr_eff:.1f})"
+            f"{sym}:{side_code}(e={_fmt_ref_px(e_q)},sl={_fmt_ref_px(sl_q)},tp={_fmt_ref_px(tp_q)},rr={rr_eff:.2f})"
         )
     return "REF_BRACKETS|" + "|".join(items) if items else None
 

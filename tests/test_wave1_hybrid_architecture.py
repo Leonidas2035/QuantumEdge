@@ -114,7 +114,7 @@ def test_wave1_min_sl_guard_rejects_tight_sl_and_accepts_quantized_retry(tmp_pat
     clamped_sl = float(res_ok["details"]["sl_price"])
     clamped_tp = float(res_ok["details"]["tp_price"])
     assert clamped_sl <= 1991.0  # >= 45 bps below 2000
-    assert (clamped_tp - 2000.0) / (2000.0 - clamped_sl) >= 2.0
+    assert (clamped_tp - 2000.0) / (2000.0 - clamped_sl) >= 1.30
 
     # Inverted bracket MUST still be hard-rejected
     inv_req = {
@@ -948,8 +948,8 @@ def test_ref_brackets_in_v45_snapshot_and_director_prompt_budgets() -> None:
             reward = e_v - tp_v
         sl_bps = (risk / e_v) * 10_000.0
         assert sl_bps >= 25.0
-        assert (reward / risk) >= 2.0
-        assert rr_v >= 2.0
+        assert (reward / risk) >= 1.30
+        assert rr_v >= 1.30
 
     # Token budgets
     p0_text = build_p0_v45_constitution()
@@ -1039,7 +1039,7 @@ def test_ref_brackets_excludes_avoid_symbols_and_auto_clamp_forwards_to_critic(t
     assert critic_seen[0]["sl_price"] == res_cl["details"]["sl_price"]
     assert critic_seen[0]["tp_price"] == res_cl["details"]["tp_price"]
     assert (44000.0 - critic_seen[0]["sl_price"]) / 44000.0 * 10_000.0 >= 51.0
-    assert (critic_seen[0]["tp_price"] - 44000.0) / (44000.0 - critic_seen[0]["sl_price"]) >= 2.0
+    assert (critic_seen[0]["tp_price"] - 44000.0) / (44000.0 - critic_seen[0]["sl_price"]) >= 1.30
 
 
 def test_sanitizer_unbans_btcusdt_and_clamps_hallucinated_trend_vs_vwap(tmp_path: Path) -> None:
@@ -1162,3 +1162,98 @@ def test_policy_bridge_passes_btc_htf_p4_and_strat1h_to_local_critic(tmp_path: P
     assert "PAIR_V2|BTCUSDT|px=44120" in rendered
     assert "P4:cvd5=+8.2" in rendered
     assert "HTF:h1=1975/2015" in rendered
+
+
+def test_micro_scalp_30tp_ref_brackets_risk24_critic_reversal_and_fast_cadence(tmp_path: Path) -> None:
+    import re
+    from types import SimpleNamespace
+    from quantum_edge_core.orchestrator.prefix_context_assembler import build_ref_brackets_line
+    from quantum_edge_core.orchestrator.policy_bridge import LocalCpuRiskCritic
+    from tools.run_hermes_live_director import evaluate_alarm_trigger_on_snapshot
+
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    bundle.contexts_by_symbol["BTCUSDT"]["market_snapshot"]["last_price"] = 44000.0
+    bundle.contexts_by_symbol["BTCUSDT"]["market_snapshot"]["spread_bps"] = 0.5
+    bundle.contexts_by_symbol["BTCUSDT"]["structural_levels"] = {"atr_15m_bps": 40.0}
+    # Toxic spread > 30 bps on AAVEUSDT must be skipped from REF_BRACKETS
+    bundle.contexts_by_symbol["AAVEUSDT"]["market_snapshot"]["spread_bps"] = 35.0
+    bundle.scenarios_by_symbol["AAVEUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=50.0),
+        short_eval=SimpleNamespace(best_ev_bps=0.0),
+    )
+    bundle.scenarios_by_symbol["BTCUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=12.0),
+        short_eval=SimpleNamespace(best_ev_bps=-5.0),
+    )
+    bundle.scenarios_by_symbol["ETHUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=8.0),
+        short_eval=SimpleNamespace(best_ev_bps=-2.0),
+    )
+    ref_line = build_ref_brackets_line(bundle, max_pairs=3)
+    assert ref_line is not None
+    assert "AAVEUSDT:" not in ref_line
+    assert "BTCUSDT:L(" in ref_line
+    m_btc = re.search(r"BTCUSDT:L\(e=([\d.]+),sl=([\d.]+),tp=([\d.]+),rr=([\d.]+)\)", ref_line)
+    assert m_btc is not None
+    assert float(m_btc.group(4)) >= 1.35
+
+    # AUTO_CLAMP_SL_TP caps risk at <= 24.0 VST and clamps TP to >= 1.30R
+    server, _watcher, _journal = _build_bridge(tmp_path / "micro_scalp")
+    assert server.max_concurrent_positions == 3
+    assert server.wakeup_schedule["wake_in_sec"] == 60.0
+    assert server.wakeup_schedule["limit_runaway_bps"] == 15.0
+    server.publish(bundle)
+    st_ok, res_ok = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "BTCUSDT",
+        "payload": {
+            "symbol": "BTCUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 44000.0,
+            "sl_price": 43950.0,  # ~11.4 bps -> auto-clamped to min_sl
+            "tp_price": 44100.0,
+        },
+    })
+    assert st_ok == 200 and res_ok["ok"] is True, res_ok
+    assert res_ok["details"]["risk_at_sl_vst"] <= 24.0
+    sl_px = float(res_ok["details"]["sl_price"])
+    tp_px = float(res_ok["details"]["tp_price"])
+    assert (tp_px - 44000.0) / (44000.0 - sl_px) >= 1.30
+
+    # Toxic spread > 32 bps is hard-rejected
+    bundle.contexts_by_symbol["AAVEUSDT"]["market_snapshot"]["spread_bps"] = 35.0
+    server.publish(bundle)
+    st_tox, res_tox = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "AAVEUSDT",
+        "payload": {
+            "symbol": "AAVEUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 100.0,
+            "sl_price": 98.0,
+            "tp_price": 104.0,
+        },
+    })
+    assert st_tox == 422 and res_tox["code"] == "DETERMINISTIC_PRE_VETO_TOXIC_SPREAD"
+
+    # Critic prompt treats BTC trend as informational and allows counter-trend reversal scalps
+    critic = LocalCpuRiskCritic(base_url="http://127.0.0.1:8082/v1")
+    cprompt = critic._build_trade_prompt(
+        symbol="BTCUSDT", action="OPEN_LONG", entry_price=44000.0, sl_price=43840.0,
+        tp_price=44220.0, spread_bps=0.5, atr_15m_bps=40.0, btc_context="px=44000", htf_line="NA", p4_line="NA",
+    )
+    assert "INFORMATIONAL context only" in cprompt
+    assert "counter-trend reversal scalps" in cprompt.lower()
+
+    # Fast 45s/60s wakeup cadence
+    fired, _ = evaluate_alarm_trigger_on_snapshot(
+        {"provider_truth": {"open_positions": [{"symbol": "BTCUSDT", "side": "LONG", "qty": 0.1}], "open_orders": []}},
+        baseline_positions={("BTCUSDT", "LONG"): 0.1},
+        baseline_limit_ids=set(),
+        elapsed_sleep_sec=45.0,
+    )
+    assert fired is True

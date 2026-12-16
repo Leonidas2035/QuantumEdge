@@ -220,12 +220,12 @@ def evaluate_alarm_trigger_on_snapshot(
 ) -> tuple[bool, str]:
     """Pure deterministic evaluator checking whether an alarm event should wake Hermes early."""
     sched = snapshot.get("wakeup_schedule") or {}
-    wake_in_sec = float(sched.get("wake_in_sec") or 180.0)
-    on_fill = bool(sched.get("on_fill", True))
-    runaway_thresh = float(sched.get("limit_runaway_bps") or 45.0)
-    price_triggers = sched.get("price_triggers") or []
-
     pt = snapshot.get("provider_truth") or {}
+    has_active = bool(pt.get("open_positions") or pt.get("open_orders"))
+    wake_in_sec = float(sched.get("wake_in_sec") or (45.0 if has_active else 60.0))
+    on_fill = bool(sched.get("on_fill", True))
+    runaway_thresh = float(sched.get("limit_runaway_bps") or 15.0)
+    price_triggers = sched.get("price_triggers") or []
     cur_positions: dict[tuple[str, str], float] = {}
     for pos in pt.get("open_positions") or []:
         sym = str(pos.get("symbol") or "").upper()
@@ -380,17 +380,17 @@ class HermesLiveDirectorOrchestrator:
                 "ВАЖЛИВО: `Active Plans: 0` / `pos=0` означає ВІЛЬНИЙ КАПІТАЛ (FLAT) — НЕ пропускай вхід!\n"
                 "КРИТИЧНЕ ПРАВИЛО: НІКОЛИ не діли сирі ціни SL/TP (формула R:R = |TP - Entry| / |Entry - SL|) і НЕ став TP на 5m `vw`! "
                 "НІКОЛИ не завершуй хід фразою 'Далі викликаю qe_submit_policy' і НІКОЛИ не пиши 'Подано ордер' без реального виклику `qe_submit_policy`! "
-                "Коли `STRAT_1H` дозволяє входи (`posture != FLAT_ONLY`) і `entry_cutoff_active=false`, будь-яка не-avoided пара з `evL > 0` (`OPEN_LONG`) або `evS > 0` (`OPEN_SHORT`), узгоджена з `STRAT_1H` або `T5M` — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` з готовими `e/sl/tp` із `REF_BRACKETS`, які вже гарантують `>= 2.0R` і безпечний `min_sl_bps`, без `margin_vst`/`leverage`/`idempotency_key`) і дай `PolicyBridge` + CPU Critic провалідувати ордер. "
-                "Після відповіді `qe_submit_policy` виклич `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`) і у звіті вкажи реальний `exchange_order_id` або `code`. Не викликай `qe_journal_update`, якщо угоду не відкрито.\n\n"
+                "Коли `STRAT_1H` дозволяє входи (`posture != FLAT_ONLY`) і `entry_cutoff_active=false`, будь-яка не-avoided пара з `evL > 0` (`OPEN_LONG`) або `evS > 0` (`OPEN_SHORT`) або розворот по `T5M`/CVD — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` з готовими `e/sl/tp` із `REF_BRACKETS`, 1.35R ~$30 net TP при $24 ризику, без `margin_vst`/`leverage`/`idempotency_key`) і зафіксуй Trade Plan у `qe_journal_update`. "
+                "Після відповіді `qe_submit_policy` виклич `qe_schedule_wakeup` (`wake_in_sec=45` при активних ордерах/позиціях або `60` у пошуку, `limit_runaway_bps=15`) і у звіті вкажи реальний `exchange_order_id` або `code`. Не викликай `qe_journal_update`, якщо угоду не відкрито.\n\n"
                 f"{journal_md}"
             )
         return (
             f"[ALARM WAKEUP #{self.total_wakeups + 1} | EPOCH={self.epoch} | WAKE_REASON={wake_reason}]{alarms_line}\n"
             "Виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `PAIR_V2` (`evL`/`evS` + `T5M`), `REF_BRACKETS`, `STRAT_1H`, `provider_truth` і `cppi_status`.\n"
-            "НІКОЛИ не діли SL/TP і НЕ став TP на 5m `vw` — бери готові `e/sl/tp` із `REF_BRACKETS` (уже >=2.0R і безпечні щодо spread/ATR). "
-            "Якщо `pos=0` і `ord=0`, `STRAT_1H` не `FLAT_ONLY`, `entry_cutoff_active=false` та є не-avoided пара з `evL > 0` (`OPEN_LONG`) або `evS > 0` (`OPEN_SHORT`), узгоджена з `STRAT_1H` або `T5M` — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` із `REF_BRACKETS`, без `margin_vst`/`leverage`/`idempotency_key`). НІКОЛИ не пиши 'Далі викликаю qe_submit_policy' або 'Відкрито угоду' без фактичного tool call!\n"
+            "НІКОЛИ не діли SL/TP і НЕ став TP на 5m `vw` — бери готові `e/sl/tp` із `REF_BRACKETS` (1.35R ~$30 net TP при $24 ризику). "
+            "Якщо `pos<3` і `STRAT_1H` не `FLAT_ONLY`, `entry_cutoff_active=false` та є не-avoided пара з `evL > 0` / `evS > 0` або розворотний сетап по `T5M`/CVD — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` із `REF_BRACKETS`, без `margin_vst`/`leverage`/`idempotency_key`) і онови Trade Plan через `qe_journal_update`. НІКОЛИ не пиши 'Далі викликаю qe_submit_policy' або 'Відкрито угоду' без фактичного tool call!\n"
             "Якщо є `LIMIT_RUNAWAY`, виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
-            "Не викликай `qe_journal_update` при HOLD. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`)."
+            "Не викликай `qe_journal_update` при HOLD. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=45` при активних позиціях/ордерах або `60` у пошуку, `limit_runaway_bps=15`)."
         )
 
     def maybe_compact_context(self) -> dict[str, Any] | None:
@@ -628,7 +628,7 @@ class HermesLiveDirectorOrchestrator:
             if str(o.get("type") or "").upper() == "LIMIT" and not o.get("ro")
         }
         sched = initial.get("wakeup_schedule") or {}
-        target_sleep = float(sched.get("wake_in_sec") or 180.0)
+        target_sleep = float(sched.get("wake_in_sec") or 60.0)
         if max_wait_sec is not None:
             target_sleep = min(target_sleep, max(0.0, float(max_wait_sec)))
 
@@ -676,7 +676,8 @@ class HermesLiveDirectorOrchestrator:
                 bridge_call(
                     "/v1/wakeup",
                     {
-                        "wake_in_sec": 180.0,
+                        "wake_in_sec": 60.0,
+                        "limit_runaway_bps": 15.0,
                         "wake_reason": wake_reason,
                         "reason": f"ACTIVE_TURN:{wake_reason}",
                     },

@@ -179,15 +179,15 @@ class LocalCpuRiskCritic:
         risk_tag = f" risk_vst={float(risk_vst):.2f}" if risk_vst is not None else ""
         btc_block = btc_wire or btc_context or "NA"
         return (
-            "You are the Adversarial Risk Critic for QuantumEdge perpetual futures. "
+            "You are the Adversarial Risk Critic for QuantumEdge perpetual futures (Micro-Scalp ~$30 TP Mode). "
             f"Evaluate STRICTLY the submitted {side_dir} direction ({action}) on 4 checks: "
             "(a) entry vs HTF 1h/4h/24h resistance/support, "
-            "(b) BTC trend alignment, "
+            "(b) BTC trend (INFORMATIONAL context only, NOT a directional ban — counter-trend reversal scalps LONG at bottom/support when T5M/CVD/bid wall turns positive or SHORT on exhausted bounces are EXPLICITLY ALLOWED), "
             "(c) SL distance vs spread & ATR, "
             "(d) P4 orderflow (cvd5/abs/wB/wA/ob). "
             "Judge strictly on the data provided. NEVER VETO due to missing/NA optional fields (like funding or missing strategist). "
-            "VETO ONLY on an explicit structural trap visible in the provided data "
-            "(e.g. entering directly into an opposing orderbook wall, clear counter-trend against strong BTC impulse, or invalid geometry).\n"
+            "APPROVE valid micro-scalp setups by default. VETO ONLY on clear structural traps visible in the provided data: "
+            "(1) entering directly into a dominant opposing orderbook wall (wA/wB), (2) toxic spread > 30 bps, or (3) inverted/broken geometry.\n"
             f"ORDER: {symbol} {action} ({side_dir}) entry={entry_price} sl={sl_price} ({sl_bps:.1f}bps) tp={tp_price} ({tp_bps:.1f}bps) R:R={rr:.2f}{risk_tag}\n"
             f"FRICTION: spread={spread_bps:.1f}bps atr15m={atr_15m_bps:.1f}bps\n"
             f"BTC: {btc_block}" + (f" | {btc_context}" if btc_wire and btc_context else "") + "\n"
@@ -225,7 +225,7 @@ class LocalCpuRiskCritic:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": "Strict JSON risk critic. Judge strictly on provided data; never veto for missing/NA optional fields. Output JSON only."},
+                {"role": "system", "content": "Strict JSON risk critic for micro-scalp perpetuals. BTC trend is informational only; counter-trend reversal scalps are allowed. APPROVE valid setups by default; VETO only on opposing wall traps, spread>30bps, or broken geometry. Never veto for missing/NA optional fields. Output JSON only."},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.0,
@@ -469,14 +469,15 @@ class DaemonPolicyBridgeServer:
         )
         self.hourly_strategist: Any = hourly_strategist
         self.enforce_strategist_ttl: bool = bool(enforce_strategist_ttl)
+        self.max_concurrent_positions: int = 3
         self.entries_paused = False
         self.entry_cutoff_active = False
         self.entry_cutoff_reason: str | None = None
         self.wake_reason: str = "INITIAL_BOOT"
         self.wakeup_schedule: dict[str, Any] = {
-            "wake_in_sec": 180.0,
+            "wake_in_sec": 60.0,
             "on_fill": True,
-            "limit_runaway_bps": float(getattr(watcher, "limit_runaway_bps", 45.0)),
+            "limit_runaway_bps": min(15.0, float(getattr(watcher, "limit_runaway_bps", 15.0))),
             "price_triggers": [],
             "reason": "DEFAULT_CYCLE_SLEEP",
             "scheduled_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -1136,6 +1137,19 @@ class DaemonPolicyBridgeServer:
                     detail=f"Active Hourly Strategist directive avoids {req.symbol.upper()}",
                     details={"avoid_symbols": sorted(avoid_list)},
                 )
+            # Enforce max_concurrent_positions=3 across distinct symbols for fresh entries
+            if not legs:
+                open_syms = {
+                    str(p.get("symbol") or "").upper()
+                    for p in (status.get("open_positions") or [])
+                    if float(p.get("contracts") or 0.0) > 0
+                }
+                if len(open_syms) >= self.max_concurrent_positions and req.symbol.upper() not in open_syms:
+                    return result(
+                        False,
+                        "MAX_CONCURRENT_POSITIONS_REACHED",
+                        detail=f"Max concurrent positions ({self.max_concurrent_positions}) already active: {sorted(open_syms)}",
+                    )
             entry = decision.get("entry_price") if intent.order_type == "LIMIT" else ref
             entry = entry or ref
             if not (intent.sl_price < entry < intent.tp_price if side == "LONG"
@@ -1151,6 +1165,14 @@ class DaemonPolicyBridgeServer:
                 if spread is not None and float(spread) >= 0.0
                 else float(self.venue.get_spec(req.symbol).typical_spread_bps)
             )
+            if live_spread_bps > 32.0:
+                self.deterministic_pre_vetos += 1
+                return result(
+                    False,
+                    "DETERMINISTIC_PRE_VETO_TOXIC_SPREAD",
+                    detail=f"DETERMINISTIC_PRE_VETO_TOXIC_SPREAD: live_spread_bps={live_spread_bps:.1f} > 32.0",
+                    details={"live_spread_bps": round(live_spread_bps, 2), "max_spread_bps": 32.0},
+                )
             micro_ctx = ctx.get("microstructure_and_liquidity") or {}
             inst_ctx = micro_ctx.get("institutional_features") or {}
             struct_ctx = ctx.get("structural_levels") or micro_ctx.get("structural_levels") or {}
@@ -1180,11 +1202,19 @@ class DaemonPolicyBridgeServer:
 
             eff_lev = int(intent.leverage or guard.config.max_leverage or 25)
             sl_frac = max(abs(float(entry) - eff_sl) / float(entry), 1e-6)
-            max_risk_cap = float(getattr(guard.config, "max_risk_per_trade_vst", 80.0) or 80.0)
+            env_risk_cap = os.environ.get("QE_MAX_RISK_PER_TRADE_VST")
+            try:
+                default_micro_risk = float(env_risk_cap) if env_risk_cap else 24.0
+            except (TypeError, ValueError):
+                default_micro_risk = 24.0
+            max_risk_cap = min(
+                float(getattr(guard.config, "max_risk_per_trade_vst", default_micro_risk) or default_micro_risk),
+                default_micro_risk,
+            )
             if intent.margin_vst is None or float(intent.margin_vst) <= 25.0:
                 pair_budget = float(guard.config.pair_capital_budget_vst or self.budget_envelope.pair_budget_vst or 1000.0)
-                min_risk = float(getattr(guard.config, "min_risk_per_trade_vst", 25.0) or 25.0)
-                max_risk = float(getattr(guard.config, "max_risk_per_trade_vst", 40.0) or 40.0)
+                min_risk = min(float(getattr(guard.config, "min_risk_per_trade_vst", 12.0) or 12.0), max_risk_cap)
+                max_risk = max_risk_cap
                 r_pct = float(getattr(guard.config, "risk_per_trade_r_pct", 0.05) or 0.05)
                 cppi_raw = ((self._snapshot or {}).get("cppi_status") or {}).get("multiplier", 1.0)
                 try:
@@ -1192,7 +1222,7 @@ class DaemonPolicyBridgeServer:
                 except (TypeError, ValueError):
                     cppi_mult = 1.0
                 base_risk = max(min_risk, min(max_risk, pair_budget * r_pct))
-                target_risk_vst = max(10.0, base_risk * cppi_mult)
+                target_risk_vst = min(max_risk_cap, max(10.0, base_risk * cppi_mult))
                 max_notional = min(
                     float(getattr(guard.config, "max_notional_per_pair_vst", 10_000.0) or 10_000.0),
                     pair_budget * float(getattr(guard.config, "max_effective_leverage_per_pair", 10.0) or 10.0),
@@ -1246,7 +1276,7 @@ class DaemonPolicyBridgeServer:
                 except (TypeError, ValueError):
                     pass
             pre_veto, pre_code = evaluate_deterministic_pre_veto(risk_brief)
-            # Auto-widen TP when SL was clamped or TP fails min_tp / 2.0R (never bypass LIQ_BEFORE_SL or explicit negative EV)
+            # Auto-widen TP when SL was clamped or TP fails min_tp / 1.30R micro-scalp target (~$30 net at $24 risk)
             eff_sl_dist = abs(float(entry) - eff_sl)
             eff_tp_dist = abs(eff_tp - float(entry))
             if (
@@ -1255,13 +1285,13 @@ class DaemonPolicyBridgeServer:
                 and (
                     auto_clamped_sl_tp
                     or (pre_veto and pre_code and "NEG_EV" in pre_code)
-                    or eff_tp_dist + 1e-9 < 2.0 * eff_sl_dist
+                    or eff_tp_dist + 1e-9 < 1.30 * eff_sl_dist
                 )
             ):
                 sl_bps_eff = float(risk_brief.get("sl_dist_bps") or (sl_frac * 10_000.0))
                 cost_bps_eff = float(risk_brief.get("round_trip_cost_bps") or (live_spread_bps + 10.0))
-                target_tp_bps = max(2.1 * sl_bps_eff, 1.05 * (sl_bps_eff + cost_bps_eff) + cost_bps_eff)
-                target_tp_dist = max(eff_tp_dist, float(entry) * (target_tp_bps / 10_000.0), 2.1 * eff_sl_dist)
+                target_tp_bps = max(1.30 * sl_bps_eff, 1.02 * (sl_bps_eff + cost_bps_eff) + cost_bps_eff)
+                target_tp_dist = max(eff_tp_dist, float(entry) * (target_tp_bps / 10_000.0), 1.30 * eff_sl_dist)
                 raw_clamped_tp = (
                     float(entry) + target_tp_dist
                     if side == "LONG"

@@ -905,7 +905,7 @@ def test_neg_ev_returns_min_tp_price_and_retry_passes(tmp_path: Path) -> None:
     assert st1 == 200 and res1["ok"] is True, res1
     assert res1["details"]["audit_tag"] == "AUTO_CLAMPED_SL_TP"
     clamped_tp = float(res1["details"]["tp_price"])
-    assert clamped_tp >= 1592.0 and (clamped_tp - 1467.4) / (1467.4 - 1400.0) >= 2.0
+    assert clamped_tp >= 1555.0 and (clamped_tp - 1467.4) / (1467.4 - 1400.0) >= 1.30
 
 
 def test_autosize_1r_journal_preserve_trailing_sl_and_report_table(tmp_path: Path) -> None:
@@ -967,7 +967,7 @@ def test_autosize_1r_journal_preserve_trailing_sl_and_report_table(tmp_path: Pat
     assert st_a == 200 and res_a["ok"] is True, res_a
     assert res_a["details"]["auto_sized"] is True
     assert res_a["details"]["margin_vst"] > 20.0
-    assert 25.0 <= res_a["details"]["risk_at_sl_vst"] <= 80.0
+    assert 12.0 <= res_a["details"]["risk_at_sl_vst"] <= 24.0
 
     # 2) Journal non-None field preservation + PENDING_LIMIT reconciliation when pos=1, open_entry_orders=0
     journal.upsert_entry({
