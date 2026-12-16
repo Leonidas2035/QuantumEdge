@@ -957,18 +957,36 @@ class HourlyStrategist:
         *,
         active_symbols: set[str],
         spread_atr_by_symbol: Mapping[str, Mapping[str, float]],
+        notes: list[str] | None = None,
     ) -> tuple[HourlyStrategicPlanV1, list[dict[str, Any]]]:
         """Deterministically remove phantom directives and geometrically invalid setups."""
         active = {str(s).strip().upper() for s in active_symbols if str(s).strip()}
         plan.position_directives = [d for d in plan.position_directives if d.symbol.upper() in active][:5]
+        if (
+            plan.market_regime_bias in ("BULL_TREND", "BEAR_TREND", "BULL_PULLBACK", "BEAR_BOUNCE")
+            and plan.risk_posture == "FLAT_ONLY"
+            and len(plan.avoid_symbols) < 6
+        ):
+            plan.risk_posture = "DEFENSIVE"
+            plan.risk_mult = max(float(plan.risk_mult), 0.50)
+            if notes is not None:
+                notes.append("relaxed_trend_flat_only_to_defensive")
         if plan.market_regime_bias == "RANGE_CHOP" and plan.risk_posture == "AGGRESSIVE":
             plan.risk_posture = "DEFENSIVE" if plan.risk_mult <= 0.55 else "NORMAL"
         if plan.risk_posture == "FLAT_ONLY":
             plan.risk_mult = 0.0
         elif plan.risk_posture == "DEFENSIVE":
-            plan.risk_mult = min(plan.risk_mult, 0.65)
-        elif plan.risk_posture == "NORMAL":
-            plan.risk_mult = min(plan.risk_mult, 1.0)
+            if float(plan.risk_mult) <= 0.0:
+                plan.risk_mult = 0.50
+                if notes is not None:
+                    notes.append("floored_defensive_risk_mult_to_0.50")
+            plan.risk_mult = min(float(plan.risk_mult), 0.65)
+        elif plan.risk_posture in ("NORMAL", "AGGRESSIVE"):
+            if float(plan.risk_mult) <= 0.0:
+                plan.risk_mult = 0.75
+                if notes is not None:
+                    notes.append("floored_non_flat_risk_mult_to_0.75")
+            plan.risk_mult = min(float(plan.risk_mult), 1.0)
 
         import re
         kept: list[StrategicSetupV1] = []
@@ -1044,6 +1062,8 @@ class HourlyStrategist:
             f"QE Hourly VST Vision Strategist. Chart: {chart_desc}.\n"
             "Rules: 1) Read chart (EMA9/20,VWAP,BB20,24hHL,RSI) + wire. "
             "2) risk_mult in {0.0,0.25,0.5,0.75,1.0}; position_directives=[] when FLAT. "
+            "Use posture=FLAT_ONLY ONLY for untradeable RANGE_CHOP or chaotic VOLATILE_REVERSAL. "
+            "During BULL_TREND/BEAR_TREND with no immediate entry right now, use posture=DEFENSIVE, risk_mult=0.5, top_setups=[] so the 5m GPU Director can hunt pullbacks on non-avoided pairs. "
             "3) 0-2 top_setups ONLY if stop>=min_sl_bps & R:R>=1.8 (LONG tp1>=entry+1.8*(entry-sl); SHORT tp1<=entry-1.8*(sl-entry); or tp1>=1.2R & tp2>=1.8R). "
             "If chop/poor R:R, top_setups=[] and give unlock trigger in executor_playbook_notes. "
             "4) Keep strings <=75 chars. Compact JSON only.\n"
@@ -1296,6 +1316,7 @@ class HourlyStrategist:
                 plan,
                 active_symbols=active_symbols,
                 spread_atr_by_symbol=spread_atr_by_symbol,
+                notes=norm_warnings,
             )
             if new_conv_id:
                 self.conversation_id = new_conv_id

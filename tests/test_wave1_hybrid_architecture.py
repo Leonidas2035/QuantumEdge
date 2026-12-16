@@ -821,4 +821,63 @@ def test_local_vision_composite_jpeg_and_compact_prompt(tmp_path: Path) -> None:
     assert "P1_MAC|" not in prompt
     assert "T5M:" not in prompt and "P3:" not in prompt and "P4:" not in prompt
     assert "PAIR_V2|BTCUSDT|px=44000|P1:b=1.0|P2:TREND|P5:spr=1.2,msl=30|HTF:h1=44100/43800" in prompt
+    assert "posture=FLAT_ONLY ONLY" in prompt
+    assert "posture=DEFENSIVE, risk_mult=0.5" in prompt
     assert len(prompt) < 3200
+
+
+def test_sanitizer_relaxes_trend_flat_only_and_floors_non_flat_risk_mult(tmp_path: Path) -> None:
+    strat = HourlyStrategist(workspace_dir=tmp_path / "flat_only_relax")
+
+    # 1. BULL_TREND + FLAT_ONLY + rm=0.0 (<6 avoided pairs) -> DEFENSIVE + rm=0.50
+    trend_plan = HourlyStrategicPlanV1.model_validate({
+        "market_regime_bias": "BULL_TREND",
+        "risk_posture": "FLAT_ONLY",
+        "risk_mult": 0.0,
+        "avoid_symbols": ["BNBUSDT", "ETHUSDT", "LINKUSDT", "SOLUSDT", "XRPUSDT"],
+        "top_setups": [],
+    })
+    notes: list[str] = []
+    sanitized_trend, _ = strat._sanitize_plan(
+        trend_plan, active_symbols=set(), spread_atr_by_symbol={}, notes=notes
+    )
+    assert sanitized_trend.risk_posture == "DEFENSIVE"
+    assert sanitized_trend.risk_mult == 0.50
+    assert "relaxed_trend_flat_only_to_defensive" in notes
+
+    # 2. RANGE_CHOP + FLAT_ONLY + rm=0.0 remains FLAT_ONLY + rm=0.0
+    chop_plan = HourlyStrategicPlanV1.model_validate({
+        "market_regime_bias": "RANGE_CHOP",
+        "risk_posture": "FLAT_ONLY",
+        "risk_mult": 0.0,
+        "avoid_symbols": ["BTCUSDT", "ETHUSDT"],
+        "top_setups": [],
+    })
+    chop_notes: list[str] = []
+    sanitized_chop, _ = strat._sanitize_plan(
+        chop_plan, active_symbols=set(), spread_atr_by_symbol={}, notes=chop_notes
+    )
+    assert sanitized_chop.risk_posture == "FLAT_ONLY"
+    assert sanitized_chop.risk_mult == 0.0
+    assert "relaxed_trend_flat_only_to_defensive" not in chop_notes
+
+    # 3. Non-flat postures with rm=0.0 are floored (DEFENSIVE -> 0.50, NORMAL -> 0.75)
+    def_plan = HourlyStrategicPlanV1.model_validate({
+        "market_regime_bias": "BEAR_TREND",
+        "risk_posture": "DEFENSIVE",
+        "risk_mult": 0.0,
+        "top_setups": [],
+    })
+    sanitized_def, _ = strat._sanitize_plan(def_plan, active_symbols=set(), spread_atr_by_symbol={})
+    assert sanitized_def.risk_posture == "DEFENSIVE"
+    assert sanitized_def.risk_mult == 0.50
+
+    norm_plan = HourlyStrategicPlanV1.model_validate({
+        "market_regime_bias": "BULL_TREND",
+        "risk_posture": "NORMAL",
+        "risk_mult": 0.0,
+        "top_setups": [],
+    })
+    sanitized_norm, _ = strat._sanitize_plan(norm_plan, active_symbols=set(), spread_atr_by_symbol={})
+    assert sanitized_norm.risk_posture == "NORMAL"
+    assert sanitized_norm.risk_mult == 0.75
