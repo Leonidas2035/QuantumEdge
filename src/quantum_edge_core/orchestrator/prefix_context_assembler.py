@@ -1156,6 +1156,96 @@ def _format_t5m_segment(ctx: Mapping[str, Any], last_px: Any) -> str:
     )
 
 
+def _fmt_ref_px(val: float) -> str:
+    if val >= 1000.0:
+        return f"{val:.1f}".rstrip("0").rstrip(".")
+    if val >= 10.0:
+        return f"{val:.2f}".rstrip("0").rstrip(".")
+    if val >= 1.0:
+        return f"{val:.3f}".rstrip("0").rstrip(".")
+    return f"{val:.4f}".rstrip("0").rstrip(".")
+
+
+def build_ref_brackets_line(
+    bundle: Any,
+    *,
+    institutional_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    max_pairs: int = 3,
+    rr_target: float = 2.2,
+) -> str | None:
+    """Build compact deterministic 2.2R reference SL/TP brackets clearing spread & ATR guards."""
+    from quantum_edge_core.execution.venue_profile import build_venue_profile
+
+    contexts = getattr(bundle, "contexts_by_symbol", None) or {}
+    scenarios = getattr(bundle, "scenarios_by_symbol", None) or {}
+    inst_map = institutional_by_symbol or getattr(bundle, "institutional_by_symbol", None) or {}
+    if not contexts:
+        return None
+    venue = build_venue_profile("BINGX_VST")
+
+    candidates: list[tuple[float, str, str, float, float, float]] = []
+    for sym in sorted(contexts.keys()):
+        ctx = contexts.get(sym)
+        if not isinstance(ctx, Mapping):
+            continue
+        market = ctx.get("market_snapshot") or {}
+        px = float(market.get("last_price") or 0.0)
+        if px <= 0.0:
+            continue
+        spec = venue.get_spec(sym)
+        spread_bps = float(market.get("spread_bps") or spec.typical_spread_bps or 5.0)
+        micro = ctx.get("microstructure_and_liquidity") or {}
+        inst = micro.get("institutional_features") or inst_map.get(sym) or {}
+        structural = ctx.get("structural_levels") or {}
+        atr_bps = float(
+            (inst.get("atr_15m_bps") if isinstance(inst, Mapping) else None)
+            or structural.get("atr_15m_bps")
+            or 40.0
+        )
+        sc = scenarios.get(sym)
+        l_ev = getattr(getattr(sc, "long_eval", None), "best_ev_bps", None) if sc is not None else None
+        s_ev = getattr(getattr(sc, "short_eval", None), "best_ev_bps", None) if sc is not None else None
+        l_val = float(l_ev) if isinstance(l_ev, (int, float)) else -999.0
+        s_val = float(s_ev) if isinstance(s_ev, (int, float)) else -999.0
+        if l_val >= s_val:
+            side_code, best_ev = "L", l_val
+        else:
+            side_code, best_ev = "S", s_val
+        candidates.append((best_ev, str(sym).upper(), side_code, px, spread_bps, atr_bps))
+
+    if not candidates:
+        return None
+    pos_cands = [c for c in candidates if c[0] > 0.0]
+    if not pos_cands:
+        # Only emit fallback brackets when scenarios exist; avoid bloating flat/empty-scenario snapshots
+        if not scenarios:
+            return None
+        chosen = sorted(candidates, key=lambda x: (-x[0], x[1]))[:1]
+    else:
+        chosen = sorted(pos_cands, key=lambda x: (-x[0], x[1]))[: max(1, int(max_pairs))]
+
+    items: list[str] = []
+    for _ev, sym, side_code, px, spread_bps, atr_bps in chosen:
+        # Guaranteed to clear PolicyBridge min_sl_bps = max(1.8*spread, 0.85*atr, 25.0)
+        sl_dist_bps = max(1.85 * spread_bps, 0.90 * atr_bps, 26.0)
+        sl_dist = px * (sl_dist_bps / 10_000.0)
+        e_q = venue.quantize_price(sym, px, rounding_mode="NEAREST")
+        if side_code == "L":
+            sl_q = venue.quantize_price(sym, max(e_q - sl_dist, e_q * 0.5), rounding_mode="FLOOR")
+            real_risk = max(e_q - sl_q, sl_dist)
+            tp_q = venue.quantize_price(sym, e_q + rr_target * real_risk, rounding_mode="CEIL")
+            rr_eff = (tp_q - e_q) / max(e_q - sl_q, 1e-12)
+        else:
+            sl_q = venue.quantize_price(sym, e_q + sl_dist, rounding_mode="CEIL")
+            real_risk = max(sl_q - e_q, sl_dist)
+            tp_q = venue.quantize_price(sym, max(e_q - rr_target * real_risk, e_q * 0.1), rounding_mode="FLOOR")
+            rr_eff = (e_q - tp_q) / max(sl_q - e_q, 1e-12)
+        items.append(
+            f"{sym}:{side_code}(e={_fmt_ref_px(e_q)},sl={_fmt_ref_px(sl_q)},tp={_fmt_ref_px(tp_q)},rr={rr_eff:.1f})"
+        )
+    return "REF_BRACKETS|" + "|".join(items) if items else None
+
+
 def format_pair_v2_wire(
     symbol: str,
     ctx: Mapping[str, Any],
@@ -1657,6 +1747,14 @@ class PrefixContextAssembler:
                 )
             )
 
+        ref_brackets_line = build_ref_brackets_line(
+            bundle,
+            institutional_by_symbol=inst_map,
+            max_pairs=3,
+        )
+        if ref_brackets_line:
+            p2_lines.append(ref_brackets_line)
+
         if alarms_5s:
             compact_alarms = ";".join(str(a)[:48] for a in list(alarms_5s)[:4])
             p2_lines.append(f"ALARMS_5S|{compact_alarms}")
@@ -1702,6 +1800,21 @@ class PrefixContextAssembler:
         p2_lines.append("OUT:JSON_ONLY")
 
         p2_dynamic = "\n".join(p2_lines)
+        # Keep v45_p2_dynamic strictly within 2,250 SP token budget by trimming REF_BRACKETS if needed
+        if ref_brackets_line and _estimate_sp_tokens_cached(p2_dynamic) > 2240:
+            ref_idx = p2_lines.index(ref_brackets_line)
+            parts = ref_brackets_line.split("|")
+            # Try 2 pairs, then 1 pair, then drop only if still over budget
+            for keep_n in (2, 1):
+                if len(parts) - 1 > keep_n:
+                    cand = "|".join(parts[: 1 + keep_n])
+                    p2_lines[ref_idx] = cand
+                    p2_dynamic = "\n".join(p2_lines)
+                    if _estimate_sp_tokens_cached(p2_dynamic) <= 2240:
+                        break
+            if _estimate_sp_tokens_cached(p2_dynamic) > 2240:
+                p2_lines.pop(ref_idx)
+                p2_dynamic = "\n".join(p2_lines)
         prefix_hash = hashlib.sha256((p0_v45 + "\n" + p1_slow).encode("utf-8")).hexdigest()[:16]
         context_hash = hashlib.sha256((prefix_hash + "\n" + p2_dynamic).encode("utf-8")).hexdigest()[:16]
         return AssembledPrompt(

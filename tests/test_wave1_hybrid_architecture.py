@@ -881,3 +881,60 @@ def test_sanitizer_relaxes_trend_flat_only_and_floors_non_flat_risk_mult(tmp_pat
     sanitized_norm, _ = strat._sanitize_plan(norm_plan, active_symbols=set(), spread_atr_by_symbol={})
     assert sanitized_norm.risk_posture == "NORMAL"
     assert sanitized_norm.risk_mult == 0.75
+
+
+def test_ref_brackets_in_v45_snapshot_and_director_prompt_budgets() -> None:
+    import re
+    from types import SimpleNamespace
+    from quantum_edge_core.orchestrator.prefix_context_assembler import PrefixContextAssembler
+    from quantum_edge_core.orchestrator.prompts import build_p0_v45_constitution
+    from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
+
+    bundle = _make_dry_bundle()
+    # Set explicit positive long EV on BTCUSDT and positive short EV on SOLUSDT
+    bundle.scenarios_by_symbol["BTCUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=12.0),
+        short_eval=SimpleNamespace(best_ev_bps=-8.0),
+    )
+    bundle.scenarios_by_symbol["SOLUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=-5.0),
+        short_eval=SimpleNamespace(best_ev_bps=7.0),
+    )
+    assembler = PrefixContextAssembler(snapshot_format="v45")
+    assembled = assembler.assemble_v45_snapshot(
+        bundle=bundle,
+        trigger_summary="TEST_REF_BRACKETS",
+    )
+    p2_lines = assembled.p2_dynamic.splitlines()
+    ref_lines = [ln for ln in p2_lines if ln.startswith("REF_BRACKETS|")]
+    assert len(ref_lines) == 1
+    ref_line = ref_lines[0]
+    assert "BTCUSDT:L(" in ref_line
+    assert "SOLUSDT:S(" in ref_line
+
+    # Verify exact directional geometry, min_sl_bps clearance, and R:R >= 2.0
+    pattern = re.compile(r"([A-Z0-9]+):([LS])\(e=([\d.]+),sl=([\d.]+),tp=([\d.]+),rr=([\d.]+)\)")
+    matches = pattern.findall(ref_line)
+    assert len(matches) >= 2
+    for sym, side, e_s, sl_s, tp_s, rr_s in matches:
+        e_v, sl_v, tp_v, rr_v = float(e_s), float(sl_s), float(tp_s), float(rr_s)
+        if side == "L":
+            assert sl_v < e_v < tp_v
+            risk = e_v - sl_v
+            reward = tp_v - e_v
+        else:
+            assert tp_v < e_v < sl_v
+            risk = sl_v - e_v
+            reward = e_v - tp_v
+        sl_bps = (risk / e_v) * 10_000.0
+        assert sl_bps >= 25.0
+        assert (reward / risk) >= 2.0
+        assert rr_v >= 2.0
+
+    # Token budgets
+    p0_text = build_p0_v45_constitution()
+    assert estimate_gemini_sp_tokens(p0_text) <= 800
+    assert estimate_gemini_sp_tokens(assembled.p2_dynamic) <= 2250
+    assert "NEVER divide SL/TP" in p0_text
+    assert "NEVER at 5m vw" in p0_text
+    assert "evL>=10" not in p0_text and "evS>=10" not in p0_text

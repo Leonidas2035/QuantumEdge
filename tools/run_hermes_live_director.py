@@ -376,15 +376,17 @@ class HermesLiveDirectorOrchestrator:
                 f"{p0_v45}\n\n"
                 "На початку епохи завантаж/опиши ОДРАЗУ всі 3 MCP-тули (`qe_get_snapshot`, `qe_submit_policy`, `qe_schedule_wakeup`), потім виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `v45_p2_dynamic` (`PAIR_V2` + `T5M`).\n"
                 "ВАЖЛИВО: `Active Plans: 0` / `pos=0` означає ВІЛЬНИЙ КАПІТАЛ (FLAT) — НЕ пропускай вхід!\n"
-                "КРИТИЧНЕ ПРАВИЛО: НІКОЛИ не завершуй хід фразою 'Далі викликаю qe_submit_policy' і НІКОЛИ не пиши 'Подано ордер' без реального виклику `qe_submit_policy`! "
-                "Якщо є пара з `evL >= 10` (`OPEN_LONG`) або `evS >= 10` (`OPEN_SHORT`), `entry_cutoff_active=false` — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` 0..15 bps від `px`, SL за `T5M sw`, `R:R >= 1.8:1`, без `margin_vst`/`leverage`/`idempotency_key`). "
+                "КРИТИЧНЕ ПРАВИЛО: НІКОЛИ не діли сирі ціни SL/TP (формула R:R = |TP - Entry| / |Entry - SL|) і НЕ став TP на 5m `vw`! "
+                "НІКОЛИ не завершуй хід фразою 'Далі викликаю qe_submit_policy' і НІКОЛИ не пиши 'Подано ордер' без реального виклику `qe_submit_policy`! "
+                "Коли `STRAT_1H` дозволяє входи (`posture != FLAT_ONLY`) і `entry_cutoff_active=false`, будь-яка не-avoided пара з `evL > 0` (`OPEN_LONG`) або `evS > 0` (`OPEN_SHORT`), узгоджена з `STRAT_1H` або `T5M` — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` з готовими `e/sl/tp` із `REF_BRACKETS`, які вже гарантують `>= 2.0R` і безпечний `min_sl_bps`, без `margin_vst`/`leverage`/`idempotency_key`) і дай `PolicyBridge` + CPU Critic провалідувати ордер. "
                 "Після відповіді `qe_submit_policy` виклич `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`) і у звіті вкажи реальний `exchange_order_id` або `code`. Не викликай `qe_journal_update`, якщо угоду не відкрито.\n\n"
                 f"{journal_md}"
             )
         return (
             f"[ALARM WAKEUP #{self.total_wakeups + 1} | EPOCH={self.epoch} | WAKE_REASON={wake_reason}]{alarms_line}\n"
-            "Виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `PAIR_V2` (`evL`/`evS` + `T5M`), `provider_truth` і `cppi_status`.\n"
-            "Якщо `pos=0` і `ord=0` та є пара з `evL >= 10` (`OPEN_LONG`) або `evS >= 10` (`OPEN_SHORT`), `entry_cutoff_active=false` — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` 0..15 bps від `px`, SL за `T5M sw`, `R:R >= 1.8:1`, без `margin_vst`/`leverage`/`idempotency_key`). НІКОЛИ не пиши 'Далі викликаю qe_submit_policy' або 'Відкрито угоду' без фактичного tool call!\n"
+            "Виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `PAIR_V2` (`evL`/`evS` + `T5M`), `REF_BRACKETS`, `STRAT_1H`, `provider_truth` і `cppi_status`.\n"
+            "НІКОЛИ не діли SL/TP і НЕ став TP на 5m `vw` — бери готові `e/sl/tp` із `REF_BRACKETS` (уже >=2.0R і безпечні щодо spread/ATR). "
+            "Якщо `pos=0` і `ord=0`, `STRAT_1H` не `FLAT_ONLY`, `entry_cutoff_active=false` та є не-avoided пара з `evL > 0` (`OPEN_LONG`) або `evS > 0` (`OPEN_SHORT`), узгоджена з `STRAT_1H` або `T5M` — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` із `REF_BRACKETS`, без `margin_vst`/`leverage`/`idempotency_key`). НІКОЛИ не пиши 'Далі викликаю qe_submit_policy' або 'Відкрито угоду' без фактичного tool call!\n"
             "Якщо є `LIMIT_RUNAWAY`, виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
             "Не викликай `qe_journal_update` при HOLD. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=180, limit_runaway_bps=45`)."
         )
