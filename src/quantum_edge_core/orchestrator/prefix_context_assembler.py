@@ -1800,11 +1800,11 @@ class PrefixContextAssembler:
         p2_lines.append("OUT:JSON_ONLY")
 
         p2_dynamic = "\n".join(p2_lines)
-        # Keep v45_p2_dynamic strictly within 2,250 SP token budget by trimming REF_BRACKETS if needed
+        # Keep v45_p2_dynamic compact by trimming REF_BRACKETS from 3 -> 2 -> 1 pairs if over 2,240 SP tokens,
+        # but NEVER drop REF_BRACKETS completely when positive-EV setups exist.
         if ref_brackets_line and _estimate_sp_tokens_cached(p2_dynamic) > 2240:
             ref_idx = p2_lines.index(ref_brackets_line)
             parts = ref_brackets_line.split("|")
-            # Try 2 pairs, then 1 pair, then drop only if still over budget
             for keep_n in (2, 1):
                 if len(parts) - 1 > keep_n:
                     cand = "|".join(parts[: 1 + keep_n])
@@ -1812,9 +1812,6 @@ class PrefixContextAssembler:
                     p2_dynamic = "\n".join(p2_lines)
                     if _estimate_sp_tokens_cached(p2_dynamic) <= 2240:
                         break
-            if _estimate_sp_tokens_cached(p2_dynamic) > 2240:
-                p2_lines.pop(ref_idx)
-                p2_dynamic = "\n".join(p2_lines)
         prefix_hash = hashlib.sha256((p0_v45 + "\n" + p1_slow).encode("utf-8")).hexdigest()[:16]
         context_hash = hashlib.sha256((prefix_hash + "\n" + p2_dynamic).encode("utf-8")).hexdigest()[:16]
         return AssembledPrompt(
