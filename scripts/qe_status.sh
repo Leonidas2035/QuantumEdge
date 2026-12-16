@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# QuantumEdge Read-Only Terminal Status Dashboard
+REPO_DIR="/home/layman/QuantumEdge"
+cd "$REPO_DIR"
+export REAL_TRADING=false
+export QE_VENUE_ID=BINGX_VST
+
+RUN_DIR="/dev/shm/quantumedge/qe_hermes_hybrid_4h"
+TOKEN_FILE="/dev/shm/quantumedge/policy_bridge.token"
+
+echo "==================== QUANTUMEDGE STATUS ($(date -u '+%Y-%m-%d %H:%M:%SZ')) ===================="
+echo "--- Ports & Endpoints ---"
+for pair in "8765:PolicyBridge" "8081:GPU-Director" "8082:CPU-Critic" "8083:CPU-Vision"; do
+  port="${pair%%:*}"
+  name="${pair#*:}"
+  if ss -tln 2>/dev/null | grep -q ":${port} "; then
+    if [ "$port" = "8765" ]; then
+      echo "  :${port} (${name}) -> LISTENING"
+    else
+      st=$(curl -sf --max-time 2 "http://127.0.0.1:${port}/health" 2>/dev/null || echo "UNHEALTHY")
+      echo "  :${port} (${name}) -> LISTENING ($st)"
+    fi
+  else
+    echo "  :${port} (${name}) -> DOWN"
+  fi
+done
+
+echo "--- Bot Processes ---"
+for label in daemon director; do
+  pf="$RUN_DIR/${label}.pid"
+  if [ -s "$pf" ]; then
+    pid=$(cat "$pf")
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "  ${label}: ALIVE (PID=${pid})"
+    else
+      echo "  ${label}: STALE PID FILE (PID=${pid})"
+    fi
+  else
+    echo "  ${label}: NOT RUNNING"
+  fi
+done
+
+echo "--- GPU VRAM & Host RAM ---"
+nvidia-smi --query-gpu=memory.used,memory.free,temperature.gpu --format=csv,noheader 2>/dev/null | awk '{print "  GPU: "$0}' || true
+free -h | awk 'NR==2 {print "  RAM: total="$2" used="$3" free="$4" avail="$7}'
+
+if ss -tln 2>/dev/null | grep -q ":8765 " && [ -s "$TOKEN_FILE" ]; then
+  echo "--- Live :8765 Snapshot (STRAT_1H / REF_BRACKETS / ACC_RISK) ---"
+  TOKEN=$(cat "$TOKEN_FILE")
+  curl -sf --max-time 3 -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8765/v1/snapshot 2>/dev/null | .venv/bin/python -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for ln in str(d.get("v45_p2_dynamic") or "").splitlines():
+    if ln.startswith(("STRAT_1H|", "REF_BRACKETS|", "ACC_RISK|")):
+        print(" ", ln)
+pt = d.get("provider_truth") or {}
+print("  TRUTH:", json.dumps({"open_positions": len(pt.get("open_positions") or []), "open_orders": len(pt.get("open_orders") or [])}))
+' || true
+fi
+
+if [ -s "$RUN_DIR/events.jsonl" ]; then
+  echo "--- Last 15 Key Events ---"
+  grep -E "ORDER_ACCEPTED|LOCAL_CRITIC|AUTO_CLAMPED_SL_TP|FILL_DETECTED|STRATEGIST_PLAN|SESSION_START|SESSION_END" "$RUN_DIR/events.jsonl" 2>/dev/null | tail -n 15 | sed 's/^/  /' || echo "  (none yet)"
+fi
+
+echo "--- BingX VST Equity & Positions ---"
+REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python - <<'PY' || true
+import json
+from quantum_edge_core.execution.bingx_vst_adapter import create_bingx_vst_client
+c = create_bingx_vst_client()
+st = c.get_vst_status()
+print(" ", json.dumps({
+    "sandbox": st.get("sandbox"),
+    "equity_vst": (st.get("balance_vst") or {}).get("equity"),
+    "open_positions": st.get("open_positions_symbols") or [],
+    "open_orders": st.get("open_orders_symbols") or [],
+}, ensure_ascii=False))
+PY

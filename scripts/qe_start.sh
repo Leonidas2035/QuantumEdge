@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# QuantumEdge Hybrid Terminal Launcher (STRICTLY SANDBOX / BINGX VST DEMO ONLY)
+REPO_DIR="/home/layman/QuantumEdge"
+cd "$REPO_DIR"
+export PATH="/home/layman/.local/bin:$PATH"
+export REAL_TRADING=false
+export QE_VENUE_ID=BINGX_VST
+
+MODE="hermes-local"
+DURATION_MIN="240"
+MISSION_PROMPT=""
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid] [--duration-min 240] [--prompt "..."]
+
+Modes:
+  hermes-local   (Default, recommended) GPU :8081 Director + CPU :8082 Critic ONLY (no :8083 vision strategist; saves ~10 GiB RAM)
+  local-3model   GPU :8081 Director + CPU :8082 Critic + CPU :8083 Vision Strategist (0% cloud quota)
+  cloud-hybrid   GPU :8081 Director + CPU :8082 Critic + agy-cli gemini-4-hydrogen-high Strategist
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mode)
+      MODE="${2:-}"
+      shift 2
+      ;;
+    --duration-min)
+      DURATION_MIN="${2:-240}"
+      shift 2
+      ;;
+    --prompt)
+      MISSION_PROMPT="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$MODE" in
+  hermes-local|local-3model|cloud-hybrid) ;;
+  *)
+    echo "ERROR: Invalid --mode '$MODE' (expected hermes-local | local-3model | cloud-hybrid)" >&2
+    exit 2
+    ;;
+esac
+
+RUN_DIR="/dev/shm/quantumedge/qe_hermes_hybrid_4h"
+REP_DIR="$REPO_DIR/reports/hermes_hybrid_4h"
+HERMES_DIR="$REPO_DIR/runtime/hermes_live_director_home"
+TOKEN_FILE="/dev/shm/quantumedge/policy_bridge.token"
+
+wait_health() {
+  local port="$1"
+  local label="$2"
+  for i in $(seq 1 60); do
+    if curl -sf --max-time 2 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+      echo "[OK] ${label} (:${port}) healthy (${i}s)"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "ERROR: ${label} (:${port}) did not become healthy within 60s." >&2
+  return 1
+}
+
+echo "[1/5] Ensuring required local LLM services for mode=${MODE}..."
+systemctl --user start qe-local-llm-gpu.service qe-local-llm-cpu.service
+wait_health 8081 "GPU Director LLM"
+wait_health 8082 "CPU Risk Critic LLM"
+
+if [ "$MODE" = "local-3model" ]; then
+  systemctl --user start qe-local-llm-vision-cpu.service
+  wait_health 8083 "CPU Vision Strategist LLM"
+fi
+
+echo "[2/5] Stopping any stale daemon/director processes..."
+bash "$REPO_DIR/scripts/qe_stop.sh" --bot-only >/dev/null 2>&1 || true
+if ss -tln 2>/dev/null | grep -q ":8765 "; then
+  echo "ERROR: Port :8765 is still occupied after cleanup." >&2
+  exit 1
+fi
+
+echo "[3/5] Verifying BingX VST account is FLAT (REAL_TRADING=false)..."
+VST_CHECK=$(REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python - <<'PY'
+import json
+from quantum_edge_core.execution.bingx_vst_adapter import create_bingx_vst_client
+client = create_bingx_vst_client()
+st = client.get_vst_status()
+pos = len(st.get("open_positions") or [])
+ords = len(st.get("open_orders") or [])
+eq = (st.get("balance_vst") or {}).get("equity")
+print(json.dumps({"pos": pos, "ords": ords, "equity": eq}))
+PY
+)
+echo "  VST Status: $VST_CHECK"
+POS_CNT=$(printf '%s' "$VST_CHECK" | .venv/bin/python -c 'import json,sys; d=json.load(sys.stdin); print(d["pos"]+d["ords"])')
+if [ "${POS_CNT:-0}" -ne 0 ]; then
+  echo "ERROR: BingX VST is not FLAT ($VST_CHECK). Run scripts/qe_stop.sh or flatten first." >&2
+  exit 1
+fi
+
+mkdir -p "$RUN_DIR" "$REP_DIR/journal_backup" "$HERMES_DIR"
+chmod 700 "$HERMES_DIR"
+rm -f "$TOKEN_FILE" "$RUN_DIR/daemon.log" "$RUN_DIR/director.log" "$RUN_DIR/events.jsonl" \
+  "$RUN_DIR/trading_journal.json" "$RUN_DIR/trading_journal.md" \
+  /dev/shm/quantumedge/journal/trading_journal.json /dev/shm/quantumedge/journal/trading_journal.md
+
+DAEMON_DURATION=$((DURATION_MIN + 5))
+STRAT_ARGS=()
+if [ "$MODE" = "local-3model" ]; then
+  STRAT_ARGS=(
+    --enable-hourly-strategist
+    --strategist-transport local-vision-http
+    --strategist-url http://127.0.0.1:8083/v1
+    --strategist-cooldown-sec 1800
+  )
+elif [ "$MODE" = "cloud-hybrid" ]; then
+  STRAT_ARGS=(
+    --enable-hourly-strategist
+    --strategist-transport agy-cli
+    --strategist-model gemini-4-hydrogen-high
+    --strategist-cooldown-sec 3300
+  )
+fi
+
+echo "[4/5] Launching QE Daemon (detached, duration=${DAEMON_DURATION}m, mode=${MODE})..."
+setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
+  .venv/bin/python -u -m tools.run_vst_session \
+    --live-vst --mode event-driven --director-mode external-tui \
+    --policy-bridge-port 8765 --policy-bridge-token-file "$TOKEN_FILE" \
+    --trading-style shark-lock-ddn --margin-mode CROSS \
+    --symbols BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,BNBUSDT,LINKUSDT,AAVEUSDT \
+    --fail-on-foreign-positions \
+    --duration-minutes "$DAEMON_DURATION" --cycle-interval-sec 60 --min-wakeup-interval-sec 30 \
+    --protection-interval-sec 5 --protection-idle-interval-sec 10 \
+    --max-leverage 25 --shark-margin-vst 400 --max-margin-vst 400 --max-notional-vst 10000 --max-open-legs 14 \
+    --pair-capital-budget-vst 1000 --risk-per-trade-r-pct 0.05 --max-risk-vst 80 --max-effective-leverage-per-pair 10 --max-pair-loss-vst 200 \
+    --snapshot-format v45 --enable-external-signal-feeds \
+    --stale-limit-hard-ttl-sec 7200 --limit-runaway-bps 45 --no-new-entries-before-end-min 20 \
+    --enable-coingecko --hub-zmq-endpoint tcp://127.0.0.1:5555 --shm-dir /dev/shm/quantumedge \
+    --enable-local-critic --local-critic-url http://127.0.0.1:8082/v1 --local-critic-model qwen3.5-4b --local-critic-timeout-sec 8.0 \
+    "${STRAT_ARGS[@]}" \
+    --journal-path "$RUN_DIR/trading_journal.json" \
+    --record-replay "$RUN_DIR/replay.jsonl" \
+    --event-log-path "$RUN_DIR/events.jsonl" \
+    --ledger-db "$RUN_DIR/usage.sqlite3" \
+    --order-ledger-db "$RUN_DIR/orders.sqlite3" \
+    --thesis-db "$RUN_DIR/theses.sqlite3" \
+    --report-out "$REP_DIR/qe_hermes_hybrid_4h_session.md" \
+    --close-on-exit --close-on-crash \
+    > "$RUN_DIR/daemon.log" 2>&1 < /dev/null
+
+sleep 1
+DAEMON_PID=$(pgrep -n -f '[t]ools.run_vst_session' || true)
+if [ -z "$DAEMON_PID" ]; then
+  echo "ERROR: QE Daemon failed to start. Tail of daemon.log:" >&2
+  tail -n 40 "$RUN_DIR/daemon.log" >&2 || true
+  exit 1
+fi
+echo "$DAEMON_PID" > "$RUN_DIR/daemon.pid"
+
+for i in $(seq 1 45); do
+  if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+    echo "ERROR: QE Daemon PID $DAEMON_PID exited before :8765 became ready." >&2
+    tail -n 50 "$RUN_DIR/daemon.log" >&2 || true
+    exit 1
+  fi
+  if [ -s "$TOKEN_FILE" ] && ss -tln 2>/dev/null | grep -q ":8765 "; then
+    echo "[OK] Policy Bridge :8765 READY (${i}s)"
+    break
+  fi
+  if [ "$i" -eq 45 ]; then
+    echo "ERROR: Policy Bridge :8765 did not become ready within 45s." >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+echo "[5/5] Launching Hermes Live Director (detached, duration=${DURATION_MIN}m)..."
+REAL_TRADING=false HERMES_HOME="$HERMES_DIR" PYTHONPATH=src:. \
+  .venv/bin/python -u -m tools.run_hermes_live_director \
+    --hermes-home "$HERMES_DIR" \
+    --hermes-bin /home/layman/.local/bin/hermes \
+    --provider lmstudio \
+    --model ministral-3-8b-reasoning \
+    --base-url http://127.0.0.1:8081/v1 \
+    --context-length 16384 \
+    --bridge-port 8765 \
+    --token-file "$TOKEN_FILE" \
+    --journal-ram-dir "$RUN_DIR" \
+    --journal-backup-dir "$REP_DIR/journal_backup" \
+    --check-only >/dev/null
+
+DIR_EXTRA=()
+if [ -n "$MISSION_PROMPT" ]; then
+  DIR_EXTRA=(--mission-prompt "$MISSION_PROMPT")
+fi
+
+setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST HERMES_HOME="$HERMES_DIR" PYTHONPATH=src:. \
+  .venv/bin/python -u -m tools.run_hermes_live_director \
+    --hermes-home "$HERMES_DIR" \
+    --hermes-bin /home/layman/.local/bin/hermes \
+    --provider lmstudio \
+    --model ministral-3-8b-reasoning \
+    --base-url http://127.0.0.1:8081/v1 \
+    --context-length 16384 \
+    --bridge-port 8765 \
+    --token-file "$TOKEN_FILE" \
+    --duration-minutes "$DURATION_MIN" \
+    --poll-interval-sec 5 \
+    --max-wakeups-before-compact 2 \
+    --max-tokens-before-compact 10500 \
+    --journal-ram-dir "$RUN_DIR" \
+    --journal-backup-dir "$REP_DIR/journal_backup" \
+    "${DIR_EXTRA[@]}" \
+    > "$RUN_DIR/director.log" 2>&1 < /dev/null
+
+sleep 1
+DIRECTOR_PID=$(pgrep -n -f '[t]ools.run_hermes_live_director' || true)
+echo "${DIRECTOR_PID:-}" > "$RUN_DIR/director.pid"
+
+echo ""
+echo "=== QuantumEdge Pilot STARTED (mode=${MODE}) ==="
+echo "  DAEMON_PID:   ${DAEMON_PID}"
+echo "  DIRECTOR_PID: ${DIRECTOR_PID:-unknown}"
+echo "  Daemon log:   ${RUN_DIR}/daemon.log"
+echo "  Director log: ${RUN_DIR}/director.log"
+echo "  Events JSONL: ${RUN_DIR}/events.jsonl"
+echo "  Status cmd:   scripts/qe_status.sh"
+echo "  Stop cmd:     scripts/qe_stop.sh [--all]"

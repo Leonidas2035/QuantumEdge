@@ -346,6 +346,7 @@ class HermesLiveDirectorOrchestrator:
     bridge_timeout_sec: float = 15.0
     backup_reports_dir: Path | None = REPO_ROOT / "reports" / "hermes_journal_backups"
     turn_runner: Callable[[str, str, Path], tuple[int, int]] | None = None
+    mission_prompt: str = ""
 
     epoch: int = 1
     wakeups_in_epoch: int = 0
@@ -368,11 +369,12 @@ class HermesLiveDirectorOrchestrator:
         alarms_5s: Sequence[str] = (),
     ) -> str:
         alarms_line = f"\nALARMS_5S|{';'.join(str(a)[:64] for a in alarms_5s[:4])}" if alarms_5s else ""
+        mission_line = f"\n[OPERATOR MISSION]: {self.mission_prompt.strip()}" if self.mission_prompt.strip() else ""
         if is_fresh_epoch:
             journal_md = self.journal.render_markdown()
             p0_v45 = build_p0_v45_constitution()
             return (
-                f"[BOOTSTRAP EPOCH #{self.epoch} | SESSION={self.current_session_id} | WAKE_REASON={wake_reason}]{alarms_line}\n"
+                f"[BOOTSTRAP EPOCH #{self.epoch} | SESSION={self.current_session_id} | WAKE_REASON={wake_reason}]{alarms_line}{mission_line}\n"
                 f"{p0_v45}\n\n"
                 "На початку епохи завантаж/опиши ОДРАЗУ всі 3 MCP-тули (`qe_get_snapshot`, `qe_submit_policy`, `qe_schedule_wakeup`), потім виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `v45_p2_dynamic` (`PAIR_V2` + `T5M`).\n"
                 "ВАЖЛИВО: `Active Plans: 0` / `pos=0` означає ВІЛЬНИЙ КАПІТАЛ (FLAT) — НЕ пропускай вхід!\n"
@@ -742,6 +744,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=REPO_ROOT / "reports" / "hermes_journal_backups",
     )
     p.add_argument("--check-only", action="store_true", default=False)
+    p.add_argument("--mission-prompt", default="", help="Optional operator mission directive injected on startup")
     return p
 
 
@@ -787,6 +790,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_tokens_before_compact=args.max_tokens_before_compact,
         poll_interval_sec=args.poll_interval_sec,
         backup_reports_dir=args.journal_backup_dir,
+        mission_prompt=args.mission_prompt,
     )
     summary = director.run_loop(duration_minutes=args.duration_minutes)
     print(json.dumps(summary, ensure_ascii=False), flush=True)

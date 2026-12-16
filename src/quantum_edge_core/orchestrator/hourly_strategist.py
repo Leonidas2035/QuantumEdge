@@ -952,16 +952,78 @@ class HourlyStrategist:
         return result
 
     @staticmethod
+    def _extract_btc_price_vwap(bundle: Any, snapshot: Mapping[str, Any]) -> tuple[float | None, float | None]:
+        """Extract live BTCUSDT price and session VWAP from bundle contexts or PAIR_V2 wire."""
+        btc_px: float | None = None
+        btc_vwap: float | None = None
+        contexts = getattr(bundle, "contexts_by_symbol", None) or {}
+        btc_ctx = contexts.get("BTCUSDT") if isinstance(contexts, Mapping) else None
+        if isinstance(btc_ctx, Mapping):
+            mkt = btc_ctx.get("market_snapshot") or {}
+            struct = btc_ctx.get("structural_levels") or {}
+            micro = btc_ctx.get("microstructure_and_liquidity") or {}
+            of = micro.get("orderflow") or {}
+            try:
+                if mkt.get("last_price") is not None:
+                    btc_px = float(mkt["last_price"])
+            except (TypeError, ValueError):
+                pass
+            for cand in (struct.get("vwap"), struct.get("session_vwap"), of.get("vwap")):
+                if cand is not None:
+                    try:
+                        v = float(cand)
+                        if v > 0:
+                            btc_vwap = v
+                            break
+                    except (TypeError, ValueError):
+                        pass
+        if btc_px is None or btc_vwap is None:
+            import re
+            for line in str(snapshot.get("v45_p2_dynamic") or "").splitlines():
+                if not line.startswith("PAIR_V2|BTCUSDT|"):
+                    continue
+                if btc_px is None:
+                    m_px = re.search(r"(?:^|\|)px=([-+]?\d*\.?\d+)", line)
+                    if m_px:
+                        btc_px = float(m_px.group(1))
+                if btc_vwap is None:
+                    m_vw = re.search(r"(?:^|[,|:])vw=([-+]?\d*\.?\d+)", line)
+                    if m_vw:
+                        btc_vwap = float(m_vw.group(1))
+                break
+        return btc_px, btc_vwap
+
+    @staticmethod
     def _sanitize_plan(
         plan: HourlyStrategicPlanV1,
         *,
         active_symbols: set[str],
         spread_atr_by_symbol: Mapping[str, Mapping[str, float]],
         notes: list[str] | None = None,
+        btc_price: float | None = None,
+        btc_vwap: float | None = None,
     ) -> tuple[HourlyStrategicPlanV1, list[dict[str, Any]]]:
         """Deterministically remove phantom directives and geometrically invalid setups."""
         active = {str(s).strip().upper() for s in active_symbols if str(s).strip()}
         plan.position_directives = [d for d in plan.position_directives if d.symbol.upper() in active][:5]
+
+        # Deterministic trend sanity check vs live BTC price/VWAP
+        if (
+            btc_price is not None
+            and btc_vwap is not None
+            and float(btc_price) > 0.0
+            and float(btc_vwap) > 0.0
+        ):
+            bp, bv = float(btc_price), float(btc_vwap)
+            if plan.market_regime_bias == "BULL_TREND" and bp < bv * 0.992:
+                plan.market_regime_bias = "BEAR_TREND"
+                if notes is not None:
+                    notes.append("clamped_hallucinated_bull_below_vwap")
+            elif plan.market_regime_bias == "BEAR_TREND" and bp > bv * 1.008:
+                plan.market_regime_bias = "BULL_TREND"
+                if notes is not None:
+                    notes.append("clamped_hallucinated_bear_above_vwap")
+
         if (
             plan.market_regime_bias in ("BULL_TREND", "BEAR_TREND", "BULL_PULLBACK", "BEAR_BOUNCE")
             and plan.risk_posture == "FLAT_ONLY"
@@ -987,6 +1049,12 @@ class HourlyStrategist:
                 if notes is not None:
                     notes.append("floored_non_flat_risk_mult_to_0.75")
             plan.risk_mult = min(float(plan.risk_mult), 1.0)
+
+        # Never ban BTCUSDT during active trading (tightest 0.3bps spread on BingX VST)
+        if plan.risk_posture != "FLAT_ONLY" and any(str(s).strip().upper() == "BTCUSDT" for s in plan.avoid_symbols):
+            plan.avoid_symbols = [s for s in plan.avoid_symbols if str(s).strip().upper() != "BTCUSDT"]
+            if notes is not None:
+                notes.append("unbanned_btcusdt")
 
         import re
         kept: list[StrategicSetupV1] = []
@@ -1311,12 +1379,15 @@ class HourlyStrategist:
             if rc != 0:
                 raise RuntimeError(f"agy exited rc={rc}: {stderr_text[:200]}")
 
+            btc_px, btc_vwap = self._extract_btc_price_vwap(bundle, snapshot)
             plan, new_conv_id, norm_warnings = self._parse_plan_with_diagnostics(stdout_text)
             plan, dropped_setups = self._sanitize_plan(
                 plan,
                 active_symbols=active_symbols,
                 spread_atr_by_symbol=spread_atr_by_symbol,
                 notes=norm_warnings,
+                btc_price=btc_px,
+                btc_vwap=btc_vwap,
             )
             if new_conv_id:
                 self.conversation_id = new_conv_id

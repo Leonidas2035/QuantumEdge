@@ -1040,3 +1040,66 @@ def test_ref_brackets_excludes_avoid_symbols_and_auto_clamp_forwards_to_critic(t
     assert critic_seen[0]["tp_price"] == res_cl["details"]["tp_price"]
     assert (44000.0 - critic_seen[0]["sl_price"]) / 44000.0 * 10_000.0 >= 51.0
     assert (critic_seen[0]["tp_price"] - 44000.0) / (44000.0 - critic_seen[0]["sl_price"]) >= 2.0
+
+
+def test_sanitizer_unbans_btcusdt_and_clamps_hallucinated_trend_vs_vwap(tmp_path: Path) -> None:
+    strat = HourlyStrategist(workspace_dir=tmp_path / "btc_vwap_sanity")
+
+    # 1. BTCUSDT stripped from avoid_symbols when risk_posture != FLAT_ONLY,
+    #    and hallucinated BULL_TREND during -4.11% dump (btc_price < btc_vwap * 0.992) clamped to BEAR_TREND
+    dump_plan = HourlyStrategicPlanV1.model_validate({
+        "market_regime_bias": "BULL_TREND",
+        "risk_posture": "DEFENSIVE",
+        "risk_mult": 0.5,
+        "avoid_symbols": ["BTCUSDT", "ETHUSDT", "XRPUSDT"],
+        "top_setups": [],
+    })
+    notes: list[str] = []
+    sanitized, _ = strat._sanitize_plan(
+        dump_plan,
+        active_symbols=set(),
+        spread_atr_by_symbol={},
+        notes=notes,
+        btc_price=43200.0,
+        btc_vwap=45050.0,  # ~ -4.11% below VWAP
+    )
+    assert sanitized.market_regime_bias == "BEAR_TREND"
+    assert "BTCUSDT" not in sanitized.avoid_symbols
+    assert sanitized.avoid_symbols == ["ETHUSDT", "XRPUSDT"]
+    assert "clamped_hallucinated_bull_below_vwap" in notes
+    assert "unbanned_btcusdt" in notes
+
+    # 2. Symmetric: hallucinated BEAR_TREND when btc_price > btc_vwap * 1.008 -> BULL_TREND
+    pump_plan = HourlyStrategicPlanV1.model_validate({
+        "market_regime_bias": "BEAR_TREND",
+        "risk_posture": "NORMAL",
+        "risk_mult": 0.75,
+        "avoid_symbols": ["BTCUSDT"],
+        "top_setups": [],
+    })
+    pump_notes: list[str] = []
+    sanitized_pump, _ = strat._sanitize_plan(
+        pump_plan,
+        active_symbols=set(),
+        spread_atr_by_symbol={},
+        notes=pump_notes,
+        btc_price=46000.0,
+        btc_vwap=45000.0,
+    )
+    assert sanitized_pump.market_regime_bias == "BULL_TREND"
+    assert "BTCUSDT" not in sanitized_pump.avoid_symbols
+    assert "clamped_hallucinated_bear_above_vwap" in pump_notes
+
+    # 3. FLAT_ONLY in RANGE_CHOP is allowed to keep BTCUSDT in avoid_symbols
+    flat_plan = HourlyStrategicPlanV1.model_validate({
+        "market_regime_bias": "RANGE_CHOP",
+        "risk_posture": "FLAT_ONLY",
+        "risk_mult": 0.0,
+        "avoid_symbols": ["BTCUSDT", "ETHUSDT"],
+        "top_setups": [],
+    })
+    sanitized_flat, _ = strat._sanitize_plan(
+        flat_plan, active_symbols=set(), spread_atr_by_symbol={}
+    )
+    assert sanitized_flat.risk_posture == "FLAT_ONLY"
+    assert "BTCUSDT" in sanitized_flat.avoid_symbols
