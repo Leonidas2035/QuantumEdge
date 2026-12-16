@@ -644,7 +644,7 @@ def test_local_vision_http_payload_and_shared_lock(tmp_path: Path, monkeypatch) 
 
     def _urlopen(req, timeout):
         nonlocal active, peak
-        assert timeout == 180
+        assert timeout == 240.0
         payload = json.loads(req.data)
         requests.append(payload)
         active += 1
@@ -668,16 +668,20 @@ def test_local_vision_http_payload_and_shared_lock(tmp_path: Path, monkeypatch) 
     assert image["image_url"]["url"] == "data:image/jpeg;base64," + base64.b64encode(b"jpeg-chart").decode()
     assert strat.model == "ministral-3-8b-instruct-vision"
     request = requests[0]
-    assert request["temperature"] == 0.1 and request["max_tokens"] == 480
+    assert request["temperature"] == 0.1 and request["max_tokens"] == 448
     props = request["response_format"]["json_schema"]["schema"]["properties"]
     assert props["market_regime_bias"]["enum"] == [
         "BULL_TREND", "BEAR_TREND", "RANGE_CHOP", "BULL_PULLBACK", "BEAR_BOUNCE", "VOLATILE_REVERSAL",
     ]
+    assert props["risk_mult"]["enum"] == [0.0, 0.25, 0.5, 0.75, 1.0]
     setup = props["top_setups"]
     assert setup["minItems"] == 0 and setup["maxItems"] == 2
     assert {"symbol", "direction", "entry_zone", "sl", "tp1", "tp2", "invalidation", "tactical_steps"}.issubset(setup["items"]["properties"])
     assert setup["items"]["properties"]["direction"]["enum"] == ["LONG", "SHORT"]
+    assert "BTCUSDT" in setup["items"]["properties"]["symbol"]["enum"]
+    assert len(setup["items"]["properties"]["symbol"]["enum"]) == 7
     assert props["avoid_symbols"]["maxItems"] == 5
+    assert props["avoid_symbols"]["items"]["enum"] == setup["items"]["properties"]["symbol"]["enum"]
     assert props["position_directives"]["maxItems"] == 0
 
 
@@ -729,3 +733,92 @@ def test_strategist_startup_fail_open_allows_new_entries(tmp_path: Path) -> None
     strategist = HourlyStrategist(workspace_dir=tmp_path / "startup")
     bridge, _watcher, _journal = _build_bridge(tmp_path / "bridge", hourly_strategist=strategist)
     assert bridge.evaluate_strategist_ttl(datetime.now(timezone.utc)) == ("LOCAL_FALLBACK_OPEN", 0.75, True)
+
+
+def test_pre_validation_normalizer_clamps_risk_mult_and_coerces_fields(tmp_path: Path) -> None:
+    from quantum_edge_core.orchestrator.hourly_strategist import _normalize_raw_plan_dict
+
+    strat = HourlyStrategist(workspace_dir=tmp_path / "norm")
+    raw = {
+        "market_regime_bias": "BULL_TREND",
+        "risk_posture": "NORMAL",
+        "risk_mult": 1.8,
+        "position_directives": [
+            {"symbol": "DOGEUSDT", "action": "CLOSE_NOW", "rationale": "unknown"},
+            {"symbol": "BTC", "action": "HOLD", "rationale": "shorthand"},
+        ],
+        "top_setups": [
+            {
+                "symbol": "SOL",
+                "direction": "LONG",
+                "entry_zone": "100.00",
+                "sl": "98.50",
+                "tp1": "103.00",
+                "tp2": "104.50",
+                "invalidation": "break 98.5",
+                "tactical_steps": ["wait pullback"],
+            },
+            {
+                "symbol": "FAKEUSDT",
+                "direction": "SHORT",
+                "entry_zone": "10.0",
+                "sl": 11.0,
+                "tp1": 8.0,
+                "tp2": 7.0,
+            },
+        ],
+        "avoid_symbols": ["ETH", "UNKNOWNCOIN", "ETHUSDT"],
+    }
+    norm, warnings = _normalize_raw_plan_dict(raw)
+    assert norm["risk_mult"] == 1.0
+    assert any("clamped_risk_mult" in w for w in warnings)
+    assert norm["avoid_symbols"] == ["ETHUSDT"]
+    assert [s["symbol"] for s in norm["top_setups"]] == ["SOLUSDT"]
+    assert norm["top_setups"][0]["sl"] == 98.5
+
+    plan, _cid, p_warnings = strat._parse_plan_with_diagnostics(json.dumps(raw))
+    assert plan.risk_mult == 1.0
+    assert any("clamped_risk_mult" in w for w in p_warnings)
+    sanitized, dropped = strat._sanitize_plan(
+        plan,
+        active_symbols=set(),
+        spread_atr_by_symbol={"SOLUSDT": {"min_sl_bps": 50.0}},
+    )
+    assert sanitized.position_directives == []
+    assert [s.symbol for s in sanitized.top_setups] == ["SOLUSDT"]
+    assert dropped == []
+
+
+def test_local_vision_composite_jpeg_and_compact_prompt(tmp_path: Path) -> None:
+    from PIL import Image
+    from quantum_edge_core.orchestrator.chart_renderer import render_local_vision_composite_jpeg
+
+    bundle = _make_dry_bundle()
+    out_path, syms = render_local_vision_composite_jpeg(
+        bundle,
+        tmp_path / "composite_local_vision.jpeg",
+        quality=84,
+    )
+    assert out_path.is_file()
+    assert len(syms) >= 1 and syms[0] == "BTCUSDT"
+    with Image.open(out_path) as im:
+        assert im.format == "JPEG"
+        assert im.size == (896, 672)
+    assert out_path.stat().st_size < 150_000
+
+    strat = HourlyStrategist(workspace_dir=tmp_path / "prompt_chk", include_charts=False)
+    prompt = strat._build_local_prompt(
+        {
+            "v45_p2_dynamic": (
+                "P1_MAC|should_be_dropped\n"
+                "ACC_RISK|eq=10000|free=10000\n"
+                "PAIR_V2|BTCUSDT|px=44000|P1:b=1.0|P2:TREND|P3:oiq=1|P4:abs=0|P5:spr=1.2,msl=30|T5M:vw=0|HTF:h1=44100/43800\n"
+            ),
+            "provider_truth": {"open_positions": [], "open_orders": []},
+        },
+        chart_symbols=["BTCUSDT", "ETHUSDT"],
+    )
+    assert "P1_MAC|" not in prompt
+    assert "T5M:" not in prompt and "P3:" not in prompt and "P4:" not in prompt
+    assert "PAIR_V2|BTCUSDT|px=44000|P1:b=1.0|P2:TREND|P5:spr=1.2,msl=30|HTF:h1=44100/43800" in prompt
+    assert len(prompt) < 3200

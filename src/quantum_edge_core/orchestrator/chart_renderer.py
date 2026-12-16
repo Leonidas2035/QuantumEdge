@@ -168,7 +168,7 @@ def _fmt_ts_label(ts_ms: float, tf_label: str) -> str:
     sec = ts_ms / 1000.0 if ts_ms > 1e11 else ts_ms
     try:
         dt = datetime.fromtimestamp(sec, tz=timezone.utc)
-        if tf_label in ("5m", "15m"):
+        if tf_label in ("5m", "15m") or " 5m" in tf_label or " 15m" in tf_label:
             return dt.strftime("%H:%M")
         return dt.strftime("%m-%d %H:00")
     except Exception:
@@ -489,8 +489,114 @@ def render_hourly_chart_pack(
     return paths
 
 
+def render_local_vision_composite_jpeg(
+    bundle: Any,
+    out_path: Path | str,
+    *,
+    open_positions: Sequence[Mapping[str, Any]] = (),
+    quality: int = 84,
+) -> tuple[Path, list[str]]:
+    """Render 1 composite 896x672 JPEG (left: BTCUSDT 1h+15m, right: active/top-1 1h+15m)."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    contexts = getattr(bundle, "contexts_by_symbol", None) or {}
+    pos_by_sym = {
+        str(p.get("symbol") or "").upper(): p
+        for p in (open_positions or ())
+        if isinstance(p, Mapping) and p.get("symbol")
+    }
+    symbols = select_chart_symbols(bundle, open_positions=open_positions, max_charts=2)
+    if not symbols:
+        symbols = sorted(str(k).upper() for k in contexts.keys())[:2]
+    if len(symbols) == 1:
+        # Single-symbol fallback: render standard 4-TF 896x672 JPEG for that symbol
+        sym0 = symbols[0]
+        render_symbol_multitf_chart(
+            sym0,
+            contexts.get(sym0) or {},
+            out,
+            position=pos_by_sym.get(sym0),
+            image_format="jpeg",
+        )
+        return out, symbols
+
+    width, height, dpi = 896, 672, 100
+    fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor=_BG_FIG)
+    outer = fig.add_gridspec(2, 2, wspace=0.16, hspace=0.24, left=0.03, right=0.94, top=0.90, bottom=0.05)
+
+    header_parts: list[str] = []
+    for col_idx, sym in enumerate(symbols[:2]):
+        ctx = contexts.get(sym) or {}
+        ohlcv = ctx.get("ohlcv_by_tf") or {}
+        bars_1h = _extract_ohlcv(ohlcv.get("1h") or [], limit=48)
+        bars_15m = _extract_ohlcv(ohlcv.get("15m") or [], limit=48)
+        bars_1d = _extract_ohlcv(ohlcv.get("1d") or [], limit=3)
+        d1_lo = bars_1d[-1][3] if bars_1d else (min(b[3] for b in bars_1h[-24:]) if bars_1h else None)
+        d1_hi = bars_1d[-1][2] if bars_1d else (max(b[2] for b in bars_1h[-24:]) if bars_1h else None)
+
+        micro = ctx.get("microstructure_and_liquidity") or {}
+        raw_liq = micro.get("liqmap") or {}
+        liq_magnets: list[Mapping[str, Any]] = []
+        if isinstance(raw_liq, Mapping):
+            for k in ("clusters", "magnets", "levels"):
+                if isinstance(raw_liq.get(k), list):
+                    liq_magnets.extend(m for m in raw_liq[k] if isinstance(m, Mapping))
+        elif isinstance(raw_liq, list):
+            liq_magnets.extend(m for m in raw_liq if isinstance(m, Mapping))
+
+        pos = pos_by_sym.get(sym)
+        for row_idx, (tf_lbl, bars) in enumerate((("1h", bars_1h), ("15m", bars_15m))):
+            inner = outer[row_idx, col_idx].subgridspec(3, 1, height_ratios=[4.4, 0.9, 1.3], hspace=0.05)
+            ax_p = fig.add_subplot(inner[0])
+            ax_v = fig.add_subplot(inner[1], sharex=ax_p)
+            ax_o = fig.add_subplot(inner[2], sharex=ax_p)
+            _draw_tf_panel(
+                ax_p,
+                ax_v,
+                ax_o,
+                f"{sym} {tf_lbl}",
+                bars,
+                d1_lo=d1_lo,
+                d1_hi=d1_hi,
+                liq_magnets=liq_magnets,
+                position=pos,
+            )
+
+        snap = ctx.get("market_snapshot") or {}
+        px = snap.get("last_price")
+        spr = snap.get("spread_bps")
+        pos_tag = f" POS={pos.get('side')}@{pos.get('entry_price')}" if isinstance(pos, Mapping) and pos.get("side") else ""
+        header_parts.append(f"{sym} px={px} spr={spr}bp{pos_tag}")
+
+    fig.suptitle(
+        "QE Vision Composite | " + "  ||  ".join(header_parts),
+        color=_TEXT,
+        fontsize=9.8,
+        fontweight="bold",
+        y=0.975,
+    )
+    fig.text(
+        0.5,
+        0.935,
+        "Left: Leader 1h/15m  |  Right: Active/Top-1 1h/15m  |  EMA9 cyan  EMA20 amber  VWAP magenta  BB20 shaded  24h H/L orange",
+        color=_MUTED,
+        fontsize=7.0,
+        ha="center",
+    )
+    fig.savefig(
+        out,
+        format="jpeg",
+        facecolor=_BG_FIG,
+        dpi=dpi,
+        pil_kwargs={"quality": int(quality), "optimize": True},
+    )
+    plt.close(fig)
+    return out, symbols[:2]
+
+
 __all__ = [
     "render_symbol_multitf_chart",
     "render_hourly_chart_pack",
+    "render_local_vision_composite_jpeg",
     "select_chart_symbols",
 ]

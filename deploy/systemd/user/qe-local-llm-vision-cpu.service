@@ -19,7 +19,7 @@ ExecStart=/home/layman/.local/bin/llama-server \
   --alias ministral-3-8b-instruct-vision \
   --mmproj ${QE_VISION_MMPROJ} \
   --n-gpu-layers 0 --device none --no-op-offload --no-mmproj-offload \
-  --ctx-size 8192 --parallel 1 --threads 8 \
+  --ctx-size 8192 --parallel 1 --threads 8 --threads-batch 16 \
   --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
   --cache-ram 0 --metrics --no-webui
 ExecStartPost=/bin/bash -c 'for i in {1..120}; do /usr/bin/curl --max-time 1 -sf http://127.0.0.1:8083/health >/dev/null && exit 0; sleep 0.5; done; exit 1'

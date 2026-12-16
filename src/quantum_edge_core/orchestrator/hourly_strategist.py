@@ -21,15 +21,277 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir
-from quantum_edge_core.orchestrator.chart_renderer import render_hourly_chart_pack
+from quantum_edge_core.orchestrator.chart_renderer import (
+    render_hourly_chart_pack,
+    render_local_vision_composite_jpeg,
+)
 from quantum_edge_core.orchestrator.trading_journal import TradingJournal
 
 DEFAULT_AGY_BIN = "/home/layman/.local/bin/agy"
 DEFAULT_STRATEGIST_MODEL = "ministral-3-8b-instruct-vision"
 DEFAULT_STRATEGIST_URL = "http://127.0.0.1:8083/v1"
+DEFAULT_ARENA_SYMBOLS = (
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "LINKUSDT", "AAVEUSDT",
+)
+RISK_MULT_ENUM = (0.0, 0.25, 0.5, 0.75, 1.0)
 MARKET_REGIME_BIASES = (
     "BULL_TREND", "BEAR_TREND", "RANGE_CHOP", "BULL_PULLBACK", "BEAR_BOUNCE", "VOLATILE_REVERSAL",
 )
+
+
+def _coerce_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        txt = val.strip().replace(",", "")
+        if not txt:
+            return None
+        try:
+            return float(txt)
+        except ValueError:
+            return None
+    return None
+
+
+def _normalize_symbol(sym: Any, allowed_set: set[str]) -> str | None:
+    raw = str(sym or "").strip().upper().replace("/", "").replace("-", "")
+    if not raw:
+        return None
+    if raw in allowed_set:
+        return raw
+    if not raw.endswith("USDT") and f"{raw}USDT" in allowed_set:
+        return f"{raw}USDT"
+    return None
+
+
+def build_local_vision_json_schema(
+    active_symbols: Sequence[str] = (),
+    *,
+    allowed_symbols: Sequence[str] = DEFAULT_ARENA_SYMBOLS,
+) -> dict[str, Any]:
+    """GBNF-safe JSON Schema for local llama.cpp vision strategist (discrete enums, lean output)."""
+    sym_enum = [str(s).strip().upper() for s in allowed_symbols if str(s).strip()] or list(DEFAULT_ARENA_SYMBOLS)
+    active_clean = sorted({str(s).strip().upper() for s in active_symbols if str(s).strip() and str(s).strip().upper() in set(sym_enum)})
+    dir_sym_enum = active_clean if active_clean else sym_enum
+    return {
+        "type": "object",
+        "properties": {
+            "reasoning_chain": {
+                "type": "object",
+                "properties": {
+                    "btc_regime_read": {"type": "string", "maxLength": 90},
+                    "open_positions_audit": {"type": "string", "maxLength": 48},
+                    "setup_selection_rationale": {"type": "string", "maxLength": 90},
+                },
+                "required": ["btc_regime_read", "open_positions_audit", "setup_selection_rationale"],
+            },
+            "market_regime_bias": {"type": "string", "enum": list(MARKET_REGIME_BIASES)},
+            "risk_posture": {"type": "string", "enum": ["AGGRESSIVE", "NORMAL", "DEFENSIVE", "FLAT_ONLY"]},
+            "risk_mult": {"type": "number", "enum": list(RISK_MULT_ENUM)},
+            "position_directives": {
+                "type": "array",
+                "maxItems": min(len(active_clean), 5),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string", "enum": dir_sym_enum},
+                        "action": {"type": "string", "enum": ["HOLD", "TIGHTEN_SL", "TRIM_50", "CLOSE_NOW", "CANCEL_LIMIT"]},
+                        "trigger_price": {"type": "number"},
+                        "new_sl": {"type": "number"},
+                        "rationale": {"type": "string", "maxLength": 64},
+                    },
+                    "required": ["symbol", "action", "rationale"],
+                },
+            },
+            "top_setups": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 2,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string", "enum": sym_enum},
+                        "direction": {"type": "string", "enum": ["LONG", "SHORT"]},
+                        "entry_zone": {"type": "string", "maxLength": 32},
+                        "sl": {"type": "number"},
+                        "tp1": {"type": "number"},
+                        "tp2": {"type": "number"},
+                        "invalidation": {"type": "string", "maxLength": 64},
+                        "tactical_steps": {"type": "array", "maxItems": 2, "items": {"type": "string", "maxLength": 48}},
+                    },
+                    "required": ["symbol", "direction", "entry_zone", "sl", "tp1", "tp2", "invalidation", "tactical_steps"],
+                },
+            },
+            "avoid_symbols": {
+                "type": "array",
+                "maxItems": 5,
+                "items": {"type": "string", "enum": sym_enum},
+            },
+            "executor_playbook_notes": {"type": "string", "maxLength": 100},
+        },
+        "required": [
+            "reasoning_chain",
+            "market_regime_bias",
+            "risk_posture",
+            "risk_mult",
+            "position_directives",
+            "top_setups",
+            "avoid_symbols",
+            "executor_playbook_notes",
+        ],
+    }
+
+
+def _normalize_raw_plan_dict(
+    raw_obj: Mapping[str, Any],
+    *,
+    allowed_symbols: Sequence[str] = DEFAULT_ARENA_SYMBOLS,
+) -> tuple[dict[str, Any], list[str]]:
+    """Pre-validation normalizer that repairs minor LLM schema slips BEFORE Pydantic validation."""
+    warnings: list[str] = []
+    allowed_set = {str(s).strip().upper() for s in allowed_symbols if str(s).strip()} or set(DEFAULT_ARENA_SYMBOLS)
+    out: dict[str, Any] = dict(raw_obj)
+
+    # 1. risk_mult clamp [0.0, 1.0]
+    if "risk_mult" in out:
+        rm = _coerce_float(out.get("risk_mult"))
+        if rm is None:
+            warnings.append(f"invalid_risk_mult:{out.get('risk_mult')!r}->0.5")
+            out["risk_mult"] = 0.5
+        elif rm < 0.0 or rm > 1.0:
+            clamped = max(0.0, min(1.0, rm))
+            warnings.append(f"clamped_risk_mult:{rm}->{clamped}")
+            out["risk_mult"] = clamped
+        else:
+            out["risk_mult"] = rm
+
+    # 2. risk_posture normalization
+    if "risk_posture" in out:
+        rp = str(out.get("risk_posture") or "").strip().upper()
+        if rp in ("AGGRESSIVE", "NORMAL", "DEFENSIVE", "FLAT_ONLY"):
+            out["risk_posture"] = rp
+        else:
+            warnings.append(f"invalid_risk_posture:{out.get('risk_posture')!r}->NORMAL")
+            out["risk_posture"] = "NORMAL"
+
+    # 3. reasoning_chain defaults
+    rc = out.get("reasoning_chain")
+    if isinstance(rc, Mapping):
+        out["reasoning_chain"] = {
+            "btc_regime_read": str(rc.get("btc_regime_read") or "")[:320],
+            "open_positions_audit": str(rc.get("open_positions_audit") or "")[:320],
+            "setup_selection_rationale": str(rc.get("setup_selection_rationale") or "")[:360],
+        }
+    elif rc is not None:
+        warnings.append("non_dict_reasoning_chain->default")
+        out["reasoning_chain"] = {}
+
+    # 4. btc_key_levels numeric coercion
+    bkl = out.get("btc_key_levels")
+    if isinstance(bkl, Mapping):
+        clean_bkl: dict[str, Any] = {}
+        for k, v in bkl.items():
+            fv = _coerce_float(v)
+            clean_bkl[str(k)] = fv if fv is not None else v
+        out["btc_key_levels"] = clean_bkl
+
+    # 5. position_directives normalization & symbol filtering
+    raw_dirs = out.get("position_directives")
+    if isinstance(raw_dirs, list):
+        clean_dirs: list[dict[str, Any]] = []
+        valid_actions = {"HOLD", "TIGHTEN_SL", "TRIM_50", "CLOSE_NOW", "CANCEL_LIMIT"}
+        for item in raw_dirs:
+            if not isinstance(item, Mapping):
+                continue
+            sym = _normalize_symbol(item.get("symbol"), allowed_set)
+            if sym is None:
+                warnings.append(f"dropped_unknown_directive_symbol:{item.get('symbol')!r}")
+                continue
+            act = str(item.get("action") or "").strip().upper()
+            if act not in valid_actions:
+                warnings.append(f"dropped_invalid_directive_action:{sym}:{act!r}")
+                continue
+            d_clean: dict[str, Any] = {
+                "symbol": sym,
+                "action": act,
+                "rationale": str(item.get("rationale") or "")[:220],
+            }
+            tp = _coerce_float(item.get("trigger_price"))
+            if tp is not None:
+                d_clean["trigger_price"] = tp
+            nsl = _coerce_float(item.get("new_sl"))
+            if nsl is not None:
+                d_clean["new_sl"] = nsl
+            clean_dirs.append(d_clean)
+        out["position_directives"] = clean_dirs[:5]
+
+    # 6. top_setups normalization, numeric coercion & symbol filtering
+    raw_setups = out.get("top_setups")
+    if isinstance(raw_setups, list):
+        clean_setups: list[dict[str, Any]] = []
+        for item in raw_setups:
+            if not isinstance(item, Mapping):
+                continue
+            sym = _normalize_symbol(item.get("symbol"), allowed_set)
+            if sym is None:
+                warnings.append(f"dropped_unknown_setup_symbol:{item.get('symbol')!r}")
+                continue
+            direction = str(item.get("direction") or "").strip().upper()
+            if direction not in ("LONG", "SHORT"):
+                warnings.append(f"dropped_invalid_setup_direction:{sym}:{direction!r}")
+                continue
+            sl = _coerce_float(item.get("sl"))
+            tp1 = _coerce_float(item.get("tp1"))
+            tp2 = _coerce_float(item.get("tp2"))
+            if sl is None or sl <= 0 or tp1 is None or tp1 <= 0:
+                warnings.append(f"dropped_invalid_setup_prices:{sym}")
+                continue
+            if tp2 is not None and tp2 <= 0:
+                tp2 = None
+            ez = str(item.get("entry_zone") or "").strip()[:80]
+            if not ez:
+                warnings.append(f"dropped_empty_entry_zone:{sym}")
+                continue
+            raw_steps = item.get("tactical_steps")
+            steps = [str(s)[:80] for s in raw_steps[:6]] if isinstance(raw_steps, list) else []
+            s_clean: dict[str, Any] = {
+                "symbol": sym,
+                "direction": direction,
+                "entry_zone": ez,
+                "sl": sl,
+                "tp1": tp1,
+                "invalidation": str(item.get("invalidation") or "")[:220],
+                "tactical_steps": steps,
+            }
+            if tp2 is not None:
+                s_clean["tp2"] = tp2
+            clean_setups.append(s_clean)
+        out["top_setups"] = clean_setups[:3]
+
+    # 7. avoid_symbols normalization & deduplication
+    raw_avoid = out.get("avoid_symbols")
+    if isinstance(raw_avoid, list):
+        clean_avoid: list[str] = []
+        for s in raw_avoid:
+            sym = _normalize_symbol(s, allowed_set)
+            if sym is None:
+                warnings.append(f"dropped_unknown_avoid_symbol:{s!r}")
+                continue
+            if sym not in clean_avoid:
+                clean_avoid.append(sym)
+        out["avoid_symbols"] = clean_avoid[:5]
+
+    # 8. Compact defaults for optional strings
+    if not out.get("strategy_epoch_id"):
+        out["strategy_epoch_id"] = _utc_now().strftime("%Y%m%dT%HZ")
+    if not out.get("valid_until_utc"):
+        out["valid_until_utc"] = (_utc_now() + timedelta(hours=1)).isoformat()
+    if out.get("executor_playbook_notes") is None:
+        out["executor_playbook_notes"] = ""
+
+    return out, warnings
 
 
 def _utc_now() -> datetime:
@@ -175,6 +437,7 @@ class HourlyStrategist:
         self.last_trigger: str | None = None
         self.last_hourly_bucket: str | None = None
         self.init_completed: bool = False
+        self.last_http_meta: dict[str, Any] = {}
         self.stats: dict[str, int] = {"calls": 0, "ok": 0, "errors": 0, "cooldown_skips": 0, "rollovers": 0}
 
         self._write_schema_file()
@@ -208,7 +471,6 @@ class HourlyStrategist:
                 "risk_mult": {"type": "number"},
                 "position_directives": {
                     "type": "array",
-                    "maxItems": 5,
                     "maxItems": 5,
                     "items": {
                         "type": "object",
@@ -578,11 +840,36 @@ class HourlyStrategist:
         )
         return line[:400]
 
-    def _parse_agy_json_output(self, stdout_text: str) -> tuple[HourlyStrategicPlanV1, str | None]:
+    @staticmethod
+    def _normalize_raw_plan_dict(
+        raw_obj: Mapping[str, Any],
+        *,
+        allowed_symbols: Sequence[str] = DEFAULT_ARENA_SYMBOLS,
+    ) -> tuple[dict[str, Any], list[str]]:
+        return _normalize_raw_plan_dict(raw_obj, allowed_symbols=allowed_symbols)
+
+    def _parse_plan_with_diagnostics(
+        self,
+        stdout_text: str,
+        *,
+        allowed_symbols: Sequence[str] = DEFAULT_ARENA_SYMBOLS,
+    ) -> tuple[HourlyStrategicPlanV1, str | None, list[str]]:
         raw = str(stdout_text or "").strip()
         if not raw:
             raise ValueError("Empty stdout from agy CLI")
-        envelope = json.loads(raw)
+        cleaned_raw = raw
+        if cleaned_raw.startswith("```"):
+            import re as _re
+            cleaned_raw = _re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned_raw, flags=_re.IGNORECASE | _re.DOTALL).strip()
+        try:
+            envelope = json.loads(cleaned_raw)
+        except Exception:
+            start_i = cleaned_raw.find("{")
+            end_i = cleaned_raw.rfind("}")
+            if start_i >= 0 and end_i > start_i:
+                envelope = json.loads(cleaned_raw[start_i : end_i + 1])
+            else:
+                raise
         conv_id: str | None = None
         if isinstance(envelope, dict):
             conv_id = (
@@ -606,17 +893,24 @@ class HourlyStrategist:
                     else:
                         raise
             if isinstance(inner, dict) and "market_regime_bias" in inner:
-                return HourlyStrategicPlanV1.model_validate(inner), (str(conv_id) if conv_id else None)
+                norm_inner, warnings = self._normalize_raw_plan_dict(inner, allowed_symbols=allowed_symbols)
+                return HourlyStrategicPlanV1.model_validate(norm_inner), (str(conv_id) if conv_id else None), warnings
             if "market_regime_bias" in envelope:
-                return HourlyStrategicPlanV1.model_validate(envelope), (str(conv_id) if conv_id else None)
+                norm_env, warnings = self._normalize_raw_plan_dict(envelope, allowed_symbols=allowed_symbols)
+                return HourlyStrategicPlanV1.model_validate(norm_env), (str(conv_id) if conv_id else None), warnings
         raise ValueError(f"Unrecognized agy strategist JSON envelope: {raw[:180]!r}")
 
-    def _local_vision_response_schema(self, active_symbols: Sequence[str] = ()) -> dict[str, Any]:
-        schema = json.loads(self.schema_path.read_text(encoding="utf-8"))
-        props = schema["properties"]
-        props["position_directives"]["maxItems"] = min(len(set(active_symbols)), 5)
-        props["top_setups"]["maxItems"] = 2
-        return schema
+    def _parse_agy_json_output(self, stdout_text: str) -> tuple[HourlyStrategicPlanV1, str | None]:
+        plan, conv_id, _warnings = self._parse_plan_with_diagnostics(stdout_text)
+        return plan, conv_id
+
+    def _local_vision_response_schema(
+        self,
+        active_symbols: Sequence[str] = (),
+        *,
+        allowed_symbols: Sequence[str] = DEFAULT_ARENA_SYMBOLS,
+    ) -> dict[str, Any]:
+        return build_local_vision_json_schema(active_symbols, allowed_symbols=allowed_symbols)
 
     @staticmethod
     def _extract_spread_atr_by_symbol(bundle: Any, snapshot: Mapping[str, Any]) -> dict[str, dict[str, float]]:
@@ -714,26 +1008,48 @@ class HourlyStrategist:
         plan.top_setups = kept[:3]
         return plan, dropped
 
-    def _build_local_prompt(self, snapshot: Mapping[str, Any]) -> str:
-        """Compact local-only prompt with the live pair wire and account risk line."""
-        wire_lines = [
-            line for line in str(snapshot.get("v45_p2_dynamic") or "").splitlines()
-            if line.startswith("PAIR_V2|") or line.startswith("ACC_RISK|")
-        ]
+    def _build_local_prompt(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        chart_symbols: Sequence[str] = (),
+    ) -> str:
+        """Ultra-compact local vision prompt (<= 1,000 text tokens; no P1_MAC, no inline schema)."""
+        wire_lines: list[str] = []
+        for line in str(snapshot.get("v45_p2_dynamic") or "").splitlines():
+            if line.startswith("ACC_RISK|"):
+                wire_lines.append(line)
+            elif line.startswith("PAIR_V2|"):
+                parts = line.split("|")
+                # Keep core strategic segments (symbol, px, P1, P2, P5, HTF); drop noisy 5m micro P3/P4/T5M
+                kept = [
+                    p for idx, p in enumerate(parts)
+                    if idx <= 2 or p.startswith(("P1:", "P2:", "P5:", "HTF:"))
+                ]
+                wire_lines.append("|".join(kept))
         truth = snapshot.get("provider_truth") or {}
         positions = truth.get("open_positions") or []
         orders = truth.get("open_orders") or []
-        compact_truth = {"open_positions": positions, "open_orders": orders}
-        prompt = (
-            "You are the QuantumEdge hourly VST strategist. Inspect both attached 4h/1h/15m/5m charts and use only their prices plus the live wire. "
-            "Choose market_regime_bias from the JSON enum. Give 1–2 setups only when structure clears spread/min_sl_bps and RR. "
-            "LONG: tp1 >= entry + 1.8*(entry-sl); SHORT: tp1 <= entry - 1.8*(sl-entry). "
-            "A partial tp1 may be >=1.2R only when tp2 is >=1.8R. Otherwise leave top_setups empty, list avoid_symbols, and give exact unlock triggers in executor_playbook_notes. "
-            "Never issue directives for symbols absent from open_positions/open_orders. Return only the schema-valid plan JSON.\n"
-            "LIVE WIRE:\n" + "\n".join(wire_lines) + "\nACTIVE TRUTH:\n"
-            + json.dumps(compact_truth, ensure_ascii=False, default=str, separators=(",", ":"))
+        pos_str = (
+            "FLAT (0 pos, 0 ord)"
+            if not positions and not orders
+            else json.dumps({"pos": positions, "ord": orders}, ensure_ascii=False, default=str, separators=(",", ":"))
         )
-        return prompt[:6500]
+        chart_desc = (
+            f"Left={chart_symbols[0]}(1h/15m), Right={chart_symbols[1]}(1h/15m)"
+            if len(chart_symbols) >= 2
+            else (f"{chart_symbols[0]}(4h/1h/15m/5m)" if len(chart_symbols) == 1 else "attached chart")
+        )
+        prompt = (
+            f"QE Hourly VST Vision Strategist. Chart: {chart_desc}.\n"
+            "Rules: 1) Read chart (EMA9/20,VWAP,BB20,24hHL,RSI) + wire. "
+            "2) risk_mult in {0.0,0.25,0.5,0.75,1.0}; position_directives=[] when FLAT. "
+            "3) 0-2 top_setups ONLY if stop>=min_sl_bps & R:R>=1.8 (LONG tp1>=entry+1.8*(entry-sl); SHORT tp1<=entry-1.8*(sl-entry); or tp1>=1.2R & tp2>=1.8R). "
+            "If chop/poor R:R, top_setups=[] and give unlock trigger in executor_playbook_notes. "
+            "4) Keep strings <=75 chars. Compact JSON only.\n"
+            "WIRE:\n" + "\n".join(wire_lines) + f"\nTRUTH: {pos_str}"
+        )
+        return prompt[:3200]
 
     async def _local_vision_call(
         self,
@@ -743,36 +1059,61 @@ class HourlyStrategist:
         response_schema: Mapping[str, Any] | None = None,
         active_symbols: Sequence[str] = (),
     ) -> str:
-        """Send at most two JPEG charts to the local OpenAI-compatible CPU server."""
+        """Send 1 composite JPEG chart to the local OpenAI-compatible CPU vision server."""
         import urllib.request
 
         content: list[dict[str, Any]] = []
-        for path in list(chart_paths)[:2]:
+        for path in list(chart_paths)[:1]:
             mime = "image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
             encoded = base64.b64encode(path.read_bytes()).decode("ascii")
             content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
         content.append({"type": "text", "text": prompt})
-        response_format: dict[str, Any] = {"type": "json_object"}
         schema = copy.deepcopy(dict(response_schema)) if response_schema is not None else self._local_vision_response_schema(active_symbols)
         response_format = {"type": "json_schema", "json_schema": {
             "name": "HourlyStrategicPlanV1", "strict": True, "schema": schema,
         }}
-        payload = json.dumps({"model": self.model, "messages": [{"role": "user", "content": content}],
-                              "temperature": 0.1, "max_tokens": 480,
-                              "response_format": response_format}).encode("utf-8")
+        payload = json.dumps({
+            "model": self.model,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": 0.1,
+            "max_tokens": 448,
+            "response_format": response_format,
+        }).encode("utf-8")
 
-        def _post() -> str:
-            req = urllib.request.Request(f"{self.url}/chat/completions", data=payload,
-                                         headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=180) as response:
+        def _post() -> tuple[str, dict[str, Any]]:
+            t0 = time.monotonic()
+            req = urllib.request.Request(
+                f"{self.url}/chat/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=240.0) as response:
                 data = json.loads(response.read().decode("utf-8"))
-            body = data["choices"][0]["message"]["content"]
+            total_s = round(time.monotonic() - t0, 3)
+            choice = (data.get("choices") or [{}])[0]
+            body = (choice.get("message") or {}).get("content", "")
             if isinstance(body, list):
                 body = "\n".join(str(part.get("text", "")) for part in body if isinstance(part, dict))
-            return str(body)
+            timings = data.get("timings") or {}
+            usage = data.get("usage") or {}
+            prompt_eval_s = round(float(timings.get("prompt_ms") or 0.0) / 1000.0, 3)
+            decode_s = round(float(timings.get("predicted_ms") or 0.0) / 1000.0, 3)
+            meta = {
+                "finish_reason": choice.get("finish_reason"),
+                "usage": usage,
+                "timings": timings,
+                "prompt_eval_s": prompt_eval_s,
+                "decode_s": decode_s,
+                "total_s": total_s,
+                "raw_content": str(body),
+            }
+            return str(body), meta
 
         async with self.cpu_llm_lock:
-            return await asyncio.to_thread(_post)
+            body_text, meta = await asyncio.to_thread(_post)
+        self.last_http_meta = meta
+        return body_text
 
     async def consult_async(
         self,
@@ -785,6 +1126,7 @@ class HourlyStrategist:
         local_critic: Any = None,
         now_utc: datetime | None = None,
         now_mono: float | None = None,
+        artifact_out: Path | str | None = None,
     ) -> dict[str, Any]:
         """Run Hourly Strategist consultation (cooldown-guarded, strictly fail-open)."""
         now = now_utc or _utc_now()
@@ -822,17 +1164,29 @@ class HourlyStrategist:
         spread_atr_by_symbol = self._extract_spread_atr_by_symbol(bundle, snapshot)
         run_tag = now.strftime("%Y%m%d_%H%M%S")
         charts_dir = self.charts_root / run_tag
+        chart_symbols: list[str] = []
         if self.include_charts:
-            eff_max = min(3, max(self.max_charts, 1 + len(open_positions)))
-            chart_paths = await asyncio.to_thread(
-                render_hourly_chart_pack,
-                bundle,
-                charts_dir,
-                run_id=run_tag,
-                open_positions=open_positions,
-                max_charts=eff_max,
-                image_format="jpeg" if self.transport == "local-vision-http" else "webp",
-            )
+            if self.transport == "local-vision-http":
+                charts_dir.mkdir(parents=True, exist_ok=True)
+                comp_path, chart_symbols = await asyncio.to_thread(
+                    render_local_vision_composite_jpeg,
+                    bundle,
+                    charts_dir / "composite_local_vision.jpeg",
+                    open_positions=open_positions,
+                    quality=84,
+                )
+                chart_paths = [comp_path]
+            else:
+                eff_max = min(3, max(self.max_charts, 1 + len(open_positions)))
+                chart_paths = await asyncio.to_thread(
+                    render_hourly_chart_pack,
+                    bundle,
+                    charts_dir,
+                    run_id=run_tag,
+                    open_positions=open_positions,
+                    max_charts=eff_max,
+                    image_format="webp",
+                )
         else:
             charts_dir.mkdir(parents=True, exist_ok=True)
             chart_paths = []
@@ -892,7 +1246,7 @@ class HourlyStrategist:
                 director_notes=director_notes,
             )
         if self.transport == "local-vision-http":
-            prompt = self._build_local_prompt(snapshot)
+            prompt = self._build_local_prompt(snapshot, chart_symbols=chart_symbols)
 
         cmd = self.build_cli_command(
             charts_dir=charts_dir,
@@ -900,6 +1254,10 @@ class HourlyStrategist:
             prompt_text=(prompt if self._subprocess_runner is None else None),
         )
 
+        stdout_text = ""
+        norm_warnings: list[str] = []
+        dropped_setups: list[dict[str, Any]] = []
+        self.last_http_meta = {}
         try:
             if self.transport == "local-vision-http":
                 stdout_text = await self._local_vision_call(
@@ -933,7 +1291,7 @@ class HourlyStrategist:
             if rc != 0:
                 raise RuntimeError(f"agy exited rc={rc}: {stderr_text[:200]}")
 
-            plan, new_conv_id = self._parse_agy_json_output(stdout_text)
+            plan, new_conv_id, norm_warnings = self._parse_plan_with_diagnostics(stdout_text)
             plan, dropped_setups = self._sanitize_plan(
                 plan,
                 active_symbols=active_symbols,
@@ -967,17 +1325,27 @@ class HourlyStrategist:
                         )
 
             self.stats["ok"] += 1
-            return {
+            result_payload = {
                 "code": "STRATEGIST_PLAN_UPDATED",
                 "trigger": trigger,
                 "turn_count": self.turn_count,
                 "conversation_id": self.conversation_id,
                 "rolled_over": rolled_over,
                 "charts": [str(p) for p in chart_paths],
+                "chart_symbols": chart_symbols,
                 "plan": self._json_safe_plan(plan),
+                "normalization_warnings": norm_warnings,
                 "dropped_setups": dropped_setups,
+                "http_meta": dict(self.last_http_meta),
                 "strat_wire": self.compact_wire_line(),
             }
+            if artifact_out is not None:
+                art_path = Path(artifact_out)
+                art_path.parent.mkdir(parents=True, exist_ok=True)
+                art_tmp = art_path.with_suffix(".tmp")
+                art_tmp.write_text(json.dumps(result_payload, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+                os.replace(art_tmp, art_path)
+            return result_payload
         except Exception as exc:
             self.stats["errors"] += 1
             err_txt = f"{type(exc).__name__}: {str(exc)[:180]}"
@@ -987,19 +1355,39 @@ class HourlyStrategist:
                 backoff = max(backoff, reset_sec + 60.0)
             self._fail_until_mono = mono + backoff
             self._last_attempt_mono = mono
-            return {
+            fail_payload = {
                 "code": "STRATEGIST_FAIL_OPEN",
                 "trigger": trigger,
                 "error": err_txt,
                 "backoff_sec": round(backoff, 1),
+                "charts": [str(p) for p in chart_paths],
+                "chart_symbols": chart_symbols,
+                "raw_response": stdout_text[:2000],
+                "normalization_warnings": norm_warnings,
+                "dropped_setups": dropped_setups,
+                "http_meta": dict(self.last_http_meta),
                 "plan": self._json_safe_plan(self.last_plan),
                 "strat_wire": self.compact_wire_line(),
             }
+            if artifact_out is not None:
+                try:
+                    art_path = Path(artifact_out)
+                    art_path.parent.mkdir(parents=True, exist_ok=True)
+                    art_tmp = art_path.with_suffix(".tmp")
+                    art_tmp.write_text(json.dumps(fail_payload, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+                    os.replace(art_tmp, art_path)
+                except Exception:
+                    pass
+            return fail_payload
 
 
 __all__ = [
     "DEFAULT_AGY_BIN",
     "DEFAULT_STRATEGIST_MODEL",
+    "DEFAULT_ARENA_SYMBOLS",
+    "RISK_MULT_ENUM",
+    "build_local_vision_json_schema",
+    "_normalize_raw_plan_dict",
     "PositionDirectiveV1",
     "StrategicSetupV1",
     "HourlyStrategicPlanV1",
