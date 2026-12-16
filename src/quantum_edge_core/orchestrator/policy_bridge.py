@@ -167,23 +167,34 @@ class LocalCpuRiskCritic:
         htf_line: str,
         p4_line: str,
         rationale: str = "",
+        pair_wire: str = "",
+        btc_wire: str = "",
+        strat_line: str = "",
+        risk_vst: float | None = None,
     ) -> str:
         sl_bps = abs(entry_price - sl_price) / max(entry_price, 1e-9) * 10_000.0
         tp_bps = abs(tp_price - entry_price) / max(entry_price, 1e-9) * 10_000.0
         rr = tp_bps / max(sl_bps, 1e-6)
         side_dir = "LONG" if "LONG" in str(action or "").upper() else ("SHORT" if "SHORT" in str(action or "").upper() else str(action))
+        risk_tag = f" risk_vst={float(risk_vst):.2f}" if risk_vst is not None else ""
+        btc_block = btc_wire or btc_context or "NA"
         return (
             "You are the Adversarial Risk Critic for QuantumEdge perpetual futures. "
             f"Evaluate STRICTLY the submitted {side_dir} direction ({action}) on 4 checks: "
             "(a) entry vs HTF 1h/4h/24h resistance/support, "
             "(b) BTC trend alignment, "
             "(c) SL distance vs spread & ATR, "
-            "(d) P4 orderflow (cvd5/abs/ob). Do NOT cite the opposite direction's EV.\n"
-            f"ORDER: {symbol} {action} ({side_dir}) entry={entry_price} sl={sl_price} ({sl_bps:.1f}bps) tp={tp_price} ({tp_bps:.1f}bps) R:R={rr:.2f}\n"
+            "(d) P4 orderflow (cvd5/abs/wB/wA/ob). "
+            "Judge strictly on the data provided. NEVER VETO due to missing/NA optional fields (like funding or missing strategist). "
+            "VETO ONLY on an explicit structural trap visible in the provided data "
+            "(e.g. entering directly into an opposing orderbook wall, clear counter-trend against strong BTC impulse, or invalid geometry).\n"
+            f"ORDER: {symbol} {action} ({side_dir}) entry={entry_price} sl={sl_price} ({sl_bps:.1f}bps) tp={tp_price} ({tp_bps:.1f}bps) R:R={rr:.2f}{risk_tag}\n"
             f"FRICTION: spread={spread_bps:.1f}bps atr15m={atr_15m_bps:.1f}bps\n"
-            f"BTC: {btc_context or 'NA'}\n"
+            f"BTC: {btc_block}" + (f" | {btc_context}" if btc_wire and btc_context else "") + "\n"
+            f"TARGET_WIRE: {pair_wire or 'NA'}\n"
             f"HTF: {htf_line or 'NA'}\n"
             f"P4: {p4_line or 'NA'}\n"
+            f"STRAT_1H: {strat_line or 'NONE'}\n"
             f"RATIONALE: {rationale[:160]}\n"
             'Respond STRICT JSON ONLY: {"verdict":"APPROVE"|"DOWNSIZE"|"VETO","size_mult":1.0|0.5|0.0,"reason":"<=18 words"}'
         )
@@ -214,7 +225,7 @@ class LocalCpuRiskCritic:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": "Strict JSON risk critic. Output JSON only."},
+                {"role": "system", "content": "Strict JSON risk critic. Judge strictly on provided data; never veto for missing/NA optional fields. Output JSON only."},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.0,
@@ -247,6 +258,10 @@ class LocalCpuRiskCritic:
         htf_line: str = "",
         p4_line: str = "",
         rationale: str = "",
+        pair_wire: str = "",
+        btc_wire: str = "",
+        strat_line: str = "",
+        risk_vst: float | None = None,
     ) -> dict[str, Any]:
         if not self.enabled:
             return {"verdict": "APPROVE", "size_mult": 1.0, "reason": "CRITIC_DISABLED", "error": False}
@@ -262,6 +277,10 @@ class LocalCpuRiskCritic:
             htf_line=htf_line,
             p4_line=p4_line,
             rationale=rationale,
+            pair_wire=pair_wire,
+            btc_wire=btc_wire,
+            strat_line=strat_line,
+            risk_vst=risk_vst,
         )
         t0 = time.monotonic()
         self.stats["total"] += 1
@@ -1310,11 +1329,27 @@ class DaemonPolicyBridgeServer:
             # Wave 1: Optional CPU Adversarial Risk Critic (:8082 qwen3.5-4b) — OPEN_LONG/OPEN_SHORT/PYRAMID_ADD ONLY
             if self.local_critic is not None and self.local_critic.enabled:
                 btc_leader = (self._bundle.market_leader or {}) if self._bundle is not None else {}
-                btc_ctx = f"px={btc_leader.get('px')} 4h={btc_leader.get('btc_4h_regime')} chg4h={btc_leader.get('chg_4h_bps')}bps"
+                btc_px = btc_leader.get("px")
+                if btc_px is None and self._bundle is not None:
+                    btc_px = (((self._bundle.contexts_by_symbol or {}).get("BTCUSDT") or {}).get("market_snapshot") or {}).get("last_price")
+                btc_ctx = f"px={btc_px} 4h={btc_leader.get('btc_4h_regime')} chg4h={btc_leader.get('chg_4h_bps')}bps"
                 p2_wire = str((self._snapshot or {}).get("v45_p2_dynamic") or "")
                 sym_wire = next((ln for ln in p2_wire.splitlines() if ln.startswith(f"PAIR_V2|{req.symbol}|")), "")
+                btc_wire = next((ln for ln in p2_wire.splitlines() if ln.startswith("PAIR_V2|BTCUSDT|")), "")
+                strat_line = next((ln for ln in p2_wire.splitlines() if ln.startswith("STRAT_1H|")), "")
                 htf_seg = next((p for p in sym_wire.split("|") if p.startswith("HTF:")), "")
                 p4_seg = next((p for p in sym_wire.split("|") if p.startswith("P4:")), "")
+                if not htf_seg:
+                    h1_lo = struct_ctx.get("h1_low") or struct_ctx.get("1h_low")
+                    h1_hi = struct_ctx.get("h1_high") or struct_ctx.get("1h_high")
+                    h4_lo = struct_ctx.get("h4_low") or struct_ctx.get("4h_low")
+                    h4_hi = struct_ctx.get("h4_high") or struct_ctx.get("4h_high")
+                    if h1_lo is not None or h4_lo is not None:
+                        htf_seg = f"HTF:h1={h1_lo}/{h1_hi},h4={h4_lo}/{h4_hi}"
+                if not p4_seg:
+                    of = micro_ctx.get("orderflow") or {}
+                    if of:
+                        p4_seg = f"P4:cvd5={of.get('cvd_or_delta', 'NA')},imb={of.get('imbalance', 'NA')}"
                 critic_res = self.local_critic.evaluate_trade_sync(
                     symbol=req.symbol,
                     action=("PYRAMID_ADD" if dca_level_limit is not None else intent.action),
@@ -1327,6 +1362,10 @@ class DaemonPolicyBridgeServer:
                     htf_line=htf_seg,
                     p4_line=p4_seg,
                     rationale=str(req.rationale or intent.primary_edge or ""),
+                    pair_wire=sym_wire,
+                    btc_wire=btc_wire,
+                    strat_line=strat_line,
+                    risk_vst=risk_at_sl_vst,
                 )
                 if critic_res.get("verdict") == "VETO" or float(critic_res.get("size_mult", 1.0)) <= 0.0:
                     return result(

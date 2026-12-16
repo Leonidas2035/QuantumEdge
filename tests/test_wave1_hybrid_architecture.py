@@ -1103,3 +1103,62 @@ def test_sanitizer_unbans_btcusdt_and_clamps_hallucinated_trend_vs_vwap(tmp_path
     )
     assert sanitized_flat.risk_posture == "FLAT_ONLY"
     assert "BTCUSDT" in sanitized_flat.avoid_symbols
+
+
+def test_policy_bridge_passes_btc_htf_p4_and_strat1h_to_local_critic(tmp_path: Path) -> None:
+    from quantum_edge_core.orchestrator.policy_bridge import LocalCpuRiskCritic
+
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    bundle.contexts_by_symbol["BTCUSDT"]["market_snapshot"]["last_price"] = 44120.0
+    bundle.market_leader = {"px": 44120.0, "btc_4h_regime": "BULL", "chg_4h_bps": 115.0}
+
+    captured_calls: list[dict[str, Any]] = []
+    critic = LocalCpuRiskCritic(base_url="http://127.0.0.1:8082/v1")
+
+    def _fake_eval(**kwargs: Any) -> dict[str, Any]:
+        captured_calls.append(kwargs)
+        prompt = critic._build_trade_prompt(**kwargs)
+        captured_calls[-1]["_rendered_prompt"] = prompt
+        return {"verdict": "APPROVE", "size_mult": 1.0, "reason": "ok", "error": False}
+
+    critic.evaluate_trade_sync = _fake_eval  # type: ignore[method-assign]
+    server, _watcher, _journal = _build_bridge(tmp_path / "critic_ctx")
+    server.local_critic = critic
+    server.publish(bundle)
+    # Inject realistic v45_p2_dynamic containing PAIR_V2 for BTCUSDT and ETHUSDT + STRAT_1H
+    server._snapshot = {
+        "snapshot_id": bundle.snapshot_id,
+        "v45_p2_dynamic": (
+            "PAIR_V2|BTCUSDT|px=44120|P1:b=1,ra=+0,s=EU|P2:TREND_UP,vr4=1.1,hmm=U.88|P4:cvd5=+12.5,abs=0.4,wB=45,wA=18|P5:spr=0.3|T5M:vw=43900|HTF:h1=43800/44250,h4=43200/44500,d1=42500/44800\n"
+            "PAIR_V2|ETHUSDT|px=2000|P1:b=0.8,ra=+15,s=EU|P2:TREND_UP,vr4=1.0,hmm=U.82|P4:cvd5=+8.2,abs=0.3,wB=62,wA=22|P5:spr=8.0,msl=25|T5M:vw=1990|HTF:h1=1975/2015,h4=1950/2040,d1=1920/2080\n"
+            "STRAT_1H|epoch=20261216T14Z|bias=BULL_TREND|posture=DEFENSIVE|rm=0.50|dir=NONE|setups=NONE|avoid=NONE"
+        ),
+    }
+
+    st, res = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "ETHUSDT",
+        "payload": {
+            "symbol": "ETHUSDT",
+            "action": "OPEN_LONG",
+            "order_type": "LIMIT",
+            "entry_price": 2000.0,
+            "sl_price": 1985.0,
+            "tp_price": 2035.0,
+        },
+        "rationale": "BTC breakout + ETH P4 bid absorption",
+    })
+    assert st == 200 and res["ok"] is True, res
+    assert len(captured_calls) == 1
+    call = captured_calls[0]
+    assert "PAIR_V2|BTCUSDT|px=44120" in call["btc_wire"]
+    assert "PAIR_V2|ETHUSDT|px=2000" in call["pair_wire"]
+    assert "HTF:h1=1975/2015" in call["htf_line"]
+    assert "P4:cvd5=+8.2" in call["p4_line"]
+    assert "STRAT_1H|epoch=20261216T14Z" in call["strat_line"]
+    rendered = call["_rendered_prompt"]
+    assert "NEVER VETO due to missing/NA optional fields" in rendered
+    assert "PAIR_V2|BTCUSDT|px=44120" in rendered
+    assert "P4:cvd5=+8.2" in rendered
+    assert "HTF:h1=1975/2015" in rendered

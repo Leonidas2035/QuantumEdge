@@ -11,15 +11,18 @@ export QE_VENUE_ID=BINGX_VST
 MODE="hermes-local"
 DURATION_MIN="240"
 MISSION_PROMPT=""
+NO_CRITIC=0
 
 usage() {
   cat <<'EOF'
-Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid] [--duration-min 240] [--prompt "..."]
+Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid] [--duration-min 240] [--prompt "..."] [--no-critic]
 
 Modes:
   hermes-local   (Default, recommended) GPU :8081 Director + CPU :8082 Critic ONLY (no :8083 vision strategist; saves ~10 GiB RAM)
   local-3model   GPU :8081 Director + CPU :8082 Critic + CPU :8083 Vision Strategist (0% cloud quota)
   cloud-hybrid   GPU :8081 Director + CPU :8082 Critic + agy-cli gemini-4-hydrogen-high Strategist
+Options:
+  --no-critic    Skip CPU Critic (:8082) — run GPU Director (:8081) alone for A/B comparison
 EOF
 }
 
@@ -36,6 +39,10 @@ while [ $# -gt 0 ]; do
     --prompt)
       MISSION_PROMPT="${2:-}"
       shift 2
+      ;;
+    --no-critic)
+      NO_CRITIC=1
+      shift
       ;;
     -h|--help)
       usage
@@ -76,10 +83,15 @@ wait_health() {
   return 1
 }
 
-echo "[1/5] Ensuring required local LLM services for mode=${MODE}..."
-systemctl --user start qe-local-llm-gpu.service qe-local-llm-cpu.service
-wait_health 8081 "GPU Director LLM"
-wait_health 8082 "CPU Risk Critic LLM"
+echo "[1/5] Ensuring required local LLM services for mode=${MODE} (no_critic=${NO_CRITIC})..."
+if [ "$NO_CRITIC" -eq 1 ]; then
+  systemctl --user start qe-local-llm-gpu.service
+  wait_health 8081 "GPU Director LLM"
+else
+  systemctl --user start qe-local-llm-gpu.service qe-local-llm-cpu.service
+  wait_health 8081 "GPU Director LLM"
+  wait_health 8082 "CPU Risk Critic LLM"
+fi
 
 if [ "$MODE" = "local-3model" ]; then
   systemctl --user start qe-local-llm-vision-cpu.service
@@ -94,17 +106,15 @@ if ss -tln 2>/dev/null | grep -q ":8765 "; then
 fi
 
 echo "[3/5] Verifying BingX VST account is FLAT (REAL_TRADING=false)..."
-VST_CHECK=$(REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python - <<'PY'
-import json
-from quantum_edge_core.execution.bingx_vst_adapter import create_bingx_vst_client
-client = create_bingx_vst_client()
-st = client.get_vst_status()
-pos = len(st.get("open_positions") or [])
-ords = len(st.get("open_orders") or [])
+VST_RAW=$(REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python tools/qe_harness_cli.py status)
+VST_CHECK=$(printf '%s' "$VST_RAW" | .venv/bin/python -c '
+import json, sys
+st = json.load(sys.stdin)
+pos = int(st.get("open_positions_count", len(st.get("open_positions") or [])))
+ords = int(st.get("open_orders_count", len(st.get("open_orders") or [])))
 eq = (st.get("balance_vst") or {}).get("equity")
 print(json.dumps({"pos": pos, "ords": ords, "equity": eq}))
-PY
-)
+')
 echo "  VST Status: $VST_CHECK"
 POS_CNT=$(printf '%s' "$VST_CHECK" | .venv/bin/python -c 'import json,sys; d=json.load(sys.stdin); print(d["pos"]+d["ords"])')
 if [ "${POS_CNT:-0}" -ne 0 ]; then
@@ -119,6 +129,15 @@ rm -f "$TOKEN_FILE" "$RUN_DIR/daemon.log" "$RUN_DIR/director.log" "$RUN_DIR/even
   /dev/shm/quantumedge/journal/trading_journal.json /dev/shm/quantumedge/journal/trading_journal.md
 
 DAEMON_DURATION=$((DURATION_MIN + 5))
+CRITIC_ARGS=()
+if [ "$NO_CRITIC" -eq 0 ]; then
+  CRITIC_ARGS=(
+    --enable-local-critic
+    --local-critic-url http://127.0.0.1:8082/v1
+    --local-critic-model qwen3.5-4b
+    --local-critic-timeout-sec 8.0
+  )
+fi
 STRAT_ARGS=()
 if [ "$MODE" = "local-3model" ]; then
   STRAT_ARGS=(
@@ -151,7 +170,7 @@ setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
     --snapshot-format v45 --enable-external-signal-feeds \
     --stale-limit-hard-ttl-sec 7200 --limit-runaway-bps 45 --no-new-entries-before-end-min 20 \
     --enable-coingecko --hub-zmq-endpoint tcp://127.0.0.1:5555 --shm-dir /dev/shm/quantumedge \
-    --enable-local-critic --local-critic-url http://127.0.0.1:8082/v1 --local-critic-model qwen3.5-4b --local-critic-timeout-sec 8.0 \
+    "${CRITIC_ARGS[@]}" \
     "${STRAT_ARGS[@]}" \
     --journal-path "$RUN_DIR/trading_journal.json" \
     --record-replay "$RUN_DIR/replay.jsonl" \

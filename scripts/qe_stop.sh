@@ -72,18 +72,16 @@ else
   echo "  [OK] Port :8765 FREE"
 fi
 
-REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python - <<'PY' || true
-import json
-from quantum_edge_core.execution.bingx_vst_adapter import create_bingx_vst_client
-c = create_bingx_vst_client()
-st = c.get_vst_status()
+REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python tools/qe_harness_cli.py status | .venv/bin/python -c '
+import json, sys
+st = json.load(sys.stdin)
 print("  [VST]", json.dumps({
     "sandbox": st.get("sandbox"),
     "equity_vst": (st.get("balance_vst") or {}).get("equity"),
-    "open_positions": len(st.get("open_positions") or []),
-    "open_orders": len(st.get("open_orders") or []),
+    "open_positions": int(st.get("open_positions_count", len(st.get("open_positions") or []))),
+    "open_orders": int(st.get("open_orders_count", len(st.get("open_orders") or []))),
 }))
-PY
+' || true
 
 if [ "$STOP_ALL" -eq 1 ]; then
   echo "[3/3] Stopping ALL local LLM systemd services (:8083, :8082, :8081)..."

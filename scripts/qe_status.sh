@@ -69,15 +69,15 @@ if [ -s "$RUN_DIR/events.jsonl" ]; then
 fi
 
 echo "--- BingX VST Equity & Positions ---"
-REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python - <<'PY' || true
-import json
-from quantum_edge_core.execution.bingx_vst_adapter import create_bingx_vst_client
-c = create_bingx_vst_client()
-st = c.get_vst_status()
+REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python tools/qe_harness_cli.py status | .venv/bin/python -c '
+import json, sys
+st = json.load(sys.stdin)
 print(" ", json.dumps({
     "sandbox": st.get("sandbox"),
     "equity_vst": (st.get("balance_vst") or {}).get("equity"),
+    "open_positions_count": int(st.get("open_positions_count", len(st.get("open_positions") or []))),
+    "open_orders_count": int(st.get("open_orders_count", len(st.get("open_orders") or []))),
     "open_positions": st.get("open_positions_symbols") or [],
     "open_orders": st.get("open_orders_symbols") or [],
 }, ensure_ascii=False))
-PY
+' || true
