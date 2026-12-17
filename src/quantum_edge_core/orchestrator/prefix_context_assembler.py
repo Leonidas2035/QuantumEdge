@@ -1187,11 +1187,13 @@ def build_ref_brackets_line(
     *,
     institutional_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
     avoid_symbols: Sequence[str] | set[str] = (),
+    allowed_symbols: Sequence[str] | set[str] | None = None,
+    occupied_symbols: Sequence[str] | set[str] = (),
     strat_bias: str = "",
     max_pairs: int = 3,
     rr_target: float = 1.35,
 ) -> str | None:
-    """Build compact deterministic 1.35R micro-scalp SL/TP brackets for tradable (non-avoided, spread<=30bps) pairs."""
+    """Build compact deterministic SL/TP brackets for tradable (allowed, non-avoided, non-occupied) pairs."""
     from quantum_edge_core.execution.venue_profile import build_venue_profile
 
     contexts = getattr(bundle, "contexts_by_symbol", None) or {}
@@ -1200,13 +1202,21 @@ def build_ref_brackets_line(
     if not contexts:
         return None
     avoid_set = {str(s).strip().upper() for s in (avoid_symbols or ()) if str(s).strip()}
+    allowed_set = (
+        {str(s).strip().upper() for s in allowed_symbols if str(s).strip()}
+        if allowed_symbols is not None
+        else None
+    )
+    occupied_set = {str(s).strip().upper() for s in (occupied_symbols or ()) if str(s).strip()}
     bias_u = str(strat_bias or "").strip().upper()
     venue = build_venue_profile("BINGX_VST")
 
     candidates: list[tuple[float, str, str, float, float, float]] = []
     for sym in sorted(contexts.keys()):
         sym_u = str(sym).upper()
-        if sym_u in avoid_set:
+        if allowed_set is not None and sym_u not in allowed_set:
+            continue
+        if sym_u in avoid_set or sym_u in occupied_set:
             continue
         ctx = contexts.get(sym)
         if not isinstance(ctx, Mapping):
@@ -1262,23 +1272,29 @@ def build_ref_brackets_line(
 
     items: list[str] = []
     for _ev, sym, side_code, px, spread_bps, atr_bps in chosen:
-        # 5% buffer above PolicyBridge min_sl_bps = max(1.8*spread, 0.85*atr, 25.0)
-        sl_dist_bps = max(1.85 * spread_bps, 0.85 * atr_bps, 26.0) * 1.05
+        if spread_bps > 10.0:
+            # Wide-spread alts (e.g. BNB/LINK/AAVE at 21-30bps): >=2.5x spread SL and 1.75R-2.0R passive LIMIT TP
+            sl_dist_bps = max(2.5 * spread_bps, 0.90 * atr_bps, 26.0) * 1.02
+            eff_rr = max(rr_target, 1.80)
+        else:
+            # Tight-spread pairs (<=10bps): 1.35R micro-scalp target
+            sl_dist_bps = max(1.85 * spread_bps, 0.85 * atr_bps, 26.0) * 1.05
+            eff_rr = rr_target
         sl_dist = px * (sl_dist_bps / 10_000.0)
         cost_bps = spread_bps + 10.0
-        min_tp_bps = max(rr_target * sl_dist_bps, spread_bps + 12.0, 1.02 * (sl_dist_bps + cost_bps) + cost_bps)
+        min_tp_bps = max(eff_rr * sl_dist_bps, spread_bps + 12.0, 1.02 * (sl_dist_bps + cost_bps) + cost_bps)
         min_tp_dist = px * (min_tp_bps / 10_000.0)
         e_q = venue.quantize_price(sym, px, rounding_mode="NEAREST")
         if side_code == "L":
             sl_q = venue.quantize_price(sym, max(e_q - sl_dist, e_q * 0.5), rounding_mode="FLOOR")
             real_risk = max(e_q - sl_q, sl_dist)
-            tp_dist = max(rr_target * real_risk, min_tp_dist)
+            tp_dist = max(eff_rr * real_risk, min_tp_dist)
             tp_q = venue.quantize_price(sym, e_q + tp_dist, rounding_mode="CEIL")
             rr_eff = (tp_q - e_q) / max(e_q - sl_q, 1e-12)
         else:
             sl_q = venue.quantize_price(sym, e_q + sl_dist, rounding_mode="CEIL")
             real_risk = max(sl_q - e_q, sl_dist)
-            tp_dist = max(rr_target * real_risk, min_tp_dist)
+            tp_dist = max(eff_rr * real_risk, min_tp_dist)
             tp_q = venue.quantize_price(sym, max(e_q - tp_dist, e_q * 0.1), rounding_mode="FLOOR")
             rr_eff = (e_q - tp_q) / max(sl_q - e_q, 1e-12)
         items.append(
@@ -1705,6 +1721,7 @@ class PrefixContextAssembler:
         strategist_line: str | None = None,
         account_risk_ctx: Mapping[str, Any] | None = None,
         position_hints_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+        allowed_symbols: Sequence[str] | set[str] | None = None,
         current_seq: int = 0,
         regime_signature: str = "DEFAULT",
         now_ts: float | None = None,
@@ -1772,27 +1789,54 @@ class PrefixContextAssembler:
         inst_map = institutional_by_symbol or {}
         fc_map = forecasts_by_symbol or {}
         pos_hints = position_hints_by_symbol or {}
+        allowed_set = (
+            {str(s).strip().upper() for s in allowed_symbols if str(s).strip()}
+            if allowed_symbols is not None
+            else None
+        )
+        vst_st_occ = getattr(bundle, "vst_status", None) or {}
+        occupied_state_by_sym: dict[str, str] = {}
+        for p in (vst_st_occ.get("open_positions") or []):
+            if not isinstance(p, Mapping):
+                continue
+            psym = str(p.get("symbol") or "").strip().upper()
+            pqty = float(p.get("contracts") or p.get("qty") or 0.0)
+            if psym and pqty > 0 and (allowed_set is None or psym in allowed_set):
+                pside = str(p.get("positionSide") or p.get("side") or "LONG").strip().upper()
+                occupied_state_by_sym[psym] = f"IN_POS_{'SHORT' if 'SHORT' in pside else 'LONG'}"
+        for o in (vst_st_occ.get("open_orders") or []):
+            if not isinstance(o, Mapping):
+                continue
+            osym = str(o.get("symbol") or "").strip().upper()
+            if osym and not o.get("reduceOnly") and not o.get("ro") and (allowed_set is None or osym in allowed_set):
+                occupied_state_by_sym.setdefault(osym, "PENDING_ORD")
 
         for sym in sorted(bundle.contexts_by_symbol.keys()):
             ctx = bundle.contexts_by_symbol[sym]
-            p2_lines.append(
-                format_pair_v2_wire(
-                    sym,
-                    ctx,
-                    forecast=fc_map.get(sym),
-                    features=feats_map.get(sym),
-                    scenario=scens_map.get(sym),
-                    institutional=inst_map.get(sym),
-                    session=session,
-                    position_hint=pos_hints.get(sym),
-                )
+            sym_u = str(sym).upper()
+            line = format_pair_v2_wire(
+                sym,
+                ctx,
+                forecast=fc_map.get(sym),
+                features=feats_map.get(sym),
+                scenario=scens_map.get(sym),
+                institutional=inst_map.get(sym),
+                session=session,
+                position_hint=pos_hints.get(sym),
             )
+            if allowed_set is not None and sym_u not in allowed_set:
+                line = f"{line}|STATE=ANCHOR_RO"
+            elif sym_u in occupied_state_by_sym:
+                line = f"{line}|STATE={occupied_state_by_sym[sym_u]}"
+            p2_lines.append(line)
 
         strat_avoid, strat_bias = _parse_strat_wire_meta(strategist_line)
         ref_brackets_line = build_ref_brackets_line(
             bundle,
             institutional_by_symbol=inst_map,
             avoid_symbols=strat_avoid,
+            allowed_symbols=allowed_set,
+            occupied_symbols=set(occupied_state_by_sym.keys()),
             strat_bias=strat_bias,
             max_pairs=3,
         )
@@ -1836,8 +1880,14 @@ class PrefixContextAssembler:
         cppi_cush = acc.get("cppi_cushion_pct", acc.get("remaining_cushion_pct", 20.0))
         core_used = acc.get("core_used_pct", 0.0)
         dd_pct = acc.get("drawdown_pct", 0.0)
-        n_pos = len(vst_st.get("open_positions") or [])
-        n_ord = int(vst_st.get("open_orders_count", len(vst_st.get("open_orders") or [])))
+        raw_open_pos = vst_st.get("open_positions") or []
+        raw_open_ord = vst_st.get("open_orders") or []
+        if allowed_set is not None:
+            n_pos = sum(1 for p in raw_open_pos if isinstance(p, Mapping) and str(p.get("symbol") or "").upper() in allowed_set and float(p.get("contracts") or p.get("qty") or 0.0) > 0)
+            n_ord = sum(1 for o in raw_open_ord if isinstance(o, Mapping) and str(o.get("symbol") or "").upper() in allowed_set)
+        else:
+            n_pos = len(raw_open_pos)
+            n_ord = int(vst_st.get("open_orders_count", len(raw_open_ord)))
         p2_lines.append(
             f"ACC_RISK|eq={_fmt_equity_compact(eq_val)}|pair_cap={_v45_f(pair_cap, '.0f')}|cppi={_v45_f(cppi_cush, '.1f')}%|core={_v45_f(core_used, '.0f')}%|dd={_v45_f(dd_pct, '.1f')}%|pos={n_pos}|ord={n_ord}"
         )

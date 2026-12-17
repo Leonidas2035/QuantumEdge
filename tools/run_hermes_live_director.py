@@ -381,7 +381,7 @@ class HermesLiveDirectorOrchestrator:
                 "КРИТИЧНЕ ПРАВИЛО: НІКОЛИ не діли сирі ціни SL/TP (формула R:R = |TP - Entry| / |Entry - SL|) і НЕ став TP на 5m `vw`! "
                 "НІКОЛИ не завершуй хід фразою 'Далі викликаю qe_submit_policy' і НІКОЛИ не пиши 'Подано ордер' без реального виклику `qe_submit_policy`! "
                 "Коли `STRAT_1H` дозволяє входи (`posture != FLAT_ONLY`) і `entry_cutoff_active=false`, будь-яка не-avoided пара з `evL > 0` (`OPEN_LONG`) або `evS > 0` (`OPEN_SHORT`) або розворот по `T5M`/CVD — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` з готовими `e/sl/tp` із `REF_BRACKETS`, 1.35R ~$30 net TP при $24 ризику, без `margin_vst`/`leverage`/`idempotency_key`) і зафіксуй Trade Plan у `qe_journal_update`. "
-                "Після відповіді `qe_submit_policy` виклич `qe_schedule_wakeup` (`wake_in_sec=45` при активних ордерах/позиціях або `60` у пошуку, `limit_runaway_bps=15`) і у звіті вкажи реальний `exchange_order_id` або `code`. Не викликай `qe_journal_update`, якщо угоду не відкрито.\n\n"
+                "Після відповіді `qe_submit_policy` виклич `qe_schedule_wakeup` (`wake_in_sec=45` при активних ордерах/позиціях або `60` у пошуку, `limit_runaway_bps=15`) і у звіті вкажи реальний `exchange_order_id` або `code`, а також 2 обов'язкові рядки: `CHART_READ: <патерн або NONE(text-only)>` та `CHART_INFLUENCE: <CONFIRMED|VETOED|NEUTRAL|NOT_USED>`. Не викликай `qe_journal_update`, якщо угоду не відкрито.\n\n"
                 f"{journal_md}"
             )
         return (
@@ -390,7 +390,7 @@ class HermesLiveDirectorOrchestrator:
             "НІКОЛИ не діли SL/TP і НЕ став TP на 5m `vw` — бери готові `e/sl/tp` із `REF_BRACKETS` (1.35R ~$30 net TP при $24 ризику). "
             "Якщо `pos<3` і `STRAT_1H` не `FLAT_ONLY`, `entry_cutoff_active=false` та є не-avoided пара з `evL > 0` / `evS > 0` або розворотний сетап по `T5M`/CVD — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` із `REF_BRACKETS`, без `margin_vst`/`leverage`/`idempotency_key`) і онови Trade Plan через `qe_journal_update`. НІКОЛИ не пиши 'Далі викликаю qe_submit_policy' або 'Відкрито угоду' без фактичного tool call!\n"
             "Якщо є `LIMIT_RUNAWAY`, виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
-            "Не викликай `qe_journal_update` при HOLD. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=45` при активних позиціях/ордерах або `60` у пошуку, `limit_runaway_bps=15`)."
+            "Не викликай `qe_journal_update` при HOLD. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=45` при активних позиціях/ордерах або `60` у пошуку, `limit_runaway_bps=15`) і додай у звіт рядки `CHART_READ: <...>` та `CHART_INFLUENCE: <CONFIRMED|VETOED|NEUTRAL|NOT_USED>`."
         )
 
     def maybe_compact_context(self) -> dict[str, Any] | None:

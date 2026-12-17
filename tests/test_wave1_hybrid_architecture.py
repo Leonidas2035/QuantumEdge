@@ -116,23 +116,25 @@ def test_wave1_min_sl_guard_rejects_tight_sl_and_accepts_quantized_retry(tmp_pat
     assert clamped_sl <= 1991.0  # >= 45 bps below 2000
     assert (clamped_tp - 2000.0) / (2000.0 - clamped_sl) >= 1.30
 
-    # Inverted bracket MUST still be hard-rejected
+    # Inverted OPEN_SHORT bracket is deterministically auto-repaired before validation (32x live 8B defect fix)
     inv_req = {
         "kind": "SUBMIT_TRADE_INTENT",
         "snapshot_id": bundle.snapshot_id,
         "symbol": "ETHUSDT",
         "payload": {
             "symbol": "ETHUSDT",
-            "action": "OPEN_LONG",
+            "action": "OPEN_SHORT",
             "order_type": "LIMIT",
             "entry_price": 2000.0,
-            "sl_price": 2010.0,
-            "tp_price": 1990.0,
+            "sl_price": 1990.0,
+            "tp_price": 2010.0,
         },
-        "rationale": "Test inverted bracket hard reject",
+        "rationale": "Test inverted bracket auto-repair",
     }
     st_inv, res_inv = server._mutate(inv_req)
-    assert st_inv == 422 and res_inv["ok"] is False and res_inv["code"] in ("INVALID_ENTRY_BRACKET", "INVALID_POLICY_OR_INTENT")
+    assert st_inv == 200 and res_inv["ok"] is True, res_inv
+    assert "AUTO_REPAIRED_INVERTED_BRACKET" in res_inv["details"]["clamp_notes"]
+    assert float(res_inv["details"]["tp_price"]) < 2000.0 < float(res_inv["details"]["sl_price"])
     return
 
     # Legacy retry block kept unreachable for clean diff
@@ -1296,3 +1298,172 @@ def test_auto_clamp_caps_extreme_sl_tp_and_promotes_tight_spread_limit_to_market
     assert 25.0 <= sl_bps <= 85.5
     assert 1.30 <= rr <= 1.46
     assert details["risk_at_sl_vst"] <= 24.0
+
+
+def test_multi_agent_isolation_short_repair_critic_telemetry_and_fill_reconcile(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderLedger, OrderThesisFSMStore
+    from quantum_edge_core.execution.position_protection import PositionProtectionWatcher, reconcile_fills_by_cursor
+    from quantum_edge_core.execution.risk_guard import LeanRiskGuard, RiskConfig
+    from quantum_edge_core.execution.lean_executor import LeanExecutor
+    from quantum_edge_core.execution.venue_profile import build_venue_profile
+    from quantum_edge_core.orchestrator.deterministic_orchestrator import HarnessBridge, scope_vst_status_to_symbols
+    from quantum_edge_core.orchestrator.policy_bridge import DaemonPolicyBridgeServer, LocalCpuRiskCritic
+    from quantum_edge_core.orchestrator.trade_management import PairBudgetEnvelope
+
+    owned = ("BNBUSDT", "LINKUSDT", "AAVEUSDT")
+    events: list[tuple[str, dict[str, Any]]] = []
+    venue = build_venue_profile("BINGX_VST")
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    paper = PaperExchangeClient()
+    guard = LeanRiskGuard(RiskConfig(
+        allowed_symbols=list(owned), max_margin_vst=400.0, max_leverage=25,
+        max_notional_per_pair_vst=10_000.0, max_open_positions=3, trading_style="standard",
+    ))
+    executor = LeanExecutor(
+        exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm,
+        allow_hedge=True, allow_same_side_dca=False, capital_budget_vst=1000.0,
+    )
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper, bridge=bridge, allowed_symbols=owned, dry_run=True,
+    )
+
+    verdict_mode = {"v": "APPROVE"}
+    def _critic_handler(request: httpx.Request) -> httpx.Response:
+        if verdict_mode["v"] == "VETO":
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"verdict":"VETO","size_mult":0.0,"reason":"Wall trap"}'}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"verdict":"APPROVE","size_mult":1.0,"reason":"Clean setup"}'}}]})
+
+    critic = LocalCpuRiskCritic(
+        base_url="http://127.0.0.1:8082/v1", transport=httpx.MockTransport(_critic_handler),
+    )
+    server = DaemonPolicyBridgeServer(
+        port=0, token_file=tmp_path / "bridge.token", allowed_symbols=owned,
+        bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue, watcher=watcher,
+        mode="external-tui", dry_run=True, event_sink=lambda k, p: events.append((k, p)),
+        budget_envelope=PairBudgetEnvelope(pair_budget_vst=1000.0), snapshot_format="v45",
+        local_critic=critic, allocated_budget_vst=10000.0, symbol_cooldown_sec=1500.0,
+    )
+
+    bundle = _make_dry_bundle(eth_price=2000.0)
+    bundle.contexts_by_symbol["LINKUSDT"]["market_snapshot"]["last_price"] = 7.0
+    bundle.contexts_by_symbol["LINKUSDT"]["market_snapshot"]["spread_bps"] = 25.0
+    bundle.contexts_by_symbol["BNBUSDT"]["market_snapshot"]["last_price"] = 430.0
+    bundle.contexts_by_symbol["BNBUSDT"]["market_snapshot"]["spread_bps"] = 22.0
+    bundle.contexts_by_symbol["AAVEUSDT"]["market_snapshot"]["last_price"] = 86.0
+    bundle.contexts_by_symbol["AAVEUSDT"]["market_snapshot"]["spread_bps"] = 24.0
+    for s in owned:
+        bundle.scenarios_by_symbol[s] = SimpleNamespace(
+            long_eval=SimpleNamespace(best_ev_bps=12.0),
+            short_eval=SimpleNamespace(best_ev_bps=-2.0),
+        )
+    # External bots hold 4 active positions on BTC/ETH/SOL/XRP with huge -5000 VST uPnL + owned BNBUSDT is occupied
+    bundle.vst_status = {
+        "balance_vst": {"free": 200000.0, "total": 200000.0, "equity": 195000.0},
+        "open_positions": [
+            {"symbol": "BTCUSDT", "side": "LONG", "contracts": 1.0, "unrealized_pnl": -2000.0},
+            {"symbol": "ETHUSDT", "side": "SHORT", "contracts": 5.0, "unrealized_pnl": -1500.0},
+            {"symbol": "SOLUSDT", "side": "LONG", "contracts": 20.0, "unrealized_pnl": -1000.0},
+            {"symbol": "XRPUSDT", "side": "LONG", "contracts": 1000.0, "unrealized_pnl": -500.0},
+            {"symbol": "BNBUSDT", "side": "LONG", "contracts": 1.0, "unrealized_pnl": 15.0},
+        ],
+        "open_orders": [
+            {"id": "ext-1", "symbol": "XRPUSDT", "type": "LIMIT", "side": "buy", "price": 0.70, "amount": 100.0, "reduceOnly": False},
+        ],
+        "open_orders_count": 1,
+    }
+    server.publish(bundle)
+    snap = server.snapshot()
+    assert snap is not None
+
+    # 1) External positions/orders are completely ignored in provider_truth, virtual equity (10000 + 15 = 10015), and scoped status
+    pt_syms = [p["symbol"] for p in snap["provider_truth"]["open_positions"]]
+    assert pt_syms == ["BNBUSDT"]
+    assert snap["provider_truth"]["open_orders"] == []
+    assert server.compute_virtual_equity_vst(bundle.vst_status) == 10015.0
+    scoped = scope_vst_status_to_symbols(bundle.vst_status, owned)
+    assert [p["symbol"] for p in scoped["open_positions"]] == ["BNBUSDT"]
+    assert scoped["open_orders"] == []
+
+    # 2) Occupied owned symbol (BNBUSDT) and external symbols are excluded from REF_BRACKETS; PAIR_V2 tags STATE=IN_POS_LONG
+    p2 = snap["v45_p2_dynamic"]
+    ref_line = next(ln for ln in p2.splitlines() if ln.startswith("REF_BRACKETS|"))
+    assert "BNBUSDT:" not in ref_line and "BTCUSDT:" not in ref_line and "XRPUSDT:" not in ref_line
+    assert "LINKUSDT:" in ref_line and "AAVEUSDT:" in ref_line
+    bnb_line = next(ln for ln in p2.splitlines() if ln.startswith("PAIR_V2|BNBUSDT|"))
+    assert "|STATE=IN_POS_LONG" in bnb_line
+
+    # 3) External symbol intent is hard-rejected with SYMBOL_OUTSIDE_AGENT_SCOPE
+    st_ext, res_ext = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "BTCUSDT",
+        "payload": {"symbol": "BTCUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 44000.0, "sl_price": 43800.0, "tp_price": 44400.0},
+    })
+    assert st_ext == 422 and res_ext["code"] == "SYMBOL_OUTSIDE_AGENT_SCOPE"
+
+    # 4) Inverted OPEN_SHORT + confidence=85 on wide-spread LINKUSDT (25 bps):
+    #    auto-repaired, confidence normalized, passive LIMIT preserved, >=1.75R TP, Critic APPROVE emits LOCAL_CRITIC_VERDICT
+    st_sh, res_sh = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "LINKUSDT",
+        "chart_read": "15m lower high rejection at 7.05",
+        "chart_influence": "CONFIRMED",
+        "payload": {
+            "symbol": "LINKUSDT",
+            "action": "OPEN_SHORT",
+            "order_type": "LIMIT",
+            "entry_price": 7.0,
+            "sl_price": 6.95,   # inverted for SHORT!
+            "tp_price": 7.12,   # inverted for SHORT!
+            "confidence": 85,   # > 1.0!
+        },
+    })
+    assert st_sh == 200 and res_sh["ok"] is True, res_sh
+    det = res_sh["details"]
+    assert det["order_type"] == "LIMIT"
+    assert "NORMALIZED_CONFIDENCE" in det["clamp_notes"]
+    assert "AUTO_REPAIRED_INVERTED_BRACKET" in det["clamp_notes"]
+    assert det["tp_price"] < 7.0 < det["sl_price"]
+    rr_link = (7.0 - det["tp_price"]) / (det["sl_price"] - 7.0)
+    assert rr_link >= 1.74
+    assert det["critic"]["verdict"] == "APPROVE"
+    assert any(k == "LOCAL_CRITIC_VERDICT" and p["verdict"] == "APPROVE" for k, p in events)
+    assert any(k == "DIRECTOR_MUTATION" and p.get("chart_influence") == "CONFIRMED" for k, p in events)
+
+    # 5) Critic VETO also emits LOCAL_CRITIC_VERDICT
+    verdict_mode["v"] = "VETO"
+    st_vt, res_vt = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "AAVEUSDT",
+        "payload": {"symbol": "AAVEUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 86.0, "sl_price": 85.4, "tp_price": 87.2},
+    })
+    assert st_vt == 422 and res_vt["code"] == "LOCAL_CRITIC_VETO"
+    assert any(k == "LOCAL_CRITIC_VERDICT" and p["verdict"] == "VETO" for k, p in events)
+
+    # 6) Per-symbol 25m cooldown blocks instant re-entry after close
+    server.record_symbol_close("LINKUSDT", realized_pnl_vst=32.0)
+    st_cd, res_cd = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "LINKUSDT",
+        "payload": {"symbol": "LINKUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 7.0, "sl_price": 6.94, "tp_price": 7.12},
+    })
+    assert st_cd == 422 and res_cd["code"] == "SYMBOL_COOLDOWN_ACTIVE"
+
+    # 7) INVALID_FILL_METRICS regression: BingX VST fill with missing fee & missing avg_entry is reconciled (0 quarantined!)
+    res_rec = reconcile_fills_by_cursor(
+        lock_ledger, ledger, "LINKUSDT",
+        fills=[{
+            "id": "fill-vst-001", "order": "ord-1", "timestamp": 1_797_454_000_000,
+            "side": "sell", "amount": 10.0, "price": 7.15,
+            "info": {"positionSide": "LONG", "type": "TAKE_PROFIT_MARKET", "realizedPNL": "1.50"},
+        }],
+        income_rows=[], avg_entry_by_side={},
+    )
+    assert res_rec["quarantined_fills_count"] == 0 and res_rec["fills_applied"] == 1

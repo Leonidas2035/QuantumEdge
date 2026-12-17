@@ -1279,6 +1279,7 @@ async def run_persistent_session(
         local_critic_timeout_sec=float(getattr(args, "local_critic_timeout_sec", 8.0) or 8.0),
         hourly_strategist=hourly_strategist,
         cpu_llm_lock=shared_cpu_llm_lock,
+        allocated_budget_vst=getattr(args, "allocated_budget_vst", None),
     ) if policy_port else None
 
     replay_arg = getattr(args, "record_replay", None)
@@ -1416,9 +1417,12 @@ async def run_persistent_session(
     cg_ttl_sec = float(getattr(args, "coingecko_ttl_sec", 900.0))
     ext_intel_client = CoinGeckoIntelClient(ttl_sec=cg_ttl_sec) if enable_coingecko else None
     last_external_advisory: dict[str, Any] | None = None
+    anchor_raw = str(getattr(args, "anchor_symbols", "") or "")
+    anchor_symbols = [s.strip().upper() for s in anchor_raw.split(",") if s.strip()]
+    fetch_symbols = list(dict.fromkeys([*symbols, *anchor_symbols]))
     prefetch = PreFetchCoordinator(
         ex_client,
-        symbols=symbols,
+        symbols=fetch_symbols,
         risk_config=risk_cfg,
         include_btc_leader=bool(getattr(args, "include_btc_leader", True)),
         include_live_btc=persona == "hermes",
@@ -2262,6 +2266,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--min-risk-vst', type=float, default=25.0)
     parser.add_argument('--max-risk-vst', type=float, default=40.0)
     parser.add_argument('--fail-on-foreign-positions', action='store_true')
+    parser.add_argument('--anchor-symbols', default='BTCUSDT', help='Comma-separated read-only anchor symbols (default: BTCUSDT; never tradable/cancelled/closed)')
+    parser.add_argument('--allocated-budget-vst', type=float, default=10000.0, help='Isolated virtual budget in VST for ACC_RISK/DD/CPPI (default: 10000.0)')
     parser.add_argument('--trading-style' , choices=('standard', 'arena_standard', 'scalp-hedge', 'shark-cross-hedge', 'shark-lock-ddn'), default='standard')
     parser.add_argument('--allow-hedge', action='store_true')
     parser.add_argument('--no-llm-loss-close', action='store_true')

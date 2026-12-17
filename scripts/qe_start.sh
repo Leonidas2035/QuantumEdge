@@ -12,17 +12,23 @@ MODE="hermes-local"
 DURATION_MIN="240"
 MISSION_PROMPT=""
 NO_CRITIC=0
+SYMBOLS="BNBUSDT,LINKUSDT,AAVEUSDT"
+ANCHOR_SYMBOLS="BTCUSDT"
+ALLOCATED_BUDGET_VST="10000"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid] [--duration-min 240] [--prompt "..."] [--no-critic]
+Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid] [--duration-min 240] [--symbols BNBUSDT,LINKUSDT,AAVEUSDT] [--anchor-symbols BTCUSDT] [--allocated-budget-vst 10000] [--prompt "..."] [--no-critic]
 
 Modes:
   hermes-local   (Default, recommended) GPU :8081 Director + CPU :8082 Critic ONLY (no :8083 vision strategist; saves ~10 GiB RAM)
   local-3model   GPU :8081 Director + CPU :8082 Critic + CPU :8083 Vision Strategist (0% cloud quota)
   cloud-hybrid   GPU :8081 Director + CPU :8082 Critic + agy-cli gemini-4-hydrogen-high Strategist
 Options:
-  --no-critic    Skip CPU Critic (:8082) — run GPU Director (:8081) alone for A/B comparison
+  --symbols <CSV>              Owned tradable symbols (default: BNBUSDT,LINKUSDT,AAVEUSDT)
+  --anchor-symbols <CSV>       Read-only anchor symbols (default: BTCUSDT; never tradable/cancelled/closed)
+  --allocated-budget-vst <N>   Isolated virtual budget in VST for ACC_RISK/DD/CPPI (default: 10000)
+  --no-critic                  Skip CPU Critic (:8082) — run GPU Director (:8081) alone for A/B comparison
 EOF
 }
 
@@ -34,6 +40,18 @@ while [ $# -gt 0 ]; do
       ;;
     --duration-min)
       DURATION_MIN="${2:-240}"
+      shift 2
+      ;;
+    --symbols)
+      SYMBOLS="${2:-BNBUSDT,LINKUSDT,AAVEUSDT}"
+      shift 2
+      ;;
+    --anchor-symbols)
+      ANCHOR_SYMBOLS="${2:-BTCUSDT}"
+      shift 2
+      ;;
+    --allocated-budget-vst)
+      ALLOCATED_BUDGET_VST="${2:-10000}"
       shift 2
       ;;
     --prompt)
@@ -105,20 +123,22 @@ if ss -tln 2>/dev/null | grep -q ":8765 "; then
   exit 1
 fi
 
-echo "[3/5] Verifying BingX VST account is FLAT (REAL_TRADING=false)..."
+echo "[3/5] Verifying owned BingX VST symbols (${SYMBOLS}) are FLAT (ignoring external bots)..."
 VST_RAW=$(REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python tools/qe_harness_cli.py status)
-VST_CHECK=$(printf '%s' "$VST_RAW" | .venv/bin/python -c '
-import json, sys
+VST_CHECK=$(printf '%s' "$VST_RAW" | OWNED_SYMBOLS="$SYMBOLS" .venv/bin/python -c '
+import json, os, sys
 st = json.load(sys.stdin)
-pos = int(st.get("open_positions_count", len(st.get("open_positions") or [])))
-ords = int(st.get("open_orders_count", len(st.get("open_orders") or [])))
+owned = {s.strip().upper() for s in os.environ.get("OWNED_SYMBOLS", "").split(",") if s.strip()}
+owned_pos = [p for p in (st.get("open_positions") or []) if str(p.get("symbol") or "").upper() in owned and float(p.get("contracts") or 0) > 0]
+owned_ords = [o for o in (st.get("open_orders") or []) if str(o.get("symbol") or "").upper() in owned]
+ext_pos = [str(p.get("symbol") or "").upper() for p in (st.get("open_positions") or []) if str(p.get("symbol") or "").upper() not in owned and float(p.get("contracts") or 0) > 0]
 eq = (st.get("balance_vst") or {}).get("equity")
-print(json.dumps({"pos": pos, "ords": ords, "equity": eq}))
+print(json.dumps({"owned_pos": len(owned_pos), "owned_ords": len(owned_ords), "ignored_external_pos": ext_pos, "account_equity": eq}))
 ')
-echo "  VST Status: $VST_CHECK"
-POS_CNT=$(printf '%s' "$VST_CHECK" | .venv/bin/python -c 'import json,sys; d=json.load(sys.stdin); print(d["pos"]+d["ords"])')
+echo "  VST Status (owned scope): $VST_CHECK"
+POS_CNT=$(printf '%s' "$VST_CHECK" | .venv/bin/python -c 'import json,sys; d=json.load(sys.stdin); print(d["owned_pos"]+d["owned_ords"])')
 if [ "${POS_CNT:-0}" -ne 0 ]; then
-  echo "ERROR: BingX VST is not FLAT ($VST_CHECK). Run scripts/qe_stop.sh or flatten first." >&2
+  echo "ERROR: Owned symbols (${SYMBOLS}) are not FLAT ($VST_CHECK). Run scripts/qe_stop.sh first." >&2
   exit 1
 fi
 
@@ -161,8 +181,9 @@ setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
     --live-vst --mode event-driven --director-mode external-tui \
     --policy-bridge-port 8765 --policy-bridge-token-file "$TOKEN_FILE" \
     --trading-style shark-lock-ddn --margin-mode CROSS \
-    --symbols BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,BNBUSDT,LINKUSDT,AAVEUSDT \
-    --fail-on-foreign-positions \
+    --symbols "$SYMBOLS" \
+    --anchor-symbols "$ANCHOR_SYMBOLS" \
+    --allocated-budget-vst "$ALLOCATED_BUDGET_VST" \
     --duration-minutes "$DAEMON_DURATION" --cycle-interval-sec 60 --min-wakeup-interval-sec 30 \
     --protection-interval-sec 5 --protection-idle-interval-sec 10 \
     --max-leverage 25 --shark-margin-vst 400 --max-margin-vst 400 --max-notional-vst 10000 --max-open-legs 14 \

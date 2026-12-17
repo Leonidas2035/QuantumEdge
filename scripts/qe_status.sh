@@ -64,6 +64,8 @@ print("  TRUTH:", json.dumps({"open_positions": len(pt.get("open_positions") or 
 fi
 
 if [ -s "$RUN_DIR/events.jsonl" ]; then
+  echo "--- Last 5 CPU Critic (:8082) Verdicts ---"
+  grep -E "LOCAL_CRITIC_VERDICT|LOCAL_CRITIC_VETO" "$RUN_DIR/events.jsonl" 2>/dev/null | tail -n 5 | sed 's/^/  /' || echo "  (none yet)"
   echo "--- Last 15 Key Events ---"
   grep -E "ORDER_ACCEPTED|LOCAL_CRITIC|AUTO_CLAMPED_SL_TP|FILL_DETECTED|STRATEGIST_PLAN|SESSION_START|SESSION_END" "$RUN_DIR/events.jsonl" 2>/dev/null | tail -n 15 | sed 's/^/  /' || echo "  (none yet)"
 fi

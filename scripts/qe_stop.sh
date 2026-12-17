@@ -8,6 +8,7 @@ export REAL_TRADING=false
 export QE_VENUE_ID=BINGX_VST
 
 STOP_ALL=0
+OWNED_SYMBOLS="BNBUSDT,LINKUSDT,AAVEUSDT"
 while [ $# -gt 0 ]; do
   case "$1" in
     --all)
@@ -17,6 +18,10 @@ while [ $# -gt 0 ]; do
     --bot-only)
       STOP_ALL=0
       shift
+      ;;
+    --symbols)
+      OWNED_SYMBOLS="${2:-BNBUSDT,LINKUSDT,AAVEUSDT}"
+      shift 2
       ;;
     -h|--help)
       echo "Usage: scripts/qe_stop.sh [--bot-only | --all]"
@@ -65,21 +70,25 @@ if pgrep -f '[t]ools.run_hermes_live_director|[t]ools.run_vst_session|[q]e_herme
 fi
 rm -f "$RUN_DIR/director.pid" "$RUN_DIR/daemon.pid" "$TOKEN_FILE"
 
-echo "[2/3] Verifying port :8765 is free and BingX VST is FLAT..."
+echo "[2/3] Verifying port :8765 is free and owned symbols (${OWNED_SYMBOLS}) are FLAT (external bots untouched)..."
 if ss -tln 2>/dev/null | grep -q ":8765 "; then
   echo "WARNING: Port :8765 is still listening!" >&2
 else
   echo "  [OK] Port :8765 FREE"
 fi
 
-REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python tools/qe_harness_cli.py status | .venv/bin/python -c '
-import json, sys
+REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. .venv/bin/python tools/qe_harness_cli.py status | OWNED_SYMBOLS="$OWNED_SYMBOLS" .venv/bin/python -c '
+import json, os, sys
 st = json.load(sys.stdin)
-print("  [VST]", json.dumps({
+owned = {s.strip().upper() for s in os.environ.get("OWNED_SYMBOLS", "").split(",") if s.strip()}
+owned_pos = [p for p in (st.get("open_positions") or []) if str(p.get("symbol") or "").upper() in owned and float(p.get("contracts") or 0) > 0]
+owned_ords = [o for o in (st.get("open_orders") or []) if str(o.get("symbol") or "").upper() in owned]
+print("  [VST OWNED]", json.dumps({
     "sandbox": st.get("sandbox"),
-    "equity_vst": (st.get("balance_vst") or {}).get("equity"),
-    "open_positions": int(st.get("open_positions_count", len(st.get("open_positions") or []))),
-    "open_orders": int(st.get("open_orders_count", len(st.get("open_orders") or []))),
+    "owned_symbols": sorted(owned),
+    "owned_open_positions": len(owned_pos),
+    "owned_open_orders": len(owned_ords),
+    "account_equity_vst": (st.get("balance_vst") or {}).get("equity"),
 }))
 ' || true
 

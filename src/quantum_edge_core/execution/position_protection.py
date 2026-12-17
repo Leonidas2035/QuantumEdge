@@ -102,6 +102,8 @@ class PositionProtectionWatcher:
         partial_tp_trigger_r: float = 0.70,
         partial_tp_fraction: float = 0.50,
         partial_tp_lock_sl_r: float = 0.30,
+        flat_time_stop_min: float = 180.0,
+        flat_time_stop_max_abs_r: float = 0.25,
     ) -> None:
         self.market_data_provider = market_data_provider
         self.active_market_symbols: tuple[str, ...] = ()
@@ -160,6 +162,9 @@ class PositionProtectionWatcher:
         self.partial_tp_trigger_r = float(partial_tp_trigger_r)
         self.partial_tp_fraction = float(partial_tp_fraction)
         self.partial_tp_lock_sl_r = float(partial_tp_lock_sl_r)
+        self.flat_time_stop_min = max(0.0, float(flat_time_stop_min))
+        self.flat_time_stop_max_abs_r = max(0.0, float(flat_time_stop_max_abs_r))
+        self._pos_first_seen_ts: dict[tuple[str, str], float] = {}
         self._partial_tp_done: dict[tuple[str, str], float] = {}
         self._planned_sl_by_pos: dict[tuple[str, str], float] = {}
         self._last_director_activity_ts = time.time()
@@ -1182,6 +1187,41 @@ class PositionProtectionWatcher:
             entry = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
             is_long = "LONG" in side
             is_short = "SHORT" in side
+            # 180m flat time-stop: if position is stuck within |uPnL| < 0.25R after flat_time_stop_min, close cleanly to free slot
+            if self.flat_time_stop_min > 0 and qty > 0 and mark > 0 and entry > 0 and (is_long or is_short) and not pending_close:
+                pos_side_ts = "LONG" if is_long else "SHORT"
+                pos_key_ts = (sym, pos_side_ts)
+                first_seen = self._pos_first_seen_ts.setdefault(pos_key_ts, now_ts)
+                age_min = (now_ts - first_seen) / 60.0
+                if age_min >= self.flat_time_stop_min:
+                    ref_sl = self._planned_sl_by_pos.get(pos_key_ts) or (entry * (0.992 if is_long else 1.008))
+                    risk_dist = max(abs(entry - ref_sl), entry * 0.0025)
+                    cur_r = ((mark - entry) if is_long else (entry - mark)) / risk_dist
+                    if abs(cur_r) < self.flat_time_stop_max_abs_r:
+                        if self.dry_run:
+                            actions_taken.append(f"DRY_FLAT_TIME_STOP:{sym}:{pos_side_ts}:{age_min:.0f}m:{cur_r:+.2f}R")
+                            continue
+                        ts_dec = TradeDecision.model_validate({
+                            "decision_id": f"prot-tstop-{sym.lower()}-{uuid.uuid4().hex[:10]}",
+                            "symbol": sym,
+                            "action": f"CLOSE_{pos_side_ts}",
+                            "order_type": "MARKET",
+                            "qty": qty,
+                            "reason": f"FLAT_TIME_STOP_{int(age_min)}M_{cur_r:+.2f}R",
+                        })
+                        await asyncio.to_thread(
+                            self.bridge.submit_decision,
+                            ts_dec,
+                            current_price=mark,
+                            open_positions_count=len(positions),
+                            position_qty=qty,
+                            open_positions=positions,
+                            open_orders=scoped_orders,
+                        )
+                        self._pos_first_seen_ts.pop(pos_key_ts, None)
+                        actions_taken.append(f"FLAT_TIME_STOP_CLOSE:{sym}:{pos_side_ts}:{age_min:.0f}m:{cur_r:+.2f}R")
+                        invalidate_vst_status_cache(self.client)
+                        continue
             if self.enable_stepped_profit_protection and qty > 0 and mark > 0 and entry > 0 and (is_long or is_short):
                 pos_side_sp = "LONG" if is_long else "SHORT"
                 pos_key_sp = (sym, pos_side_sp)
@@ -1688,7 +1728,13 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
         try:
             if ts <= 0:
                 raise ValueError("INVALID_FILL_TIMESTAMP")
-            qty, price = float(fill["amount"]), float(fill["price"])
+            raw_qty = fill.get("amount")
+            if raw_qty in (None, ""):
+                raw_qty = info.get("executedQty") or info.get("qty") or info.get("cumQty")
+            raw_price = fill.get("price")
+            if raw_price in (None, ""):
+                raw_price = info.get("avgPrice") or info.get("price")
+            qty, price = float(raw_qty), float(raw_price)
             closed_at = datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat()
             wire_side = fill["side"]
             if not wire_side and order and order["action"] in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT"):
@@ -1701,21 +1747,34 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
                 raise ValueError("INCONSISTENT_ORDER_SIDE")
             fee_info = _coerce_mapping(fill.get("fee"))
             fee_raw = fee_info.get("cost") if fee_info else None
-            if fee_raw is None:
+            if fee_raw in (None, ""):
                 fee_raw = info.get("commission")
-            if fee_raw is None:
-                raise ValueError("MISSING_FILL_FEE")
-            fee = abs(float(fee_raw))
+            # BingX VST sandbox fills frequently omit commission/fee; default safely to 0.0 instead of quarantining
+            fee = abs(float(fee_raw)) if fee_raw not in (None, "") else 0.0
             gross_raw = info.get("realizedPNL")
             if gross_raw in (None, ""):
                 gross_raw = info.get("realizedPnl")
             if order_id in income_by_order and qty_by_order.get(order_id, 0) > 0:
                 gross_raw = income_by_order[order_id] * qty / qty_by_order[order_id]
             entry = avg_entry_by_side.get(side)
+            if close and (entry is None or not math.isfinite(float(entry)) or float(entry) <= 0):
+                # Fallback to latest OPEN order price for (symbol, side) in orders ledger before giving up
+                try:
+                    with lock_ledger.transaction() as conn:
+                        open_row = conn.execute(
+                            "SELECT entry_price FROM orders WHERE symbol=? AND action=? AND entry_price IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                            (symbol, f"OPEN_{side}"),
+                        ).fetchone()
+                    if open_row and open_row[0] and float(open_row[0]) > 0:
+                        entry = float(open_row[0])
+                except Exception:
+                    pass
             if close and gross_raw in (None, ""):
                 if entry is None or not math.isfinite(float(entry)) or float(entry) <= 0:
-                    raise ValueError("MISSING_FILL_ENTRY_PRICE")
-                gross_raw = None
+                    entry = price
+                    gross_raw = 0.0
+                else:
+                    gross_raw = None
             gross = float(gross_raw) if close and gross_raw is not None else (
                 (price-float(entry))*qty*(1 if side=="LONG" else -1) if close else 0.)
             if min(qty, price, ts) <= 0 or not all(math.isfinite(v) for v in (qty,price,fee,gross)):
@@ -1729,12 +1788,30 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
             newly_quarantined += quarantine(uid, order_id, ts, reason)
             continue
         lock_ledger.ensure_lock_group(symbol,side,ensure_primary_notional_vst or 0,ts)
+        raw_otype = str(info.get("type") or fill.get("type") or "").upper()
+        if not close:
+            close_reason = "ENTRY_FEE"
+        elif "TAKE_PROFIT" in raw_otype:
+            close_reason = "TP_HIT"
+        elif "STOP" in raw_otype:
+            close_reason = "SL_HIT"
+        elif "TSTOP" in str(decision_id).upper() or "TIME_STOP" in str(decision_id).upper():
+            close_reason = "TIME_STOP"
+        elif order and str(order["action"] or "").startswith("CLOSE_"):
+            close_reason = "MANUAL_CLOSE"
+        elif gross > 0:
+            close_reason = "TP_HIT"
+        elif gross < 0:
+            close_reason = "SL_HIT"
+        else:
+            close_reason = "RECONCILED_FLAT"
+        realized_net = round(gross - fee, 6) if close else round(-fee, 6)
         record = dict(trade_id=uid, decision_id=decision_id, symbol=symbol, side=side,
                       exit_order_id=str(fill.get("order") or ""), entry_price=entry, exit_price=price, qty=qty,
-                      gross_pnl_vst=gross, fees_vst=fee, funding_vst=0., realized_net_pnl_vst=gross-fee,
-                      exit_reason="FILL_CLOSE", closed_at_utc=closed_at)
-        if not close:
-            record.update(exit_reason="ENTRY_FEE", realized_net_pnl_vst=-fee)
+                      gross_pnl_vst=gross, fees_vst=fee, funding_vst=0., realized_net_pnl_vst=realized_net,
+                      exit_reason=close_reason, closed_at_utc=closed_at)
+        if close:
+            logger.info("Reconciled closed fill %s %s close_reason=%s realized_pnl_vst=%.4f", symbol, side, close_reason, realized_net)
         fills_applied += lock_ledger.record_cashflow_idempotent(uid,symbol,"FILL_CLOSE" if close else "FILL_OPEN",
             ts,side,qty,price,gross,fee,order_id=str(fill.get("order") or ""),
             is_losing_leg_trim=bool(fill.get("is_losing_leg_trim")),closed_trade=record)

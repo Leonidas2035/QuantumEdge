@@ -426,6 +426,10 @@ class DaemonPolicyBridgeServer:
         local_critic: LocalCpuRiskCritic | None = None,
         hourly_strategist: Any = None,
         enforce_strategist_ttl: bool = True,
+        allocated_budget_vst: float | None = None,
+        symbol_cooldown_sec: float = 1500.0,
+        symbol_loss_brake_count: int = 2,
+        symbol_loss_pause_sec: float = 5400.0,
     ):
         self.port = port
         self.token_file = Path(token_file)
@@ -469,6 +473,20 @@ class DaemonPolicyBridgeServer:
         )
         self.hourly_strategist: Any = hourly_strategist
         self.enforce_strategist_ttl: bool = bool(enforce_strategist_ttl)
+        self.allocated_budget_vst: float | None = (
+            float(allocated_budget_vst)
+            if allocated_budget_vst is not None and float(allocated_budget_vst) > 0
+            else None
+        )
+        self.symbol_cooldown_sec: float = max(0.0, float(symbol_cooldown_sec))
+        self.symbol_loss_brake_count: int = max(1, int(symbol_loss_brake_count))
+        self.symbol_loss_pause_sec: float = max(0.0, float(symbol_loss_pause_sec))
+        self._agent_realized_pnl_vst: float = 0.0
+        self._symbol_last_close_ts: dict[str, float] = {}
+        self._symbol_consec_losses: dict[str, int] = {}
+        self._symbol_loss_pause_until: dict[str, float] = {}
+        self._last_norm_notes: list[str] = []
+        self._last_chart_meta: dict[str, Any] = {}
         self.max_concurrent_positions: int = 3
         self.entries_paused = False
         self.entry_cutoff_active = False
@@ -594,6 +612,48 @@ class DaemonPolicyBridgeServer:
                 notional += leg_qty * float(pos.get("entry_price") or pos.get("entryPrice") or 0)
             legs[side] = (qty, notional / qty if qty else 0.0)
         return self.ledger.compute_snapshot(symbol, mark, *legs["LONG"], *legs["SHORT"], spread or 0)
+
+    def record_symbol_close(
+        self,
+        symbol: str,
+        realized_pnl_vst: float = 0.0,
+        *,
+        now_ts: float | None = None,
+    ) -> None:
+        """Record an owned-symbol close for virtual budget PnL, 25m cooldown, and 2-loss 90m brake."""
+        sym_u = str(symbol or "").strip().upper()
+        if not sym_u or sym_u not in self.allowed_symbols:
+            return
+        ts = time.time() if now_ts is None else float(now_ts)
+        pnl = float(realized_pnl_vst or 0.0)
+        self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst + pnl, 6)
+        self._symbol_last_close_ts[sym_u] = ts
+        if pnl < 0.0:
+            losses = self._symbol_consec_losses.get(sym_u, 0) + 1
+            self._symbol_consec_losses[sym_u] = losses
+            if losses >= self.symbol_loss_brake_count:
+                self._symbol_loss_pause_until[sym_u] = ts + self.symbol_loss_pause_sec
+        elif pnl > 0.0:
+            self._symbol_consec_losses[sym_u] = 0
+            self._symbol_loss_pause_until.pop(sym_u, None)
+
+    def compute_virtual_equity_vst(self, status: Mapping[str, Any]) -> float | None:
+        """Compute isolated virtual equity from allocated_budget_vst + owned PnL (immune to external bots)."""
+        if self.allocated_budget_vst is None:
+            balance = status.get("balance_vst") or {}
+            return _number(balance.get("equity", balance.get("total")))
+        owned_upnl = 0.0
+        for p in (status.get("open_positions") or []):
+            if not isinstance(p, Mapping):
+                continue
+            psym = str(p.get("symbol") or "").strip().upper()
+            if psym not in self.allowed_symbols:
+                continue
+            try:
+                owned_upnl += float(p.get("unrealized_pnl") or 0.0)
+            except (TypeError, ValueError):
+                pass
+        return round(self.allocated_budget_vst + self._agent_realized_pnl_vst + owned_upnl, 4)
 
     def _build_provider_truth(self, status: Mapping[str, Any], price_by_sym: Mapping[str, float | None]) -> dict[str, Any]:
         now_ts = time.time()
@@ -760,7 +820,7 @@ class DaemonPolicyBridgeServer:
                 sequences[symbol], lock_ids[symbol] = lock.policy_seq, lock.lock_id
 
         balance = status.get("balance_vst") or {}
-        equity = _number(balance.get("equity", balance.get("total")))
+        equity = self.compute_virtual_equity_vst(status)
         if equity is not None and equity > 0:
             if self._start_equity_vst is None:
                 self._start_equity_vst = equity
@@ -861,7 +921,12 @@ class DaemonPolicyBridgeServer:
                 for e in self.journal.list_active_entries()[:4]
             ]
             live_bal = (live_status.get("balance_vst") or {}) if isinstance(live_status, Mapping) else {}
-            real_equity = live_bal.get("equity", live_bal.get("total", live_bal.get("free", self._last_equity_vst)))
+            if self.allocated_budget_vst is not None and isinstance(live_status, Mapping):
+                real_equity = self.compute_virtual_equity_vst(live_status)
+            elif self.allocated_budget_vst is not None:
+                real_equity = self._last_equity_vst or self.allocated_budget_vst
+            else:
+                real_equity = live_bal.get("equity", live_bal.get("total", live_bal.get("free", self._last_equity_vst)))
             v45_prompt = self._v45_assembler.assemble_v45_snapshot(
                 bundle=self._bundle,
                 trigger_summary=eff_wake_reason[:40],
@@ -876,6 +941,7 @@ class DaemonPolicyBridgeServer:
                     if self.hourly_strategist is not None and hasattr(self.hourly_strategist, "compact_wire_line")
                     else None
                 ),
+                allowed_symbols=self.allowed_symbols,
                 account_risk_ctx={
                     "equity_vst": real_equity,
                     "pair_cap_vst": self.budget_envelope.pair_budget_vst,
@@ -1111,6 +1177,7 @@ class DaemonPolicyBridgeServer:
         auto_clamped_sl_tp = False
         clamp_notes: list[str] = []
         risk_at_sl_vst: float | None = None
+        critic_audit: dict[str, Any] | None = None
         if opening:
             ttl_state, ttl_risk_mult, ttl_allow_new_entries = self.evaluate_strategist_ttl()
             active_plan = getattr(self.hourly_strategist, "last_plan", None)
@@ -1137,14 +1204,33 @@ class DaemonPolicyBridgeServer:
                     detail=f"Active Hourly Strategist directive avoids {req.symbol.upper()}",
                     details={"avoid_symbols": sorted(avoid_list)},
                 )
-            # Enforce max_concurrent_positions=3 across distinct symbols for fresh entries
+            # Enforce per-symbol 25m post-close cooldown & 2-loss 90m brake
+            now_wall = time.time()
+            sym_u = req.symbol.upper()
+            pause_until = self._symbol_loss_pause_until.get(sym_u, 0.0)
+            if pause_until > now_wall:
+                rem_min = round((pause_until - now_wall) / 60.0, 1)
+                return result(
+                    False,
+                    "SYMBOL_LOSS_BRAKE_ACTIVE",
+                    detail=f"{sym_u} paused for {rem_min}m after {self._symbol_consec_losses.get(sym_u, 0)} consecutive losses",
+                )
+            last_close_ts = self._symbol_last_close_ts.get(sym_u, 0.0)
+            if self.symbol_cooldown_sec > 0 and last_close_ts > 0 and (now_wall - last_close_ts) < self.symbol_cooldown_sec:
+                rem_min = round((self.symbol_cooldown_sec - (now_wall - last_close_ts)) / 60.0, 1)
+                return result(
+                    False,
+                    "SYMBOL_COOLDOWN_ACTIVE",
+                    detail=f"{sym_u} post-close cooldown active ({rem_min}m remaining)",
+                )
+            # Enforce max_concurrent_positions=3 across distinct OWNED symbols for fresh entries
             if not legs:
                 open_syms = {
                     str(p.get("symbol") or "").upper()
                     for p in (status.get("open_positions") or [])
-                    if float(p.get("contracts") or 0.0) > 0
+                    if float(p.get("contracts") or 0.0) > 0 and str(p.get("symbol") or "").upper() in self.allowed_symbols
                 }
-                if len(open_syms) >= self.max_concurrent_positions and req.symbol.upper() not in open_syms:
+                if len(open_syms) >= self.max_concurrent_positions and sym_u not in open_syms:
                     return result(
                         False,
                         "MAX_CONCURRENT_POSITIONS_REACHED",
@@ -1173,8 +1259,8 @@ class DaemonPolicyBridgeServer:
                     detail=f"DETERMINISTIC_PRE_VETO_TOXIC_SPREAD: live_spread_bps={live_spread_bps:.1f} > 32.0",
                     details={"live_spread_bps": round(live_spread_bps, 2), "max_spread_bps": 32.0},
                 )
-            auto_clamped_sl_tp = False
-            clamp_notes: list[str] = []
+            auto_clamped_sl_tp = bool(self._last_norm_notes)
+            clamp_notes: list[str] = list(self._last_norm_notes)
             if str(decision.get("order_type") or intent.order_type).upper() == "LIMIT" and req.symbol.upper() == "BTCUSDT" and live_spread_bps <= 6.0 and ref is not None and float(ref) > 0.0:
                 decision["order_type"] = "MARKET"
                 decision["entry_price"] = None
@@ -1186,12 +1272,16 @@ class DaemonPolicyBridgeServer:
             struct_ctx = ctx.get("structural_levels") or micro_ctx.get("structural_levels") or {}
             raw_atr_bps = _number(inst_ctx.get("atr_15m_bps")) or _number(struct_ctx.get("atr_15m_bps")) or 0.0
             eff_atr_15m_bps = min(max(0.0, float(raw_atr_bps)), 250.0)
-            min_sl_bps = max(1.8 * live_spread_bps, 0.85 * eff_atr_15m_bps, 25.0)
+            wide_spread = live_spread_bps > 10.0
+            if wide_spread:
+                min_sl_bps = max(2.5 * live_spread_bps, 0.90 * eff_atr_15m_bps, 26.0)
+            else:
+                min_sl_bps = max(1.8 * live_spread_bps, 0.85 * eff_atr_15m_bps, 25.0)
             eff_sl = float(intent.sl_price)
             eff_tp = float(intent.tp_price)
             sl_dist_bps = abs(float(entry) - eff_sl) / float(entry) * 10_000.0
             min_sl_dist = float(entry) * (min_sl_bps / 10_000.0)
-            max_sl_dist = max(2.0 * min_sl_dist, 0.0085 * float(entry))
+            max_sl_dist = max(2.0 * min_sl_dist, (0.015 if wide_spread else 0.0085) * float(entry))
             if sl_dist_bps + 1e-6 < min_sl_bps:
                 raw_min_sl = (
                     float(entry) * (1.0 - min_sl_bps / 10_000.0)
@@ -1319,14 +1409,16 @@ class DaemonPolicyBridgeServer:
                 except (TypeError, ValueError):
                     pass
             pre_veto, pre_code = evaluate_deterministic_pre_veto(risk_brief)
-            # Auto-clamp TP into [1.30R, 1.45R] micro-scalp band (~$30-$35 net at $24 risk)
+            # Auto-clamp TP into [1.75R, 2.00R] for wide-spread pairs (>10bps) or [1.30R, 1.45R] for tight-spread pairs
             eff_sl_dist = abs(float(entry) - eff_sl)
             eff_tp_dist = abs(eff_tp - float(entry))
             sl_bps_eff = float(risk_brief.get("sl_dist_bps") or (sl_frac * 10_000.0))
             cost_bps_eff = float(risk_brief.get("round_trip_cost_bps") or (live_spread_bps + 10.0))
-            min_tp_bps_floor = max(1.30 * sl_bps_eff, 1.02 * (sl_bps_eff + cost_bps_eff) + cost_bps_eff)
-            min_tp_dist_floor = max(float(entry) * (min_tp_bps_floor / 10_000.0), 1.30 * eff_sl_dist)
-            max_tp_dist_cap = max(1.45 * eff_sl_dist, min_tp_dist_floor)
+            min_tp_r = 1.75 if wide_spread else 1.30
+            max_tp_r = 2.00 if wide_spread else 1.45
+            min_tp_bps_floor = max(min_tp_r * sl_bps_eff, 1.02 * (sl_bps_eff + cost_bps_eff) + cost_bps_eff)
+            min_tp_dist_floor = max(float(entry) * (min_tp_bps_floor / 10_000.0), min_tp_r * eff_sl_dist)
+            max_tp_dist_cap = max(max_tp_r * eff_sl_dist, min_tp_dist_floor)
             if not risk_brief.get("liq_before_sl") and not explicit_neg_ev:
                 new_tp_dist: float | None = None
                 tp_tag = ""
@@ -1401,6 +1493,7 @@ class DaemonPolicyBridgeServer:
                 decision["margin_vst"] = min(float(decision["margin_vst"]), drift_cap)
             if ttl_state == "CONSERVATIVE_DEGRADED" and decision.get("margin_vst") is not None and 0.0 < ttl_risk_mult < 1.0:
                 decision["margin_vst"] = round(max(10.0, float(decision["margin_vst"]) * ttl_risk_mult), 2)
+            critic_audit: dict[str, Any] | None = None
             # Wave 1: Optional CPU Adversarial Risk Critic (:8082 qwen3.5-4b) — OPEN_LONG/OPEN_SHORT/PYRAMID_ADD ONLY
             if self.local_critic is not None and self.local_critic.enabled:
                 btc_leader = (self._bundle.market_leader or {}) if self._bundle is not None else {}
@@ -1442,12 +1535,35 @@ class DaemonPolicyBridgeServer:
                     strat_line=strat_line,
                     risk_vst=risk_at_sl_vst,
                 )
+                critic_verdict_tag = "BYPASSED_ERROR" if critic_res.get("error") else str(critic_res.get("verdict") or "APPROVE")
+                critic_audit = {
+                    "verdict": critic_verdict_tag,
+                    "size_mult": float(critic_res.get("size_mult", 1.0)),
+                    "reason": str(critic_res.get("reason") or ""),
+                    "latency_ms": critic_res.get("latency_ms"),
+                    "error": bool(critic_res.get("error", False)),
+                }
+                if self.event_sink is not None:
+                    try:
+                        self.event_sink(
+                            "LOCAL_CRITIC_VERDICT",
+                            {
+                                "symbol": req.symbol,
+                                "action": ("PYRAMID_ADD" if dca_level_limit is not None else intent.action),
+                                "entry_price": float(entry),
+                                "sl_price": eff_sl,
+                                "tp_price": eff_tp,
+                                **critic_audit,
+                            },
+                        )
+                    except OSError:
+                        pass
                 if critic_res.get("verdict") == "VETO" or float(critic_res.get("size_mult", 1.0)) <= 0.0:
                     return result(
                         False,
                         "LOCAL_CRITIC_VETO",
                         detail=f"LOCAL_CRITIC_VETO: {critic_res.get('reason', 'vetoed')}",
-                        details=critic_res,
+                        details={"critic": critic_audit, **critic_res},
                     )
                 c_mult = float(critic_res.get("size_mult", 1.0))
                 if 0.0 < c_mult < 1.0 and decision.get("margin_vst") is not None:
@@ -1492,13 +1608,21 @@ class DaemonPolicyBridgeServer:
         if not self.dry_run and self.watcher.latest_vst_status:
             self._last_order_status_timestamp = self.watcher.latest_vst_status[0]
         executor.bind_next_execution_context(decision_id, venue_profile=self.venue, live_spread_bps=spread)
+        owned_open_positions = [
+            p for p in (status.get("open_positions") or [])
+            if isinstance(p, Mapping) and str(p.get("symbol") or "").upper() in self.allowed_symbols
+        ]
+        owned_open_orders = [
+            o for o in (status.get("open_orders") or [])
+            if isinstance(o, Mapping) and str(o.get("symbol") or "").upper() in self.allowed_symbols
+        ]
         order = self.bridge.submit_decision(
             lean,
             current_price=ref,
             position_qty=qty,
-            open_positions_count=len(status.get("open_positions") or []),
-            open_positions=status.get("open_positions") or [],
-            open_orders=status.get("open_orders") or [],
+            open_positions_count=len(owned_open_positions),
+            open_positions=owned_open_positions,
+            open_orders=owned_open_orders,
             **({"dca_level_limit": dca_level_limit} if dca_level_limit is not None else {}),
         )
         accepted = order.status not in ("REJECTED", "UNKNOWN", "FAILED")
@@ -1560,6 +1684,7 @@ class DaemonPolicyBridgeServer:
                 "exchange_order_id": order.exchange_order_id or order.client_order_id,
                 "auto_sized": auto_sized,
                 **({"auto_clamped_sl_tp": True, "audit_tag": "AUTO_CLAMPED_SL_TP", "clamp_notes": clamp_notes} if auto_clamped_sl_tp else {}),
+                **({"critic": critic_audit} if critic_audit is not None else {}),
                 **({"risk_at_sl_vst": risk_at_sl_vst} if risk_at_sl_vst is not None else {}),
             } if accepted else None,
         )
@@ -1572,7 +1697,7 @@ class DaemonPolicyBridgeServer:
             ).model_dump(exclude_none=True)
 
         if req.symbol and req.symbol not in self.allowed_symbols:
-            return result(False, "SYMBOL_NOT_ALLOWED", detail=f"Symbol {req.symbol!r} not in allowed universe {sorted(self.allowed_symbols)}")
+            return result(False, "SYMBOL_OUTSIDE_AGENT_SCOPE", detail=f"Symbol {req.symbol!r} outside agent owned scope {sorted(self.allowed_symbols)}")
         if req.kind == "HOLD_ACK":
             value = req.payload.get("hold_blocker_code")
             try:
@@ -1907,8 +2032,13 @@ class DaemonPolicyBridgeServer:
         return 200, {"ok": True, "code": "WAKEUP_SCHEDULED", "wakeup_schedule": dict(self.wakeup_schedule)}
 
     def _normalize_policy_request_data(self, raw_data: Mapping[str, Any]) -> dict[str, Any]:
-        """Normalize common 4B model payload quirks without weakening any risk or Pre-Veto guard."""
+        """Normalize common 4B/8B model payload quirks without weakening any risk or Pre-Veto guard."""
+        self._last_norm_notes = []
+        self._last_chart_meta = {}
         data = dict(raw_data)
+        for ck in ("chart_read", "chart_influence", "chart_used"):
+            if ck in data and data.get(ck) is not None:
+                self._last_chart_meta[ck] = data.pop(ck)
         if not str(data.get("idempotency_key") or "").strip():
             data["idempotency_key"] = f"auto-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
         if not str(data.get("snapshot_id") or "").strip() and self._recent_snapshots:
@@ -1916,6 +2046,9 @@ class DaemonPolicyBridgeServer:
             if (time.monotonic() - latest_ts) <= self.snapshot_max_age_sec:
                 data["snapshot_id"] = latest_sid
         payload = dict(data["payload"]) if isinstance(data.get("payload"), Mapping) else {}
+        for ck in ("chart_read", "chart_influence", "chart_used"):
+            if ck in payload and payload.get(ck) is not None:
+                self._last_chart_meta[ck] = payload.pop(ck)
         trade_keys = set(TradeDecisionV2.model_fields) | {"side"}
         for key in list(data.keys()):
             if key not in ("kind", "idempotency_key", "snapshot_id", "symbol", "payload", "rationale") and key in trade_keys:
@@ -1970,6 +2103,39 @@ class DaemonPolicyBridgeServer:
                 payload["leverage"] = None
             if payload.get("confidence") is None:
                 payload["confidence"] = 0.72
+            elif isinstance(payload.get("confidence"), (int, float)):
+                c_val = float(payload["confidence"])
+                if c_val > 1.0:
+                    if c_val <= 100.0:
+                        c_val = c_val / 100.0
+                    c_val = max(0.0, min(1.0, c_val))
+                    payload["confidence"] = round(c_val, 4)
+                    self._last_norm_notes.append("NORMALIZED_CONFIDENCE")
+                elif c_val < 0.0:
+                    payload["confidence"] = 0.0
+                    self._last_norm_notes.append("NORMALIZED_CONFIDENCE")
+            # Auto-repair inverted OPEN_SHORT / OPEN_LONG brackets before Pydantic validation
+            act_norm = str(payload.get("action") or "").upper()
+            if act_norm in ("OPEN_LONG", "OPEN_SHORT"):
+                p_sl = payload.get("sl_price")
+                p_tp = payload.get("tp_price")
+                p_e = payload.get("entry_price")
+                if p_e is None and self._bundle is not None and top_sym:
+                    p_e = (((self._bundle.contexts_by_symbol or {}).get(top_sym) or {}).get("market_snapshot") or {}).get("last_price")
+                if isinstance(p_e, (int, float)) and isinstance(p_sl, (int, float)) and isinstance(p_tp, (int, float)) and float(p_e) > 0:
+                    fe, fsl, ftp = float(p_e), float(p_sl), float(p_tp)
+                    if act_norm == "OPEN_SHORT" and not (ftp < fe < fsl):
+                        sl_d = abs(fe - fsl) if abs(fe - fsl) > 0 else fe * 0.004
+                        tp_d = abs(ftp - fe) if abs(ftp - fe) > 0 else 1.8 * sl_d
+                        payload["sl_price"] = round(fe + sl_d, 6)
+                        payload["tp_price"] = round(max(fe - tp_d, fe * 0.1), 6)
+                        self._last_norm_notes.append("AUTO_REPAIRED_INVERTED_BRACKET")
+                    elif act_norm == "OPEN_LONG" and not (fsl < fe < ftp):
+                        sl_d = abs(fe - fsl) if abs(fe - fsl) > 0 else fe * 0.004
+                        tp_d = abs(ftp - fe) if abs(ftp - fe) > 0 else 1.8 * sl_d
+                        payload["sl_price"] = round(max(fe - sl_d, fe * 0.1), 6)
+                        payload["tp_price"] = round(fe + tp_d, 6)
+                        self._last_norm_notes.append("AUTO_REPAIRED_INVERTED_BRACKET")
             rationale_txt = str(data.get("rationale") or "").strip()[:140]
             reg_txt = str(payload.get("regime_read") or "").strip()
             if len(reg_txt) < 8:
@@ -2061,8 +2227,16 @@ class DaemonPolicyBridgeServer:
                 self._results.popitem(last=False)
         if self.event_sink is not None:
             try:
-                self.event_sink("DIRECTOR_MUTATION", {"kind": req.kind, "symbol": req.symbol,
-                                                     "snapshot_id": req.snapshot_id, **response})
+                self.event_sink(
+                    "DIRECTOR_MUTATION",
+                    {
+                        "kind": req.kind,
+                        "symbol": req.symbol,
+                        "snapshot_id": req.snapshot_id,
+                        **self._last_chart_meta,
+                        **response,
+                    },
+                )
             except OSError:
                 pass
         return status, response
