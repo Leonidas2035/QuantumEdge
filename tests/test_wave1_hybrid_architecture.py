@@ -1633,3 +1633,57 @@ def test_32h_audit_p0_p1_p2_fixes_and_3setup_playbook(tmp_path: Path, monkeypatc
     for setup_name in ("S1_VWAP_PULLBACK", "S2_SWEEP_REVERSAL", "S3_RANGE_EXTREME"):
         assert setup_name in p0
     assert len(p0.split()) < 400
+
+
+def test_qe_start_sh_cli_flags_pass_validate_shark_startup() -> None:
+    """Ensure scripts/qe_start.sh 3-symbol isolated CLI flags pass validate_shark_startup() cleanly."""
+    import pytest
+    from tools.run_vst_session import build_parser, validate_shark_startup
+
+    script_text = (Path(__file__).resolve().parents[1] / "scripts" / "qe_start.sh").read_text()
+    assert "--max-open-legs 14" not in script_text
+    assert '--max-open-legs "$MAX_OPEN_LEGS"' in script_text
+
+    parser = build_parser()
+    owned_symbols = ["BNBUSDT", "LINKUSDT", "AAVEUSDT"]
+    args = parser.parse_args([
+        "--live-vst",
+        "--mode", "event-driven",
+        "--director-mode", "external-tui",
+        "--policy-bridge-port", "8765",
+        "--trading-style", "shark-lock-ddn",
+        "--margin-mode", "CROSS",
+        "--symbols", ",".join(owned_symbols),
+        "--anchor-symbols", "BTCUSDT",
+        "--allocated-budget-vst", "10000",
+        "--duration-minutes", "185",
+        "--cycle-interval-sec", "60",
+        "--min-wakeup-interval-sec", "30",
+        "--protection-interval-sec", "5",
+        "--protection-idle-interval-sec", "10",
+        "--max-leverage", "25",
+        "--shark-margin-vst", "400",
+        "--max-margin-vst", "400",
+        "--max-notional-vst", "10000",
+        "--max-open-legs", "6",
+        "--pair-capital-budget-vst", "1000",
+        "--risk-per-trade-r-pct", "0.05",
+        "--max-risk-vst", "80",
+        "--max-effective-leverage-per-pair", "10",
+        "--max-pair-loss-vst", "200",
+        "--snapshot-format", "v45",
+        "--enable-external-signal-feeds",
+        "--stale-limit-hard-ttl-sec", "7200",
+        "--limit-runaway-bps", "45",
+        "--no-new-entries-before-end-min", "20",
+        "--enable-coingecko",
+        "--close-on-exit",
+        "--close-on-crash",
+    ])
+    # Must succeed with zero exceptions for 3 owned symbols
+    validate_shark_startup(args, owned_symbols)
+
+    # Verify self-diagnosing ValueError if stale --max-open-legs 14 is ever passed for 3 symbols
+    args.max_open_legs = 14
+    with pytest.raises(ValueError, match="max_open_legs=14 > max_allowed=6"):
+        validate_shark_startup(args, owned_symbols)
