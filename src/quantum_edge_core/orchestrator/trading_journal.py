@@ -506,7 +506,31 @@ class TradingJournal:
             "recent_closed": recent_closed,
         }
 
+    def _merge_from_disk(self) -> None:
+        """Merge newer/missing entries from shared `trading_journal.json` so multi-process writers never wipe each other."""
+        if not self.json_path.is_file():
+            return
+        try:
+            raw = json.loads(self.json_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        disk_entries = raw.get("entries")
+        items: list[Mapping[str, Any]] = []
+        if isinstance(disk_entries, list):
+            items = [x for x in disk_entries if isinstance(x, Mapping)]
+        elif isinstance(disk_entries, Mapping):
+            items = [x for x in disk_entries.values() if isinstance(x, Mapping)]
+        for payload in items:
+            try:
+                disk_ent = JournalEntry.model_validate(dict(payload))
+            except Exception:
+                continue
+            mem_ent = self._entries.get(disk_ent.plan_id)
+            if mem_ent is None or str(disk_ent.updated_at_utc) >= str(mem_ent.updated_at_utc):
+                self._entries[disk_ent.plan_id] = disk_ent
+
     def render_markdown(self) -> str:
+        self._merge_from_disk()
         active = self.list_active_entries()
         closed = [
             e
@@ -587,6 +611,7 @@ class TradingJournal:
         backup_dir: Path | str | None = None,
     ) -> dict[str, Any]:
         """Persist state & optional durable backup before rotating Hermes context window."""
+        self._merge_from_disk()
         rec = {
             "epoch": int(epoch),
             "ts_utc": _utc_now_iso(),

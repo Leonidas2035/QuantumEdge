@@ -536,27 +536,53 @@ class LockPolicyValidator:
         return True, "OK"
 
     @staticmethod
-    def evaluate_kill_switches(*, is_sandbox, cross_risk_pct=0., min_liq_distance_pct=None,
-                               velocity_bps_per_sec=0., market_lag_ms=0,
-                               funding_burn_24h_pct_eq=0., lock_age_hours=0.,
-                               pair_net_loss_vst: float = 0.0,
-                               max_pair_loss_vst: float | None = None):
+    def evaluate_kill_switch_detail(*, is_sandbox, cross_risk_pct=0., min_liq_distance_pct=None,
+                                    velocity_bps_per_sec=0., market_lag_ms=0,
+                                    funding_burn_24h_pct_eq=0., lock_age_hours=0.,
+                                    pair_net_loss_vst: float = 0.0,
+                                    max_pair_loss_vst: float | None = None) -> tuple[str | None, str]:
         values = [cross_risk_pct,velocity_bps_per_sec,market_lag_ms,funding_burn_24h_pct_eq,lock_age_hours,pair_net_loss_vst]
         if min_liq_distance_pct is not None:
             values.append(min_liq_distance_pct)
         if max_pair_loss_vst is not None:
             values.append(max_pair_loss_vst)
         if not all(math.isfinite(float(v)) for v in values):
-            return "PANIC_LOCK"
+            return "PANIC_LOCK", "non_finite_metric"
         if max_pair_loss_vst is not None and float(max_pair_loss_vst) > 0.0 and float(pair_net_loss_vst) <= -float(max_pair_loss_vst):
-            return "FORCE_EXIT"
-        if funding_burn_24h_pct_eq>.35 or lock_age_hours>(24 if is_sandbox else 12):
-            return "FORCE_EXIT"
-        if (cross_risk_pct >= (45 if is_sandbox else 30)
-                or min_liq_distance_pct is not None and min_liq_distance_pct<3
-                or velocity_bps_per_sec>50 or market_lag_ms>5000):
-            return "PANIC_LOCK"
-        return None
+            return "FORCE_EXIT", f"pair_loss={float(pair_net_loss_vst):.2f}<=-{float(max_pair_loss_vst):.2f}"
+        if funding_burn_24h_pct_eq > .35:
+            return "FORCE_EXIT", f"funding_burn={float(funding_burn_24h_pct_eq):.3f}%>0.35%"
+        age_limit = 24 if is_sandbox else 12
+        if lock_age_hours > age_limit:
+            return "FORCE_EXIT", f"lock_age={float(lock_age_hours):.1f}h>{age_limit}h"
+        if cross_risk_pct >= (45 if is_sandbox else 30):
+            return "PANIC_LOCK", f"cross_risk={float(cross_risk_pct):.1f}%"
+        if min_liq_distance_pct is not None and min_liq_distance_pct < 3:
+            return "PANIC_LOCK", f"liq_dist={float(min_liq_distance_pct):.2f}%<3%"
+        if velocity_bps_per_sec > 50:
+            return "PANIC_LOCK", f"velocity={float(velocity_bps_per_sec):.1f}bps/s"
+        if market_lag_ms > 5000:
+            return "PANIC_LOCK", f"market_lag={int(market_lag_ms)}ms"
+        return None, ""
+
+    @staticmethod
+    def evaluate_kill_switches(*, is_sandbox, cross_risk_pct=0., min_liq_distance_pct=None,
+                               velocity_bps_per_sec=0., market_lag_ms=0,
+                               funding_burn_24h_pct_eq=0., lock_age_hours=0.,
+                               pair_net_loss_vst: float = 0.0,
+                               max_pair_loss_vst: float | None = None):
+        kill, _ = LockPolicyValidator.evaluate_kill_switch_detail(
+            is_sandbox=is_sandbox,
+            cross_risk_pct=cross_risk_pct,
+            min_liq_distance_pct=min_liq_distance_pct,
+            velocity_bps_per_sec=velocity_bps_per_sec,
+            market_lag_ms=market_lag_ms,
+            funding_burn_24h_pct_eq=funding_burn_24h_pct_eq,
+            lock_age_hours=lock_age_hours,
+            pair_net_loss_vst=pair_net_loss_vst,
+            max_pair_loss_vst=max_pair_loss_vst,
+        )
+        return kill
 
 
 class LockDDNController:
@@ -571,6 +597,7 @@ class LockDDNController:
         self.price_history = {}
         self.actions = deque()
         self.last_reason = "INIT"
+        self.last_kill_detail = ""
 
     def _post_only_price(self, symbol, action, target_px, best_bid, best_ask):
         if not all(math.isfinite(v) and v>0 for v in (target_px,best_bid,best_ask)) or best_bid>=best_ask:
@@ -680,15 +707,26 @@ class LockDDNController:
             if max_pair_loss_vst is not None
             else getattr(self.config, "max_pair_loss_vst", None)
         )
-        kill=LockPolicyValidator.evaluate_kill_switches(is_sandbox=self.venue.is_sandbox,
+        is_dual_lock = bool(snap.long_qty > 0 and snap.short_qty > 0)
+        eff_lock_age_hours = float(lock_age_hours) if is_dual_lock else 0.0
+        kill, kill_detail = LockPolicyValidator.evaluate_kill_switch_detail(is_sandbox=self.venue.is_sandbox,
             cross_risk_pct=cross_risk_pct,min_liq_distance_pct=min_liq_distance_pct,
             market_lag_ms=market_lag_ms,velocity_bps_per_sec=velocity_bps_per_sec,
-            funding_burn_24h_pct_eq=funding_burn_24h_pct_eq,lock_age_hours=lock_age_hours,
+            funding_burn_24h_pct_eq=funding_burn_24h_pct_eq if is_dual_lock else 0.0,
+            lock_age_hours=eff_lock_age_hours,
             pair_net_loss_vst=eff_pair_loss,max_pair_loss_vst=eff_max_pair_loss)
+        self.last_kill_detail = kill_detail
         group=group or {}
         if kill=="FORCE_EXIT":
-            return [plan for side,qty in (("LONG",snap.long_qty),("SHORT",snap.short_qty)) if qty > 0
-                    for plan in self._plan(snap,"CLOSE_"+side,qty,mark_price,best_bid,best_ask,kill,spread_bps,group,now_ms,market=True)]
+            # Normal single-leg directional positions (no opposing hedge leg) MUST NEVER be killed by LOCK_FORCE_EXIT
+            # unless there is true emergency liquidation proximity (< 3%).
+            imminent_liq = min_liq_distance_pct is not None and float(min_liq_distance_pct) < 3.0
+            if not is_dual_lock and not imminent_liq:
+                self.last_reason = "SINGLE_LEG_FORCE_EXIT_SUPPRESSED"
+                self.last_kill_detail = ""
+            else:
+                return [plan for side,qty in (("LONG",snap.long_qty),("SHORT",snap.short_qty)) if qty > 0
+                        for plan in self._plan(snap,"CLOSE_"+side,qty,mark_price,best_bid,best_ask,kill,spread_bps,group,now_ms,market=True)]
         if kill=="PANIC_LOCK":
             if now_ms-self.last_panic.get(snap.symbol,-10**15)<self.config.panic_cooldown_ms:
                 self.last_reason="PANIC_COOLDOWN"

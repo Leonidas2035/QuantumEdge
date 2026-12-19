@@ -303,3 +303,84 @@ def test_vst_entry_order_leverage_is_counted_in_shared_margin():
     positions, pending = LeanExecutor._snapshot_margin([], [order])
     assert positions == {}
     assert pending == 520
+
+
+def test_xrp_vst_market_source_caches_ohlcv_and_recovers_from_100410_rate_limit(tmp_path):
+    from unittest.mock import patch
+    from types import SimpleNamespace
+    from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig
+    from tools.run_xrp_dca_hedge import (
+        ReplayVenue,
+        VstMarketSource,
+        build_parser,
+        parse_rate_limit_backoff_sec,
+        run as run_xrp_session,
+    )
+
+    # 1) parse_rate_limit_backoff_sec parses 100410 messages and clamps cleanly to [15, 300]
+    assert parse_rate_limit_backoff_sec(RuntimeError('bingx {"code":100410,"msg":"Rate limit exceeded, retry in 42s"}')) == 42.0
+    assert parse_rate_limit_backoff_sec(RuntimeError('bingx {"code":100410,"msg":"Rate limit exceeded"}')) == 60.0
+    assert parse_rate_limit_backoff_sec(RuntimeError('bingx {"code":100410,"msg":"Rate limit exceeded in 5s"}')) == 15.0
+    assert parse_rate_limit_backoff_sec(ValueError("unrelated error")) is None
+
+    # 2) VstMarketSource caches 1m (20s), 5m (60s), and BTC 15m (30s) across rapid 2s ticks
+    ohlcv_calls: list[tuple[str, str]] = []
+
+    class _FakeBingX:
+        def fetch_ohlcv(self, sym, timeframe="1m", limit=160):
+            ohlcv_calls.append((sym, timeframe))
+            base_ts = int(1_797_000_000_000)
+            return [[base_ts + i * 60_000, 0.75, 0.76, 0.74, 0.755, 100.0] for i in range(max(2, min(limit, 10)))]
+        def fetch_open_orders(self):
+            return []
+        def fetch_trades(self, sym, limit=100):
+            return []
+
+    cfg = DynDCAConfig(max_allowed_spread_bps=35.0, max_spread_grid_ratio=0.85)
+    src = VstMarketSource(_FakeBingX(), cfg, ohlcv_1m_ttl_sec=20.0, ohlcv_5m_ttl_sec=60.0, btc_15m_ttl_sec=30.0)
+    fake_status = {"open_positions": [], "open_orders": [], "balance_vst": {"free": 1000.0, "equity": 1000.0}}
+
+    def _fake_full_ctx(client, symbol, *, timeframes, ohlcv_limit, ohlcv_cache, **kwargs):
+        bars_map = {}
+        for tf in timeframes:
+            cached = ohlcv_cache.get(symbol, tf, ohlcv_limit)
+            if cached is None:
+                raw = client.fetch_ohlcv(symbol, timeframe=tf, limit=ohlcv_limit)
+                cached = [{"ts": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5]} for r in raw]
+                ohlcv_cache.put(symbol, tf, ohlcv_limit, cached)
+            bars_map[tf] = cached
+        return SimpleNamespace(
+            ohlcv_by_tf=bars_map,
+            market_snapshot=SimpleNamespace(last_price=0.755),
+            orderbook={"bids": [[0.754, 100.0]], "asks": [[0.756, 100.0]]},
+            derivatives={"oi_history": [], "funding_rate": 0.0},
+            account_state={"free_margin_vst": 1000.0},
+        )
+
+    with patch("tools.run_xrp_dca_hedge.fetch_vst_status", return_value=fake_status), \
+         patch("tools.run_xrp_dca_hedge.fetch_full_vst_context", side_effect=_fake_full_ctx):
+        src.snapshot()
+        src.snapshot()
+        src.snapshot()
+    # Across 3 rapid snapshots, 1m, 5m, and BTC 15m were each fetched ONLY ONCE (cached!)
+    assert len(ohlcv_calls) == 3, ohlcv_calls
+
+    # 3) Session loop recovers cleanly from simulated 100410 Rate Limit error without crashing
+    tick_calls = {"n": 0}
+    orig_tick_at = ReplayVenue.tick_at
+
+    def _flaky_tick_at(self, price: float):
+        tick_calls["n"] += 1
+        if tick_calls["n"] == 1:
+            raise RuntimeError('bingx {"code":100410,"msg":"Rate limit exceeded, retry in 15s"}')
+        return orig_tick_at(self, price)
+
+    async def _fast_wait_for(coro, timeout=None):
+        coro.close()
+        raise TimeoutError()
+
+    args = build_parser().parse_args(["--dry-run", "--duration-minutes", "0.005", "--tick-interval-sec", "0.001"])
+    with patch.object(ReplayVenue, "tick_at", _flaky_tick_at), \
+         patch("tools.run_xrp_dca_hedge.asyncio.wait_for", side_effect=_fast_wait_for):
+        asyncio.run(run_xrp_session(args, tmp_path))
+    assert tick_calls["n"] >= 2

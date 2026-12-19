@@ -1854,3 +1854,122 @@ def test_live_hour1_gaps_exchange_close_pre_critic_guards_and_xrp_hurst(tmp_path
     )
     assert prop_blk.action == "HOLD" and prop_blk.reason == "HURST_ENTRY_FILTER", prop_blk
     planner.close()
+
+
+def test_p0_single_leg_never_triggers_lock_force_exit_journal_persists_and_3pair_prompt(tmp_path: Path) -> None:
+    """Regression suite for 10:27:32Z live P0/P1 bugs:
+    1) Fresh single-leg BNBUSDT LONG with SL/TP NEVER triggers LOCK_FORCE_EXIT even with a 61h-old stale lock_groups row;
+    2) Watcher/exchange close persists a CLOSED row in trading_journal.md and survives director compaction checkpoint;
+    3) run_hermes_live_director.py wakeup prompts reference only owned 3 pairs & 1.75R-2.0R (never 'УСІ 7 пар' or '1.35R').
+    """
+    import asyncio
+    import time
+    from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderLedger
+    from quantum_edge_core.lock_bot.ddn.config import LockDDNConfig
+    from quantum_edge_core.lock_bot.ddn.engine import LockDDNController
+    from quantum_edge_core.orchestrator.trading_journal import TradingJournal
+    from tools.run_hermes_live_director import HermesLiveDirectorOrchestrator
+
+    from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
+
+    # 1) Stale 61h lock_groups row in orders.sqlite3 MUST NOT trigger LOCK_FORCE_EXIT on a single-leg BNBUSDT LONG!
+    server, _w0, journal = _build_bridge(tmp_path / "p0_lfe_bridge")
+    server.allowed_symbols = frozenset({"BNBUSDT", "LINKUSDT", "AAVEUSDT"})
+    watcher = PositionProtectionWatcher(
+        server.bridge.executor.exchange_client,
+        server.bridge,
+        allowed_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+        venue_profile=server.venue,
+        lock_ledger=server.ledger,
+        lock_ddn_config=LockDDNConfig(),
+        trading_style="shark-lock-ddn",
+        margin_mode="CROSS",
+        allow_hedge=True,
+        dry_run=False,
+    )
+
+    now_ms = int(time.time() * 1000)
+    stale_61h_ms = now_ms - int(61.2 * 3600 * 1000)
+    watcher.lock_ledger.ensure_lock_group("BNBUSDT", "LONG", 5818.6, stale_61h_ms)
+
+    single_leg_status = {
+        "sandbox": True,
+        "status_complete": True,
+        "balance_vst": {"free": 260_000.0, "total": 260_000.0, "equity": 260_000.0},
+        "open_positions": [{
+            "symbol": "BNBUSDT",
+            "side": "long",
+            "positionSide": "LONG",
+            "contracts": 6.48,
+            "entry_price": 454.6,
+            "mark_price": 454.2,
+            "unrealized_pnl": -2.59,
+            "leverage": 10.0,
+        }],
+        "open_orders": [
+            {"id": "qe-sl-bnb", "clientOrderId": "qe-sl-bnb", "symbol": "BNBUSDT", "rawType": "STOP_MARKET", "positionSide": "LONG", "reduceOnly": True, "stopPrice": 450.9},
+            {"id": "qe-tp-bnb", "clientOrderId": "qe-tp-bnb", "symbol": "BNBUSDT", "rawType": "TAKE_PROFIT_MARKET", "positionSide": "LONG", "reduceOnly": True, "stopPrice": 461.26},
+        ],
+        "market_data": {
+            "BNBUSDT": {
+                "mark_price": 454.2,
+                "best_bid": 453.8,
+                "best_ask": 454.7,
+                "spread_bps": 19.8,
+                "atr_15m_bps": 42.0,
+                "timestamp_ms": now_ms,
+                "atr_observed_at_ms": now_ms,
+            }
+        },
+    }
+    ddn_res = asyncio.run(
+        watcher._check_lock_ddn(
+            single_leg_status,
+            single_leg_status["open_positions"],
+            single_leg_status["open_orders"],
+        )
+    )
+    assert not any("LOCK_FORCE_EXIT" in str(a) for a in ddn_res["actions"]), ddn_res["actions"]
+
+    # 2) Exchange close persists CLOSED row in trading_journal.md & survives cross-process director compaction
+    journal.upsert_entry({
+        "plan_id": "auto-bnbusdt-1797675936-ebc1",
+        "symbol": "BNBUSDT",
+        "tactic": "S1_VWAP_PULLBACK",
+        "status": "ACTIVE",
+        "side": "LONG",
+        "entry_price": 454.6,
+        "sl_price": 450.9,
+        "tp_price": 461.26,
+        "risk_1r_vst": 24.0,
+    }, owner="system")
+    server.record_exchange_close("BNBUSDT", "LONG", -5.49, "SL_HIT", time.time(), close_id="close-bnb-1")
+    # Simulate separate director process holding an empty in-memory TradingJournal on the same ram_dir
+    director_journal = TradingJournal(ram_dir=journal.ram_dir)
+    director_journal._entries.clear()  # Simulate stale pre-order director process memory
+    director_journal.record_compaction_checkpoint(
+        epoch=1,
+        previous_session_id="qe-live-director-e001",
+        next_session_id="qe-live-director-e002",
+        wakeups_count=1,
+        cumulative_tokens=5000,
+        reason="TEST_COMPACT",
+        backup_dir=tmp_path / "j_backup",
+    )
+    md_after = journal.md_path.read_text(encoding="utf-8")
+    assert "Completed/Cancelled:** `1`" in md_after, md_after
+    assert "auto-bnbusdt-1797675936-ebc1" in md_after and "`CLOSED`" in md_after, md_after
+
+    # 3) Wakeup prompts in run_hermes_live_director.py no longer mention 'УСІ 7 пар' or '1.35R'
+    director = HermesLiveDirectorOrchestrator(
+        journal=director_journal,
+        owned_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+        anchor_symbols=("BTCUSDT",),
+    )
+    boot_prompt = director.build_wakeup_prompt("INITIAL_SESSION_START", is_fresh_epoch=True)
+    alarm_prompt = director.build_wakeup_prompt("TIMER_EXPIRED:60s", is_fresh_epoch=False)
+    for txt in (boot_prompt, alarm_prompt):
+        assert "УСІ 7 пар" not in txt
+        assert "1.35R" not in txt
+        assert "BNBUSDT, LINKUSDT, AAVEUSDT" in txt
+        assert "S1_VWAP_PULLBACK" in txt and "S2_SWEEP_REVERSAL" in txt and "S3_RANGE_EXTREME" in txt

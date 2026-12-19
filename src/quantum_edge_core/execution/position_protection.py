@@ -233,7 +233,7 @@ class PositionProtectionWatcher:
                 "SELECT * FROM lock_working_orders WHERE symbol=? AND status IN ('PENDING','SUBMITTED','UNKNOWN')",
                 (symbol,))]
 
-    async def _submit_lock_plan(self, plan, *, mark, positions, orders, now_ms, created_ms=None, reprice_count=0):
+    async def _submit_lock_plan(self, plan, *, mark, positions, orders, now_ms, created_ms=None, reprice_count=0, kill_reason: str = ""):
         if self.dry_run:
             return f"DRY_{plan.reason}:{plan.symbol}:{plan.action}"
         if plan.reason not in ("PANIC_LOCK", "FORCE_EXIT"):
@@ -303,6 +303,29 @@ class PositionProtectionWatcher:
         tag = {"ALLOW_STEP":"LOCK_DDN_STEP","PROFIT_FUNDED_TRIM":"LOCK_PROFIT_TRIM",
                "PANIC_LOCK":"LOCK_PANIC_LOCK","CLEAN_PROFIT_EXIT":"LOCK_CLEAN_EXIT",
                "FORCE_EXIT":"LOCK_FORCE_EXIT"}.get(plan.reason,plan.reason)
+        if result.status == "FILLED" and plan.action in ("CLOSE_LONG", "CLOSE_SHORT") and self.on_exchange_close is not None:
+            est_pnl = next(
+                (
+                    float(p.get("unrealized_pnl") or 0.0)
+                    for p in positions
+                    if str(p.get("symbol") or "").upper() == str(plan.symbol).upper()
+                    and str(p.get("positionSide") or p.get("side") or "").upper() == side
+                ),
+                0.0,
+            )
+            try:
+                self.on_exchange_close(
+                    str(plan.symbol).upper(),
+                    side,
+                    est_pnl,
+                    tag,
+                    now_ms / 1000.0,
+                    close_id=str(result.exchange_order_id or decision_id),
+                )
+            except Exception:
+                pass
+        if tag == "LOCK_FORCE_EXIT" and kill_reason:
+            return f"{tag}:{plan.symbol}:{side}:{result.status}:reason={kill_reason}"
         return f"{tag}:{plan.symbol}:{side}:{result.status}"
 
     async def _check_lock_ddn(self,status,positions,orders):
@@ -429,8 +452,9 @@ class PositionProtectionWatcher:
                 policy=json.loads(group["policy_json"]) if group.get("policy_json") else None
             except (ValueError,TypeError):
                 policy={"mode":"INVALID"}
+            dual = snap.long_qty > 0 and snap.short_qty > 0
             opened = group.get("lock_opened_ts_ms") or 0
-            lock_age = max(0., (now_ms-opened)/3600000) if opened > 0 else 0.
+            lock_age = max(0., (now_ms-opened)/3600000) if (dual and opened > 0) else 0.
             # Feed failure disables ordinary entries. Independent account switches still run.
             # The controller uses a 5s reference window. The watcher validates venue-specific
             # freshness first and preserves the measured age in its telemetry.
@@ -439,9 +463,9 @@ class PositionProtectionWatcher:
                 now_ms=now_ms,spread_bps=spread,pending_working_delta_0=pending,working_orders=len(working),
                 group=group,policy=policy,cross_risk_pct=cross_risk,
                 min_liq_distance_pct=min(liq_distances) if liq_distances else None,
-                market_lag_ms=controller_lag,funding_burn_24h_pct_eq=funding_burn,
+                market_lag_ms=controller_lag,funding_burn_24h_pct_eq=funding_burn if dual else 0.0,
                 lock_age_hours=lock_age,normal_enabled=book_ok)
-            dual = snap.long_qty > 0 and snap.short_qty > 0
+            kill_detail = str(getattr(controller, "last_kill_detail", "") or "")
             seen = getattr(self, "_dual_lock_symbols", set())
             if dual:
                 seen.add(symbol)
@@ -454,6 +478,10 @@ class PositionProtectionWatcher:
                 actions.append(f"ORPHAN_HEDGE_DETECTED:{symbol}")
                 plans = []
             self._dual_lock_symbols = seen
+            if not dual:
+                imminent_liq_single = bool(liq_distances and min(liq_distances) < 3.0)
+                if not imminent_liq_single:
+                    plans = [p for p in plans if p.reason != "FORCE_EXIT"]
             if book_ok and controller.last_reason=="SINGLE_LEG" and symbol not in getattr(self, "_orphan_symbols", set()):
                 plans=controller.evaluate_single_leg_adaptive_hedge(snap,mark_price=mark,best_bid=bid,
                     best_ask=ask,atr_15m_bps=float(atr),spread_bps=spread,now_ms=now_ms,
@@ -464,7 +492,7 @@ class PositionProtectionWatcher:
                          (plan.reason == "PANIC_LOCK" and (cross_risk >= (45 if self.venue_profile.is_sandbox else 30) or imminent_liq))]
             for plan in plans:
                 actions.append(await self._submit_lock_plan(plan,mark=mark,positions=positions,orders=orders,
-                                                           now_ms=now_ms))
+                                                           now_ms=now_ms,kill_reason=kill_detail if plan.reason=="FORCE_EXIT" else ""))
         self.last_mode="ACTIVE" if positions or orders else "IDLE"
         self.next_sleep_sec=self.interval_sec if positions or orders else self.idle_interval_sec
         return {"actions":actions,"watcher_mode":self.last_mode,"open_positions":len(positions),

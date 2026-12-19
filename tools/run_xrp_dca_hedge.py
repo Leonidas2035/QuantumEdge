@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import logging
 import math
+import re
 import signal
 import sys
 import time
@@ -87,13 +88,60 @@ class ReplayVenue:
                           bars_1m=bars, bars_5m=bars)
 
 
+def parse_rate_limit_backoff_sec(exc: BaseException, *, now_ts: float | None = None) -> float | None:
+    """Detect BingX 100410 / HTTP 429 rate-limit exceptions and return clamped backoff seconds (15..300, default 60)."""
+    msg = str(exc or "")
+    cls_name = type(exc).__name__.lower()
+    low = msg.lower()
+    is_rl = (
+        "100410" in msg
+        or "rate limit" in low
+        or "ratelimit" in cls_name
+        or "too many requests" in low
+        or "429" in msg
+    )
+    if not is_rl:
+        return None
+    wait_sec = 60.0
+    m_sec = re.search(r"\bin\s+(\d+(?:\.\d+)?)\s*s(?:ec|econds?)?\b", low)
+    if m_sec:
+        wait_sec = float(m_sec.group(1))
+    else:
+        m_ms = re.search(r"(\d{13})", msg)
+        if m_ms:
+            now_s = time.time() if now_ts is None else float(now_ts)
+            target_s = float(m_ms.group(1)) / 1000.0
+            if target_s > now_s:
+                wait_sec = target_s - now_s
+        else:
+            m_after = re.search(r"retry[^0-9]{0,12}(\d+(?:\.\d+)?)", low)
+            if m_after:
+                val = float(m_after.group(1))
+                if val < 10_000:
+                    wait_sec = val
+    return min(300.0, max(15.0, float(wait_sec)))
+
+
 class VstMarketSource:
-    def __init__(self, client, config: DynDCAConfig):
+    def __init__(
+        self,
+        client,
+        config: DynDCAConfig,
+        *,
+        ohlcv_1m_ttl_sec: float = 20.0,
+        ohlcv_5m_ttl_sec: float = 60.0,
+        btc_15m_ttl_sec: float = 30.0,
+    ):
         self.client, self.config = client, config
         self.symbol = to_ccxt_swap_symbol(config.symbol)
         self.limiter = BingXRestRateLimiter()
-        self.ohlcv = OhlcvRamTtlCache()
+        self.ohlcv = OhlcvRamTtlCache(
+            ttl_by_tf={"1m": float(ohlcv_1m_ttl_sec), "5m": float(ohlcv_5m_ttl_sec), "15m": 60.0}
+        )
         self.oi = OiRamHistoryBuffer()
+        self._btc_15m_ttl_sec = float(btc_15m_ttl_sec)
+        self._btc_15m_cached_at: float = -math.inf
+        self._btc_15m_bps_cached: float = 0.0
 
     def snapshot(self) -> MarketTick:
         status = fetch_vst_status(self.client, fallback_symbols=(self.config.symbol,),
@@ -106,9 +154,13 @@ class VstMarketSource:
             ohlcv_limit=160, include_analytics=False, shared_vst_status=status, rate_limiter=self.limiter,
             ohlcv_cache=self.ohlcv, oi_buffer=self.oi)
         trades = self.limiter.call_with_rate_limit(self.client.fetch_trades, self.symbol, limit=100)
-        btc = self.limiter.call_with_rate_limit(
-            self.client.fetch_ohlcv, to_ccxt_swap_symbol("BTCUSDT"), timeframe="15m", limit=2)
-        btc_bps = (btc[-1][4] / btc[-2][4] - 1) * 10000 if len(btc) >= 2 else 0
+        now_mono = time.monotonic()
+        if (now_mono - self._btc_15m_cached_at) >= self._btc_15m_ttl_sec:
+            btc = self.limiter.call_with_rate_limit(
+                self.client.fetch_ohlcv, to_ccxt_swap_symbol("BTCUSDT"), timeframe="15m", limit=2)
+            self._btc_15m_bps_cached = (btc[-1][4] / btc[-2][4] - 1) * 10000 if len(btc) >= 2 else 0.0
+            self._btc_15m_cached_at = now_mono
+        btc_bps = self._btc_15m_bps_cached
         now_ms = time.time() * 1000
         bars = {tf: [bar for bar in ctx.ohlcv_by_tf.get(tf, []) if bar["ts"] + interval <= now_ms]
                 for tf, interval in (("1m", 60000), ("5m", 300000))}
@@ -232,14 +284,31 @@ async def run(args, path: Path) -> None:
     last_heartbeat_ts = -math.inf
     try:
         while not stop.is_set() and loop.time() < deadline:
-            tick = await asyncio.to_thread(snapshot)
-            if stop.is_set():
-                break
-            if first:
-                print(f"[START] XRPUSDT mode={'VST' if network else 'DRY_RUN'} "
-                      f"spread_bps={tick.spread_bps:.2f} budget_vst={config.capital_budget_vst}", flush=True)
-                first = False
-            action = await service.step(tick)
+            try:
+                tick = await asyncio.to_thread(snapshot)
+                if stop.is_set():
+                    break
+                if first:
+                    print(f"[START] XRPUSDT mode={'VST' if network else 'DRY_RUN'} "
+                          f"spread_bps={tick.spread_bps:.2f} budget_vst={config.capital_budget_vst}", flush=True)
+                    first = False
+                action = await service.step(tick)
+            except Exception as exc:
+                backoff_s = parse_rate_limit_backoff_sec(exc)
+                if backoff_s is None:
+                    raise
+                print(
+                    f"[XRP] RATE_LIMIT_BACKOFF code=100410 sleep={int(round(backoff_s))}s",
+                    flush=True,
+                )
+                try:
+                    await asyncio.wait_for(
+                        stop.wait(),
+                        timeout=min(backoff_s, max(0.0, deadline - loop.time())),
+                    )
+                except TimeoutError:
+                    pass
+                continue
             now_mono = loop.time()
             if action != last_action or (now_mono - last_heartbeat_ts) >= 60.0:
                 feats = getattr(service, "last_features", None) or {}

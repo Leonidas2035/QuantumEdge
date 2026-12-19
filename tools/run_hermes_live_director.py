@@ -367,6 +367,9 @@ class HermesLiveDirectorOrchestrator:
     backup_reports_dir: Path | None = REPO_ROOT / "reports" / "hermes_journal_backups"
     turn_runner: Callable[[str, str, Path], tuple[int, int]] | None = None
     mission_prompt: str = ""
+    owned_symbols: tuple[str, ...] = ("BNBUSDT", "LINKUSDT", "AAVEUSDT")
+    anchor_symbols: tuple[str, ...] = ("BTCUSDT",)
+    context_length: int = 16_384
 
     epoch: int = 1
     wakeups_in_epoch: int = 0
@@ -393,27 +396,30 @@ class HermesLiveDirectorOrchestrator:
     ) -> str:
         alarms_line = f"\nALARMS_5S|{';'.join(str(a)[:64] for a in alarms_5s[:4])}" if alarms_5s else ""
         mission_line = f"\n[OPERATOR MISSION]: {self.mission_prompt.strip()}" if self.mission_prompt.strip() else ""
+        owned_csv = ", ".join(self.owned_symbols) if self.owned_symbols else "BNBUSDT, LINKUSDT, AAVEUSDT"
+        anchor_csv = ", ".join(self.anchor_symbols) if self.anchor_symbols else "BTCUSDT"
         if is_fresh_epoch:
             journal_md = self.journal.render_markdown()
             p0_v45 = build_p0_v45_constitution()
             return (
                 f"[BOOTSTRAP EPOCH #{self.epoch} | SESSION={self.current_session_id} | WAKE_REASON={wake_reason}]{alarms_line}{mission_line}\n"
                 f"{p0_v45}\n\n"
-                "На початку епохи завантаж/опиши ОДРАЗУ всі 3 MCP-тули (`qe_get_snapshot`, `qe_submit_policy`, `qe_schedule_wakeup`), потім виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `v45_p2_dynamic` (`PAIR_V2` + `T5M`).\n"
-                "ВАЖЛИВО: `Active Plans: 0` / `pos=0` означає ВІЛЬНИЙ КАПІТАЛ (FLAT) — НЕ пропускай вхід!\n"
-                "КРИТИЧНЕ ПРАВИЛО: НІКОЛИ не діли сирі ціни SL/TP (формула R:R = |TP - Entry| / |Entry - SL|) і НЕ став TP на 5m `vw`! "
-                "НІКОЛИ не завершуй хід фразою 'Далі викликаю qe_submit_policy' і НІКОЛИ не пиши 'Подано ордер' без реального виклику `qe_submit_policy`! "
-                "Коли `STRAT_1H` дозволяє входи (`posture != FLAT_ONLY`) і `entry_cutoff_active=false`, будь-яка не-avoided пара з `evL > 0` (`OPEN_LONG`) або `evS > 0` (`OPEN_SHORT`) або розворот по `T5M`/CVD — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` з готовими `e/sl/tp` із `REF_BRACKETS`, 1.35R ~$30 net TP при $24 ризику, без `margin_vst`/`leverage`/`idempotency_key`) і зафіксуй Trade Plan у `qe_journal_update`. "
-                "Після відповіді `qe_submit_policy` виклич `qe_schedule_wakeup` (`wake_in_sec=45` при активних ордерах/позиціях або `60` у пошуку, `limit_runaway_bps=15`) і у звіті вкажи реальний `exchange_order_id` або `code`, а також 2 обов'язкові рядки: `CHART_READ: <патерн або NONE(text-only)>` та `CHART_INFLUENCE: <CONFIRMED|VETOED|NEUTRAL|NOT_USED>`. Не викликай `qe_journal_update`, якщо угоду не відкрито.\n\n"
+                f"На початку епохи завантаж 3 MCP-тули (`qe_get_snapshot`, `qe_submit_policy`, `qe_schedule_wakeup`), потім виклич `qe_get_snapshot` і проскануй ТІЛЬКИ свої owned-пари ({owned_csv}; {anchor_csv} — лише read-only ринковий якір, НІКОЛИ не торгуй ним) у `v45_p2_dynamic` (`PAIR_V2` + `REF_BRACKETS` + `T5M`).\n"
+                "Спочатку перевір інвалідацію відкритих позицій; потім обери ОДИН чистий сетап із 3-Setup Playbook (`S1_VWAP_PULLBACK`, `S2_SWEEP_REVERSAL`, `S3_RANGE_EXTREME`) або `WAIT`, якщо жоден не збігається.\n"
+                "КРИТИЧНІ ПРАВИЛА: НІКОЛИ не діли SL/TP; бери готові `e/sl/tp` із `REF_BRACKETS` (`1.75R–2.0R` для альтів із широким спредом, без `margin_vst`/`leverage`/`idempotency_key`). "
+                "НІКОЛИ не подавай повторно пари на cooldown (`SYMBOL_COOLDOWN_ACTIVE` / `FLIP_FLOP_COOLDOWN_ACTIVE`) або вже зайняті (`STATE=IN_POS_*` / `STATE=PENDING_ORD`). "
+                "НІКОЛИ не пиши 'Подано ордер' без реального tool call `qe_submit_policy`! "
+                "Після відповіді `qe_submit_policy` (якщо ордер прийнято) зафіксуй Trade Plan у `qe_journal_update` і виклич `qe_schedule_wakeup` (`wake_in_sec=60`, `limit_runaway_bps=15`). "
+                "У звіті вкажи реальний `exchange_order_id` або `code` та рядки `CHART_READ: <патерн|NONE(text-only)>` і `CHART_INFLUENCE: <CONFIRMED|VETOED|NEUTRAL|NOT_USED>`. Не викликай `qe_journal_update` при WAIT/HOLD.\n\n"
                 f"{journal_md}"
             )
         return (
             f"[ALARM WAKEUP #{self.total_wakeups + 1} | EPOCH={self.epoch} | WAKE_REASON={wake_reason}]{alarms_line}\n"
-            "Виклич `qe_get_snapshot` і проскануй УСІ 7 пар у `PAIR_V2` (`evL`/`evS` + `T5M`), `REF_BRACKETS`, `STRAT_1H`, `provider_truth` і `cppi_status`.\n"
-            "НІКОЛИ не діли SL/TP і НЕ став TP на 5m `vw` — бери готові `e/sl/tp` із `REF_BRACKETS` (1.35R ~$30 net TP при $24 ризику). "
-            "Якщо `pos<3` і `STRAT_1H` не `FLAT_ONLY`, `entry_cutoff_active=false` та є не-avoided пара з `evL > 0` / `evS > 0` або розворотний сетап по `T5M`/CVD — ОБОВ'ЯЗКОВО зроби реальний tool call `qe_submit_policy` У ЦЬОМУ Ж ХОДІ (`SUBMIT_TRADE_INTENT`, `LIMIT` із `REF_BRACKETS`, без `margin_vst`/`leverage`/`idempotency_key`) і онови Trade Plan через `qe_journal_update`. НІКОЛИ не пиши 'Далі викликаю qe_submit_policy' або 'Відкрито угоду' без фактичного tool call!\n"
-            "Якщо є `LIMIT_RUNAWAY`, виріши між `CANCEL_AND_MARKET`, `REPLACE_LIMIT` і `CANCEL_LIMIT`. "
-            "Не викликай `qe_journal_update` при HOLD. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=45` при активних позиціях/ордерах або `60` у пошуку, `limit_runaway_bps=15`) і додай у звіт рядки `CHART_READ: <...>` та `CHART_INFLUENCE: <CONFIRMED|VETOED|NEUTRAL|NOT_USED>`."
+            f"Виклич `qe_get_snapshot` і проскануй ТІЛЬКИ свої owned-пари ({owned_csv}; {anchor_csv} — read-only якір) у `PAIR_V2`, `REF_BRACKETS`, `STRAT_1H`, `provider_truth` і `cppi_status`.\n"
+            "Спочатку перевір інвалідацію відкритих позицій. Для нових входів обирай ОДИН сетап (`S1_VWAP_PULLBACK`, `S2_SWEEP_REVERSAL`, `S3_RANGE_EXTREME`) з готовими `e/sl/tp` із `REF_BRACKETS` (`1.75R–2.0R` для альтів, без `margin_vst`/`leverage`/`idempotency_key`), або `WAIT` якщо сетапу немає. "
+            "НЕ подавай пари на cooldown або вже зайняті (`STATE=IN_POS_*`/`STATE=PENDING_ORD`). НЕ скасовуй STOP/TP через `MANAGE_LIMIT_ORDER`. "
+            "Якщо є `LIMIT_RUNAWAY`, виріши між `REPLACE_LIMIT`, `CANCEL_AND_MARKET` і `CANCEL_LIMIT`. "
+            "Не викликай `qe_journal_update` при WAIT/HOLD. Заверши викликом `qe_schedule_wakeup` (`wake_in_sec=60`, `limit_runaway_bps=15`) і додай рядки `CHART_READ: <...>` та `CHART_INFLUENCE: <CONFIRMED|VETOED|NEUTRAL|NOT_USED>`."
         )
 
     def maybe_compact_context(self) -> dict[str, Any] | None:
@@ -569,9 +575,10 @@ class HermesLiveDirectorOrchestrator:
             print(stdout_txt.rstrip(), flush=True)
         if proc.returncode != 0:
             safe_cmd = " ".join(cmd)
+            err_tail = self.last_stderr[-400:] if len(self.last_stderr) > 400 else self.last_stderr
             print(
                 f"[HERMES_DIRECTOR_ERR] rc={proc.returncode} is_resume={is_resume} "
-                f"cmd={safe_cmd!r} stderr={self.last_stderr[:400]!r}",
+                f"cmd={safe_cmd!r} stderr_tail={err_tail!r}",
                 flush=True,
             )
             actual_prompt_tokens = read_usage_prompt_tokens(usage_file)
@@ -583,6 +590,11 @@ class HermesLiveDirectorOrchestrator:
                 self.active_resume_session_id = extracted
 
         used_tokens = estimate_gemini_sp_tokens(prompt) + 350
+        # Account for multi-tool-call message growth in 16k local context so Turn 2 rotates proactively instead of hitting HTTP 400
+        m_msgs = re.search(r"Messages:\s+(\d+)", stdout_txt + "\n" + stderr_txt)
+        if m_msgs:
+            msg_cnt = int(m_msgs.group(1))
+            used_tokens = max(used_tokens, msg_cnt * 750)
         return 0, max(used_tokens, read_usage_prompt_tokens(usage_file))
 
     def run_single_wakeup_turn(self, wake_reason: str) -> HermesTurnResult:
@@ -846,6 +858,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--check-only", action="store_true", default=False)
     p.add_argument("--mission-prompt", default="", help="Optional operator mission directive injected on startup")
+    p.add_argument("--symbols", default="BNBUSDT,LINKUSDT,AAVEUSDT", help="Comma-separated owned tradable symbols")
+    p.add_argument("--anchor-symbols", default="BTCUSDT", help="Comma-separated read-only anchor symbols")
     return p
 
 
@@ -878,6 +892,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ram_dir=args.journal_ram_dir,
         backup_dir=args.journal_backup_dir,
     )
+    owned_syms = tuple(s.strip().upper() for s in str(args.symbols or "").split(",") if s.strip()) or ("BNBUSDT", "LINKUSDT", "AAVEUSDT")
+    anchor_syms = tuple(s.strip().upper() for s in str(args.anchor_symbols or "").split(",") if s.strip()) or ("BTCUSDT",)
     director = HermesLiveDirectorOrchestrator(
         hermes_home=Path(boot["hermes_home"]),
         hermes_bin=args.hermes_bin,
@@ -892,6 +908,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         poll_interval_sec=args.poll_interval_sec,
         backup_reports_dir=args.journal_backup_dir,
         mission_prompt=args.mission_prompt,
+        owned_symbols=owned_syms,
+        anchor_symbols=anchor_syms,
+        context_length=int(args.context_length or 16_384),
     )
     summary = director.run_loop(duration_minutes=args.duration_minutes)
     print(json.dumps(summary, ensure_ascii=False), flush=True)

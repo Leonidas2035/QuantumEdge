@@ -272,6 +272,8 @@ setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST HERMES_HOME="$HERMES_DIR"
     --max-tokens-before-compact 10500 \
     --journal-ram-dir "$RUN_DIR" \
     --journal-backup-dir "$REP_DIR/journal_backup" \
+    --symbols "$SYMBOLS" \
+    --anchor-symbols "$ANCHOR_SYMBOLS" \
     "${DIR_EXTRA[@]}" \
     > "$RUN_DIR/director.log" 2>&1 < /dev/null
 
