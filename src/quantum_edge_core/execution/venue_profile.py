@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import math
-from typing import Literal, Mapping
+from typing import Any, Literal, Mapping
 
 
 def _normalize_sym(symbol: str) -> str:
@@ -192,6 +192,7 @@ def _build_canonical_specs(*, is_sandbox: bool) -> dict[str, SymbolSpec]:
         "SUIUSDT": 26.0,
         "SOLUSDT": 25.0,
         "XRPUSDT": 28.0,
+        "AAVEUSDT": 26.0,
     }
     mainnet_spreads = {
         "BTCUSDT": 0.25,
@@ -201,6 +202,7 @@ def _build_canonical_specs(*, is_sandbox: bool) -> dict[str, SymbolSpec]:
         "SUIUSDT": 1.20,
         "SOLUSDT": 0.80,
         "XRPUSDT": 1.40,
+        "AAVEUSDT": 1.00,
     }
     spread_map = vst_spreads if is_sandbox else mainnet_spreads
     raw_rows: tuple[tuple[str, str, str, float], ...] = (
@@ -211,6 +213,7 @@ def _build_canonical_specs(*, is_sandbox: bool) -> dict[str, SymbolSpec]:
         ("SUIUSDT", "0.0001", "1", 0.010),
         ("SOLUSDT", "0.001", "0.1", 0.005),
         ("XRPUSDT", "0.0001", "1", 0.005),
+        ("AAVEUSDT", "0.01", "0.01", 0.005),
     )
     return {
         sym: SymbolSpec(
@@ -252,8 +255,94 @@ def build_venue_profile(
     )
 
 
+def reconcile_specs_with_exchange_contracts(
+    profile: VenueProfile,
+    contracts_rows: Any,
+) -> tuple[VenueProfile, list[dict[str, Any]]]:
+    """Fail-soft startup reconciliation of SymbolSpec tick/qty/max_leverage/MMR against BingX contracts.
+
+    Never overrides `typical_spread_bps` or `allow_signal_spread_override`.
+    """
+    import logging
+    from dataclasses import replace
+
+    log = logging.getLogger(__name__)
+    if not isinstance(contracts_rows, (list, tuple)):
+        return profile, []
+
+    updated_specs = dict(profile.symbol_specs)
+    discrepancies: list[dict[str, Any]] = []
+    for row in contracts_rows:
+        if not isinstance(row, Mapping):
+            continue
+        raw_sym = str(row.get("symbol") or "").strip().upper().replace("-", "").replace("/", "").split(":")[0]
+        if not raw_sym or raw_sym not in updated_specs:
+            continue
+        spec = updated_specs[raw_sym]
+        new_tick = spec.tick_size
+        new_qty = spec.qty_step
+        new_lev = spec.max_leverage
+        new_mmr = spec.tier1_mmr
+        try:
+            if row.get("pricePrecision") is not None:
+                p_prec = int(row["pricePrecision"])
+                if 0 <= p_prec <= 10:
+                    new_tick = Decimal("1").scaleb(-p_prec)
+            elif row.get("tickSize") is not None:
+                cand_t = Decimal(str(row["tickSize"]))
+                if cand_t > 0:
+                    new_tick = cand_t
+        except Exception:
+            pass
+        try:
+            if row.get("quantityPrecision") is not None:
+                q_prec = int(row["quantityPrecision"])
+                if 0 <= q_prec <= 10:
+                    new_qty = Decimal("1").scaleb(-q_prec)
+            elif row.get("size") is not None or row.get("qtyStep") is not None:
+                cand_q = Decimal(str(row.get("qtyStep") or row.get("size")))
+                if cand_q > 0:
+                    new_qty = cand_q
+        except Exception:
+            pass
+        try:
+            raw_lev = row.get("maxLeverage") or row.get("maxLongLeverage")
+            if raw_lev is not None and int(float(raw_lev)) >= 1:
+                new_lev = int(float(raw_lev))
+        except Exception:
+            pass
+        try:
+            raw_mmr = row.get("maintMarginRate") or row.get("tier1_mmr") or row.get("mmr")
+            if raw_mmr is not None and 0.0 < float(raw_mmr) < 0.5:
+                new_mmr = float(raw_mmr)
+        except Exception:
+            pass
+
+        if (new_tick, new_qty, new_lev, new_mmr) != (spec.tick_size, spec.qty_step, spec.max_leverage, spec.tier1_mmr):
+            diff_rec = {
+                "symbol": raw_sym,
+                "old": {"tick_size": str(spec.tick_size), "qty_step": str(spec.qty_step), "max_leverage": spec.max_leverage, "tier1_mmr": spec.tier1_mmr},
+                "new": {"tick_size": str(new_tick), "qty_step": str(new_qty), "max_leverage": new_lev, "tier1_mmr": new_mmr},
+            }
+            discrepancies.append(diff_rec)
+            log.info("VenueProfile reconciled %s contract spec: %s", raw_sym, diff_rec)
+            updated_specs[raw_sym] = SymbolSpec(
+                symbol=spec.symbol,
+                tick_size=new_tick,
+                qty_step=new_qty,
+                max_leverage=new_lev,
+                tier1_mmr=new_mmr,
+                typical_spread_bps=spec.typical_spread_bps,
+            )
+
+    if not discrepancies:
+        return profile, []
+    return replace(profile, symbol_specs=updated_specs), discrepancies
+
+
 __all__ = [
     "SymbolSpec",
     "VenueProfile",
     "build_venue_profile",
+    "reconcile_specs_with_exchange_contracts",
 ]

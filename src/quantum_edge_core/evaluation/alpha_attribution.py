@@ -228,8 +228,18 @@ class AlphaAttributionEngine:
             merge(row)
         for row in _rows(ledger_db, "decision_audits"):
             merged = {**_object(row.get("decision_json")), **_object(row.get("execution_json")), **row}
-            for source, target in (("outcome_pnl_vst", "gross_pnl_vst"), ("outcome_mfe_bps", "mfe_bps"),
-                                   ("outcome_mae_bps", "mae_bps")):
+            # BUG-16 fix: outcome_pnl_vst in decision_audits is ALREADY net of fees/funding/slippage.
+            # Reconstruct gross_pnl_vst = outcome_pnl_vst + fees + funding + slippage so TradeRecordInput.net_pnl_vst == outcome_pnl_vst
+            if merged.get("outcome_pnl_vst") is not None and merged.get("gross_pnl_vst") is None:
+                fees_v = float(merged.get("fees_vst") or 0.0)
+                fund_v = float(merged.get("funding_vst") or 0.0)
+                slip_bps = float(merged.get("slippage_bps") or 0.0)
+                notional_v = float(merged.get("notional_vst") or 0.0)
+                if notional_v <= 0.0 and merged.get("margin_vst") and merged.get("leverage"):
+                    notional_v = float(merged["margin_vst"]) * float(merged["leverage"])
+                slip_v = notional_v * slip_bps / 10_000.0 if notional_v > 0.0 else 0.0
+                merged["gross_pnl_vst"] = float(merged["outcome_pnl_vst"]) + fees_v + fund_v + slip_v
+            for source, target in (("outcome_mfe_bps", "mfe_bps"), ("outcome_mae_bps", "mae_bps")):
                 if merged.get(source) is not None:
                     merged.setdefault(target, merged[source])
             merge(merged)

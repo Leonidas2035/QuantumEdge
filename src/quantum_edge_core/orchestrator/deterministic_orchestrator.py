@@ -275,7 +275,7 @@ class LocalForecastProvider:
                             self._hmm_1h[sym] = (now, hmm_1h)
                         else:
                             hmm_1h = cached_h[1]
-                        pipe.hmm = hmm_1h
+                        pipe.hmm_1h = hmm_1h
                         hmm_features_override = hmm_1h_x
                         self.last_hmm_tf_by_symbol[sym] = "1h"
 
@@ -565,6 +565,186 @@ def format_btc_liqmap_line(market_leader: Mapping[str, Any] | None) -> str:
     return f"BTC_LIQMAP|px={market_leader.get('px')}|up={zone_text('up')}|dn={zone_text('dn')}|src=OHLCV_MODEL|source_type=SYNTHETIC_HEURISTIC"
 
 
+def _build_btc_leader_pulse_from_bars(
+    bars_15m: Sequence[Any],
+    bars_1h: Sequence[Any] = (),
+    *,
+    live_price: float | None = None,
+    live_tick_ms: float | None = None,
+    include_live: bool = True,
+    legacy_aliases: bool = True,
+    now_ms: float | None = None,
+) -> dict[str, Any] | None:
+    """Build canonical BTCUSDT leader pulse dict purely from already-fetched OHLCV bars (0 REST calls)."""
+    from quantum_edge_ml.forecasting.regime_hmm import StickyCausalHMM
+
+    now_v = time.time() * 1000.0 if now_ms is None else float(now_ms)
+
+    def _to_bar_dicts(raw_bars: Sequence[Any], step_ms: int) -> list[dict[str, float]]:
+        out: list[dict[str, float]] = []
+        for b in raw_bars or ():
+            if isinstance(b, Mapping):
+                ts = b.get("ts")
+                if ts is None:
+                    ts = b.get("timestamp")
+                c_val = b.get("close")
+                if c_val is None:
+                    continue
+                if ts is not None and float(ts) + step_ms > now_v:
+                    continue
+                out.append({
+                    "ts": float(ts) if ts is not None else 0.0,
+                    "open": float(b.get("open", c_val)),
+                    "high": float(b.get("high", c_val)),
+                    "low": float(b.get("low", c_val)),
+                    "close": float(c_val),
+                    "volume": float(b.get("volume", 0.0)),
+                })
+            elif isinstance(b, (list, tuple)) and len(b) >= 5:
+                ts = float(b[0])
+                if ts + step_ms > now_v:
+                    continue
+                out.append({
+                    "ts": ts,
+                    "open": float(b[1]),
+                    "high": float(b[2]),
+                    "low": float(b[3]),
+                    "close": float(b[4]),
+                    "volume": float(b[5]) if len(b) > 5 else 0.0,
+                })
+        return out
+
+    closed_15m = _to_bar_dicts(bars_15m, 900_000)
+    closed_1h = _to_bar_dicts(bars_1h, 3_600_000)
+    closes_15m_list = [b["close"] for b in closed_15m]
+    if len(closes_15m_list) < 2:
+        return None
+    closes_1h_list = [b["close"] for b in closed_1h]
+    closes_4h_list = closes_1h_list[-1::-4][::-1] if len(closes_1h_list) >= 8 else []
+
+    closes_15m = np.array(closes_15m_list, dtype=np.float64)
+    px = float(closes_15m[-1])
+    if px <= 0:
+        return None
+    prev_15m = float(closes_15m[-2])
+    chg_15m_bps = ((px - prev_15m) / prev_15m * 10_000.0) if prev_15m > 0 else 0.0
+
+    chg_1h_bps = 0.0
+    if len(closes_1h_list) >= 2 and float(closes_1h_list[-2]) > 0:
+        c1 = float(closes_1h_list[-2])
+        chg_1h_bps = (float(closes_1h_list[-1]) - c1) / c1 * 10_000.0
+    elif len(closes_15m) >= 5 and float(closes_15m[-5]) > 0:
+        c1 = float(closes_15m[-5])
+        chg_1h_bps = (px - c1) / c1 * 10_000.0
+
+    chg_4h_bps = 0.0
+    if len(closes_1h_list) >= 5 and float(closes_1h_list[-5]) > 0:
+        c4 = float(closes_1h_list[-5])
+        chg_4h_bps = (float(closes_1h_list[-1]) - c4) / c4 * 10_000.0
+    elif len(closes_15m) >= 17 and float(closes_15m[-17]) > 0:
+        c4 = float(closes_15m[-17])
+        chg_4h_bps = (px - c4) / c4 * 10_000.0
+
+    rsi14_15m = round(float(_compute_rsi_wilder(closes_15m, 14)[-1]), 1)
+    macd_l, sig_l, hist = _compute_macd(closes_15m)
+    if float(hist[-1]) > 0 and float(macd_l[-1]) >= float(sig_l[-1]):
+        macd_15m = "BULL"
+    elif float(hist[-1]) < 0 and float(macd_l[-1]) <= float(sig_l[-1]):
+        macd_15m = "BEAR"
+    else:
+        macd_15m = "FLAT"
+
+    if chg_4h_bps >= 15.0 or (chg_1h_bps >= 10.0 and macd_15m == "BULL"):
+        trend = "BULL"
+    elif chg_4h_bps <= -15.0 or (chg_1h_bps <= -10.0 and macd_15m == "BEAR"):
+        trend = "BEAR"
+    else:
+        trend = "RANGE"
+
+    btc_4h_regime: Literal["UP", "RANGE", "DOWN"] = "RANGE"
+    btc_4h_p_down = 0.25
+    btc_4h_p_up = 0.25
+    hmm_src = (
+        closes_4h_list
+        if len(closes_4h_list) >= 40
+        else (closes_1h_list if len(closes_1h_list) >= 60 else [])
+    )
+    if len(hmm_src) >= 40 and len(set(hmm_src)) >= 5:
+        try:
+            hmm_out = StickyCausalHMM().fit(hmm_src).latest_state(hmm_src)
+            btc_4h_regime = hmm_out.dominant_regime
+            btc_4h_p_down = round(hmm_out.p_down, 3)
+            btc_4h_p_up = round(hmm_out.p_up, 3)
+        except Exception:
+            pass
+    else:
+        if chg_4h_bps <= -80.0:
+            btc_4h_regime, btc_4h_p_down, btc_4h_p_up = "DOWN", 0.72, 0.10
+        elif chg_4h_bps >= 80.0:
+            btc_4h_regime, btc_4h_p_down, btc_4h_p_up = "UP", 0.10, 0.72
+
+    live_metrics: dict[str, Any] = {}
+    if include_live:
+        live_metrics["chg_4h_live_bps"] = None
+        if live_price is not None and math.isfinite(float(live_price)) and float(live_price) > 0:
+            last = float(live_price)
+            tick_ms = float(live_tick_ms) if live_tick_ms is not None else now_v
+            if abs(now_v - tick_ms) <= 60_000:
+                px = last
+                for key, horizon in (("chg_4h_live_bps", 14_400_000), ("chg_15m_live_bps", 900_000)):
+                    cutoff = tick_ms - horizon
+                    anchor = next(
+                        (bar["close"] for bar in reversed(closed_15m)
+                         if bar["ts"] > 0 and cutoff - 900_000 < bar["ts"] + 900_000 <= cutoff),
+                        None,
+                    )
+                    if anchor and anchor > 0:
+                        live_metrics[key] = round((last / anchor - 1) * 10000, 1)
+        if live_metrics.get("chg_4h_live_bps") is None:
+            live_metrics["chg_4h_live_bps"] = round(chg_4h_bps, 1)
+    canonical = compute_btc_leader_pulse_v4(live_price=px, closes_15m=closes_15m_list, closes_1h=closes_1h_list)
+    if legacy_aliases:
+        canonical["chg_4h_bps"] = round(chg_4h_bps, 1)
+    return {
+        "symbol": "BTCUSDT",
+        "px": round(px, 2),
+        "chg_15m_bps": round(chg_15m_bps, 1),
+        "chg_1h_bps": round(chg_1h_bps, 1),
+        "chg_4h_bps": round(chg_4h_bps, 1),
+        **live_metrics,
+        "rsi14_15m": rsi14_15m,
+        "macd_15m": macd_15m,
+        "trend": trend,
+        "btc_4h_regime": btc_4h_regime,
+        "btc_4h_p_down": btc_4h_p_down,
+        "btc_4h_p_up": btc_4h_p_up,
+        **canonical,
+        "_closes_15m": closes_15m_list,
+        "liqmap": compute_btc_liqmap(closed_1h, now_ms=now_v, current_price=px),
+    }
+
+
+def _resolve_atr_15m_bps(ctx: Mapping[str, Any], price: float) -> float:
+    """Resolve real 15m ATR in bps from structural_levels -> institutional_features -> composite_signal -> fallback."""
+    micro = ctx.get("microstructure_and_liquidity") or {}
+    for sl_src in (ctx.get("structural_levels"), micro.get("structural_levels")):
+        if isinstance(sl_src, Mapping):
+            val = sl_src.get("atr_15m_bps")
+            if isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0.0:
+                return float(val)
+    inst = micro.get("institutional_features")
+    if isinstance(inst, Mapping):
+        val = inst.get("atr_15m_bps")
+        if isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0.0:
+            return float(val)
+    comp = (micro.get("composite_signal") or {}).get("components") or {}
+    atr_abs = float(comp.get("atr") or 0.0)
+    if price > 0.0 and math.isfinite(atr_abs) and atr_abs > 0.0:
+        return atr_abs / price * 10_000.0
+    logger.warning("ATR 15m unavailable for %s; falling back to 40.0 bps", (ctx.get("market_snapshot") or {}).get("symbol", "?"))
+    return 40.0
+
+
 def _fetch_btc_leader_pulse(
     client: Any,
     *,
@@ -784,7 +964,7 @@ def serialize_stage2_candidate(
     ohlcv = cand_ctx.get("ohlcv_by_tf") or {}
     sections: list[str] = []
 
-    header_obj = {
+    header_obj: dict[str, Any] = {
         "sym": sym,
         "bid": snap.get("bid"),
         "ask": snap.get("ask"),
@@ -793,12 +973,14 @@ def serialize_stage2_candidate(
         "stale": snap.get("is_stale"),
         "deriv": cand_ctx.get("derivatives"),
         "of": (micro.get("orderflow") or {}).get("metrics", {}),
-        "comp": {
-            "sig": (micro.get("composite_signal") or {}).get("signal"),
-            "score": (micro.get("composite_signal") or {}).get("score"),
-            "c": (micro.get("composite_signal") or {}).get("components"),
-        },
     }
+    comp_raw = micro.get("composite_signal")
+    if isinstance(comp_raw, Mapping) and comp_raw.get("signal") is not None:
+        header_obj["comp"] = {
+            "sig": comp_raw.get("signal"),
+            "score": comp_raw.get("score"),
+            "c": comp_raw.get("components"),
+        }
     orderflow = micro.get("orderflow") or {}
     header_obj["of"] = dict(header_obj["of"])
     header_obj["of"]["cvd"] = orderflow.get("cvd_or_delta")
@@ -912,6 +1094,8 @@ class PreFetchCoordinator:
         api_stats: ApiBudgetStats | None = None,
         external_intel_client: Any | None = None,
         market_context_observer: Callable[[Mapping[str, Any]], None] | None = None,
+        venue_profile: VenueProfile | None = None,
+        lock_ledger: Any | None = None,
     ) -> None:
         self.client = exchange_client
         self.symbols = tuple(s.upper() for s in symbols)
@@ -925,6 +1109,8 @@ class PreFetchCoordinator:
         self.api_stats = api_stats
         self.external_intel_client = external_intel_client
         self.market_context_observer = market_context_observer
+        self.venue_profile = venue_profile or build_venue_profile("BINGX_VST")
+        self.lock_ledger = lock_ledger
 
     def reset_ram_caches(self) -> None:
         with self.ohlcv_cache._lock:
@@ -945,7 +1131,7 @@ class PreFetchCoordinator:
                 self.client,
                 sym,
                 self.risk_config,
-                ("5m", "15m", "1h", "4h", "1d"),
+                ("1m", "5m", "15m", "1h", "4h", "1d"),
                 100,
                 50,
                 include_analytics,
@@ -981,6 +1167,22 @@ class PreFetchCoordinator:
         contexts = {
             sym: m.model_dump(mode="json") for sym, m in zip(self.symbols, ctx_models)
         }
+        # BUG-05 fix: when BTCUSDT is in self.symbols, derive market_leader directly from already-fetched bars (0 extra REST calls)
+        if market_leader is None and self.include_btc_leader and "BTCUSDT" in contexts:
+            btc_ctx = contexts["BTCUSDT"]
+            btc_ohlcv = btc_ctx.get("ohlcv_by_tf") or {}
+            btc_snap = btc_ctx.get("market_snapshot") or {}
+            market_leader = _build_btc_leader_pulse_from_bars(
+                btc_ohlcv.get("15m") or [],
+                btc_ohlcv.get("1h") or [],
+                live_price=btc_snap.get("last_price"),
+                include_live=(
+                    self.include_live_btc
+                    or self.risk_config.enable_anti_knife_gate
+                    or self.risk_config.trading_style == "shark-lock-ddn"
+                ),
+                legacy_aliases=False,
+            )
         btc_closes_15m: list[float] = []
         btc_reg: Literal["UP", "RANGE", "DOWN"] = "RANGE"
         btc_p_dn = 0.0
@@ -997,14 +1199,44 @@ class PreFetchCoordinator:
             btc_closes_15m = [float(b["close"]) for b in btc_bars_15m if isinstance(b, Mapping) and b.get("close")]
 
         features_by_symbol: dict[str, MarketFeatureSetV1] = {}
+        now_ms_fetch = time.time() * 1000.0
         for sym, ctx in contexts.items():
             spread = float((ctx.get("market_snapshot") or {}).get("spread_bps") or 0)
-            try:
-                ctx["structural_levels"] = compute_structural_levels(ctx.get("ohlcv_by_tf") or {},
-                                                                     spread_bps=spread,now_ms=time.time()*1000)
-            except (ValueError, TypeError, KeyError) as exc:
-                ctx["structural_levels"] = {"status":"UNAVAILABLE","error":str(exc)}
             micro = ctx.get("microstructure_and_liquidity") or {}
+            avwap_lock_val: float | None = None
+            if self.lock_ledger is not None:
+                try:
+                    lg = self.lock_ledger.get_lock_group(sym)
+                    if isinstance(lg, Mapping) and str(lg.get("state") or "FLAT") not in ("FLAT", "SINGLE_LEG"):
+                        raw_av = lg.get("avwap_lock") or lg.get("lock_avwap") or lg.get("entry_vwap")
+                        if raw_av is not None and math.isfinite(float(raw_av)) and float(raw_av) > 0:
+                            avwap_lock_val = float(raw_av)
+                except Exception:
+                    avwap_lock_val = None
+            # BUG-03 fix: deduplicate compute_structural_levels() — reuse analytics result if already computed,
+            # otherwise compute once with real venue_profile.is_sandbox & avwap_lock
+            existing_sl = micro.get("structural_levels") if isinstance(micro, Mapping) else None
+            if (
+                isinstance(existing_sl, Mapping)
+                and existing_sl.get("status") != "UNAVAILABLE"
+                and existing_sl.get("atr_15m_bps") is not None
+                and avwap_lock_val is None
+            ):
+                ctx["structural_levels"] = dict(existing_sl)
+            else:
+                try:
+                    computed_sl = compute_structural_levels(
+                        ctx.get("ohlcv_by_tf") or {},
+                        spread_bps=spread,
+                        is_sandbox=self.venue_profile.is_sandbox,
+                        now_ms=now_ms_fetch,
+                        avwap_lock=avwap_lock_val,
+                    )
+                    ctx["structural_levels"] = computed_sl
+                    if isinstance(micro, dict):
+                        micro["structural_levels"] = computed_sl
+                except (ValueError, TypeError, KeyError) as exc:
+                    ctx["structural_levels"] = {"status": "UNAVAILABLE", "error": str(exc)}
             mf_raw = dict(micro.get("market_features") or {})
             ohlcv_sym = ctx.get("ohlcv_by_tf") or {}
             sym_bars_15m = ohlcv_sym.get("15m") or ohlcv_sym.get("1h") or []
@@ -1405,10 +1637,8 @@ class DeterministicTradingOrchestrator:
         spread = float(snapshot.get("spread_bps") or self.venue_profile.get_spec(symbol).typical_spread_bps)
         funding = float((context.get("derivatives") or {}).get("funding_rate", 0.0001) or 0.0) * 10_000.0
         micro = context.get("microstructure_and_liquidity") or {}
-        components = (micro.get("composite_signal") or {}).get("components") or {}
         price = float(snapshot.get("last_price") or 0.0)
-        atr = float(components.get("atr") or 0.0)
-        atr_bps = atr / price * 10_000 if price > 0 and atr > 0 else 40.0
+        atr_bps = _resolve_atr_15m_bps(context, price)
         btc_regime = (bundle.market_leader or {}).get("btc_4h_regime", "")
         range_long, range_short = _range_edge_bps(context, forecast, btc_regime, self.assembler.serializer)
         features = {}
@@ -2306,6 +2536,7 @@ class DeterministicTradingOrchestrator:
                         target_ctx.get("ohlcv_by_tf") or {},
                         spread_bps=float((target_ctx.get("market_snapshot") or {}).get("spread_bps")
                                          or self.venue_profile.get_spec(decision_v2.symbol).typical_spread_bps),
+                        is_sandbox=self.venue_profile.is_sandbox,
                         now_ms=now_ms_cycle,
                     )
                     hedge_bps = levels["hedge_trigger_bps"] or compute_adaptive_hedge_trigger_bps(
@@ -2370,6 +2601,21 @@ class DeterministicTradingOrchestrator:
                         build_deterministic_risk_brief,
                     )
 
+                    bal_vst = (scoped_vst.get("balance_vst") or {})
+                    eq_for_brief = float(
+                        bal_vst.get("equity")
+                        or bal_vst.get("total")
+                        or bal_vst.get("free")
+                        or risk_cfg.pair_capital_budget_vst
+                        or 1000.0
+                    )
+                    if eq_for_brief <= 0.0:
+                        eq_for_brief = 1000.0
+                    ord_type_brief = str(lean_dict.get("order_type") or "LIMIT").upper()
+                    ord_type_lit: Literal["LIMIT", "MARKET"] = "MARKET" if ord_type_brief == "MARKET" else "LIMIT"
+                    fund_rate_brief = float((target_ctx.get("derivatives") or {}).get("funding_rate") or 0.0) * 10_000.0
+                    sized_margin_brief = float(lean_dict.get("margin_vst") or 0.0)
+                    sized_qty_brief = float(lean_dict.get("qty") or 0.0)
                     risk_brief = build_deterministic_risk_brief(
                         symbol=decision_v2.symbol,
                         side="LONG" if decision_v2.action == "OPEN_LONG" else "SHORT",
@@ -2378,6 +2624,12 @@ class DeterministicTradingOrchestrator:
                         tp_price=tp_for_brief,
                         leverage=lev_for_brief,
                         venue_id=self.venue_profile.venue_id,
+                        equity_usdt=eq_for_brief,
+                        order_type=ord_type_lit,
+                        maker_tp_exit=True,
+                        sized_margin_vst=sized_margin_brief if sized_margin_brief > 0.0 else None,
+                        sized_qty=sized_qty_brief if sized_qty_brief > 0.0 else None,
+                        funding_cost_bps=abs(fund_rate_brief) * 0.25,
                         observed_spread_bps=(
                             float(spread_for_brief)
                             if spread_for_brief is not None and float(spread_for_brief) >= 0.0
@@ -2622,9 +2874,7 @@ class DeterministicTradingOrchestrator:
                                     0.0,
                                     ((ep - mp) if leg_side == "LONG" else (mp - ep)) / ep * 10_000.0,
                                 )
-                    micro_t = target_ctx.get("microstructure_and_liquidity") or {}
-                    atr_abs_t = float(((micro_t.get("composite_signal") or {}).get("components") or {}).get("atr") or 0.0)
-                    atr_bps_t = (atr_abs_t / ref_price * 10_000.0) if (ref_price > 0 and atr_abs_t > 0) else 40.0
+                    atr_bps_t = _resolve_atr_15m_bps(target_ctx, ref_price)
                     is_inv = (
                         (lean_dec.symbol, leg_side) in invalidated_symbols
                         or str(getattr(decision_v2, "thesis_status", "")).upper() == "INVALIDATED"

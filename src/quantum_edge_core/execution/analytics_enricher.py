@@ -705,6 +705,10 @@ def compute_market_analytics(
     client: Any = None,
     btc_ohlcv_15m: Sequence[Any] | None = None,
     enable_composite_signal: bool = False,
+    *,
+    is_sandbox: bool = False,
+    avwap_lock: float | None = None,
+    now_ms: float | None = None,
 ) -> dict[str, Any]:
     """Compute untruncated liqmap, orderflow, composite_signal, and market_features with fail-soft isolation."""
     _ = ticker
@@ -799,19 +803,26 @@ def compute_market_analytics(
     }
 
     try:
-        structural_levels = compute_structural_levels(ohlcv_by_tf,
-            spread_bps=float((ticker or {}).get("spread_bps") or 0))
+        structural_levels = compute_structural_levels(
+            ohlcv_by_tf,
+            spread_bps=float((ticker or {}).get("spread_bps") or 0),
+            is_sandbox=bool(is_sandbox),
+            now_ms=now_ms,
+            avwap_lock=avwap_lock,
+        )
     except (ValueError, TypeError, KeyError) as exc:
-        structural_levels = {"status":"UNAVAILABLE","error":str(exc)}
+        structural_levels = {"status": "UNAVAILABLE", "error": str(exc)}
 
-    return {
+    out_analytics: dict[str, Any] = {
         "liqmap": liqmap_section,
         "orderflow": orderflow_section,
-        "composite_signal": composite_section,
         "market_features": market_features,
         "structural_levels": structural_levels,
         "_provider_gets": extra_provider_gets,
     }
+    if enable_composite_signal and composite_section is not None:
+        out_analytics["composite_signal"] = composite_section
+    return out_analytics
 
 
 # Canonical alias referenced by Roadmap v2.0 QE-06B
@@ -896,10 +907,26 @@ def compute_causal_vbp_poc_swings(bars_15m, bars_1h, *, n_bins=24, now_ms=None):
     if len(rows) >= 20:
         low, high = min(float(r[3]) for r in rows), max(float(r[2]) for r in rows)
         if low == high:
-            result.update(poc=low,val=low,vah=high)
+            result.update(poc=low, val=low, vah=high)
         else:
-            hist, edges = np.histogram([(float(r[2])+float(r[3])+float(r[4]))/3 for r in rows],
-                                       bins=n_bins,range=(low,high),weights=[float(r[5]) for r in rows])
+            # Causal full-range VBP: distribute each bar's volume uniformly across all bins spanned by [low, high]
+            edges = np.linspace(low, high, n_bins + 1, dtype=np.float64)
+            hist = np.zeros(n_bins, dtype=np.float64)
+            span = high - low
+            for r in rows:
+                r_hi = float(r[2])
+                r_lo = float(r[3])
+                r_vol = max(0.0, float(r[5]))
+                if r_vol <= 0.0:
+                    continue
+                if r_hi < r_lo:
+                    r_lo, r_hi = r_hi, r_lo
+                lo_idx = int(np.clip(math.floor((r_lo - low) / span * n_bins), 0, n_bins - 1))
+                hi_idx = int(np.clip(math.floor((r_hi - low) / span * n_bins), 0, n_bins - 1))
+                if hi_idx < lo_idx:
+                    lo_idx, hi_idx = hi_idx, lo_idx
+                bin_share = r_vol / float(hi_idx - lo_idx + 1)
+                hist[lo_idx : hi_idx + 1] += bin_share
             if hist.sum() > 0:
                 peak = int(hist.argmax())
                 left = right = peak
@@ -947,7 +974,7 @@ def format_struct_v1_line(symbol, vwap_metrics, avwap_lock, vbp_swings, hedge_tr
             f"swL={fmt(vbp_swings.get('swing_low_1h'))}|hTrig={fmt(hedge_trigger_bps)}bps")
 
 
-def compute_structural_levels(ohlcv_by_tf, *, spread_bps, is_sandbox=True, now_ms=None, avwap_lock=None):
+def compute_structural_levels(ohlcv_by_tf, *, spread_bps, is_sandbox=False, now_ms=None, avwap_lock=None):
     from quantum_edge_core.execution.risk_guard import compute_adaptive_hedge_trigger_bps
     rows = closed_analytics_bars(ohlcv_by_tf.get("15m",[]),900000,now_ms=now_ms)
     ranges = [max(float(r[2])-float(r[3]),

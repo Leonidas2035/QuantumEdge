@@ -88,13 +88,14 @@ class StabilizedGJRGARCH:
         pct_ret = (r_win - float(np.mean(r_win))) * 100.0
 
         recent_n = min(96, len(pct_ret))
-        realized_1_pct = max(float(np.std(pct_ret[-recent_n:], ddof=0)), 0.05)
-        realized_h_bps = round(max(5.0, realized_1_pct * math.sqrt(h) * 100.0), 2)
+        realized_1_pct = max(float(np.std(pct_ret[-recent_n:], ddof=0)), 1e-4)
+        realized_h_bps = round(max(1.0, realized_1_pct * math.sqrt(h) * 100.0), 2)
 
         used_fallback = False
         var_1: float | None = None
         uncond_var: float | None = None
         persistence: float = 0.94
+        cond_var_series: np.ndarray | None = None
 
         if _arch_model is not None and len(pct_ret) >= 80:
             try:
@@ -127,6 +128,7 @@ class StabilizedGJRGARCH:
                     and alpha >= 0.0
                     and beta >= 0.0
                     and (alpha + gamma) >= 0.0
+                    and (alpha + 0.5 * gamma) <= 0.30
                     and 0.05 < pers_cand < self.max_persistence
                 ):
                     cond_vol_arr = np.asarray(res.conditional_volatility, dtype=np.float64)
@@ -139,15 +141,19 @@ class StabilizedGJRGARCH:
                         + beta * (last_sigma * last_sigma)
                     )
                     uvar_cand = omega / max(1.0 - pers_cand, 1e-4)
+                    sample_var_chk = max(float(np.var(pct_ret)), 1e-10)
                     if (
                         math.isfinite(v1_cand)
                         and v1_cand > 0.0
                         and math.isfinite(uvar_cand)
                         and uvar_cand > 0.0
+                        and 0.65 * sample_var_chk <= uvar_cand <= 1.45 * sample_var_chk
+                        and 0.50 * sample_var_chk <= v1_cand <= 1.80 * sample_var_chk
                     ):
-                        var_1 = v1_cand
-                        uncond_var = uvar_cand
+                        var_1 = max(v1_cand, 1e-10)
+                        uncond_var = max(uvar_cand, 1e-10)
                         persistence = pers_cand
+                        cond_var_series = np.maximum(cond_vol_arr * cond_vol_arr, 1e-10)
             except Exception:
                 var_1 = None
 
@@ -155,43 +161,51 @@ class StabilizedGJRGARCH:
             used_fallback = True
             alpha_fb, gamma_fb, beta_fb = 0.06, 0.08, 0.84
             persistence = alpha_fb + 0.5 * gamma_fb + beta_fb  # 0.94
-            uncond_var = max(float(np.var(pct_ret)), 1e-6)
-            omega_fb = max(uncond_var * (1.0 - persistence), 1e-8)
+            sample_var = max(float(np.var(pct_ret)), 1e-10)
+            uncond_var = sample_var
+            omega_fb = max(sample_var * (1.0 - persistence), 1e-12)
             v_curr = uncond_var
-            for e_val in pct_ret:
+            v_hist = np.empty(len(pct_ret), dtype=np.float64)
+            for idx_e, e_val in enumerate(pct_ret):
                 ind_neg = 1.0 if e_val < 0.0 else 0.0
-                v_curr = (
+                v_curr = max(
                     omega_fb
                     + (alpha_fb + gamma_fb * ind_neg) * (e_val * e_val)
-                    + beta_fb * v_curr
+                    + beta_fb * v_curr,
+                    1e-10,
                 )
-            var_1 = max(v_curr, 1e-8)
+                v_hist[idx_e] = v_curr
+            var_1 = max(v_curr, 1e-10)
+            cond_var_series = v_hist
+
+        def _h_step_sigma_bps(v_start: float) -> float:
+            cum_v = 0.0
+            for k in range(1, h + 1):
+                vk = uncond_var + (persistence ** (k - 1)) * (v_start - uncond_var)
+                cum_v += max(vk, 1e-10)
+            return math.sqrt(max(cum_v, 1e-10)) * 100.0
 
         # Closed-form analytic multi-step variance sum (zero Monte-Carlo tail blow-ups)
-        cum_var_pct2 = 0.0
-        for k in range(1, h + 1):
-            var_k = uncond_var + (persistence ** (k - 1)) * (var_1 - uncond_var)
-            cum_var_pct2 += max(var_k, 1e-8)
-
-        raw_h_bps = math.sqrt(max(cum_var_pct2, 1e-8)) * 100.0
+        raw_h_bps = _h_step_sigma_bps(var_1)
         max_allowed_bps = self.max_vol_mult * realized_h_bps
-        capped_h_bps = round(max(5.0, min(raw_h_bps, max_allowed_bps)), 2)
+        capped_h_bps = round(max(1.0, min(raw_h_bps, max_allowed_bps)), 2)
 
-        # Causal 96-bar rolling realized h-step volatility baseline for MAD-robust vol_zscore
-        win_len = 12
-        tail_for_hist = pct_ret[-min(len(pct_ret), 96 + win_len) :]
-        rolling_h_bps: list[float] = []
-        for idx in range(min(win_len, len(tail_for_hist)), len(tail_for_hist) + 1):
-            seg = tail_for_hist[max(0, idx - win_len) : idx]
-            s_seg = float(np.std(seg, ddof=0)) * math.sqrt(h) * 100.0
-            rolling_h_bps.append(max(5.0, s_seg))
-        hist_arr = np.asarray(rolling_h_bps[-96:], dtype=np.float64)
-        med_hist = float(np.median(hist_arr)) if len(hist_arr) > 0 else realized_h_bps
-        mad_hist = (
-            float(np.median(np.abs(hist_arr - med_hist))) if len(hist_arr) > 0 else 0.0
-        )
-        rob_scale = max(1.4826 * mad_hist, 0.15 * med_hist, 1.0)
-        vol_z = float(np.clip((capped_h_bps - med_hist) / rob_scale, -4.0, 4.0))
+        # Unified vol_z: compare current ln(sigma_hat_h) strictly against causal rolling 96-bar mean & std of ln(sigma_hat_h)
+        if cond_var_series is not None and len(cond_var_series) >= 16:
+            tail_v = cond_var_series[-96:]
+            sigma_hat_hist = np.array(
+                [max(1.0, min(_h_step_sigma_bps(float(v_i)), max_allowed_bps)) for v_i in tail_v],
+                dtype=np.float64,
+            )
+            ln_hist = np.log(np.maximum(sigma_hat_hist, 1e-6))
+            ln_mean = float(np.mean(ln_hist))
+            ln_std = float(np.std(ln_hist, ddof=0))
+            ln_cur = math.log(max(capped_h_bps, 1e-6))
+            # Safe epsilon floor prevents tiny-std explosions on flat/calm synthetic series
+            eff_std = max(ln_std, 0.05)
+            vol_z = float(np.clip((ln_cur - ln_mean) / eff_std, -4.0, 4.0))
+        else:
+            vol_z = 0.0
 
         return VolatilityForecastV1(
             horizon_bars=h,

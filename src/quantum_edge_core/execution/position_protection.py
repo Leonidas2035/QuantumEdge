@@ -552,7 +552,8 @@ class PositionProtectionWatcher:
             next_cursor = max((_event_timestamp(row.get("time") or row.get("timestamp"))
                                for row in norm_page), default=0)
             if next_cursor <= cursor:
-                raise RuntimeError("Income pagination stalled")
+                logger.debug("Income pagination reached fixed timestamp cursor=%s; returning %d rows", cursor, len(rows))
+                return rows
             cursor = next_cursor
 
     async def reconcile_all_pending_fills(self, *, symbols=None, since_ms=None):
@@ -560,53 +561,93 @@ class PositionProtectionWatcher:
             return {}
         results = {}
         for symbol in symbols or sorted(self.allowed_symbols):
-            # Overlap the full session: delayed exchange events can precede the high-water timestamp.
-            since = since_ms if since_ms is not None else self.reconciliation_since_ms
-            if since is None:
-                group = self.lock_ledger.get_lock_group(symbol)
-                since = group["lock_opened_ts_ms"] if group else int(time.time()*1000)
-            fills = await asyncio.to_thread(fetch_vst_trade_fills, self.client, symbol, since_ms=since, limit=200)
-            if self.lock_ddn_controller is not None:
-                with self.lock_ledger.transaction() as conn:
-                    trim_ids = {str(row["order_id"]) for row in conn.execute(
-                        "SELECT order_id FROM lock_working_orders WHERE json_extract(plan_json,'$.is_losing_leg_trim')=1")}
-                fills = [dict(fill, is_losing_leg_trim=True)
-                         if isinstance(fill, Mapping) and str(fill.get("order")) in trim_ids else fill
-                         for fill in fills]
-            income = await self._read_reconciliation_income(symbol, since)
-            def _on_fill_close(rec: dict[str, Any]) -> None:
-                sym_c = str(rec.get("symbol") or "").upper()
-                side_c = str(rec.get("side") or "").upper()
-                self._fill_closed_keys_recent[(sym_c, side_c)] = time.time()
-                if self.on_exchange_close is not None:
-                    closed_ts: float | None = None
+            try:
+                # Overlap the full session: delayed exchange events can precede the high-water timestamp.
+                since = since_ms if since_ms is not None else self.reconciliation_since_ms
+                if since is None:
+                    group = self.lock_ledger.get_lock_group(symbol)
+                    since = group["lock_opened_ts_ms"] if isinstance(group, Mapping) and group.get("lock_opened_ts_ms") else int(time.time() * 1000)
+                raw_fills = await asyncio.to_thread(fetch_vst_trade_fills, self.client, symbol, since_ms=since, limit=200)
+                fills = _coerce_row_list(raw_fills)
+                if self.lock_ddn_controller is not None:
+                    trim_ids: set[str] = set()
                     try:
-                        if rec.get("closed_at_utc"):
-                            closed_ts = datetime.fromisoformat(str(rec["closed_at_utc"]).replace("Z", "+00:00")).timestamp()
+                        with self.lock_ledger.transaction() as conn:
+                            trim_ids = {
+                                str(row["order_id"])
+                                for row in conn.execute(
+                                    "SELECT order_id FROM lock_working_orders WHERE json_extract(plan_json,'$.is_losing_leg_trim')=1"
+                                )
+                                if row["order_id"] is not None
+                            }
                     except Exception:
-                        closed_ts = None
-                    self.on_exchange_close(
-                        sym_c,
-                        side_c,
-                        float(rec.get("realized_net_pnl_vst") or 0.0),
-                        str(rec.get("exit_reason") or "RECONCILED_FLAT"),
-                        closed_ts,
-                        close_id=str(rec.get("trade_id") or ""),
-                    )
+                        trim_ids = set()
+                    if trim_ids:
+                        fills = [
+                            dict(fill, is_losing_leg_trim=True)
+                            if isinstance(fill, Mapping) and str(fill.get("order") or "") in trim_ids
+                            else fill
+                            for fill in fills
+                        ]
+                try:
+                    income = await self._read_reconciliation_income(symbol, since)
+                except Exception as inc_exc:
+                    logger.debug("Income read skipped for %s: %s", symbol, inc_exc)
+                    income = []
 
-            results[symbol] = reconcile_fills_by_cursor(self.lock_ledger,self.order_ledger,symbol,fills,income,
-                self._entry_by_symbol.get(symbol, {}), order_fsm=self.order_fsm,
-                session_start_ms=self.reconciliation_since_ms or since or 0,
-                on_close_callback=_on_fill_close)
-            self.quarantined_fills_total += results[symbol]["new_quarantined_fills_count"]
-        if self.usage_ledger is not None:
-            totals = {}
+                def _on_fill_close(rec: dict[str, Any]) -> None:
+                    sym_c = str(rec.get("symbol") or "").upper()
+                    side_c = str(rec.get("side") or "").upper()
+                    self._fill_closed_keys_recent[(sym_c, side_c)] = time.time()
+                    if self.on_exchange_close is not None:
+                        closed_ts: float | None = None
+                        try:
+                            if rec.get("closed_at_utc"):
+                                closed_ts = datetime.fromisoformat(str(rec["closed_at_utc"]).replace("Z", "+00:00")).timestamp()
+                        except Exception:
+                            closed_ts = None
+                        self.on_exchange_close(
+                            sym_c,
+                            side_c,
+                            float(rec.get("realized_net_pnl_vst") or 0.0),
+                            str(rec.get("exit_reason") or "RECONCILED_FLAT"),
+                            closed_ts,
+                            close_id=str(rec.get("trade_id") or ""),
+                        )
+
+                results[symbol] = reconcile_fills_by_cursor(
+                    self.lock_ledger,
+                    self.order_ledger,
+                    symbol,
+                    fills,
+                    income,
+                    self._entry_by_symbol.get(symbol, {}),
+                    order_fsm=self.order_fsm,
+                    session_start_ms=self.reconciliation_since_ms or since or 0,
+                    on_close_callback=_on_fill_close,
+                )
+                self.quarantined_fills_total += int(results[symbol].get("new_quarantined_fills_count") or 0)
+            except Exception as sym_exc:
+                logger.warning("Watcher fill reconciliation failed-soft for %s: %s", symbol, sym_exc)
+                results[symbol] = {"fills_applied": 0, "new_quarantined_fills_count": 0, "error": str(sym_exc)}
+        if self.usage_ledger is not None and self.order_ledger is not None and hasattr(self.order_ledger, "list_closed_trades"):
+            totals: dict[str, float] = {}
             for record in self.order_ledger.list_closed_trades(symbols=list(symbols or self.allowed_symbols)):
-                decision_id = record["decision_id"]
-                totals[decision_id] = totals.get(decision_id, 0) + record["realized_net_pnl_vst"]
+                if not isinstance(record, Mapping):
+                    continue
+                decision_id = record.get("decision_id")
+                if not decision_id:
+                    continue
+                totals[str(decision_id)] = totals.get(str(decision_id), 0.0) + float(record.get("realized_net_pnl_vst") or 0.0)
             for decision_id, pnl in totals.items():
-                self.usage_ledger.update_decision_outcome(decision_id, outcome_pnl_vst=pnl,
-                                                         execution_extra={"cursor_reconciled": True})
+                try:
+                    self.usage_ledger.update_decision_outcome(
+                        decision_id,
+                        outcome_pnl_vst=pnl,
+                        execution_extra={"cursor_reconciled": True},
+                    )
+                except Exception:
+                    pass
         return results
 
     async def reconcile_closed_trade_pnl(self, position: Mapping[str, Any], *, decision_id: str, opened_at_utc: str, exit_reason: str = "EXCHANGE_CLOSE") -> dict[str, Any] | None:

@@ -369,13 +369,24 @@ class ForecastPipeline:
         egarch: EGARCHVolatilityModel,
         lgbm: MultiHeadLGBMForecaster,
         aci: AdaptiveConformalCalibrator,
+        hmm_1h: CausalHMMFilter | None = None,
     ) -> None:
-        self.hmm = hmm
+        self.hmm_15m = hmm
+        self.hmm_1h = hmm_1h
         self.egarch = egarch
         self.lgbm = lgbm
         self.aci = aci
         self.last_raw_q10_bps: float | None = None
         self.last_raw_q90_bps: float | None = None
+
+    @property
+    def hmm(self) -> CausalHMMFilter:
+        """Backward-compatible alias for the isolated 15m HMM used by LightGBM features."""
+        return self.hmm_15m
+
+    @hmm.setter
+    def hmm(self, value: CausalHMMFilter) -> None:
+        self.hmm_15m = value
 
     @staticmethod
     def build_causal_features(
@@ -584,9 +595,10 @@ class ForecastPipeline:
         horizon: Literal["5m", "15m", "1h"] = "15m",
         horizon_steps: int = 3,
     ) -> ForecastBundleV1:
+        # BUG-09 fix: ALWAYS use isolated self.hmm_15m for 15m LightGBM causal features (0.0 L1-shift parity)
+        auto_hmm: np.ndarray | None = None
         if hmm_features is None or lgbm_feature_row is None:
-            auto_hmm, auto_lgbm = self.build_causal_features(ohlcv_df, hmm=self.hmm)
-            hmm_features = hmm_features if hmm_features is not None else auto_hmm
+            auto_hmm, auto_lgbm = self.build_causal_features(ohlcv_df, hmm=self.hmm_15m)
             lgbm_feature_row = (
                 lgbm_feature_row if lgbm_feature_row is not None else auto_lgbm[-1]
             )
@@ -594,7 +606,13 @@ class ForecastPipeline:
         log_ret = np.diff(np.log(np.maximum(ohlcv_df["close"].values.astype(np.float64), 1e-12)))
         vol_bps_raw, vol_z = self.egarch.forecast_vol_bps(log_ret, horizon_steps=horizon_steps)
         vol_bps = round(max(float(vol_bps_raw), 5.0), 1)
-        post = self.hmm.filter_causal(hmm_features)
+        if hmm_features is not None and self.hmm_1h is not None and getattr(self.hmm_1h, "_is_fitted", False):
+            post = self.hmm_1h.filter_causal(hmm_features)
+        elif hmm_features is not None:
+            post = self.hmm_15m.filter_causal(hmm_features)
+        else:
+            assert auto_hmm is not None
+            post = self.hmm_15m.filter_causal(auto_hmm)
         p_down, p_range, p_up = (
             float(post[-1, 0]),
             float(post[-1, 1]),

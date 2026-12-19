@@ -164,6 +164,8 @@ def test_e2e_v45_hermes_5step_dry_replay(tmp_path: Path) -> None:
         budget_envelope=PairBudgetEnvelope(pair_budget_vst=1000.0),
         snapshot_format="v45",
     )
+    from datetime import datetime, timezone
+    server._now_utc_fn = lambda: datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
 
     # --- STEP 1: Wakeup -> qe_get_snapshot returns v4.5 <= 3,500 SP tokens ---
     bundle = _make_dry_bundle(eth_price=2000.0)

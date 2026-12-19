@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 from quantum_edge_core.execution.venue_profile import build_venue_profile
 from quantum_edge_ml.model_router.backends.transport import LLMRequest
@@ -36,26 +36,29 @@ def build_deterministic_risk_brief(
     equity_usdt: float = 1000.0,
     risk_pct: float = 0.5,
     *,
+    order_type: Literal["LIMIT", "MARKET"] = "LIMIT",
+    maker_tp_exit: bool = True,
+    slippage_bps: float = 2.0,
     funding_rate_bps: float = 0.0,
+    funding_cost_bps: float | None = None,
     observed_spread_bps: float | None = None,
     emergency_sl_price: float | None = None,
     scenario_eval: Any | None = None,
+    passes_ev_floor: bool | None = None,
+    p_hit_tp: float | None = None,
+    sized_margin_vst: float | None = None,
+    sized_qty: float | None = None,
     min_net_r_multiple: float = 1.0,
 ) -> dict[str, Any]:
-    """Compute exact 50x isolated liquidation, cost drag, R-multiple, and sizing metrics.
-
-    Separates ``requested_sl_price`` (planned thesis invalidation) from ``emergency_sl_price``
-    (wide exchange emergency SL beyond hedge trigger) so local critics never flag false
-    ``VETO_DATA_CONFLICT``. Binds ``positive_ev_after_costs`` to ``net_r_multiple >= 1.0``
-    and ``passes_ev_floor`` (when ``scenario_eval`` is provided).
-    """
+    """Compute exact 50x isolated liquidation, asymmetric maker/taker costs, R-multiple, and sizing metrics."""
     entry = float(entry_price)
     sl = float(sl_price)
     tp = float(tp_price)
     lev = float(leverage)
     eq = float(equity_usdt)
     rpct = float(risk_pct)
-    fund_bps = float(funding_rate_bps)
+    fund_bps = float(funding_cost_bps if funding_cost_bps is not None else funding_rate_bps)
+    slip_bps = max(0.0, float(slippage_bps))
     min_r = float(min_net_r_multiple)
 
     for label, val in (
@@ -65,7 +68,8 @@ def build_deterministic_risk_brief(
         ("leverage", lev),
         ("equity_usdt", eq),
         ("risk_pct", rpct),
-        ("funding_rate_bps", fund_bps),
+        ("funding_cost_bps", fund_bps),
+        ("slippage_bps", slip_bps),
         ("min_net_r_multiple", min_r),
     ):
         if not math.isfinite(val):
@@ -84,6 +88,9 @@ def build_deterministic_risk_brief(
         raise ValueError("equity_usdt and risk_pct must be strictly positive")
 
     norm_side = _normalize_side(side)
+    ord_t = str(order_type or "LIMIT").strip().upper()
+    if ord_t not in ("LIMIT", "MARKET"):
+        ord_t = "LIMIT"
     venue = build_venue_profile(venue_id)
     spec = venue.get_spec(symbol)
 
@@ -113,37 +120,87 @@ def build_deterministic_risk_brief(
     else:
         spread_bps = max(float(observed_spread_bps), float(spec.typical_spread_bps))
 
-    round_trip_fee_bps = 2.0 * float(venue.taker_fee_bps)
-    round_trip_cost_bps = round(round_trip_fee_bps + spread_bps, 4)
-    breakeven_bps = round(round_trip_cost_bps + fund_bps, 4)
+    # Asymmetric Maker vs. Taker execution cost model (DR v2 Section 5.2)
+    f_maker = float(venue.maker_fee_bps)
+    f_taker = float(venue.taker_fee_bps)
+    half_spread = 0.5 * spread_bps
+    if ord_t == "LIMIT":
+        c_in = f_maker
+        win_cost_bps = round(
+            c_in + (f_maker if maker_tp_exit else (f_taker + half_spread + slip_bps)),
+            4,
+        )
+        lose_cost_bps = round(c_in + f_taker + half_spread + slip_bps, 4)
+    else:
+        c_in = f_taker + half_spread + slip_bps
+        win_cost_bps = round(c_in + (f_maker if maker_tp_exit else c_in), 4)
+        lose_cost_bps = round(c_in + f_taker + half_spread + slip_bps, 4)
 
+    round_trip_cost_bps = round(0.5 * (win_cost_bps + lose_cost_bps), 4)
     net_r_multiple = round(
-        (tp_dist_bps - breakeven_bps) / max(sl_dist_bps + breakeven_bps, 1e-9),
+        (tp_dist_bps - win_cost_bps - fund_bps)
+        / max(sl_dist_bps + lose_cost_bps + fund_bps, 1e-9),
         4,
     )
-    passes_ev_floor: bool | None = None
-    if scenario_eval is not None:
-        if isinstance(scenario_eval, Mapping):
-            raw_pass = scenario_eval.get("passes_ev_floor")
-        else:
-            raw_pass = getattr(scenario_eval, "passes_ev_floor", None)
-        if raw_pass is not None:
-            passes_ev_floor = bool(raw_pass)
-
-    positive_ev_after_costs = bool(
-        net_r_multiple >= min_r and (passes_ev_floor is not False)
+    p_be = round(
+        (sl_dist_bps + lose_cost_bps + fund_bps)
+        / max(tp_dist_bps + sl_dist_bps + lose_cost_bps - win_cost_bps, 1e-9),
+        4,
     )
 
-    risk_usdt = eq * (rpct / 100.0)
-    stop_dist = max(abs(entry - sl), 1e-9)
-    recommended_qty = round(risk_usdt / stop_dist, 6)
-    notional_usdt = round(recommended_qty * entry, 4)
-    isolated_margin_usdt = round(notional_usdt / lev, 4)
+    eff_passes_ev_floor = passes_ev_floor
+    eff_p_hit_tp = p_hit_tp
+    if scenario_eval is not None:
+        if eff_passes_ev_floor is None:
+            raw_pass = (
+                scenario_eval.get("passes_ev_floor")
+                if isinstance(scenario_eval, Mapping)
+                else getattr(scenario_eval, "passes_ev_floor", None)
+            )
+            if raw_pass is not None:
+                eff_passes_ev_floor = bool(raw_pass)
+        if eff_p_hit_tp is None:
+            raw_p = (
+                scenario_eval.get("p_hit_tp")
+                if isinstance(scenario_eval, Mapping)
+                else getattr(scenario_eval, "p_hit_tp", None)
+            )
+            if raw_p is not None and math.isfinite(float(raw_p)):
+                eff_p_hit_tp = float(raw_p)
+
+    if eff_passes_ev_floor is not None:
+        positive_ev_after_costs = bool(eff_passes_ev_floor)
+    elif eff_p_hit_tp is not None:
+        positive_ev_after_costs = bool(float(eff_p_hit_tp) > p_be)
+    else:
+        positive_ev_after_costs = bool(net_r_multiple >= min_r)
+
+    if sized_qty is not None and math.isfinite(float(sized_qty)) and float(sized_qty) > 0.0:
+        recommended_qty = round(float(sized_qty), 6)
+        notional_usdt = round(recommended_qty * entry, 4)
+        isolated_margin_usdt = (
+            round(float(sized_margin_vst), 4)
+            if (sized_margin_vst is not None and math.isfinite(float(sized_margin_vst)) and float(sized_margin_vst) > 0.0)
+            else round(notional_usdt / lev, 4)
+        )
+    elif sized_margin_vst is not None and math.isfinite(float(sized_margin_vst)) and float(sized_margin_vst) > 0.0:
+        isolated_margin_usdt = round(float(sized_margin_vst), 4)
+        notional_usdt = round(isolated_margin_usdt * lev, 4)
+        recommended_qty = round(notional_usdt / entry, 6)
+    else:
+        risk_usdt = eq * (rpct / 100.0)
+        stop_dist = max(abs(entry - sl), 1e-9)
+        recommended_qty = round(risk_usdt / stop_dist, 6)
+        notional_usdt = round(recommended_qty * entry, 4)
+        isolated_margin_usdt = round(notional_usdt / lev, 4)
 
     return {
         "symbol": spec.symbol,
         "side": norm_side,
+        "order_type": ord_t,
+        "maker_tp_exit": bool(maker_tp_exit),
         "venue_id": venue.venue_id,
+        "equity_usdt": eq,
         "leverage": lev,
         "entry_price": entry,
         "sl_price": sl,
@@ -161,9 +218,13 @@ def build_deterministic_risk_brief(
         "sl_dist_bps": sl_dist_bps,
         "tp_dist_bps": tp_dist_bps,
         "liq_before_sl": liq_before_sl,
+        "win_cost_bps": win_cost_bps,
+        "lose_cost_bps": lose_cost_bps,
+        "funding_cost_bps": round(fund_bps, 4),
         "round_trip_cost_bps": round_trip_cost_bps,
+        "p_be": p_be,
         "net_r_multiple": net_r_multiple,
-        "passes_ev_floor": passes_ev_floor,
+        "passes_ev_floor": eff_passes_ev_floor,
         "positive_ev_after_costs": positive_ev_after_costs,
         "recommended_qty": recommended_qty,
         "notional_usdt": notional_usdt,
