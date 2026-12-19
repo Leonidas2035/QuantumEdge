@@ -2134,8 +2134,11 @@ def test_agy_cloud_director_candle_align_usage_pnl_dedup_and_journal_preserve(tm
     seen_calls: list[dict[str, Any]] = []
 
     def _fake_run(cmd, **kw):
-        seen_calls.append({"cmd": list(cmd), "cwd": kw.get("cwd")})
-        turn_idx = len(seen_calls)
+        if len(cmd) >= 3 and cmd[1] == "mcp" and cmd[2] == "add":
+            seen_calls.append({"cmd": list(cmd), "cwd": kw.get("cwd"), "kind": "mcp_add"})
+            return type("Proc", (), {"returncode": 0, "stdout": "Added MCP server", "stderr": ""})()
+        seen_calls.append({"cmd": list(cmd), "cwd": kw.get("cwd"), "kind": "turn"})
+        turn_idx = sum(1 for c in seen_calls if c["kind"] == "turn")
         cid = "conv-abc-123" if turn_idx <= 2 else "conv-def-456"
         # agy folds thinking_tokens (200) inside output_tokens (500) -> net output should be 300!
         payload = {
@@ -2155,18 +2158,55 @@ def test_agy_cloud_director_candle_align_usage_pnl_dedup_and_journal_preserve(tm
     with patch("tools.run_hermes_live_director.subprocess.run", side_effect=_fake_run):
         r1 = orch.run_single_wakeup_turn("INITIAL_SESSION_START")
         assert r1.return_code == 0 and r1.session_id == "conv-abc-123"
-        assert "--resume" not in seen_calls[0]["cmd"]
-        assert "--model" in seen_calls[0]["cmd"] and "gemini-helium-medium" in seen_calls[0]["cmd"]
-        assert seen_calls[0]["cwd"] == str(agy_ws)
+        mcp_calls = [c for c in seen_calls if c["kind"] == "mcp_add"]
+        assert len(mcp_calls) == 1 and "quantumedge_bridge" in mcp_calls[0]["cmd"]
+        turn_calls = [c for c in seen_calls if c["kind"] == "turn"]
+        assert "--settings" not in turn_calls[0]["cmd"]
+        assert "--resume" not in turn_calls[0]["cmd"]
+        assert "--model" in turn_calls[0]["cmd"] and "gemini-helium-medium" in turn_calls[0]["cmd"]
+        assert turn_calls[0]["cwd"] == str(agy_ws)
 
         r2 = orch.run_single_wakeup_turn("CANDLE_CLOSE_300S")
         assert r2.return_code == 0 and r2.session_id == "conv-abc-123"
-        assert "--resume" in seen_calls[1]["cmd"] and "conv-abc-123" in seen_calls[1]["cmd"]
+        turn_calls = [c for c in seen_calls if c["kind"] == "turn"]
+        assert "--resume" in turn_calls[1]["cmd"] and "conv-abc-123" in turn_calls[1]["cmd"]
 
         # Turn 3 triggers rolling compaction (max_wakeups_before_compact=2) -> fresh session without --resume
         r3 = orch.run_single_wakeup_turn("CANDLE_CLOSE_300S")
         assert r3.compacted_before_turn is True
-        assert "--resume" not in seen_calls[2]["cmd"]
+        turn_calls = [c for c in seen_calls if c["kind"] == "turn"]
+        assert "--resume" not in turn_calls[2]["cmd"]
+
+    # 2b) Fast-CLI-error circuit breaker: 3 consecutive fast errors (rc=1, 0 tokens) apply backoff & abort
+    sleeps: list[float] = []
+    attempts = {"n": 0}
+    orch_err = HermesLiveDirectorOrchestrator(
+        model="gemini-helium-medium",
+        journal=journal,
+        director_cli="agy",
+        agy_workdir=agy_ws,
+        error_backoff_base_sec=15.0,
+        max_consecutive_fast_errors=3,
+        usage_log_path=tmp_path / "jram" / "agy_err_usage.jsonl",
+    )
+
+    def _failing_runner(_sid, _prompt, _ram):
+        attempts["n"] += 1
+        orch_err.last_stderr = "boom fast failure"
+        orch_err.last_latency_ms = 75.0
+        orch_err.last_total_tokens = 0
+        return 1, 0
+
+    orch_err.turn_runner = _failing_runner
+    with patch("tools.run_hermes_live_director.bridge_call", return_value={"snapshot_id": "snap-1"}), \
+         patch("tools.run_hermes_live_director.time.sleep", side_effect=lambda s: sleeps.append(float(s))):
+        try:
+            orch_err.run_loop(duration_minutes=60.0)
+            raise AssertionError("Expected RuntimeError from fast-CLI-error circuit breaker")
+        except RuntimeError as exc:
+            assert "HERMES_DIRECTOR_FATAL" in str(exc)
+    assert attempts["n"] == 3, attempts
+    assert sleeps == [15.0, 30.0], sleeps
 
     usage_rows = [json.loads(ln) for ln in usage_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(usage_rows) == 3

@@ -397,6 +397,8 @@ class HermesLiveDirectorOrchestrator:
     candle_align_sec: int = 0
     candle_close_delay_sec: float = 5.0
     usage_log_path: Path | None = None
+    error_backoff_base_sec: float = 15.0
+    max_consecutive_fast_errors: int = 3
 
     epoch: int = 1
     wakeups_in_epoch: int = 0
@@ -405,34 +407,68 @@ class HermesLiveDirectorOrchestrator:
     session_established_in_epoch: bool = False
     active_resume_session_id: str | None = None
     last_stderr: str = ""
+    last_latency_ms: float = 0.0
+    last_total_tokens: int = 0
     compaction_checkpoints: list[dict[str, Any]] = field(default_factory=list)
     _last_confirmed_positions: dict[tuple[str, str], float] | None = None
     _last_confirmed_limit_ids: set[str] | None = None
     _consecutive_bridge_errors: int = 0
+    _consecutive_errors: int = 0
+    _consecutive_fast_errors: int = 0
+    _agy_mcp_registered: bool = False
     _last_early_wake_mono: float = -1e9
 
-    def build_agy_mcp_settings(self) -> dict[str, Any]:
-        """Build minimal isolated MCP settings JSON exposing ONLY quantumedge_bridge."""
+    def build_agy_mcp_add_command(self) -> list[str]:
+        """Build native `agy mcp add` command for quantumedge_bridge stdio server."""
         endpoint = f"http://127.0.0.1:{int(self.bridge_port)}"
-        return {
-            "mcpServers": {
-                "quantumedge_bridge": {
-                    "command": str(REPO_ROOT / ".venv" / "bin" / "python"),
-                    "args": [str(REPO_ROOT / "tools" / "qe_hermes_mcp_server.py")],
-                    "env": {
-                        "QE_POLICY_BRIDGE_URL": endpoint,
-                        "QE_POLICY_BRIDGE_TOKEN_FILE": str(self.token_file),
-                    },
-                }
-            }
-        }
+        return [
+            str(self.agy_bin),
+            "mcp",
+            "add",
+            "--type",
+            "stdio",
+            "--env",
+            f"QE_POLICY_BRIDGE_URL={endpoint}",
+            "--env",
+            f"QE_POLICY_BRIDGE_TOKEN_FILE={self.token_file}",
+            "quantumedge_bridge",
+            str(REPO_ROOT / ".venv" / "bin" / "python"),
+            str(REPO_ROOT / "tools" / "qe_hermes_mcp_server.py"),
+        ]
+
+    def ensure_agy_mcp_registered(self) -> bool:
+        """Idempotently register quantumedge_bridge MCP server via native `agy mcp add`."""
+        if self._agy_mcp_registered:
+            return True
+        workdir = Path(self.agy_workdir)
+        workdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cmd = self.build_agy_mcp_add_command()
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(workdir),
+                timeout=15.0,
+            )
+            if proc.returncode == 0:
+                self._agy_mcp_registered = True
+                return True
+            self.last_stderr = (proc.stderr or proc.stdout or "").strip()[:600]
+            return False
+        except Exception as exc:
+            self.last_stderr = str(exc)[:600]
+            return False
 
     def build_agy_cli_command(
         self,
         prompt_text: str,
         *,
         resume_session_id: str | None = None,
-        settings_json_path: Path | None = None,
     ) -> list[str]:
         """Build non-interactive `agy` CLI command for Turn 1 or `--resume` Turn 2..N."""
         timeout_arg = f"{max(10, int(self.agy_print_timeout_sec))}s"
@@ -449,8 +485,6 @@ class HermesLiveDirectorOrchestrator:
             timeout_arg,
             "--dangerously-skip-permissions",
         ]
-        if settings_json_path is not None:
-            cmd.extend(["--settings", str(settings_json_path)])
         if resume_session_id:
             cmd.extend(["--resume", str(resume_session_id)])
         cmd.append(f"--print={prompt_text}")
@@ -509,17 +543,15 @@ class HermesLiveDirectorOrchestrator:
         """Execute one turn via direct `/home/layman/.local/bin/agy` CLI in isolated workdir."""
         workdir = Path(self.agy_workdir)
         workdir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        settings_path = workdir / "mcp_settings.json"
-        settings_path.write_text(
-            json.dumps(self.build_agy_mcp_settings(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        if not self.ensure_agy_mcp_registered():
+            self.last_latency_ms = 0.0
+            self.last_total_tokens = 0
+            return 1, 0
         is_resume = bool(self.session_established_in_epoch and self.active_resume_session_id)
         resume_id = self.active_resume_session_id if is_resume else None
         cmd = self.build_agy_cli_command(
             prompt,
             resume_session_id=resume_id,
-            settings_json_path=settings_path,
         )
         env = dict(os.environ)
         env["REAL_TRADING"] = "false"
@@ -549,6 +581,7 @@ class HermesLiveDirectorOrchestrator:
             stderr_str = f"agy CLI timed out after {self.agy_print_timeout_sec}s: {exc}"
         latency_ms = (time.perf_counter() - t0) * 1000.0
         self.last_stderr = stderr_str.strip()[:600]
+        self.last_latency_ms = latency_ms
 
         payload: dict[str, Any] = {}
         try:
@@ -586,6 +619,7 @@ class HermesLiveDirectorOrchestrator:
         out_tok = int(out_tok_n or 0)
         think_tok = int(think_tok_n or 0)
         eff_total = int(tot_tok) if tot_tok is not None else (in_tok + out_tok + think_tok)
+        self.last_total_tokens = eff_total
         self._record_agy_usage(
             wake_reason=self._current_wake_reason,
             is_resume=is_resume,
@@ -1096,8 +1130,32 @@ class HermesLiveDirectorOrchestrator:
             if rem <= 0:
                 break
             if res.return_code != 0:
+                self._consecutive_errors += 1
+                is_fast_fail = (
+                    int(self.last_total_tokens) == 0
+                    and float(self.last_latency_ms) < 2000.0
+                )
+                if is_fast_fail:
+                    self._consecutive_fast_errors += 1
+                else:
+                    self._consecutive_fast_errors = 0
+                if self._consecutive_fast_errors >= max(1, int(self.max_consecutive_fast_errors)):
+                    msg = (
+                        f"[HERMES_DIRECTOR_FATAL] {self._consecutive_fast_errors} consecutive fast CLI errors "
+                        f"(rc={res.return_code}, stderr={self.last_stderr[:300]}) — aborting to prevent spin-loop"
+                    )
+                    print(msg, flush=True)
+                    raise RuntimeError(msg)
+                backoff_s = min(
+                    120.0,
+                    max(0.0, float(self.error_backoff_base_sec)) * (2 ** (self._consecutive_errors - 1)),
+                )
+                if backoff_s > 0.0:
+                    time.sleep(min(backoff_s, max(0.05, rem)))
                 wake_reason = f"FRESH_EPOCH_AFTER_ERROR:{res.return_code}"
                 continue
+            self._consecutive_errors = 0
+            self._consecutive_fast_errors = 0
             try:
                 wake_reason = self.wait_for_next_alarm(
                     snapshot_fetcher=_fetch_snap,
@@ -1156,6 +1214,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agy-print-timeout-sec", type=int, default=180)
     p.add_argument("--candle-align-sec", type=int, default=0, help="Align timer wakeups to candle close boundary (e.g. 300 for 5m)")
     p.add_argument("--candle-close-delay-sec", type=float, default=5.0, help="Seconds after candle close boundary to wake up")
+    p.add_argument("--error-backoff-base-sec", type=float, default=15.0, help="Base exponential backoff (15->30->60->120s) on CLI errors")
     return p
 
 
@@ -1230,6 +1289,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         candle_align_sec=int(args.candle_align_sec),
         candle_close_delay_sec=float(args.candle_close_delay_sec),
         usage_log_path=journal.ram_dir / "agy_usage.jsonl",
+        error_backoff_base_sec=float(args.error_backoff_base_sec),
     )
     summary = director.run_loop(duration_minutes=args.duration_minutes)
     print(json.dumps(summary, ensure_ascii=False), flush=True)
