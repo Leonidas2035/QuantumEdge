@@ -9,6 +9,7 @@ export REAL_TRADING=false
 export QE_VENUE_ID=BINGX_VST
 
 MODE="hermes-local"
+AGY_MODEL="gemini-helium-medium"
 DURATION_MIN="240"
 MISSION_PROMPT=""
 NO_CRITIC=0
@@ -18,13 +19,15 @@ ALLOCATED_BUDGET_VST="10000"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid] [--duration-min 240] [--symbols BNBUSDT,LINKUSDT,AAVEUSDT] [--anchor-symbols BTCUSDT] [--allocated-budget-vst 10000] [--prompt "..."] [--no-critic]
+Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid|agy-cloud] [--model gemini-helium-medium] [--duration-min 240] [--symbols BNBUSDT,LINKUSDT,AAVEUSDT] [--anchor-symbols BTCUSDT] [--allocated-budget-vst 10000] [--prompt "..."] [--no-critic]
 
 Modes:
   hermes-local   (Default, recommended) GPU :8081 Director + CPU :8082 Critic ONLY (no :8083 vision strategist; saves ~10 GiB RAM)
   local-3model   GPU :8081 Director + CPU :8082 Critic + CPU :8083 Vision Strategist (0% cloud quota)
   cloud-hybrid   GPU :8081 Director + CPU :8082 Critic + agy-cli gemini-4-hydrogen-high Strategist
+  agy-cloud      Direct agy CLI (gemini-helium-medium) on 5m candle close (:00:05, :05:05, ... UTC); local LLMs off blocking path
 Options:
+  --model <ID>                 Model ID for agy-cloud mode (default: gemini-helium-medium)
   --symbols <CSV>              Owned tradable symbols (default: BNBUSDT,LINKUSDT,AAVEUSDT)
   --anchor-symbols <CSV>       Read-only anchor symbols (default: BTCUSDT; never tradable/cancelled/closed)
   --allocated-budget-vst <N>   Isolated virtual budget in VST for ACC_RISK/DD/CPPI (default: 10000)
@@ -36,6 +39,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --mode)
       MODE="${2:-}"
+      shift 2
+      ;;
+    --model)
+      AGY_MODEL="${2:-gemini-helium-medium}"
       shift 2
       ;;
     --duration-min)
@@ -75,12 +82,16 @@ while [ $# -gt 0 ]; do
 done
 
 case "$MODE" in
-  hermes-local|local-3model|cloud-hybrid) ;;
+  hermes-local|local-3model|cloud-hybrid|agy-cloud) ;;
   *)
-    echo "ERROR: Invalid --mode '$MODE' (expected hermes-local | local-3model | cloud-hybrid)" >&2
+    echo "ERROR: Invalid --mode '$MODE' (expected hermes-local | local-3model | cloud-hybrid | agy-cloud)" >&2
     exit 2
     ;;
 esac
+
+if [ "$MODE" = "agy-cloud" ]; then
+  NO_CRITIC=1
+fi
 
 RUN_DIR="/dev/shm/quantumedge/qe_hermes_hybrid_4h"
 REP_DIR="$REPO_DIR/reports/hermes_hybrid_4h"
@@ -102,7 +113,9 @@ wait_health() {
 }
 
 echo "[1/5] Ensuring required local LLM services for mode=${MODE} (no_critic=${NO_CRITIC})..."
-if [ "$NO_CRITIC" -eq 1 ]; then
+if [ "$MODE" = "agy-cloud" ]; then
+  echo "[OK] mode=agy-cloud: local LLMs (:8081/:8082/:8083) stay off the blocking trading path."
+elif [ "$NO_CRITIC" -eq 1 ]; then
   systemctl --user start qe-local-llm-gpu.service
   wait_health 8081 "GPU Director LLM"
 else
@@ -157,6 +170,8 @@ if [ "$NO_CRITIC" -eq 0 ]; then
     --local-critic-model qwen3.5-4b
     --local-critic-timeout-sec 8.0
   )
+else
+  CRITIC_ARGS=()
 fi
 STRAT_ARGS=()
 if [ "$MODE" = "local-3model" ]; then
@@ -236,46 +251,73 @@ for i in $(seq 1 45); do
   sleep 1
 done
 
-echo "[5/5] Launching Hermes Live Director (detached, duration=${DURATION_MIN}m)..."
-REAL_TRADING=false HERMES_HOME="$HERMES_DIR" PYTHONPATH=src:. \
-  .venv/bin/python -u -m tools.run_hermes_live_director \
-    --hermes-home "$HERMES_DIR" \
-    --hermes-bin /home/layman/.local/bin/hermes \
-    --provider lmstudio \
-    --model ministral-3-8b-reasoning \
-    --base-url http://127.0.0.1:8081/v1 \
-    --context-length 16384 \
-    --bridge-port 8765 \
-    --token-file "$TOKEN_FILE" \
-    --journal-ram-dir "$RUN_DIR" \
-    --journal-backup-dir "$REP_DIR/journal_backup" \
-    --check-only >/dev/null
-
 DIR_EXTRA=()
 if [ -n "$MISSION_PROMPT" ]; then
   DIR_EXTRA=(--mission-prompt "$MISSION_PROMPT")
 fi
 
-setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST HERMES_HOME="$HERMES_DIR" PYTHONPATH=src:. \
-  .venv/bin/python -u -m tools.run_hermes_live_director \
-    --hermes-home "$HERMES_DIR" \
-    --hermes-bin /home/layman/.local/bin/hermes \
-    --provider lmstudio \
-    --model ministral-3-8b-reasoning \
-    --base-url http://127.0.0.1:8081/v1 \
-    --context-length 16384 \
-    --bridge-port 8765 \
-    --token-file "$TOKEN_FILE" \
-    --duration-minutes "$DURATION_MIN" \
-    --poll-interval-sec 5 \
-    --max-wakeups-before-compact 2 \
-    --max-tokens-before-compact 10500 \
-    --journal-ram-dir "$RUN_DIR" \
-    --journal-backup-dir "$REP_DIR/journal_backup" \
-    --symbols "$SYMBOLS" \
-    --anchor-symbols "$ANCHOR_SYMBOLS" \
-    "${DIR_EXTRA[@]}" \
-    > "$RUN_DIR/director.log" 2>&1 < /dev/null
+if [ "$MODE" = "agy-cloud" ]; then
+  echo "[5/5] Launching AGY Cloud Director (model=${AGY_MODEL}, 5m candle close +5s, detached, duration=${DURATION_MIN}m)..."
+  AGY_WS="/dev/shm/quantumedge/agy_director_ws"
+  mkdir -p "$AGY_WS"
+  chmod 700 "$AGY_WS"
+  setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
+    .venv/bin/python -u -m tools.run_hermes_live_director \
+      --director-cli agy \
+      --agy-bin /home/layman/.local/bin/agy \
+      --agy-workdir "$AGY_WS" \
+      --model "$AGY_MODEL" \
+      --bridge-port 8765 \
+      --token-file "$TOKEN_FILE" \
+      --duration-minutes "$DURATION_MIN" \
+      --poll-interval-sec 5 \
+      --candle-align-sec 300 \
+      --candle-close-delay-sec 5 \
+      --max-wakeups-before-compact 12 \
+      --max-tokens-before-compact 80000 \
+      --journal-ram-dir "$RUN_DIR" \
+      --journal-backup-dir "$REP_DIR/journal_backup" \
+      --symbols "$SYMBOLS" \
+      --anchor-symbols "$ANCHOR_SYMBOLS" \
+      "${DIR_EXTRA[@]}" \
+      > "$RUN_DIR/director.log" 2>&1 < /dev/null
+else
+  echo "[5/5] Launching Hermes Live Director (detached, duration=${DURATION_MIN}m)..."
+  REAL_TRADING=false HERMES_HOME="$HERMES_DIR" PYTHONPATH=src:. \
+    .venv/bin/python -u -m tools.run_hermes_live_director \
+      --hermes-home "$HERMES_DIR" \
+      --hermes-bin /home/layman/.local/bin/hermes \
+      --provider lmstudio \
+      --model ministral-3-8b-reasoning \
+      --base-url http://127.0.0.1:8081/v1 \
+      --context-length 16384 \
+      --bridge-port 8765 \
+      --token-file "$TOKEN_FILE" \
+      --journal-ram-dir "$RUN_DIR" \
+      --journal-backup-dir "$REP_DIR/journal_backup" \
+      --check-only >/dev/null
+
+  setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST HERMES_HOME="$HERMES_DIR" PYTHONPATH=src:. \
+    .venv/bin/python -u -m tools.run_hermes_live_director \
+      --hermes-home "$HERMES_DIR" \
+      --hermes-bin /home/layman/.local/bin/hermes \
+      --provider lmstudio \
+      --model ministral-3-8b-reasoning \
+      --base-url http://127.0.0.1:8081/v1 \
+      --context-length 16384 \
+      --bridge-port 8765 \
+      --token-file "$TOKEN_FILE" \
+      --duration-minutes "$DURATION_MIN" \
+      --poll-interval-sec 5 \
+      --max-wakeups-before-compact 2 \
+      --max-tokens-before-compact 10500 \
+      --journal-ram-dir "$RUN_DIR" \
+      --journal-backup-dir "$REP_DIR/journal_backup" \
+      --symbols "$SYMBOLS" \
+      --anchor-symbols "$ANCHOR_SYMBOLS" \
+      "${DIR_EXTRA[@]}" \
+      > "$RUN_DIR/director.log" 2>&1 < /dev/null
+fi
 
 sleep 1
 DIRECTOR_PID=$(pgrep -n -f '[t]ools.run_hermes_live_director' || true)

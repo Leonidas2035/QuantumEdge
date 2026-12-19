@@ -42,11 +42,31 @@ if str(REPO_ROOT) not in sys.path:
 from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir  # noqa: E402
 from quantum_edge_core.orchestrator.prompts import build_p0_v45_constitution  # noqa: E402
 from quantum_edge_core.orchestrator.trading_journal import TradingJournal  # noqa: E402
+from quantum_edge_ml.model_router.backends.transport import AgyDirectCliTransport  # noqa: E402
 from tools.benchmark_count_tokens import estimate_gemini_sp_tokens  # noqa: E402
 from tools.qe_hermes_mcp_server import TOOLS, bridge_call  # noqa: E402
 
 DEFAULT_HERMES_BIN = Path("/home/layman/.local/bin/hermes")
+DEFAULT_AGY_BIN = Path("/home/layman/.local/bin/agy")
+DEFAULT_AGY_WORKDIR = Path("/dev/shm/quantumedge/agy_director_ws")
+DEFAULT_AGY_MODEL = "gemini-helium-medium"
 DEFAULT_HERMES_HOME = REPO_ROOT / "runtime" / "hermes_live_director_home"
+
+
+def seconds_until_next_candle_close(
+    now_ts: float,
+    *,
+    candle_sec: int = 300,
+    delay_sec: float = 5.0,
+) -> float:
+    """Return seconds until the next `candle_sec` UTC boundary plus `delay_sec`."""
+    c_sec = max(1, int(candle_sec))
+    d_sec = max(0.0, float(delay_sec))
+    rem_in_candle = float(now_ts) % float(c_sec)
+    target_in_candle = (float(c_sec) + d_sec) - rem_in_candle
+    if rem_in_candle < d_sec:
+        return d_sec - rem_in_candle
+    return max(0.05, target_in_candle)
 DEFAULT_MODEL = "gemma-4-e4b-it-q4_k_m"
 DEFAULT_BASE_URL = "http://127.0.0.1:8081/v1"
 DEFAULT_PROXY_KEY = "local-llama"
@@ -370,6 +390,13 @@ class HermesLiveDirectorOrchestrator:
     owned_symbols: tuple[str, ...] = ("BNBUSDT", "LINKUSDT", "AAVEUSDT")
     anchor_symbols: tuple[str, ...] = ("BTCUSDT",)
     context_length: int = 16_384
+    director_cli: str = "hermes"
+    agy_bin: Path = DEFAULT_AGY_BIN
+    agy_workdir: Path = DEFAULT_AGY_WORKDIR
+    agy_print_timeout_sec: int = 180
+    candle_align_sec: int = 0
+    candle_close_delay_sec: float = 5.0
+    usage_log_path: Path | None = None
 
     epoch: int = 1
     wakeups_in_epoch: int = 0
@@ -382,6 +409,232 @@ class HermesLiveDirectorOrchestrator:
     _last_confirmed_positions: dict[tuple[str, str], float] | None = None
     _last_confirmed_limit_ids: set[str] | None = None
     _consecutive_bridge_errors: int = 0
+    _last_early_wake_mono: float = -1e9
+
+    def build_agy_mcp_settings(self) -> dict[str, Any]:
+        """Build minimal isolated MCP settings JSON exposing ONLY quantumedge_bridge."""
+        endpoint = f"http://127.0.0.1:{int(self.bridge_port)}"
+        return {
+            "mcpServers": {
+                "quantumedge_bridge": {
+                    "command": str(REPO_ROOT / ".venv" / "bin" / "python"),
+                    "args": [str(REPO_ROOT / "tools" / "qe_hermes_mcp_server.py")],
+                    "env": {
+                        "QE_POLICY_BRIDGE_URL": endpoint,
+                        "QE_POLICY_BRIDGE_TOKEN_FILE": str(self.token_file),
+                    },
+                }
+            }
+        }
+
+    def build_agy_cli_command(
+        self,
+        prompt_text: str,
+        *,
+        resume_session_id: str | None = None,
+        settings_json_path: Path | None = None,
+    ) -> list[str]:
+        """Build non-interactive `agy` CLI command for Turn 1 or `--resume` Turn 2..N."""
+        timeout_arg = f"{max(10, int(self.agy_print_timeout_sec))}s"
+        cmd = [
+            str(self.agy_bin),
+            "--model",
+            str(self.model),
+            "--disable-slash-commands",
+            "--input-format",
+            "text",
+            "--output-format",
+            "json",
+            "--print-timeout",
+            timeout_arg,
+            "--dangerously-skip-permissions",
+        ]
+        if settings_json_path is not None:
+            cmd.extend(["--settings", str(settings_json_path)])
+        if resume_session_id:
+            cmd.extend(["--resume", str(resume_session_id)])
+        cmd.append(f"--print={prompt_text}")
+        return cmd
+
+    def _record_agy_usage(
+        self,
+        *,
+        wake_reason: str,
+        is_resume: bool,
+        rc: int,
+        latency_ms: float,
+        conv_id: str,
+        input_tokens: int,
+        cache_read_tokens: int,
+        output_tokens: int,
+        thinking_tokens: int,
+        total_tokens: int,
+    ) -> dict[str, Any]:
+        fresh_in = max(0, input_tokens - cache_read_tokens)
+        cache_pct = (100.0 * cache_read_tokens / input_tokens) if input_tokens > 0 else 0.0
+        rec = {
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "turn": int(self.total_wakeups),
+            "epoch": int(self.epoch),
+            "conversation_id": conv_id,
+            "model": str(self.model),
+            "wake_reason": str(wake_reason),
+            "is_resume": bool(is_resume),
+            "rc": int(rc),
+            "latency_ms": round(float(latency_ms), 1),
+            "input_tokens": int(input_tokens),
+            "cache_read_tokens": int(cache_read_tokens),
+            "fresh_input_tokens": int(fresh_in),
+            "output_tokens": int(output_tokens),
+            "thinking_tokens": int(thinking_tokens),
+            "total_tokens": int(total_tokens),
+            "cache_hit_pct": round(float(cache_pct), 2),
+        }
+        target_log = self.usage_log_path or (self.journal.ram_dir / "agy_usage.jsonl")
+        try:
+            target_log.parent.mkdir(parents=True, exist_ok=True)
+            with target_log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        print(
+            f"[AGY_USAGE] turn={rec['turn']} cid={conv_id or 'none'} model={self.model} "
+            f"in={input_tokens} cache={cache_read_tokens} ({cache_pct:.1f}%) "
+            f"fresh={fresh_in} out={output_tokens} think={thinking_tokens} lat={latency_ms / 1000.0:.1f}s",
+            flush=True,
+        )
+        return rec
+
+    def _invoke_agy_cli(self, session_id: str, prompt: str, ram_dir: Path) -> tuple[int, int]:
+        """Execute one turn via direct `/home/layman/.local/bin/agy` CLI in isolated workdir."""
+        workdir = Path(self.agy_workdir)
+        workdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        settings_path = workdir / "mcp_settings.json"
+        settings_path.write_text(
+            json.dumps(self.build_agy_mcp_settings(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        is_resume = bool(self.session_established_in_epoch and self.active_resume_session_id)
+        resume_id = self.active_resume_session_id if is_resume else None
+        cmd = self.build_agy_cli_command(
+            prompt,
+            resume_session_id=resume_id,
+            settings_json_path=settings_path,
+        )
+        env = dict(os.environ)
+        env["REAL_TRADING"] = "false"
+        env["QE_VENUE_ID"] = "BINGX_VST"
+        env["QE_POLICY_BRIDGE_URL"] = f"http://127.0.0.1:{int(self.bridge_port)}"
+        env["QE_POLICY_BRIDGE_TOKEN_FILE"] = str(self.token_file)
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(workdir),
+                env=env,
+                timeout=float(self.agy_print_timeout_sec) + 20.0,
+            )
+            rc = int(proc.returncode)
+            stdout_str = proc.stdout or ""
+            stderr_str = proc.stderr or ""
+        except subprocess.TimeoutExpired as exc:
+            rc = 124
+            stdout_str = ""
+            stderr_str = f"agy CLI timed out after {self.agy_print_timeout_sec}s: {exc}"
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        self.last_stderr = stderr_str.strip()[:600]
+
+        payload: dict[str, Any] = {}
+        try:
+            parsed = json.loads(stdout_str)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except (ValueError, TypeError):
+            if rc == 0:
+                rc = 1
+                self.last_stderr = (self.last_stderr or f"Invalid agy JSON output: {stdout_str[:300]}")[:600]
+
+        conv_id = str(payload.get("conversation_id") or payload.get("session_id") or resume_id or "").strip()
+        if rc == 0 and payload.get("status") not in (None, "SUCCESS"):
+            rc = 1
+            self.last_stderr = str(payload.get("error") or payload.get("status"))[:600]
+        if rc == 0 and conv_id:
+            self.active_resume_session_id = conv_id
+        elif rc == 0 and not conv_id:
+            self.active_resume_session_id = None
+
+        u = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        in_tok = int(u["input_tokens"]) if u.get("input_tokens") is not None else 0
+        raw_out_tok = int(u["output_tokens"]) if u.get("output_tokens") is not None else None
+        raw_think_tok = int(u["thinking_tokens"]) if u.get("thinking_tokens") is not None else None
+        cache_tok = int(u["cache_read_tokens"]) if u.get("cache_read_tokens") is not None else 0
+        tot_tok = int(u["total_tokens"]) if u.get("total_tokens") is not None else None
+        resp_text = str(payload.get("response") or "")
+        out_tok_n, think_tok_n = AgyDirectCliTransport._normalize_output_and_thinking_tokens(
+            in_tok=in_tok if in_tok > 0 else None,
+            raw_out_tok=raw_out_tok,
+            think_tok=raw_think_tok,
+            tot_tok=tot_tok,
+            text_len=len(resp_text),
+        )
+        out_tok = int(out_tok_n or 0)
+        think_tok = int(think_tok_n or 0)
+        eff_total = int(tot_tok) if tot_tok is not None else (in_tok + out_tok + think_tok)
+        self._record_agy_usage(
+            wake_reason=self._current_wake_reason,
+            is_resume=is_resume,
+            rc=rc,
+            latency_ms=latency_ms,
+            conv_id=conv_id,
+            input_tokens=in_tok,
+            cache_read_tokens=cache_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
+            total_tokens=eff_total,
+        )
+        return rc, eff_total
+
+    _current_wake_reason: str = "INITIAL_SESSION_START"
+
+    def build_agy_prompt(self, wake_reason: str, *, is_fresh_epoch: bool = False) -> str:
+        """Build structured trading contour prompt for direct `agy` cloud director."""
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        owned_csv = ", ".join(self.owned_symbols) if self.owned_symbols else "BNBUSDT, LINKUSDT, AAVEUSDT"
+        anchor_csv = ", ".join(self.anchor_symbols) if self.anchor_symbols else "BTCUSDT"
+        if is_fresh_epoch:
+            journal_md = self.journal.render_markdown()
+            mission_line = f"\n[OPERATOR MISSION]: {self.mission_prompt.strip()}" if self.mission_prompt.strip() else ""
+            return (
+                f"[AGY CLOUD DIRECTOR BOOTSTRAP | EPOCH #{self.epoch} | UTC={now_utc} | REASON={wake_reason}]{mission_line}\n"
+                "You are the autonomous QuantumEdge portfolio director on BingX VST (REAL_TRADING=false).\n"
+                f"TRADING CONTOUR:\n"
+                f"- Owned tradable pairs: {owned_csv} ({anchor_csv} is read-only market anchor — NEVER trade, cancel, or close it).\n"
+                "- Virtual isolated budget: $10,000 | Risk 1R = $24 | Max 2 concurrent positions (max_open_legs=6).\n"
+                "- Portfolio directional coherence: do NOT hold opposing correlated alt bets (e.g. LINK LONG + AAVE SHORT) without an explicit relative-strength thesis.\n"
+                "- 3-Setup Playbook: S1_VWAP_PULLBACK, S2_SWEEP_REVERSAL, S3_RANGE_EXTREME (or WAIT if no clean setup).\n"
+                "- Entries: passive LIMIT using valid non-inverted SL/TP from REF_BRACKETS (no margin_vst/leverage overrides). Inverted brackets are rejected with INVALID_BRACKET_GEOMETRY.\n"
+                "- Allowed MCP tools ONLY: qe_get_snapshot, qe_submit_policy, qe_journal_update, qe_schedule_wakeup (never touch repo files).\n"
+                "MANDATORY SEQUENCE ON EVERY WAKEUP:\n"
+                "1. Call qe_get_snapshot to inspect live market, REF_BRACKETS, trading_journal, and provider_truth (positions & orders).\n"
+                "2. Manage open positions/orders FIRST (invalidation, runaway limits, SL/TP).\n"
+                "3. Only then consider a new plan across owned pairs.\n"
+                "4. Call qe_journal_update for any new, changed, or closed plan (preserve sl_price/tp_price).\n"
+                "Reply concisely in 3 lines: market/reason, action/journal, next check.\n\n"
+                f"[ACTIVE TRADING JOURNAL]\n{journal_md}"
+            )
+        return (
+            f"[5M CANDLE CLOSE WAKEUP #{self.total_wakeups + 1} | UTC={now_utc} | REASON={wake_reason}]\n"
+            f"Call qe_get_snapshot, inspect trading_journal and provider_truth (positions & orders), "
+            f"manage open positions/orders first, then evaluate {owned_csv} ({anchor_csv} read-only anchor) "
+            "using S1/S2/S3 playbook and REF_BRACKETS passive LIMITs (max 2 concurrent, $24 1R). "
+            "Update trading_journal via qe_journal_update for any new/changed/closed plan. Reply in 3 concise lines."
+        )
 
     @property
     def current_session_id(self) -> str:
@@ -600,13 +853,20 @@ class HermesLiveDirectorOrchestrator:
     def run_single_wakeup_turn(self, wake_reason: str) -> HermesTurnResult:
         ckpt = self.maybe_compact_context()
         is_fresh = not self.session_established_in_epoch
-        prompt = self.build_wakeup_prompt(wake_reason, is_fresh_epoch=is_fresh)
+        self._current_wake_reason = wake_reason
+        if self.director_cli == "agy":
+            prompt = self.build_agy_prompt(wake_reason, is_fresh_epoch=is_fresh)
+            runner = self.turn_runner or self._invoke_agy_cli
+        else:
+            prompt = self.build_wakeup_prompt(wake_reason, is_fresh_epoch=is_fresh)
+            runner = self.turn_runner or self._invoke_hermes_cli
         ram_dir = get_ram_tmp_dir("hermes_director")
-        runner = self.turn_runner or self._invoke_hermes_cli
-        sid_used = self.current_session_id
+        sid_used = self.active_resume_session_id if (self.director_cli == "agy" and self.active_resume_session_id) else self.current_session_id
         self.last_stderr = ""
         rc, tokens_used = runner(sid_used, prompt, ram_dir)
         self.total_wakeups += 1
+        if self.director_cli == "agy" and self.active_resume_session_id:
+            sid_used = self.active_resume_session_id
         self.cumulative_tokens_in_epoch += max(0, int(tokens_used))
         err_low = self.last_stderr.lower()
         context_failure = any(marker in err_low for marker in (
@@ -711,9 +971,16 @@ class HermesLiveDirectorOrchestrator:
             base_lims = set(self._last_confirmed_limit_ids or set())
 
         sched = initial.get("wakeup_schedule") if isinstance(initial.get("wakeup_schedule"), Mapping) else {}
-        target_sleep = _safe_float(sched.get("wake_in_sec"), 60.0)
-        if target_sleep <= 0.0:
-            target_sleep = 60.0
+        if self.candle_align_sec > 0:
+            target_sleep = seconds_until_next_candle_close(
+                time.time(),
+                candle_sec=self.candle_align_sec,
+                delay_sec=self.candle_close_delay_sec,
+            )
+        else:
+            target_sleep = _safe_float(sched.get("wake_in_sec"), 60.0)
+            if target_sleep <= 0.0:
+                target_sleep = 60.0
         if max_wait_sec is not None:
             target_sleep = min(target_sleep, max(0.0, float(max_wait_sec)))
 
@@ -742,12 +1009,35 @@ class HermesLiveDirectorOrchestrator:
                     time.sleep(wait_s)
                     continue
 
-            fired, reason = evaluate_alarm_trigger_on_snapshot(
-                snap,
-                baseline_positions=base_pos,
-                baseline_limit_ids=base_lims,
-                elapsed_sleep_sec=elapsed,
-            )
+            if self.candle_align_sec > 0:
+                # Only wake early on high-priority fill/close events (15s debounce); ignore noisy 45s/60s timer loops
+                snap_for_eval = dict(snap)
+                snap_for_eval["wakeup_schedule"] = {
+                    "wake_in_sec": target_sleep,
+                    "on_fill": True,
+                    "limit_runaway_bps": 999_999.0,
+                    "price_triggers": [],
+                }
+                fired, reason = evaluate_alarm_trigger_on_snapshot(
+                    snap_for_eval,
+                    baseline_positions=base_pos,
+                    baseline_limit_ids=base_lims,
+                    elapsed_sleep_sec=elapsed,
+                )
+                if fired and not reason.startswith("TIMER_EXPIRED:"):
+                    if (time.monotonic() - self._last_early_wake_mono) < 15.0:
+                        fired = False
+                    else:
+                        self._last_early_wake_mono = time.monotonic()
+                elif fired and reason.startswith("TIMER_EXPIRED:"):
+                    reason = f"CANDLE_CLOSE_{int(self.candle_align_sec)}S"
+            else:
+                fired, reason = evaluate_alarm_trigger_on_snapshot(
+                    snap,
+                    baseline_positions=base_pos,
+                    baseline_limit_ids=base_lims,
+                    elapsed_sleep_sec=elapsed,
+                )
             if fired:
                 cur_pos, cur_lims = self._extract_pos_and_limits(snap)
                 self._last_confirmed_positions = dict(cur_pos)
@@ -860,6 +1150,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mission-prompt", default="", help="Optional operator mission directive injected on startup")
     p.add_argument("--symbols", default="BNBUSDT,LINKUSDT,AAVEUSDT", help="Comma-separated owned tradable symbols")
     p.add_argument("--anchor-symbols", default="BTCUSDT", help="Comma-separated read-only anchor symbols")
+    p.add_argument("--director-cli", choices=("hermes", "agy"), default="hermes", help="Director CLI backend (hermes or direct agy cloud)")
+    p.add_argument("--agy-bin", type=Path, default=DEFAULT_AGY_BIN)
+    p.add_argument("--agy-workdir", type=Path, default=DEFAULT_AGY_WORKDIR)
+    p.add_argument("--agy-print-timeout-sec", type=int, default=180)
+    p.add_argument("--candle-align-sec", type=int, default=0, help="Align timer wakeups to candle close boundary (e.g. 300 for 5m)")
+    p.add_argument("--candle-close-delay-sec", type=float, default=5.0, help="Seconds after candle close boundary to wake up")
     return p
 
 
@@ -868,25 +1164,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,100}", str(args.model)):
         raise SystemExit("Invalid model identifier")
-    boot = validate_and_bootstrap_hermes_home(
-        args.hermes_home,
-        model=args.model,
-        provider=args.provider,
-        base_url=args.base_url,
-        bridge_port=args.bridge_port,
-        token_file=args.token_file,
-        allow_temp_test_dir=bool(args.check_only),
-        context_length=args.context_length,
-    )
-    parsed = urlsplit(args.base_url)
-    if parsed.hostname in {"127.0.0.1", "localhost", "::1"} and parsed.port in {8081, 8082}:
-        if args.max_wakeups_before_compact == 50:
-            args.max_wakeups_before_compact = 12
-        if args.max_tokens_before_compact == 75_000:
-            args.max_tokens_before_compact = 24_000
-    if args.check_only:
-        print(json.dumps(boot, ensure_ascii=False), flush=True)
-        return 0
+    if args.director_cli == "agy":
+        if args.model == DEFAULT_MODEL:
+            args.model = DEFAULT_AGY_MODEL
+        args.agy_workdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if args.check_only:
+            print(json.dumps({
+                "director_cli": "agy",
+                "agy_bin": str(args.agy_bin),
+                "agy_workdir": str(args.agy_workdir),
+                "model": args.model,
+                "candle_align_sec": args.candle_align_sec,
+                "candle_close_delay_sec": args.candle_close_delay_sec,
+            }, ensure_ascii=False), flush=True)
+            return 0
+        boot = {"hermes_home": str(args.hermes_home)}
+    else:
+        boot = validate_and_bootstrap_hermes_home(
+            args.hermes_home,
+            model=args.model,
+            provider=args.provider,
+            base_url=args.base_url,
+            bridge_port=args.bridge_port,
+            token_file=args.token_file,
+            allow_temp_test_dir=bool(args.check_only),
+            context_length=args.context_length,
+        )
+        parsed = urlsplit(args.base_url)
+        if parsed.hostname in {"127.0.0.1", "localhost", "::1"} and parsed.port in {8081, 8082}:
+            if args.max_wakeups_before_compact == 50:
+                args.max_wakeups_before_compact = 12
+            if args.max_tokens_before_compact == 75_000:
+                args.max_tokens_before_compact = 24_000
+        if args.check_only:
+            print(json.dumps(boot, ensure_ascii=False), flush=True)
+            return 0
 
     journal = TradingJournal(
         ram_dir=args.journal_ram_dir,
@@ -911,6 +1223,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         owned_symbols=owned_syms,
         anchor_symbols=anchor_syms,
         context_length=int(args.context_length or 16_384),
+        director_cli=str(args.director_cli),
+        agy_bin=Path(args.agy_bin),
+        agy_workdir=Path(args.agy_workdir),
+        agy_print_timeout_sec=int(args.agy_print_timeout_sec),
+        candle_align_sec=int(args.candle_align_sec),
+        candle_close_delay_sec=float(args.candle_close_delay_sec),
+        usage_log_path=journal.ram_dir / "agy_usage.jsonl",
     )
     summary = director.run_loop(duration_minutes=args.duration_minutes)
     print(json.dumps(summary, ensure_ascii=False), flush=True)

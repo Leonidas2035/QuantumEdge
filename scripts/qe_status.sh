@@ -63,6 +63,41 @@ print("  TRUTH:", json.dumps({"open_positions": len(pt.get("open_positions") or 
 ' || true
 fi
 
+if [ -s "$RUN_DIR/agy_usage.jsonl" ]; then
+  echo "--- AGY Cloud Token & Cache Telemetry (agy_usage.jsonl) ---"
+  .venv/bin/python -c '
+import json, sys
+rows = []
+for ln in open(sys.argv[1], encoding="utf-8"):
+    ln = ln.strip()
+    if not ln:
+        continue
+    try:
+        rows.append(json.loads(ln))
+    except Exception:
+        continue
+if rows:
+    sum_in = sum(int(r.get("input_tokens") or 0) for r in rows)
+    sum_cache = sum(int(r.get("cache_read_tokens") or 0) for r in rows)
+    sum_fresh = sum(int(r.get("fresh_input_tokens") or 0) for r in rows)
+    sum_out = sum(int(r.get("output_tokens") or 0) for r in rows)
+    sum_think = sum(int(r.get("thinking_tokens") or 0) for r in rows)
+    avg_hit = (100.0 * sum_cache / sum_in) if sum_in > 0 else 0.0
+    last = rows[-1]
+    print(" ", json.dumps({
+        "turns": len(rows),
+        "model": last.get("model"),
+        "conversation_id": last.get("conversation_id"),
+        "sum_input_tokens": sum_in,
+        "sum_cache_read_tokens": sum_cache,
+        "avg_cache_hit_pct": round(avg_hit, 2),
+        "sum_fresh_input_tokens": sum_fresh,
+        "sum_output_tokens": sum_out,
+        "sum_thinking_tokens": sum_think,
+    }))
+' "$RUN_DIR/agy_usage.jsonl" || true
+fi
+
 if [ -s "$RUN_DIR/events.jsonl" ]; then
   echo "--- Last 5 CPU Critic (:8082) Verdicts ---"
   grep -E "LOCAL_CRITIC_VERDICT|LOCAL_CRITIC_VETO" "$RUN_DIR/events.jsonl" 2>/dev/null | tail -n 5 | sed 's/^/  /' || echo "  (none yet)"

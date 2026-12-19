@@ -2582,7 +2582,7 @@ class DaemonPolicyBridgeServer:
                 elif c_val < 0.0:
                     payload["confidence"] = 0.0
                     self._last_norm_notes.append("NORMALIZED_CONFIDENCE")
-            # Auto-repair inverted OPEN_SHORT / OPEN_LONG brackets before Pydantic validation
+            # Reject inverted OPEN_SHORT / OPEN_LONG brackets instead of silently flipping levels
             act_norm = str(payload.get("action") or "").upper()
             if act_norm in ("OPEN_LONG", "OPEN_SHORT"):
                 p_sl = payload.get("sl_price")
@@ -2593,17 +2593,13 @@ class DaemonPolicyBridgeServer:
                 if isinstance(p_e, (int, float)) and isinstance(p_sl, (int, float)) and isinstance(p_tp, (int, float)) and float(p_e) > 0:
                     fe, fsl, ftp = float(p_e), float(p_sl), float(p_tp)
                     if act_norm == "OPEN_SHORT" and not (ftp < fe < fsl):
-                        sl_d = abs(fe - fsl) if abs(fe - fsl) > 0 else fe * 0.004
-                        tp_d = abs(ftp - fe) if abs(ftp - fe) > 0 else 1.8 * sl_d
-                        payload["sl_price"] = round(fe + sl_d, 6)
-                        payload["tp_price"] = round(max(fe - tp_d, fe * 0.1), 6)
-                        self._last_norm_notes.append("AUTO_REPAIRED_INVERTED_BRACKET")
-                    elif act_norm == "OPEN_LONG" and not (fsl < fe < ftp):
-                        sl_d = abs(fe - fsl) if abs(fe - fsl) > 0 else fe * 0.004
-                        tp_d = abs(ftp - fe) if abs(ftp - fe) > 0 else 1.8 * sl_d
-                        payload["sl_price"] = round(max(fe - sl_d, fe * 0.1), 6)
-                        payload["tp_price"] = round(fe + tp_d, 6)
-                        self._last_norm_notes.append("AUTO_REPAIRED_INVERTED_BRACKET")
+                        raise ValueError(
+                            f"INVALID_BRACKET_GEOMETRY: OPEN_SHORT requires tp_price < entry_price < sl_price (got tp={ftp}, entry={fe}, sl={fsl})"
+                        )
+                    if act_norm == "OPEN_LONG" and not (fsl < fe < ftp):
+                        raise ValueError(
+                            f"INVALID_BRACKET_GEOMETRY: OPEN_LONG requires sl_price < entry_price < tp_price (got sl={fsl}, entry={fe}, tp={ftp})"
+                        )
             rationale_txt = str(data.get("rationale") or "").strip()[:140]
             reg_txt = str(payload.get("regime_read") or "").strip()
             if len(reg_txt) < 8:
@@ -2641,6 +2637,19 @@ class DaemonPolicyBridgeServer:
                 "code": "INVALID_POLICY_OR_INTENT",
                 "missing_fields": fields,
                 "detail": "Fix top-level fields: " + ", ".join(fields),
+            }
+        except ValueError as exc:
+            msg = str(exc)
+            if msg.startswith("INVALID_BRACKET_GEOMETRY:"):
+                return 422, {
+                    "ok": False,
+                    "code": "INVALID_BRACKET_GEOMETRY",
+                    "detail": msg.split(":", 1)[1].strip(),
+                }
+            return 422, {
+                "ok": False,
+                "code": "INVALID_POLICY_OR_INTENT",
+                "detail": msg,
             }
         now = time.monotonic()
         signature = hashlib.sha256(_encode(req.model_dump(mode="json"))).digest()

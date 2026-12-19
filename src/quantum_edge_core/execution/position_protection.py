@@ -2047,13 +2047,23 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
             logger.warning("Quarantined reconciliation row for %s (%s)", symbol, reason)
         return new
 
-    income_by_order = {}
-    qty_by_order = {}
+    income_by_order: dict[str, float] = {}
+    seen_income_ids: set[str] = set()
+    qty_by_order: dict[str, float] = {}
+    sym_u = str(symbol or "").strip().upper()
     for row in clean_income_rows:
         info = _coerce_mapping(row.get("info"))
+        row_sym = str(row.get("symbol") or info.get("symbol") or "").strip().upper().replace("/", "").split(":")[0]
+        if row_sym and sym_u and row_sym != sym_u:
+            continue
         kind = row.get("incomeType") or info.get("incomeType")
         oid = str(row.get("orderId") or info.get("orderId") or "")
         if kind == "REALIZED_PNL" and oid:
+            inc_id = str(row.get("tranId") or row.get("id") or info.get("tranId") or info.get("id") or "").strip()
+            if inc_id:
+                if inc_id in seen_income_ids:
+                    continue
+                seen_income_ids.add(inc_id)
             try:
                 inc_val = float(row.get("income", info.get("income", 0)) or 0.0)
             except (TypeError, ValueError):
@@ -2135,8 +2145,27 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
                     gross_raw = 0.0
                 else:
                     gross_raw = None
+            fill_realized_raw = info.get("realizedPNL")
+            if fill_realized_raw in (None, ""):
+                fill_realized_raw = info.get("realizedPnl")
             gross = float(gross_raw) if close and gross_raw is not None else (
                 (price-float(entry))*qty*(1 if side=="LONG" else -1) if close else 0.)
+            if close and entry is not None and math.isfinite(float(entry)) and float(entry) > 0:
+                expected_gross = (price - float(entry)) * qty * (1 if side == "LONG" else -1)
+                if abs(expected_gross) > 1.0 and abs(gross - expected_gross) > max(5.0, 0.50 * abs(expected_gross)):
+                    fallback_gross = expected_gross
+                    if fill_realized_raw not in (None, ""):
+                        try:
+                            fr = float(fill_realized_raw)
+                            if math.isfinite(fr) and abs(fr - expected_gross) <= max(5.0, 0.50 * abs(expected_gross)):
+                                fallback_gross = fr
+                        except (TypeError, ValueError):
+                            pass
+                    logger.warning(
+                        "Sanity-corrected inflated realized PnL for %s %s oid=%s: raw=%.4f expected=%.4f -> %.4f",
+                        symbol, side, order_id, gross, expected_gross, fallback_gross,
+                    )
+                    gross = fallback_gross
             if min(qty, price, ts) <= 0 or not all(math.isfinite(v) for v in (qty,price,fee,gross)):
                 raise ValueError("INVALID_FILL_METRICS")
         except (ValueError, TypeError, OverflowError, OSError) as exc:

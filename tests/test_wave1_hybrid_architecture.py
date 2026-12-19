@@ -132,9 +132,8 @@ def test_wave1_min_sl_guard_rejects_tight_sl_and_accepts_quantized_retry(tmp_pat
         "rationale": "Test inverted bracket auto-repair",
     }
     st_inv, res_inv = server._mutate(inv_req)
-    assert st_inv == 200 and res_inv["ok"] is True, res_inv
-    assert "AUTO_REPAIRED_INVERTED_BRACKET" in res_inv["details"]["clamp_notes"]
-    assert float(res_inv["details"]["tp_price"]) < 2000.0 < float(res_inv["details"]["sl_price"])
+    assert st_inv == 422 and res_inv["ok"] is False, res_inv
+    assert res_inv["code"] == "INVALID_BRACKET_GEOMETRY", res_inv
     return
 
     # Legacy retry block kept unreachable for clean diff
@@ -1405,9 +1404,8 @@ def test_multi_agent_isolation_short_repair_critic_telemetry_and_fill_reconcile(
     })
     assert st_ext == 422 and res_ext["code"] == "SYMBOL_OUTSIDE_AGENT_SCOPE"
 
-    # 4) Inverted OPEN_SHORT + confidence=85 on wide-spread LINKUSDT (25 bps):
-    #    auto-repaired, confidence normalized, passive LIMIT preserved, >=1.75R TP, Critic APPROVE emits LOCAL_CRITIC_VERDICT
-    st_sh, res_sh = server._mutate({
+    # 4) Inverted OPEN_SHORT rejected with INVALID_BRACKET_GEOMETRY; valid bracket normalizes confidence & passes Critic
+    st_bad_sh, res_bad_sh = server._mutate({
         "kind": "SUBMIT_TRADE_INTENT",
         "snapshot_id": bundle.snapshot_id,
         "symbol": "LINKUSDT",
@@ -1423,11 +1421,27 @@ def test_multi_agent_isolation_short_repair_critic_telemetry_and_fill_reconcile(
             "confidence": 85,   # > 1.0!
         },
     })
+    assert st_bad_sh == 422 and res_bad_sh["code"] == "INVALID_BRACKET_GEOMETRY", res_bad_sh
+    st_sh, res_sh = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT",
+        "snapshot_id": bundle.snapshot_id,
+        "symbol": "LINKUSDT",
+        "chart_read": "15m lower high rejection at 7.05",
+        "chart_influence": "CONFIRMED",
+        "payload": {
+            "symbol": "LINKUSDT",
+            "action": "OPEN_SHORT",
+            "order_type": "LIMIT",
+            "entry_price": 7.0,
+            "sl_price": 7.05,
+            "tp_price": 6.88,
+            "confidence": 85,   # > 1.0!
+        },
+    })
     assert st_sh == 200 and res_sh["ok"] is True, res_sh
     det = res_sh["details"]
     assert det["order_type"] == "LIMIT"
     assert "NORMALIZED_CONFIDENCE" in det["clamp_notes"]
-    assert "AUTO_REPAIRED_INVERTED_BRACKET" in det["clamp_notes"]
     assert det["tp_price"] < 7.0 < det["sl_price"]
     rr_link = (7.0 - det["tp_price"]) / (det["sl_price"] - 7.0)
     assert rr_link >= 1.74
@@ -2074,4 +2088,171 @@ def test_watcher_bingx_has_sl_detection_and_missing_sl_anti_spam_guard(tmp_path:
             watcher.touch_feed_heartbeat(fake_now["t"])
             asyncio.run(watcher.check_once(broken_status))
         assert len(placed) == 2, f"Expected max 2 SLs per position lifecycle, got {len(placed)}"
+
+
+def test_agy_cloud_director_candle_align_usage_pnl_dedup_and_journal_preserve(tmp_path: Path) -> None:
+    """Covers --mode agy-cloud requirements:
+    1) seconds_until_next_candle_close exact 5m boundary + 5s delay alignment
+    2) agy CLI command builder (Turn 1 -> parses conversation_id + writes deduplicated agy_usage.jsonl;
+       Turn 2 -> passes --resume <conversation_id>; isolated cwd; rotates at max_wakeups_before_compact)
+    3) 3x duplicated income_rows on LINKUSDT SL close records accurate realized_pnl_vst (~-24.0, NOT -76.68)
+    4) TradingJournal preserves sl_price/tp_price on partial updates from both owner='llm' and owner='system'
+    """
+    import json
+    from unittest.mock import patch
+    from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderLedger
+    from quantum_edge_core.execution.position_protection import reconcile_fills_by_cursor
+    from quantum_edge_core.orchestrator.trading_journal import TradingJournal
+    from tools.run_hermes_live_director import (
+        HermesLiveDirectorOrchestrator,
+        seconds_until_next_candle_close,
+    )
+
+    # 1) 5m candle-close + 5s delay alignment
+    assert abs(seconds_until_next_candle_close(0.0, candle_sec=300, delay_sec=5.0) - 5.0) < 1e-6
+    assert abs(seconds_until_next_candle_close(4.0, candle_sec=300, delay_sec=5.0) - 1.0) < 1e-6
+    assert abs(seconds_until_next_candle_close(5.0, candle_sec=300, delay_sec=5.0) - 300.0) < 1e-6
+    assert abs(seconds_until_next_candle_close(100.0, candle_sec=300, delay_sec=5.0) - 205.0) < 1e-6
+    assert abs(seconds_until_next_candle_close(299.0, candle_sec=300, delay_sec=5.0) - 6.0) < 1e-6
+
+    # 2) agy CLI command builder, Turn 1 -> Turn 2 --resume, isolated cwd, deduplicated agy_usage.jsonl, rotation
+    journal = TradingJournal(ram_dir=tmp_path / "jram")
+    agy_ws = tmp_path / "agy_ws"
+    usage_path = tmp_path / "jram" / "agy_usage.jsonl"
+    orch = HermesLiveDirectorOrchestrator(
+        model="gemini-helium-medium",
+        journal=journal,
+        director_cli="agy",
+        agy_workdir=agy_ws,
+        candle_align_sec=300,
+        candle_close_delay_sec=5.0,
+        max_wakeups_before_compact=2,
+        max_tokens_before_compact=80_000,
+        usage_log_path=usage_path,
+    )
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _fake_run(cmd, **kw):
+        seen_calls.append({"cmd": list(cmd), "cwd": kw.get("cwd")})
+        turn_idx = len(seen_calls)
+        cid = "conv-abc-123" if turn_idx <= 2 else "conv-def-456"
+        # agy folds thinking_tokens (200) inside output_tokens (500) -> net output should be 300!
+        payload = {
+            "status": "SUCCESS",
+            "conversation_id": cid,
+            "response": "BTC bearish; LINKUSDT WAIT; next 5m close.",
+            "usage": {
+                "input_tokens": 10000,
+                "cache_read_tokens": 0 if turn_idx == 1 else 7500,
+                "output_tokens": 500,
+                "thinking_tokens": 200,
+                "total_tokens": 10500,
+            },
+        }
+        return type("Proc", (), {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""})()
+
+    with patch("tools.run_hermes_live_director.subprocess.run", side_effect=_fake_run):
+        r1 = orch.run_single_wakeup_turn("INITIAL_SESSION_START")
+        assert r1.return_code == 0 and r1.session_id == "conv-abc-123"
+        assert "--resume" not in seen_calls[0]["cmd"]
+        assert "--model" in seen_calls[0]["cmd"] and "gemini-helium-medium" in seen_calls[0]["cmd"]
+        assert seen_calls[0]["cwd"] == str(agy_ws)
+
+        r2 = orch.run_single_wakeup_turn("CANDLE_CLOSE_300S")
+        assert r2.return_code == 0 and r2.session_id == "conv-abc-123"
+        assert "--resume" in seen_calls[1]["cmd"] and "conv-abc-123" in seen_calls[1]["cmd"]
+
+        # Turn 3 triggers rolling compaction (max_wakeups_before_compact=2) -> fresh session without --resume
+        r3 = orch.run_single_wakeup_turn("CANDLE_CLOSE_300S")
+        assert r3.compacted_before_turn is True
+        assert "--resume" not in seen_calls[2]["cmd"]
+
+    usage_rows = [json.loads(ln) for ln in usage_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(usage_rows) == 3
+    assert usage_rows[0]["is_resume"] is False and usage_rows[0]["cache_hit_pct"] == 0.0
+    assert usage_rows[1]["is_resume"] is True and usage_rows[1]["cache_hit_pct"] == 75.0
+    assert usage_rows[1]["fresh_input_tokens"] == 2500
+    assert usage_rows[1]["output_tokens"] == 300 and usage_rows[1]["thinking_tokens"] == 200
+
+    # 3) 3x duplicated income_rows on LINKUSDT SL close -> accurate realized_pnl_vst (~-24.0, NOT -76.68)
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    closed_records: list[dict[str, Any]] = []
+    res_rec = reconcile_fills_by_cursor(
+        lock_ledger,
+        ledger,
+        "LINKUSDT",
+        fills=[{
+            "id": "fill-link-sl",
+            "order": "ord-link-sl",
+            "timestamp": 1_797_700_000_000,
+            "side": "sell",
+            "amount": 470.5,
+            "price": 7.939,
+            "fee": {"cost": 1.80},
+            "info": {"positionSide": "LONG", "type": "STOP_MARKET", "realizedPNL": "-23.9955"},
+        }],
+        income_rows=[
+            {"tranId": "inc-1", "symbol": "LINKUSDT", "incomeType": "REALIZED_PNL", "orderId": "ord-link-sl", "income": "-25.56"},
+            {"tranId": "inc-1", "symbol": "LINKUSDT", "incomeType": "REALIZED_PNL", "orderId": "ord-link-sl", "income": "-25.56"},
+            {"tranId": "inc-1", "symbol": "LINKUSDT", "incomeType": "REALIZED_PNL", "orderId": "ord-link-sl", "income": "-25.56"},
+        ],
+        avg_entry_by_side={"LONG": 7.99},
+        on_close_callback=lambda rec: closed_records.append(rec),
+    )
+    assert res_rec["fills_applied"] == 1 and len(closed_records) == 1
+    assert -28.0 <= closed_records[0]["realized_net_pnl_vst"] <= -22.0, closed_records[0]
+
+    # Also verify sanity cross-check catches 3x distinct tranIds summing to -76.68
+    closed_records2: list[dict[str, Any]] = []
+    reconcile_fills_by_cursor(
+        lock_ledger,
+        ledger,
+        "LINKUSDT",
+        fills=[{
+            "id": "fill-link-sl-2",
+            "order": "ord-link-sl-2",
+            "timestamp": 1_797_700_010_000,
+            "side": "sell",
+            "amount": 470.5,
+            "price": 7.939,
+            "fee": {"cost": 1.80},
+            "info": {"positionSide": "LONG", "type": "STOP_MARKET", "realizedPNL": "-23.9955"},
+        }],
+        income_rows=[
+            {"tranId": "a1", "symbol": "LINKUSDT", "incomeType": "REALIZED_PNL", "orderId": "ord-link-sl-2", "income": "-25.56"},
+            {"tranId": "a2", "symbol": "LINKUSDT", "incomeType": "REALIZED_PNL", "orderId": "ord-link-sl-2", "income": "-25.56"},
+            {"tranId": "a3", "symbol": "LINKUSDT", "incomeType": "REALIZED_PNL", "orderId": "ord-link-sl-2", "income": "-25.56"},
+        ],
+        avg_entry_by_side={"LONG": 7.99},
+        on_close_callback=lambda rec: closed_records2.append(rec),
+    )
+    assert len(closed_records2) == 1
+    assert -28.0 <= closed_records2[0]["realized_net_pnl_vst"] <= -22.0, closed_records2[0]
+
+    # 4) TradingJournal preserves sl_price / tp_price on partial updates from owner='llm' and owner='system'
+    journal.upsert_entry({
+        "plan_id": "plan-link-001",
+        "symbol": "LINKUSDT",
+        "side": "LONG",
+        "status": "ACTIVE",
+        "entry_price": 7.99,
+        "sl_price": 7.939,
+        "tp_price": 8.085,
+        "risk_1r_vst": 24.0,
+    }, owner="system")
+    updated_llm = journal.upsert_entry({
+        "plan_id": "plan-link-001",
+        "symbol": "LINKUSDT",
+        "side": "LONG",
+        "status": "ACTIVE",
+        "sl_price": None,
+        "tp_price": None,
+        "notes": "LLM partial note update",
+    }, owner="llm")
+    assert updated_llm.sl_price == 7.939 and updated_llm.tp_price == 8.085
+    updated_sys = journal.update_entry("plan-link-001", owner="system", status="CLOSED", sl_price=None, tp_price=None)
+    assert updated_sys is not None and updated_sys.sl_price == 7.939 and updated_sys.tp_price == 8.085
+
 

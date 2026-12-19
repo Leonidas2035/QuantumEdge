@@ -202,9 +202,13 @@ class TradingJournal:
                         if prev.get(keep_sys) not in (None, "", 0.0) and data.get(keep_sys) in (None, "", 0.0):
                             data[keep_sys] = prev[keep_sys]
                 else:
-                    for keep_none in IMMUTABLE_EXECUTION_FIELDS | {"sl_price", "tp_price"}:
+                    for keep_none in IMMUTABLE_EXECUTION_FIELDS:
                         if data.get(keep_none) is None and prev.get(keep_none) is not None:
                             data[keep_none] = prev[keep_none]
+                # Preserve existing non-None SL/TP across partial updates from BOTH system and llm
+                for keep_px in ("sl_price", "tp_price"):
+                    if data.get(keep_px) is None and prev.get(keep_px) is not None:
+                        data[keep_px] = prev[keep_px]
                 for keep_str in (
                     "tp_plan", "entry_thesis", "contingency_plan", "outcome_notes",
                     "lesson", "hourly_directive", "notes", "invalidation_trigger",
