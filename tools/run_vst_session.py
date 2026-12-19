@@ -659,9 +659,15 @@ def validate_shark_startup(args, symbols):
     allowed = set(CANONICAL_7_SYMBOLS) | {"SUIUSDT"}
     if getattr(args, "margin_mode", "ISOLATED") != "CROSS" or not symbols or not set(symbols) <= allowed:
         raise ValueError("Shark requires CROSS and a nonempty supported VST universe")
+    max_allowed_legs = max(6, 2 * len(set(symbols)))
     if not (0 < args.shark_margin_vst <= args.max_margin_vst and args.shark_tp_vst > 0
-            and args.auto_hedge_loss_vst >= 0 and 1 <= args.max_open_legs <= max(6, 2 * len(set(symbols)))):
-        raise ValueError("Invalid Shark sizing or protection settings")
+            and args.auto_hedge_loss_vst >= 0 and 1 <= args.max_open_legs <= max_allowed_legs):
+        raise ValueError(
+            f"Invalid Shark sizing or protection settings "
+            f"(shark_margin_vst={args.shark_margin_vst}, max_margin_vst={args.max_margin_vst}, "
+            f"shark_tp_vst={args.shark_tp_vst}, auto_hedge_loss_vst={args.auto_hedge_loss_vst}, "
+            f"max_open_legs={args.max_open_legs} > max_allowed={max_allowed_legs} for {len(set(symbols))} symbols)"
+        )
 
 
 _EXT_SIGNAL_ERR_LOGGED = False

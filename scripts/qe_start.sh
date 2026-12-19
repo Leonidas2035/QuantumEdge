@@ -175,7 +175,14 @@ elif [ "$MODE" = "cloud-hybrid" ]; then
   )
 fi
 
-echo "[4/5] Launching QE Daemon (detached, duration=${DAEMON_DURATION}m, mode=${MODE})..."
+# Compute Shark leg capacity dynamically from owned SYMBOLS: max(6, 2 * count(SYMBOLS))
+SYM_COUNT=$(echo "$SYMBOLS" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')
+MAX_OPEN_LEGS=$(( SYM_COUNT * 2 ))
+if [ "$MAX_OPEN_LEGS" -lt 6 ]; then
+  MAX_OPEN_LEGS=6
+fi
+
+echo "[4/5] Launching QE Daemon (detached, duration=${DAEMON_DURATION}m, mode=${MODE}, symbols=${SYMBOLS}, max_open_legs=${MAX_OPEN_LEGS})..."
 setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
   .venv/bin/python -u -m tools.run_vst_session \
     --live-vst --mode event-driven --director-mode external-tui \
@@ -186,7 +193,7 @@ setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
     --allocated-budget-vst "$ALLOCATED_BUDGET_VST" \
     --duration-minutes "$DAEMON_DURATION" --cycle-interval-sec 60 --min-wakeup-interval-sec 30 \
     --protection-interval-sec 5 --protection-idle-interval-sec 10 \
-    --max-leverage 25 --shark-margin-vst 400 --max-margin-vst 400 --max-notional-vst 10000 --max-open-legs 14 \
+    --max-leverage 25 --shark-margin-vst 400 --max-margin-vst 400 --max-notional-vst 10000 --max-open-legs "$MAX_OPEN_LEGS" \
     --pair-capital-budget-vst 1000 --risk-per-trade-r-pct 0.05 --max-risk-vst 80 --max-effective-leverage-per-pair 10 --max-pair-loss-vst 200 \
     --snapshot-format v45 --enable-external-signal-feeds \
     --stale-limit-hard-ttl-sec 7200 --limit-runaway-bps 45 --no-new-entries-before-end-min 20 \
