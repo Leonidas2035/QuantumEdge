@@ -5,7 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 import re
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
@@ -385,6 +385,222 @@ class DualVenueExecutionSimulator:
             r_multiple=net/max(order.risk_budget_vst,1e-6),mfe_bps=mfe,mae_bps=mae,
             adverse_selection_5m_bps=adverse,risk_cap_breached=reason=='SL' and -net>self.max_risk_ceiling_vst,
             extreme_gap_bar=extreme_gap)
+
+    def simulate_queue_2tick_conserv(
+        self,
+        order: SimulatedOrderInputV3 | Mapping,
+        future_1m_bars,
+        funding_events=(),
+        *,
+        venue_mode: Literal['BINGX_MAINNET', 'BINGX_MAINNET_STRESS', 'BINGX_VST'] = 'BINGX_MAINNET',
+        median_60m_vol_1m: float | None = None,
+        t_max_minutes: int = 240,
+        stress_spread_bps: float | None = None,
+    ) -> dict[str, Any]:
+        """Arena v3.0 conservative LIMIT fill model (QUEUE_2TICK_CONSERV) with strict 1m mark ordering.
+
+        Fill rules over [0, ttl_minutes):
+          - >= 2-tick trade-through: immediate 100% fill at limit_price
+          - 1-tick trade-through: V_eff = 0.45 * vol_m depleting Q_ahead = 0.65 * 0.25 * median_60m_vol_1m
+          - shallow touch only: V_eff = 0.12 * vol_m (prevents phantom shadow fills)
+
+        Intrabar exit precedence (k >= k_fill): LIQ > SL (100% beats TP on ties) > TP (k > k_fill ONLY) > time-stop.
+        """
+        ord_obj = SimulatedOrderInputV3.model_validate(order)
+        is_stress = venue_mode == 'BINGX_MAINNET_STRESS'
+        base_vid: Literal['BINGX_MAINNET', 'BINGX_VST'] = (
+            'BINGX_VST' if venue_mode == 'BINGX_VST' else 'BINGX_MAINNET'
+        )
+        venue = self.profiles[base_vid]
+        spec = venue.get_spec(ord_obj.symbol)
+        bars = self._bars(future_1m_bars, ord_obj.t0_ms)
+        funding = [(int(ts), float(rate)) for ts, rate in funding_events]
+
+        if is_stress:
+            spread = float(stress_spread_bps) if stress_spread_bps is not None else max(1.0, min(6.5, float(spec.typical_spread_bps) * 3.0))
+            k_vol = 0.20  # 2x Mainnet slippage
+        elif venue.is_sandbox:
+            spread = max(22.0, min(28.0, float(spec.typical_spread_bps))) if stress_spread_bps is None else float(stress_spread_bps)
+            k_vol = 0.18
+        else:
+            spread = float(spec.typical_spread_bps) if stress_spread_bps is None else float(stress_spread_bps)
+            k_vol = 0.10
+
+        qty = venue.quantize_qty(ord_obj.symbol, ord_obj.margin_vst * ord_obj.leverage / ord_obj.limit_price)
+        if qty <= 0 or not bars:
+            return dict(filled=False, exit_reason='TTL_EXPIRED', fill_mode='UNFILLED', net_pnl_bps=0.0,
+                        realized_net_pnl_vst=0.0, ev_15m_bps=0.0, sl_tp_ties=0, risk_cap_breached=False,
+                        venue_mode=venue_mode)
+
+        sign = 1.0 if ord_obj.side == 'LONG' else -1.0
+        tick = float(spec.tick_size)
+        med_vol = float(median_60m_vol_1m) if (median_60m_vol_1m is not None and median_60m_vol_1m > 0) else float(np.median([b['volume'] for b in bars[:60]]) or 1.0)
+        q_ahead = 0.65 * 0.25 * med_vol
+
+        fill_idx: int | None = None
+        fill_mode = 'UNFILLED'
+        for i, bar in enumerate(bars):
+            if bar['ts'] >= ord_obj.t0_ms + ord_obj.ttl_minutes * 60_000:
+                break
+            if sign > 0:
+                two_tick = bar['low'] <= ord_obj.limit_price - 2.0 * tick
+                one_tick = bar['low'] <= ord_obj.limit_price - tick
+                touched = bar['low'] <= ord_obj.limit_price
+            else:
+                two_tick = bar['high'] >= ord_obj.limit_price + 2.0 * tick
+                one_tick = bar['high'] >= ord_obj.limit_price + tick
+                touched = bar['high'] >= ord_obj.limit_price
+            if two_tick:
+                fill_idx, fill_mode = i, 'TRADE_THROUGH_2TICK'
+                break
+            if one_tick:
+                v_eff = 0.45 * bar['volume']
+                if v_eff >= q_ahead + qty:
+                    fill_idx, fill_mode = i, 'QUEUE_DEPLETED_1TICK'
+                    break
+                q_ahead -= v_eff
+            elif touched:
+                v_eff = 0.12 * bar['volume']
+                if v_eff >= q_ahead + qty:
+                    fill_idx, fill_mode = i, 'SHALLOW_TOUCH_DEPLETED'
+                    break
+                q_ahead -= v_eff
+
+        idx_15m = min(len(bars) - 1, 15)
+        if fill_idx is None:
+            ev_unfilled_15m = sign * (bars[idx_15m]['close'] - ord_obj.limit_price) / ord_obj.limit_price * 10_000.0
+            return dict(filled=False, exit_reason='TTL_EXPIRED', fill_mode='UNFILLED', net_pnl_bps=0.0,
+                        realized_net_pnl_vst=0.0, ev_15m_bps=round(ev_unfilled_15m, 4),
+                        sl_tp_ties=0, risk_cap_breached=False, venue_mode=venue_mode)
+
+        fill = ord_obj.limit_price
+        fill_ts = bars[fill_idx]['ts']
+        notional = qty * fill
+        liq, _, _ = venue.calc_isolated_liquidation(
+            ord_obj.symbol, ord_obj.side, fill, ord_obj.leverage,
+            isolated_margin_vst=ord_obj.margin_vst, qty=qty,
+        )
+        end_idx = min(len(bars) - 1, fill_idx + max(1, int(t_max_minutes)))
+        reason = 'TIME_STOP'
+        exit_idx = end_idx
+        exit_slip = 0.5 * spread
+        exit_price = bars[end_idx]['close'] * (1.0 - sign * exit_slip / 10_000.0)
+        sl_tp_ties = 0
+        tp_maker = False
+
+        for idx in range(fill_idx, end_idx + 1):
+            bar = bars[idx]
+            lo, hi, m_lo, m_hi = bar['low'], bar['high'], bar['mark_low'], bar['mark_high']
+            liquidated = m_lo <= liq if sign > 0 else m_hi >= liq
+            sl_hit = (m_lo <= ord_obj.sl_price or lo <= ord_obj.sl_price) if sign > 0 else (m_hi >= ord_obj.sl_price or hi >= ord_obj.sl_price)
+            # TP strictly on k > k_fill (NEVER on fill bar)
+            tp_hit = (idx > fill_idx) and (hi >= ord_obj.tp_price if sign > 0 else lo <= ord_obj.tp_price)
+            if liquidated:
+                reason, exit_price, exit_slip, exit_idx = 'LIQUIDATION', liq, 0.0, idx
+                break
+            if sl_hit:
+                if tp_hit:
+                    sl_tp_ties += 1
+                reason = 'SL'
+                vol_b = (hi - lo) / max(bar['close'], 1e-12) * 10_000.0
+                exit_slip = 0.5 * spread + k_vol * vol_b
+                exit_price = ord_obj.sl_price * (1.0 - sign * exit_slip / 10_000.0)
+                exit_idx = idx
+                break
+            if tp_hit:
+                reason, exit_slip, exit_price, exit_idx, tp_maker = 'TP', 0.0, ord_obj.tp_price, idx, True
+                break
+
+        exit_ts = bars[exit_idx]['ts']
+        entry_fee = notional * 2.0 / 10_000.0  # Maker 2.0 bps
+        exit_fee_bps = 2.0 if tp_maker else 5.0  # Maker TP vs Taker SL/Time-Stop
+        exit_fee = qty * exit_price * exit_fee_bps / 10_000.0
+        # 8h UTC boundary funding inside [fill_ts, exit_ts]
+        funding_cost = sum(sign * notional * rate for ts, rate in funding if fill_ts <= ts <= exit_ts)
+        gross = sign * qty * (exit_price - fill)
+        net = -ord_obj.margin_vst if reason == 'LIQUIDATION' else (gross - entry_fee - exit_fee - funding_cost)
+        net_bps = net / max(notional, 1e-9) * 10_000.0
+        ev_15m_bps = sign * (bars[min(len(bars) - 1, fill_idx + 15)]['close'] - fill) / fill * 10_000.0
+        return dict(
+            filled=True,
+            fill_mode=fill_mode,
+            fill_idx=fill_idx,
+            fill_ts_ms=fill_ts,
+            exit_idx=exit_idx,
+            exit_ts_ms=exit_ts,
+            exit_reason=reason,
+            fill_price=fill,
+            exit_price=exit_price,
+            qty=qty,
+            notional_vst=notional,
+            fees_vst=entry_fee + exit_fee,
+            funding_vst=funding_cost,
+            slippage_bps=exit_slip,
+            realized_net_pnl_vst=net,
+            net_pnl_bps=round(net_bps, 4),
+            ev_15m_bps=round(ev_15m_bps, 4),
+            sl_tp_ties=sl_tp_ties,
+            risk_cap_breached=(reason == 'SL' and -net > self.max_risk_ceiling_vst),
+            venue_mode=venue_mode,
+        )
+
+
+def summarize_queue_2tick_batch(outcomes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate fill_rate_pct, ev_filled_bps, ev_unfilled_15m_bps, as_gap_15m_bps & ev_unc_bps."""
+    if not outcomes:
+        return dict(n_orders=0, fill_rate_pct=0.0, ev_filled_bps=0.0, ev_unfilled_15m_bps=0.0,
+                    as_gap_15m_bps=0.0, ev_unc_bps=0.0, sl_tp_ties=0, risk_cap_breaches=0)
+    filled = [o for o in outcomes if o.get('filled')]
+    unfilled = [o for o in outcomes if not o.get('filled')]
+    fill_rate = len(filled) / len(outcomes)
+    ev_filled = float(np.mean([o['net_pnl_bps'] for o in filled])) if filled else 0.0
+    ev_filled_15m = float(np.mean([o['ev_15m_bps'] for o in filled])) if filled else 0.0
+    ev_unfilled_15m = float(np.mean([o['ev_15m_bps'] for o in unfilled])) if unfilled else 0.0
+    return dict(
+        n_orders=len(outcomes),
+        fill_rate_pct=round(fill_rate * 100.0, 2),
+        ev_filled_bps=round(ev_filled, 4),
+        ev_unfilled_15m_bps=round(ev_unfilled_15m, 4),
+        as_gap_15m_bps=round(ev_filled_15m - ev_unfilled_15m, 4),
+        ev_unc_bps=round(fill_rate * ev_filled, 4),
+        sl_tp_ties=int(sum(int(o.get('sl_tp_ties', 0)) for o in outcomes)),
+        risk_cap_breaches=int(sum(1 for o in outcomes if o.get('risk_cap_breached'))),
+    )
+
+
+def evaluate_xrp_dyndca_regime_gate(
+    baseline_cycles: Sequence[Mapping[str, Any]],
+    gated_cycles: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Isolated XRPUSDT DynDCA evaluation track (never mixed into Core BNB/LINK/AAVE metrics).
+
+    Checks MaxDD & LockDebt reduction in TREND_DOWN/VOL_SHOCK and >= 80% turnover retention in RANGE_CHOP.
+    """
+    def _agg(rows: Sequence[Mapping[str, Any]], regimes: set[str]) -> tuple[float, float, float]:
+        sub = [r for r in rows if str(r.get('regime', '')).upper() in regimes]
+        if not sub:
+            return 0.0, 0.0, 0.0
+        dd = float(max(abs(float(r.get('dd_vst', 0.0))) for r in sub))
+        debt = float(max(float(r.get('lock_debt_vst', 0.0)) for r in sub))
+        rev = float(sum(float(r.get('grid_revenue_vst', 0.0)) for r in sub))
+        return dd, debt, rev
+
+    b_dd, b_debt, _ = _agg(baseline_cycles, {'TREND_DOWN', 'VOL_SHOCK'})
+    g_dd, g_debt, _ = _agg(gated_cycles, {'TREND_DOWN', 'VOL_SHOCK'})
+    _, _, b_rev = _agg(baseline_cycles, {'RANGE_CHOP'})
+    _, _, g_rev = _agg(gated_cycles, {'RANGE_CHOP'})
+    dd_red_pct = ((g_dd - b_dd) / b_dd * 100.0) if b_dd > 0 else 0.0
+    debt_red_pct = ((g_debt - b_debt) / b_debt * 100.0) if b_debt > 0 else 0.0
+    rev_ret_pct = (g_rev / b_rev * 100.0) if b_rev > 0 else 100.0
+    return dict(
+        symbol='XRPUSDT',
+        track='ISOLATED_DYNDCA',
+        trend_shock_dd_change_pct=round(dd_red_pct, 2),
+        trend_shock_debt_change_pct=round(debt_red_pct, 2),
+        range_chop_revenue_retention_pct=round(rev_ret_pct, 2),
+        passes_range_retention_80pct=bool(rev_ret_pct >= 80.0),
+        passes_gate=bool(rev_ret_pct >= 80.0 and (dd_red_pct <= 0.0 or debt_red_pct <= 0.0)),
+    )
 
 
 # V3 arena isolation and checkpoint primitives. Real model execution must be

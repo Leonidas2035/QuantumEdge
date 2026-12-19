@@ -775,7 +775,133 @@ def run_indicator_arena_suite(
     }
 
 
+ArenaV3Verdict = Literal[
+    "KEEP_CORE",
+    "KEEP_OVERLAY",
+    "REFACTOR",
+    "PRUNE",
+    "INSUFFICIENT_SAMPLE_N_LT_50",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ArenaV3FeatureScorecard:
+    """5-Role Feature Scorecard for Arena v3.0 (Phase 2)."""
+
+    feature_name: str
+    n_trades: int
+    verdict: ArenaV3Verdict
+    entry_trigger: dict[str, Any]
+    regime_gate: dict[str, Any]
+    risk_veto: dict[str, Any]
+    sizing_exit: dict[str, Any]
+    meta_labeling: dict[str, Any]
+    exit_caution_only: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def score_feature_5roles(
+    feature_name: str,
+    *,
+    n_trades: int,
+    ev_unc_mainnet_bps: float = 0.0,
+    ev_unc_vst_bps: float = 0.0,
+    fill_rate_pct: float = 0.0,
+    ic_peak: float = 0.0,
+    icir: float = 0.0,
+    as_gap_15m_bps: float = 0.0,
+    delta_ev_unc_bps: float = 0.0,
+    delta_max_dd_pct: float = 0.0,
+    active_share: float = 0.0,
+    long_veto_delta_bps: float = 0.0,
+    short_veto_delta_bps: float = 0.0,
+    tail_loss_avoided_pct: float = 0.0,
+    false_veto_rate_pct: float = 0.0,
+    recall_to_fpr: float = 0.0,
+    delta_mfe_capture_pp: float = 0.0,
+    giveback_ratio: float = 0.0,
+    vol_qlike: float | None = None,
+    meta_metrics: Mapping[str, Any] | None = None,
+) -> ArenaV3FeatureScorecard:
+    """Evaluate a feature across all 5 Arena v3.0 roles with exact pass gates."""
+    from quantum_edge_core.market_data.institutional_features import EXIT_CAUTION_ONLY_FEATURES
+
+    fname = str(feature_name)
+    is_exit_caution = fname in EXIT_CAUTION_ONLY_FEATURES
+
+    entry_pass = (
+        not is_exit_caution
+        and ev_unc_mainnet_bps > 4.0
+        and ev_unc_vst_bps > 0.0
+        and fill_rate_pct >= 35.0
+    )
+    regime_pass = (delta_ev_unc_bps >= 3.0 or delta_max_dd_pct <= -15.0) and active_share >= 0.20
+    veto_pass = tail_loss_avoided_pct >= 25.0 and false_veto_rate_pct <= 12.0 and recall_to_fpr >= 2.0
+    sizing_pass = delta_max_dd_pct <= -10.0 or delta_mfe_capture_pp >= 5.0
+
+    mm = dict(meta_metrics or {})
+    meta_slot = {
+        "bss": mm.get("bss"),
+        "logloss_delta": mm.get("logloss_delta"),
+        "aece_10": mm.get("aece_10"),
+        "pbo": mm.get("pbo"),
+        "spa_p": mm.get("spa_p"),
+    }
+
+    if int(n_trades) < 50:
+        verdict: ArenaV3Verdict = "INSUFFICIENT_SAMPLE_N_LT_50"
+    elif entry_pass:
+        verdict = "KEEP_CORE"
+    elif regime_pass or veto_pass or sizing_pass:
+        verdict = "KEEP_OVERLAY"
+    elif abs(ic_peak) >= 0.04 or delta_ev_unc_bps >= 1.0 or tail_loss_avoided_pct >= 12.0:
+        verdict = "REFACTOR"
+    else:
+        verdict = "PRUNE"
+
+    return ArenaV3FeatureScorecard(
+        feature_name=fname,
+        n_trades=int(n_trades),
+        verdict=verdict,
+        entry_trigger={
+            "passed": bool(entry_pass),
+            "ev_unc_mainnet_bps": round(float(ev_unc_mainnet_bps), 4),
+            "ev_unc_vst_bps": round(float(ev_unc_vst_bps), 4),
+            "fill_rate_pct": round(float(fill_rate_pct), 2),
+            "ic_peak": round(float(ic_peak), 5),
+            "icir": round(float(icir), 4),
+            "as_gap_15m_bps": round(float(as_gap_15m_bps), 4),
+        },
+        regime_gate={
+            "passed": bool(regime_pass),
+            "delta_ev_unc_bps": round(float(delta_ev_unc_bps), 4),
+            "delta_max_dd_pct": round(float(delta_max_dd_pct), 2),
+            "active_share": round(float(active_share), 4),
+            "long_veto_delta_bps": round(float(long_veto_delta_bps), 4),
+            "short_veto_delta_bps": round(float(short_veto_delta_bps), 4),
+        },
+        risk_veto={
+            "passed": bool(veto_pass),
+            "tail_loss_avoided_pct": round(float(tail_loss_avoided_pct), 2),
+            "false_veto_rate_pct": round(float(false_veto_rate_pct), 2),
+            "recall_to_fpr": round(float(recall_to_fpr), 3),
+        },
+        sizing_exit={
+            "passed": bool(sizing_pass),
+            "delta_max_dd_pct": round(float(delta_max_dd_pct), 2),
+            "delta_mfe_capture_pp": round(float(delta_mfe_capture_pp), 2),
+            "giveback_ratio": round(float(giveback_ratio), 4),
+            "vol_qlike": round(float(vol_qlike), 6) if vol_qlike is not None else None,
+        },
+        meta_labeling=meta_slot,
+        exit_caution_only=is_exit_caution,
+    )
+
+
 __all__ = [
+    "ArenaV3FeatureScorecard",
     "DEFAULT_HORIZONS_MIN",
     "DualVenueCostModel",
     "audit_multicollinearity_vif",
@@ -785,5 +911,6 @@ __all__ = [
     "evaluate_dual_venue_signal_returns",
     "evaluate_risk_veto_utility",
     "run_indicator_arena_suite",
+    "score_feature_5roles",
     "spearman_corr",
 ]

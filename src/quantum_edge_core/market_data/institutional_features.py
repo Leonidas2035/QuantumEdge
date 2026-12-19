@@ -905,16 +905,191 @@ def classify_anti_retail_interaction(
     }
 
 
+# Optional Numba JIT fast-path (transparent pure-NumPy fallback when absent)
+try:
+    from numba import njit as _numba_njit  # type: ignore[import-not-found]
+    HAS_NUMBA = True
+except ImportError:
+    HAS_NUMBA = False
+
+    def _numba_njit(*_args: Any, **_kwargs: Any):  # type: ignore[misc]
+        def _wrap(fn):
+            return fn
+        return _wrap
+
+
+EXIT_CAUTION_ONLY_FEATURES: frozenset[str] = frozenset({"rsi_14", "bb_pct_b", "macd_hist"})
+
+
+@_numba_njit(cache=True)
+def _gk_variance_loop(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray) -> np.ndarray:
+    n = len(c)
+    out = np.zeros(n, dtype=np.float64)
+    c_gk = 2.0 * math.log(2.0) - 1.0
+    for i in range(n):
+        if o[i] > 0.0 and h[i] > 0.0 and l[i] > 0.0 and c[i] > 0.0 and h[i] >= l[i]:
+            hl = math.log(h[i] / l[i])
+            co = math.log(c[i] / o[i])
+            v = 0.5 * hl * hl - c_gk * co * co
+            out[i] = v if v > 0.0 else 0.0
+    return out
+
+
+def compute_log_basis_carry_factor(
+    close: Sequence[float] | np.ndarray,
+    funding_rate_8h: Sequence[float] | np.ndarray,
+    *,
+    window: int = 24,
+) -> np.ndarray:
+    """Strictly causal annualized carry + basis pressure factor (MAD z-scored)."""
+    c = np.asarray(close, dtype=np.float64)
+    f = np.asarray(funding_rate_8h, dtype=np.float64)
+    n = min(len(c), len(f))
+    out = np.zeros(n, dtype=np.float64)
+    if n < 3:
+        return out
+    w = max(4, int(window))
+    # Annualized 8h funding carry (3 settlements/day * 365) + short-term log momentum proxy
+    log_c = np.log(np.maximum(c[:n], 1e-12))
+    mom = np.zeros(n, dtype=np.float64)
+    mom[1:] = np.diff(log_c)
+    raw = f[:n] * (3.0 * 365.0) - 0.5 * mom * (3.0 * 365.0 / 24.0)
+    for t in range(2, n):
+        s = max(0, t - w + 1)
+        hist = raw[s : t + 1]
+        med = float(np.median(hist))
+        mad = float(np.median(np.abs(hist - med)))
+        scale = max(1.4826 * mad, 1e-4)
+        out[t] = float(np.clip((raw[t] - med) / scale, -8.0, 8.0))
+    return out
+
+
+def compute_gk_yz_vol_ratio(
+    open_: Sequence[float] | np.ndarray,
+    high: Sequence[float] | np.ndarray,
+    low: Sequence[float] | np.ndarray,
+    close: Sequence[float] | np.ndarray,
+    *,
+    window: int = 20,
+) -> np.ndarray:
+    """Strictly causal Garman-Klass / close-to-close volatility ratio (for SL/sizing scaling)."""
+    o = np.asarray(open_, dtype=np.float64)
+    h = np.asarray(high, dtype=np.float64)
+    l = np.asarray(low, dtype=np.float64)
+    c = np.asarray(close, dtype=np.float64)
+    n = min(len(o), len(h), len(l), len(c))
+    out = np.ones(n, dtype=np.float64)
+    if n < 4:
+        return out
+    gk_var = _gk_variance_loop(o[:n], h[:n], l[:n], c[:n])
+    cc_ret = np.zeros(n, dtype=np.float64)
+    cc_ret[1:] = np.diff(np.log(np.maximum(c[:n], 1e-12)))
+    w = max(4, int(window))
+    for t in range(1, n):
+        s = max(0, t - w + 1)
+        gk_vol = math.sqrt(max(float(np.mean(gk_var[s : t + 1])), 0.0))
+        cc_seg = cc_ret[max(1, s) : t + 1]
+        cc_vol = float(np.std(cc_seg)) if len(cc_seg) >= 2 else gk_vol
+        out[t] = float(np.clip(gk_vol / max(cc_vol, 1e-8), 0.25, 4.0))
+    return out
+
+
+def compute_btc_vol_quantile_spillover(
+    btc_close: Sequence[float] | np.ndarray,
+    alt_close: Sequence[float] | np.ndarray,
+    *,
+    window: int = 96,
+) -> np.ndarray:
+    """Causal rolling quantile rank of BTC realized volatility [0, 1] x aligned alt vol ratio."""
+    bc = np.asarray(btc_close, dtype=np.float64)
+    ac = np.asarray(alt_close, dtype=np.float64)
+    n = min(len(bc), len(ac))
+    out = np.zeros(n, dtype=np.float64)
+    if n < 10:
+        return out
+    rb = np.zeros(n, dtype=np.float64)
+    ra = np.zeros(n, dtype=np.float64)
+    rb[1:] = np.diff(np.log(np.maximum(bc[:n], 1e-12)))
+    ra[1:] = np.diff(np.log(np.maximum(ac[:n], 1e-12)))
+    w = max(8, int(window))
+    rv_b = np.zeros(n, dtype=np.float64)
+    rv_a = np.zeros(n, dtype=np.float64)
+    short_w = 8
+    for t in range(short_w, n):
+        rv_b[t] = float(np.std(rb[t - short_w + 1 : t + 1]))
+        rv_a[t] = float(np.std(ra[t - short_w + 1 : t + 1]))
+    for t in range(short_w + 2, n):
+        s = max(short_w, t - w + 1)
+        hb = rv_b[s : t + 1]
+        ha = rv_a[s : t + 1]
+        q_btc = float(np.mean(hb <= rv_b[t]))
+        med_a = max(float(np.median(ha)), 1e-8)
+        alt_ratio = float(np.clip(rv_a[t] / med_a, 0.25, 3.0))
+        out[t] = float(np.clip(q_btc * alt_ratio, 0.0, 3.0))
+    return out
+
+
+def compute_flush_reversion_tail_z(
+    close: Sequence[float] | np.ndarray,
+    high: Sequence[float] | np.ndarray,
+    low: Sequence[float] | np.ndarray,
+    bns_jump_ratio: Sequence[float] | np.ndarray,
+    oi_delta_pct: Sequence[float] | np.ndarray | None = None,
+    *,
+    window: int = 48,
+) -> np.ndarray:
+    """Extreme liquidity-flush reversal score (0.0 in distribution center, fires only at |z_ret| > 2.5)."""
+    c = np.asarray(close, dtype=np.float64)
+    h = np.asarray(high, dtype=np.float64)
+    l = np.asarray(low, dtype=np.float64)
+    jr = np.asarray(bns_jump_ratio, dtype=np.float64)
+    n = min(len(c), len(h), len(l), len(jr))
+    oi = np.asarray(oi_delta_pct, dtype=np.float64)[:n] if oi_delta_pct is not None else None
+    out = np.zeros(n, dtype=np.float64)
+    if n < 10:
+        return out
+    rets = np.zeros(n, dtype=np.float64)
+    rets[1:] = np.diff(np.log(np.maximum(c[:n], 1e-12)))
+    w = max(10, int(window))
+    for t in range(4, n):
+        s = max(1, t - w + 1)
+        hist = rets[s : t]
+        if len(hist) < 4:
+            continue
+        med = float(np.median(hist))
+        mad = float(np.median(np.abs(hist - med)))
+        scale = max(1.4826 * mad, 1e-5)
+        z_ret = (rets[t] - med) / scale
+        if abs(z_ret) <= 2.5 or jr[t] < 0.25:
+            continue
+        span = max(float(h[t] - l[t]), 1e-12)
+        if z_ret < -2.5:
+            reclaim = max(0.0, float(c[t] - l[t]) / span)
+            oi_boost = 1.2 if (oi is not None and t < len(oi) and oi[t] < 0.0) else 1.0
+            out[t] = float(np.clip(abs(z_ret) * reclaim * min(1.5, jr[t] + 0.5) * oi_boost, 0.0, 10.0))
+        else:
+            reclaim = max(0.0, float(h[t] - c[t]) / span)
+            oi_boost = 1.2 if (oi is not None and t < len(oi) and oi[t] < 0.0) else 1.0
+            out[t] = -float(np.clip(abs(z_ret) * reclaim * min(1.5, jr[t] + 0.5) * oi_boost, 0.0, 10.0))
+    return out
+
+
 __all__ = [
+    "EXIT_CAUTION_ONLY_FEATURES",
+    "HAS_NUMBA",
     "classify_anti_retail_interaction",
     "compute_bb_kc_squeeze",
     "compute_bns_semivariance_and_jump",
+    "compute_btc_vol_quantile_spillover",
     "compute_cross_exchange_lead_lag",
     "compute_cross_sectional_funding_z",
     "compute_cusum_bar_trigger",
+    "compute_flush_reversion_tail_z",
     "compute_funding_window_state",
+    "compute_gk_yz_vol_ratio",
     "compute_hawkes_intensity_ratio",
     "compute_kyle_lambda_and_vpin_proxy",
+    "compute_log_basis_carry_factor",
     "compute_mlofi_step",
     "compute_oi_price_quadrant",
     "compute_oi_to_depth2_fragility",
