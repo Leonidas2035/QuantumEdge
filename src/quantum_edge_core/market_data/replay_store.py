@@ -164,6 +164,36 @@ class CausalArenaDatasetStore:
         self.eval_start_ms = int(self.manifest['eval_start_ms'])
         self.eval_end_ms = int(self.manifest['eval_end_ms'])
         self.dataset_sha256 = self.manifest['dataset_sha256']
+        self.l2_source = str(self.manifest.get('l2_source') or 'HISTORICAL_PROXY')
+        self.oi_source = str(self.manifest.get('oi_source') or 'BINGX_SNAPSHOT_ONLY')
+        # Chronological 44d Dev / 1d Purge / 15d Blind bounds (backward compatible with legacy 7d manifests)
+        total_ms = self.eval_end_ms - self.eval_start_ms
+        self.dev_start_ms = int(self.manifest.get('dev_start_ms', self.eval_start_ms))
+        self.dev_end_ms = int(self.manifest.get('dev_end_ms', self.eval_start_ms + int(total_ms * 0.70)))
+        self.purge_start_ms = int(self.manifest.get('purge_start_ms', self.dev_end_ms))
+        self.purge_end_ms = int(self.manifest.get('purge_end_ms', self.purge_start_ms))
+        self.blind_start_ms = int(self.manifest.get('blind_start_ms', self.purge_end_ms))
+        self.blind_end_ms = int(self.manifest.get('blind_end_ms', self.eval_end_ms))
+        self.dev_bounds: tuple[int, int] = (self.dev_start_ms, self.dev_end_ms)
+        self.purge_bounds: tuple[int, int] = (self.purge_start_ms, self.purge_end_ms)
+        self.blind_bounds: tuple[int, int] = (self.blind_start_ms, self.blind_end_ms)
+
+        raw_syms = tuple(s.upper() for s in self.manifest['symbols'])
+        manifest_core = self.manifest.get('core_symbols')
+        if manifest_core is not None:
+            self.core_symbols: tuple[str, ...] = tuple(
+                s.upper() for s in manifest_core if s.upper() not in ('BTCUSDT', 'XRPUSDT')
+            )
+        else:
+            self.core_symbols = tuple(s for s in raw_syms if s not in ('BTCUSDT', 'XRPUSDT'))
+        self.anchor_symbols: tuple[str, ...] = tuple(
+            s.upper() for s in (self.manifest.get('anchor_symbols') or [s for s in raw_syms if s == 'BTCUSDT'])
+        )
+        self.isolated_dyndca_symbols: tuple[str, ...] = tuple(
+            s.upper() for s in (self.manifest.get('isolated_dyndca_symbols') or [s for s in raw_syms if s == 'XRPUSDT'])
+        )
+        self.blind_holdout_sha256: str | None = self.manifest.get('blind_holdout_sha256')
+
         self._ohlcv, self._mark_1m, self._funding, self._oi_15m = {}, {}, {}, {}
         for symbol in self.manifest['symbols']:
             for tf in ARENA_TIMEFRAMES:
@@ -171,7 +201,69 @@ class CausalArenaDatasetStore:
             self._mark_1m[symbol] = self._read(f'{symbol}_mark_1m.parquet')
             self._funding[symbol] = self._read(f'{symbol}_funding.parquet')
             self._oi_15m[symbol] = self._read(f'{symbol}_oi_15m.parquet')
-        self._selection_symbols = tuple(s for s in self.manifest['symbols'] if s != 'BTCUSDT')
+        self._selection_symbols = self.core_symbols or tuple(s for s in self.manifest['symbols'] if s != 'BTCUSDT')
+
+    def assert_domain_isolation(self) -> None:
+        """Verify AG-03 domain isolation invariants on loaded archive."""
+        if 'XRPUSDT' in self.core_symbols or 'BTCUSDT' in self.core_symbols:
+            raise ValueError(f'Domain isolation breached: core_symbols={self.core_symbols}')
+        if self.l2_source != 'HISTORICAL_PROXY':
+            raise ValueError(f'Unexpected Track-1 l2_source={self.l2_source!r}; expected HISTORICAL_PROXY')
+        if self.blind_holdout_sha256 is not None:
+            payload = {
+                'files': {k: v.get('sha256') for k, v in sorted(self.manifest.get('files', {}).items())},
+                'split_bounds': {
+                    'dev_start_ms': self.dev_start_ms,
+                    'dev_end_ms': self.dev_end_ms,
+                    'purge_start_ms': self.purge_start_ms,
+                    'purge_end_ms': self.purge_end_ms,
+                    'blind_start_ms': self.blind_start_ms,
+                    'blind_end_ms': self.blind_end_ms,
+                },
+            }
+            computed = hashlib.sha256(_canonical_bytes(payload)).hexdigest()
+            if computed != self.blind_holdout_sha256:
+                raise ValueError('blind_holdout_sha256 integrity check failed')
+
+    def slice_causal_oi(self, symbol: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
+        """Strict causal asof OI slice (ts <= t0_ms)."""
+        df = self._oi_15m[symbol]
+        out = df[df.ts <= int(t0_ms)].copy()
+        return out.tail(int(limit)).copy() if limit is not None else out
+
+    def slice_causal_funding(self, symbol: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
+        """Strict causal asof funding slice (ts <= t0_ms)."""
+        df = self._funding[symbol]
+        out = df[df.ts <= int(t0_ms)].copy()
+        return out.tail(int(limit)).copy() if limit is not None else out
+
+    def compute_btc_4h_live_ret_bps(self, t0_ms: int) -> float:
+        """Rolling 4h BTC return strictly from the last 240 fully closed 1m bars (0.00e+00 lookahead)."""
+        if ('BTCUSDT', '1m') not in self._ohlcv:
+            return 0.0
+        bars = self.slice_closed_bars('BTCUSDT', '1m', t0_ms, limit=241)
+        if len(bars) < 2:
+            return 0.0
+        px_now = float(bars.close.iloc[-1])
+        px_prev = float(bars.close.iloc[0])
+        if px_prev <= 0.0:
+            return 0.0
+        return float((px_now / px_prev - 1.0) * 10_000.0)
+
+    def filter_dev_events_before_blind_seam(
+        self,
+        events_df: pd.DataFrame,
+        *,
+        t0_col: str = 't0_ms',
+        t1_col: str = 't1_ms',
+    ) -> pd.DataFrame:
+        """Remove any Dev event whose vertical barrier crosses into Purge/Blind (t1 > blind_start or t0 >= purge_start)."""
+        if events_df is None or events_df.empty:
+            return events_df.copy() if events_df is not None else pd.DataFrame()
+        mask = events_df[t0_col].astype('int64') < self.purge_start_ms
+        if t1_col in events_df.columns:
+            mask = mask & (events_df[t1_col].astype('int64') <= self.blind_start_ms)
+        return events_df.loc[mask].reset_index(drop=True)
 
     def _read(self, name):
         path = self.dataset_dir / name
@@ -235,12 +327,14 @@ class CausalArenaDatasetStore:
             markdf = self._mark_1m[symbol]
             markdf = markdf[markdf.ts+60_000<=t0_ms]
             mark = float(markdf.close.iloc[-1]) if len(markdf) else last
-            oi = self._oi_15m[symbol]
-            oi = oi[oi.ts<=t0_ms]
-            source = self.manifest.get('oi_sources',{}).get(symbol, 'UNAVAILABLE')
-            history = [{'ts':int(r.ts),'oi':float(r.oi)} for r in oi.itertuples()] if source=='HISTORICAL' and len(oi)>=5 else []
-            funding = self._funding[symbol]
-            funding = funding[funding.ts<=t0_ms]
+            oi = self.slice_causal_oi(symbol, t0_ms)
+            source = self.manifest.get('oi_sources', {}).get(symbol, self.oi_source)
+            history = (
+                [{'ts': int(r.ts), 'oi': float(r.oi)} for r in oi.itertuples()]
+                if source in ('HISTORICAL', 'BYBIT_V5_HIST_PROXY') and len(oi) >= 5
+                else []
+            )
+            funding = self.slice_causal_funding(symbol, t0_ms)
             contexts[symbol] = dict(
                 market_snapshot=dict(symbol=symbol,bid=last*(1-spread/20000),ask=last*(1+spread/20000),last_price=last,spread_bps=spread,ts_utc=datetime.fromtimestamp(t0_ms/1000,timezone.utc).isoformat(),is_stale=False,source='BINGX_HISTORICAL_PROXY'),
                 ohlcv_by_tf={tf:df.to_dict('records') for tf,df in bars.items()},
@@ -335,4 +429,6 @@ class EventDrivenReplayFilter:
         return specs
 
 
-__all__ += ['ArenaWindowSpecV3','CausalArenaDatasetStore','EventDrivenReplayFilter']
+from quantum_edge_core.market_data.track2_indexer import Track2MicrostructureIndexer
+
+__all__ += ['ArenaWindowSpecV3', 'CausalArenaDatasetStore', 'EventDrivenReplayFilter', 'Track2MicrostructureIndexer']

@@ -532,10 +532,86 @@ def compute_mad_funding_zscores(
     return z_by_sym, rel_by_sym
 
 
+def fetch_bybit_v5_open_interest_history(
+    symbol: str,
+    *,
+    start_ms: int,
+    end_ms: int,
+    interval: str = "15min",
+    transport: httpx.BaseTransport | None = None,
+    timeout_sec: float = 8.0,
+    max_pages: int = 40,
+    sleep_sec: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Read-only paginated Bybit V5 historical open-interest fetcher (zero API key required).
+
+    Walks backward from ``end_ms`` via ``endTime`` cursor, deduplicates by ``ts``,
+    and returns rows sorted ascending: ``[{"ts": int, "oi": float}, ...]``.
+    """
+    sym = _clean_symbol(symbol)
+    s_ms = int(start_ms)
+    e_ms = int(end_ms)
+    if e_ms <= s_ms:
+        return []
+    cursor_end = e_ms
+    by_ts: dict[int, float] = {}
+    with httpx.Client(
+        transport=transport,
+        timeout=httpx.Timeout(timeout_sec, connect=min(2.5, timeout_sec)),
+        headers={"User-Agent": "QuantumEdge-ArenaV3/3.0"},
+    ) as client:
+        for _ in range(max(1, int(max_pages))):
+            resp = client.get(
+                BYBIT_OI_URL,
+                params={
+                    "category": "linear",
+                    "symbol": sym,
+                    "intervalTime": str(interval),
+                    "endTime": str(cursor_end),
+                    "limit": "200",
+                },
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            rows = ((body.get("result") or {}).get("list") or []) if isinstance(body, dict) else []
+            if not rows:
+                break
+            min_ts_seen: int | None = None
+            added = 0
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                raw_ts = r.get("timestamp")
+                raw_oi = r.get("openInterest", r.get("open_interest", r.get("sumOpenInterest")))
+                if raw_ts is None or raw_oi is None:
+                    continue
+                t_val = int(raw_ts)
+                o_val = float(raw_oi)
+                if not math.isfinite(o_val) or o_val <= 0.0:
+                    continue
+                if min_ts_seen is None or t_val < min_ts_seen:
+                    min_ts_seen = t_val
+                if s_ms <= t_val <= e_ms and t_val not in by_ts:
+                    by_ts[t_val] = o_val
+                    added += 1
+            if min_ts_seen is None or min_ts_seen <= s_ms or len(rows) < 200 or added == 0:
+                if min_ts_seen is not None and min_ts_seen <= s_ms:
+                    break
+                if len(rows) < 200:
+                    break
+                if min_ts_seen is None or min_ts_seen >= cursor_end:
+                    break
+            cursor_end = min_ts_seen - 1
+            if sleep_sec > 0.0:
+                time.sleep(sleep_sec)
+    return [{"ts": t, "oi": by_ts[t]} for t in sorted(by_ts)]
+
+
 __all__ = [
     "DeribitForwardSnapshot",
     "PublicSignalFeedClient",
     "SpotPriceQuote",
     "classify_oi_price_quadrant",
     "compute_mad_funding_zscores",
+    "fetch_bybit_v5_open_interest_history",
 ]
