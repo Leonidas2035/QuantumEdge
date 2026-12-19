@@ -24,6 +24,11 @@ class DynDCAConfig:
     max_spread_grid_ratio: float = 0.35
     enable_magnet_effect: bool = True
     hurst_entry_max: float = 0.52
+    enable_resting_grid: bool = True
+    entry_order_ttl_sec: float = 180.0
+    dca_freeze_hurst: float = 0.58
+    hedge_trigger_adverse_pct: float = 1.20
+    tp_reprice_min_ticks: int = 2
 
     @property
     def pair_margin_cap_vst(self) -> float:

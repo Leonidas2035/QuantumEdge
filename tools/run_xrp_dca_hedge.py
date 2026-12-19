@@ -338,10 +338,16 @@ async def run(args, path: Path) -> None:
                         pos_tag += f"+HEDGE({st.hedge_side})"
                 else:
                     pos_tag = "FLAT"
+                tp_tag = f"{st.resting_tp_order['price']:.4f}" if st.resting_tp_order and st.resting_tp_order.get("price") else "NONE"
+                upnl_val = sum(
+                    float(p.get("unrealized_pnl") or 0.0)
+                    for p in tick.positions
+                    if p.get("symbol") == config.symbol and float(p.get("contracts") or 0.0) > 0
+                )
                 print(
                     f"[XRP] action={action} px={tick.price:.4f} spread_bps={tick.spread_bps:.2f} "
                     f"hurst={hurst_val:.3f} (max={config.hurst_entry_max:.2f}) ofi={ofi_val:+.2f} "
-                    f"bars_1m={len(tick.bars_1m)} pos={pos_tag}",
+                    f"pos={pos_tag} grid_ords={len(st.resting_grid_orders)} tp={tp_tag} uPnL={upnl_val:+.2f}",
                     flush=True,
                 )
                 last_action = action

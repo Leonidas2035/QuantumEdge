@@ -426,6 +426,7 @@ class OrderThesisFSMStore:
         leverage: int = 1,
         position_margins: Mapping[tuple[str, str], float] | None = None,
         open_entry_margin: float = 0.0,
+        allow_concurrent_dca_grid: bool = False,
     ) -> dict[str, Any]:
         """Open an active thesis on a FLAT symbol (raises ValueError if another thesis is active)."""
         sym = _norm_symbol(symbol)
@@ -479,8 +480,26 @@ class OrderThesisFSMStore:
             if capital_budget_vst is not None and allow_same_side_dca:
                 if not client_order_id or entry_margin_vst <= 0:
                     raise ValueError("DCA_RESERVATION_DATA_MISSING")
-                if self._conn.execute("SELECT 1 FROM dca_entries WHERE status = 'PENDING'").fetchone():
-                    raise ValueError("DCA_ENTRY_RECONCILIATION_REQUIRED")
+                if allow_concurrent_dca_grid and row is not None and row["direction"] == dir_norm:
+                    other_pending = self._conn.execute(
+                        "SELECT 1 FROM dca_entries WHERE status = 'PENDING' AND (symbol != ? OR direction != ?)",
+                        (sym, dir_norm),
+                    ).fetchone()
+                    if other_pending:
+                        raise ValueError("DCA_ENTRY_RECONCILIATION_REQUIRED")
+                    pending_rows = self._conn.execute(
+                        "SELECT margin FROM dca_entries WHERE status = 'PENDING' AND symbol = ? AND direction = ?",
+                        (sym, dir_norm),
+                    ).fetchall()
+                    pending_count = len(pending_rows)
+                    if row["dca_level"] + pending_count >= min(max_dca_levels, row["max_dca_levels"]):
+                        raise ValueError("MAX_DCA_LEVELS_REACHED")
+                    pending_margin = sum(float(r["margin"]) for r in pending_rows)
+                    effective_open_margin = max(float(open_entry_margin), pending_margin)
+                else:
+                    if self._conn.execute("SELECT 1 FROM dca_entries WHERE status = 'PENDING'").fetchone():
+                        raise ValueError("DCA_ENTRY_RECONCILIATION_REQUIRED")
+                    effective_open_margin = float(open_entry_margin)
                 committed = dict(position_margins or {})
                 for leg in self._conn.execute("""
                     SELECT symbol, direction, SUM(margin) AS margin FROM dca_entries
@@ -488,7 +507,7 @@ class OrderThesisFSMStore:
                 """):
                     key = (leg["symbol"], leg["direction"])
                     committed[key] = max(committed.get(key, 0), leg["margin"])
-                projected = sum(committed.values()) + open_entry_margin + entry_margin_vst
+                projected = sum(committed.values()) + effective_open_margin + entry_margin_vst
                 if not 0 < projected <= capital_budget_vst:
                     raise ValueError("CAPITAL_BUDGET_EXCEEDED")
                 self._conn.execute(

@@ -116,6 +116,7 @@ class HarnessBridge:
         protective_close: bool = False,
         dca_level_limit: int | None = None,
         immediate_or_cancel: bool = False,
+        allow_concurrent_dca_grid: bool = False,
     ) -> OrderResult:
         parsed = (
             decision
@@ -131,6 +132,7 @@ class HarnessBridge:
                if open_positions is not None or open_orders is not None or protective_close else {}),
             **({"dca_level_limit": dca_level_limit} if dca_level_limit is not None else {}),
             **({"immediate_or_cancel": True} if immediate_or_cancel else {}),
+            **({"allow_concurrent_dca_grid": True} if allow_concurrent_dca_grid else {}),
         )
         self._append_journal(parsed, result)
         return result

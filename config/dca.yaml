@@ -14,3 +14,8 @@ max_allowed_spread_bps: 35.0
 max_spread_grid_ratio: 0.85
 enable_magnet_effect: true
 hurst_entry_max: 0.52
+enable_resting_grid: true
+entry_order_ttl_sec: 180.0
+dca_freeze_hurst: 0.58
+hedge_trigger_adverse_pct: 1.20
+tp_reprice_min_ticks: 2

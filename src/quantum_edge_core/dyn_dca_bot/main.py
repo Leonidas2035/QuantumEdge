@@ -99,11 +99,24 @@ class DynDCAService:
         # Reserve one funding period and taker execution costs in estimates.
         return qty * price * (self.watcher.venue_profile.taker_fee_bps / 10000 + abs(funding))
 
-    def _apply_fill(self, qty: float, price: float) -> None:
+    def _apply_fill(
+        self,
+        qty: float,
+        price: float,
+        *,
+        action: str | None = None,
+        side: str | None = None,
+        funding: float | None = None,
+        absorption_id: str | None = None,
+        clear_pending: bool = True,
+    ) -> None:
         state = self.planner.state
-        pending = state.pending
-        action, side = pending["action"], pending["side"]
-        fee = self._cost(qty, price, pending["funding"])
+        pending = state.pending or {}
+        action = action or pending["action"]
+        side = side or pending["side"]
+        fill_funding = float(pending.get("funding", 0.0) if funding is None else funding)
+        fill_absorption_id = absorption_id if absorption_id is not None else pending.get("absorption_id")
+        fee = self._cost(qty, price, fill_funding)
         if action in ("OPEN_BASKET", "ADD_DCA"):
             new_qty = state.basket_qty + qty
             state.basket_avg_entry = (state.basket_qty * state.basket_avg_entry + qty * price) / new_qty
@@ -113,7 +126,8 @@ class DynDCAService:
             state.dca_levels_filled += 1
             state.entry_costs_vst += fee
             state.last_entry = price
-            state.last_absorption_id = pending["absorption_id"]
+            if fill_absorption_id is not None:
+                state.last_absorption_id = fill_absorption_id
             state.trailing_peak_vst = None
         elif action == "OPEN_HEDGE":
             state.hedge_active, state.hedge_side = True, side
@@ -125,7 +139,7 @@ class DynDCAService:
             size = state.hedge_qty if hedge else state.basket_qty
             entry = state.hedge_entry if hedge else state.basket_avg_entry
             entry_cost = state.hedge_entry_costs_vst if hedge else state.entry_costs_vst
-            fraction = min(1.0, qty / size)
+            fraction = min(1.0, qty / size) if size > 0 else 1.0
             pnl = (1 if side == "LONG" else -1) * (price - entry) * qty - fee - entry_cost * fraction
             state.realized_cycle_pnl_vst += pnl
             if fraction == 1:
@@ -145,9 +159,377 @@ class DynDCAService:
                 state.basket_qty *= 1 - fraction
                 state.basket_margin_used *= 1 - fraction
                 state.entry_costs_vst *= 1 - fraction
-        self.planner.state.pending = None
+        if clear_pending:
+            self.planner.state.pending = None
         self.planner.save_state()
         self.actions.append(action)
+
+    async def _cancel_resting_order(self, order_info: dict, *, is_dca: bool = False) -> bool:
+        client_id = order_info.get("client_id")
+        order_id = order_info.get("order_id")
+        cancelled = False
+        try:
+            if is_dca and client_id and self.fsm.dca_entry(client_id):
+                cancelled = bool(await asyncio.to_thread(self.executor.cancel_dca_entry, client_id))
+            elif order_id:
+                await asyncio.to_thread(self.executor.exchange_client.cancel_order, str(order_id), "XRP/USDT:USDT")
+                cancelled = True
+        except Exception as exc:
+            logger.warning("Failed to cancel resting order id=%s cid=%s: %s", order_id, client_id, exc)
+        if is_dca and client_id and cancelled:
+            try:
+                self.fsm.settle_dca_entry(client_id, order_id=str(order_id) if order_id else None, filled_qty=0, terminal=True)
+            except Exception:
+                pass
+            try:
+                self.executor.ledger.update_status(client_id, "REJECTED", str(order_id) if order_id else None, filled_qty=0)
+            except Exception:
+                pass
+        return cancelled
+
+    async def _cancel_all_resting_grid(self) -> int:
+        state = self.planner.state
+        if not state.resting_grid_orders:
+            return 0
+        cancelled = 0
+        for item in list(state.resting_grid_orders):
+            await self._cancel_resting_order(item, is_dca=True)
+            cancelled += 1
+        state.resting_grid_orders = []
+        self.planner.save_state()
+        return cancelled
+
+    async def _cancel_resting_tp(self) -> bool:
+        state = self.planner.state
+        tp = state.resting_tp_order
+        if not tp:
+            return False
+        await self._cancel_resting_order(tp, is_dca=False)
+        state.resting_tp_order = None
+        self.planner.save_state()
+        return True
+
+    def _open_order_keys(self, orders: list[dict]) -> tuple[set[str], set[str]]:
+        ids: set[str] = set()
+        coids: set[str] = set()
+        for o in orders:
+            if o.get("symbol") != self.config.symbol:
+                continue
+            if o.get("id") is not None:
+                ids.add(str(o["id"]))
+            info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            coid = o.get("clientOrderId") or info.get("clientOrderId") or info.get("clientOrderID")
+            if coid:
+                coids.add(str(coid))
+        return ids, coids
+
+    async def _reconcile_resting_grid(self, tick: MarketTick) -> bool:
+        state = self.planner.state
+        if not state.resting_grid_orders:
+            return False
+        open_ids, open_coids = self._open_order_keys(tick.orders)
+        client = self.executor.exchange_client
+        remaining: list[dict] = []
+        any_filled = False
+        changed = False
+        for item in list(state.resting_grid_orders):
+            oid = str(item["order_id"]) if item.get("order_id") is not None else None
+            cid = str(item["client_id"]) if item.get("client_id") is not None else None
+            if (oid and oid in open_ids) or (cid and cid in open_coids):
+                remaining.append(item)
+                continue
+            # Disappeared from tick.orders -> confirm fill vs cancel via fetch_order
+            if not oid:
+                remaining.append(item)
+                continue
+            try:
+                order = await asyncio.to_thread(client.fetch_order, oid, "XRP/USDT:USDT")
+            except Exception as exc:
+                logger.warning("Awaiting confirmation for resting grid order %s: %s", oid, exc)
+                remaining.append(item)
+                continue
+            status = str(order.get("status") or "").lower()
+            if status not in ("closed", "filled", "canceled", "cancelled", "expired", "rejected"):
+                remaining.append(item)
+                continue
+            filled = float(order.get("filled") or 0.0)
+            avg = order.get("average") or item.get("price")
+            if not math.isfinite(filled) or filled < 0:
+                remaining.append(item)
+                continue
+            if filled > 0 and (avg is None or not math.isfinite(float(avg)) or float(avg) <= 0):
+                remaining.append(item)
+                continue
+            changed = True
+            if cid and self.fsm.dca_entry(cid):
+                self.fsm.settle_dca_entry(cid, order_id=oid, filled_qty=filled, avg_price=float(avg) if avg else None, terminal=True)
+            if cid:
+                self.executor.ledger.update_status(cid, "FILLED" if filled > 0 else "REJECTED", oid,
+                                                   filled_qty=filled, avg_price=float(avg) if avg else None)
+            if filled > 0:
+                any_filled = True
+                self._apply_fill(
+                    filled,
+                    float(avg),
+                    action="ADD_DCA",
+                    side=item.get("side") or state.basket_side,
+                    funding=float(item.get("funding", tick.funding_rate)),
+                    clear_pending=False,
+                )
+        if changed:
+            self.planner.state.resting_grid_orders = remaining
+            self.planner.save_state()
+        return any_filled
+
+    async def _reconcile_resting_tp(self, tick: MarketTick) -> bool:
+        state = self.planner.state
+        tp = state.resting_tp_order
+        if not tp:
+            return False
+        open_ids, open_coids = self._open_order_keys(tick.orders)
+        oid = str(tp["order_id"]) if tp.get("order_id") is not None else None
+        cid = str(tp["client_id"]) if tp.get("client_id") is not None else None
+        if (oid and oid in open_ids) or (cid and cid in open_coids):
+            return False
+        if not oid:
+            return False
+        try:
+            order = await asyncio.to_thread(self.executor.exchange_client.fetch_order, oid, "XRP/USDT:USDT")
+        except Exception as exc:
+            logger.warning("Awaiting confirmation for resting TP order %s: %s", oid, exc)
+            return False
+        status = str(order.get("status") or "").lower()
+        if status not in ("closed", "filled", "canceled", "cancelled", "expired", "rejected"):
+            return False
+        filled = float(order.get("filled") or 0.0)
+        avg = order.get("average") or tp.get("price")
+        if cid:
+            self.executor.ledger.update_status(cid, "FILLED" if filled > 0 else "REJECTED", oid,
+                                               filled_qty=filled, avg_price=float(avg) if avg else None)
+        state.resting_tp_order = None
+        if filled > 0 and avg is not None and math.isfinite(float(avg)) and float(avg) > 0 and state.basket_side:
+            leftover_grid = list(state.resting_grid_orders)
+            self._apply_fill(
+                filled,
+                float(avg),
+                action="CLOSE_BASKET",
+                side=state.basket_side,
+                funding=tick.funding_rate,
+                clear_pending=False,
+            )
+            for g_item in leftover_grid:
+                await self._cancel_resting_order(g_item, is_dca=True)
+            return True
+        self.planner.save_state()
+        return False
+
+    async def _reconcile_exchange_closes(self, tick: MarketTick) -> str | None:
+        state = self.planner.state
+        positions = self._positions(tick)
+        # Reconcile any resting orders that may have filled before comparing positions
+        tp_filled = await self._reconcile_resting_tp(tick)
+        await self._reconcile_resting_grid(tick)
+        if tp_filled and self.planner.state.basket_side is None:
+            await self._cancel_all_resting_grid()
+            self.actions.append("EXCHANGE_TP_FILLED")
+            return "EXCHANGE_TP_FILLED"
+        state = self.planner.state
+        # Unexpected open position on exchange not tracked locally -> keep strict safety lock
+        expected_sides = {s for s, q in ((state.basket_side, state.basket_qty), (state.hedge_side, state.hedge_qty)) if s and q > 0}
+        if any(side not in expected_sides for side in positions):
+            return None
+        # Basket closed externally (e.g., emergency SL or manual close on exchange)
+        if state.basket_side and state.basket_qty > 0 and state.basket_side not in positions:
+            closed_side = state.basket_side
+            await self._cancel_all_resting_grid()
+            await self._cancel_resting_tp()
+            self.fsm.release_dca_leg(self.config.symbol, closed_side)
+            self.planner.state = BasketState()
+            self.planner.save_state()
+            self.actions.append("EXCHANGE_POSITION_CLOSED_RESET")
+            return "EXCHANGE_POSITION_CLOSED_RESET"
+        # Hedge closed externally
+        if state.hedge_side and state.hedge_qty > 0 and state.hedge_side not in positions:
+            closed_hedge = state.hedge_side
+            self.fsm.release_dca_leg(self.config.symbol, closed_hedge)
+            state.hedge_active = False
+            state.hedge_side = None
+            state.hedge_qty = 0.0
+            state.hedge_entry = 0.0
+            state.hedge_margin_used = 0.0
+            state.hedge_entry_costs_vst = 0.0
+            self.planner.save_state()
+            self.actions.append("EXCHANGE_POSITION_CLOSED_RESET")
+            return "EXCHANGE_POSITION_CLOSED_RESET"
+        return None
+
+    async def _ensure_resting_grid_orders(self, tick: MarketTick, features: dict, positions: dict[str, dict]) -> int:
+        if not self.config.enable_resting_grid:
+            return 0
+        state = self.planner.state
+        if not state.basket_side or state.basket_qty <= 0 or state.hedge_active:
+            return 0
+        if features["hurst"] > self.config.dca_freeze_hurst:
+            return 0
+        directive = self.director.directive
+        if directive.regime in ("HEDGE_ONLY", "PAUSE_VOLATILITY"):
+            return 0
+        if (directive.regime == "LONG_DCA_ONLY" and state.basket_side != "LONG") or (
+            directive.regime == "SHORT_DCA_ONLY" and state.basket_side != "SHORT"
+        ):
+            return 0
+        walls = self.aggregator.analyze_orderbook(tick.book) if (self.config.enable_magnet_effect and tick.book) else None
+        planned = self.planner.plan_resting_grid_levels(
+            bid=tick.bid,
+            ask=tick.ask,
+            tick_size=self.planner.dca.tick_size,
+            yang_zhang_bps=float(features.get("yang_zhang_bps", 0.0)),
+            grid_spacing_mult=float(features.get("grid_spacing_mult", 1.0)),
+            directive=directive,
+            walls=walls,
+        )
+        placed_count = 0
+        for level_plan in planned:
+            qty = math.floor(level_plan["qty"] / self.amount_step) * self.amount_step
+            if qty <= 0:
+                continue
+            side = level_plan["side"]
+            px = float(level_plan["price"])
+            sl_distance = min(.038, .95 * self.executor.risk_guard.config.liquidation_safety_factor / self.config.leverage)
+            grid_sl_price = px * (1 - sl_distance if side == "LONG" else 1 + sl_distance)
+            dec = TradeDecision(
+                decision_id=f"xrp-l{level_plan['level']}-{uuid.uuid4().hex[:16]}",
+                symbol=self.config.symbol,
+                action=f"OPEN_{side}",
+                order_type="LIMIT",
+                entry_price=px,
+                qty=qty,
+                margin_vst=float(level_plan["margin_vst"]),
+                leverage=self.config.leverage,
+                reason=f"RESTING_GRID_L{level_plan['level']}",
+                sl_price=grid_sl_price,  # Required by LeanRiskGuard; LeanExecutor omits params["stopLoss"] for L2-L4
+            )
+            client_id = self.executor.ledger.make_client_order_id(dec.decision_id, dec.symbol, dec.action)
+            result = await asyncio.to_thread(
+                self.router.submit,
+                dec,
+                price=tick.price,
+                positions=tick.positions,
+                orders=tick.orders,
+                immediate_or_cancel=False,
+                allow_concurrent_dca_grid=True,
+            )
+            if result.status == "FILLED" and result.filled_qty > 0 and result.avg_price:
+                self._apply_fill(
+                    result.filled_qty,
+                    result.avg_price,
+                    action="ADD_DCA",
+                    side=side,
+                    funding=tick.funding_rate,
+                    clear_pending=False,
+                )
+                placed_count += 1
+            elif result.status == "SUBMITTED" and result.exchange_order_id:
+                state.resting_grid_orders.append({
+                    "level": int(level_plan["level"]),
+                    "side": side,
+                    "client_id": result.client_order_id or client_id,
+                    "order_id": str(result.exchange_order_id),
+                    "price": px,
+                    "qty": qty,
+                    "margin_vst": float(level_plan["margin_vst"]),
+                    "funding": tick.funding_rate,
+                })
+                self.planner.save_state()
+                placed_count += 1
+            else:
+                logger.warning("Resting grid L%s rejected: %s", level_plan["level"], result.error)
+                break
+        return placed_count
+
+    async def _ensure_resting_tp_order(self, tick: MarketTick) -> bool:
+        if not self.config.enable_resting_grid:
+            return False
+        state = self.planner.state
+        if not state.basket_side or state.basket_qty <= 0 or state.basket_avg_entry <= 0 or state.hedge_active:
+            return False
+        tick_size = self.planner.dca.tick_size
+        side = state.basket_side
+        qty = math.floor(state.basket_qty / self.amount_step) * self.amount_step
+        if qty <= 0:
+            return False
+        try:
+            new_tp = self.planner.grid.no_loss_take_profit_price(
+                state.basket_avg_entry,
+                qty,
+                side,
+                tick_size,
+                entry_costs_vst=state.entry_costs_vst,
+                close_fee_rate=self.watcher.venue_profile.taker_fee_bps / 10000.0,
+                funding_rate=tick.funding_rate,
+                realized_cycle_pnl_vst=state.realized_cycle_pnl_vst,
+            )
+        except ValueError:
+            return False
+        # Clamp passive when price hasn't yet passed TP; otherwise leave executable to harvest immediately
+        if side == "LONG" and new_tp < tick.ask and new_tp < state.basket_avg_entry:
+            return False
+        if side == "SHORT" and new_tp > tick.bid and new_tp > state.basket_avg_entry:
+            return False
+        old_tp = state.resting_tp_order
+        min_delta = self.config.tp_reprice_min_ticks * tick_size
+        if old_tp is not None:
+            price_same = abs(new_tp - float(old_tp.get("price", 0.0))) < min_delta
+            qty_same = abs(qty - float(old_tp.get("qty", 0.0))) < self.amount_step
+            if price_same and qty_same:
+                return False
+            await self._cancel_resting_tp()
+        dec = TradeDecision(
+            decision_id=f"xrp-tp-{uuid.uuid4().hex[:16]}",
+            symbol=self.config.symbol,
+            action=f"CLOSE_{side}",
+            order_type="LIMIT",
+            entry_price=new_tp,
+            qty=qty,
+            margin_vst=0.0,
+            leverage=self.config.leverage,
+            reason="RESTING_NO_LOSS_TP",
+        )
+        client_id = self.executor.ledger.make_client_order_id(dec.decision_id, dec.symbol, dec.action)
+        result = await asyncio.to_thread(
+            self.router.submit,
+            dec,
+            price=tick.price,
+            positions=tick.positions,
+            orders=tick.orders,
+            immediate_or_cancel=False,
+            protective_close=True,
+        )
+        if result.status == "FILLED" and result.filled_qty > 0 and result.avg_price:
+            leftover_grid = list(state.resting_grid_orders)
+            self._apply_fill(
+                result.filled_qty,
+                result.avg_price,
+                action="CLOSE_BASKET",
+                side=side,
+                funding=tick.funding_rate,
+                clear_pending=False,
+            )
+            for g_item in leftover_grid:
+                await self._cancel_resting_order(g_item, is_dca=True)
+            return True
+        if result.status == "SUBMITTED" and result.exchange_order_id:
+            state.resting_tp_order = {
+                "client_id": result.client_order_id or client_id,
+                "order_id": str(result.exchange_order_id),
+                "price": float(new_tp),
+                "qty": float(qty),
+                "side": side,
+            }
+            self.planner.save_state()
+            return True
+        logger.warning("Resting NO-LOSS TP rejected: %s", result.error)
+        return False
 
     async def _reconcile_pending(self, *, freeze_entries: bool = False) -> bool:
         pending = self.planner.state.pending
@@ -189,7 +571,7 @@ class DynDCAService:
         status = str(order.get("status") or "").lower()
         if status not in ("closed", "filled", "canceled", "cancelled", "expired", "rejected"):
             if entry and pending["action"] in ("OPEN_BASKET", "ADD_DCA") and (
-                freeze_entries or time.time() - pending.get("submitted_at", 0) > 30
+                freeze_entries or time.time() - pending.get("submitted_at", 0) > self.config.entry_order_ttl_sec
             ):
                 await asyncio.to_thread(self.executor.cancel_dca_entry, client_id)
             return True
@@ -225,10 +607,21 @@ class DynDCAService:
                 self.actions.extend(protection["actions"])
                 return "POSITION_PROTECTION_ACTION"
         pending_action = (self.planner.state.pending or {}).get("action")
-        if await self._reconcile_pending(freeze_entries=features["hurst"] > .55):
+        if await self._reconcile_pending(freeze_entries=features["hurst"] > self.config.dca_freeze_hurst):
             if pending_action == "OPEN_HEDGE" and self.planner.state.hedge_active:
+                await self._cancel_all_resting_grid()
                 self.director.maybe_schedule(context, hedge_opened=True)
+            if pending_action in ("OPEN_BASKET", "ADD_DCA") and self.planner.state.basket_side and self.config.enable_resting_grid:
+                await self._ensure_resting_grid_orders(tick, features, self._positions(tick))
+                await self._ensure_resting_tp_order(tick)
             return "ORDER_RECONCILIATION"
+        grid_filled = await self._reconcile_resting_grid(tick)
+        tp_filled = await self._reconcile_resting_tp(tick)
+        if tp_filled and self.planner.state.basket_side is None:
+            await self._cancel_all_resting_grid()
+            return "EXCHANGE_TP_FILLED"
+        if grid_filled and self.planner.state.basket_side:
+            await self._ensure_resting_tp_order(tick)
         state = self.planner.state
         positions = self._positions(tick)
         expected = {side: qty for side, qty in ((state.basket_side, state.basket_qty),
@@ -237,7 +630,15 @@ class DynDCAService:
             not math.isclose(float(positions[side]["contracts"]), qty, rel_tol=1e-8)
             for side, qty in expected.items()
         ):
+            reconciled_action = await self._reconcile_exchange_closes(tick)
+            if reconciled_action is not None:
+                return reconciled_action
             return "POSITION_RECONCILIATION_REQUIRED"
+        if state.basket_side and not state.hedge_active and features["hurst"] > self.config.dca_freeze_hurst:
+            await self._cancel_all_resting_grid()
+        elif self.config.enable_resting_grid and state.basket_side and state.basket_qty > 0 and not state.hedge_active:
+            await self._ensure_resting_tp_order(tick)
+            await self._ensure_resting_grid_orders(tick, features, positions)
         basket = positions.get(state.basket_side, {})
         hedge = positions.get(state.hedge_side, {})
         if any(row.get("unrealized_pnl") is None for row in positions.values()):
@@ -259,13 +660,17 @@ class DynDCAService:
         quantity = proposal.qty
         passive = False
         if opening:
-            if proposal.action == "OPEN_BASKET" and self.config.enable_magnet_effect and tick.book:
-                walls = self.aggregator.analyze_orderbook(tick.book)
-                quote, order_side = (tick.bid, "buy") if buy else (tick.ask, "sell")
-                candidate = self.planner.dca.magnet_price(quote, walls, order_side)
-                if candidate != self.planner.dca.magnet_price(quote, {}, order_side):
-                    price = min(price, candidate) if buy else max(price, candidate)
-                    passive = price < tick.ask if buy else price > tick.bid
+            if proposal.action == "OPEN_BASKET":
+                # Passive Maker L1 entry: bid for LONG / ask for SHORT, never crossing opposite quote
+                price = tick.bid if buy else tick.ask
+                if self.config.enable_magnet_effect and tick.book:
+                    walls = self.aggregator.analyze_orderbook(tick.book)
+                    quote, order_side = (tick.bid, "buy") if buy else (tick.ask, "sell")
+                    candidate = self.planner.dca.magnet_price(quote, walls, order_side)
+                    if candidate != self.planner.dca.magnet_price(quote, {}, order_side):
+                        price = min(price, candidate) if buy else max(price, candidate)
+                price = min(price, tick.bid) if buy else max(price, tick.ask)
+                passive = True
             valuation = max(price, tick.ask)
             quantity = min(quantity, proposal.margin_vst * self.config.leverage / valuation)
             quantity = math.floor(quantity / self.amount_step) * self.amount_step
@@ -300,8 +705,19 @@ class DynDCAService:
                 if sign * (price - target_price) >= 0 and target_net > 0 and target_net + realized >= target:
                     price = target_price
             leg_net = estimate(price)
-            if leg_net <= 0 or leg_net + realized < target:
+            min_required = (
+                max(1.0, target - self.config.trailing_pullback_vst)
+                if proposal.action == "CLOSE_BASKET" and proposal.reason == "TRAILING_TAKE_PROFIT"
+                else target
+            )
+            if leg_net <= 0 or leg_net + realized < min_required:
                 return "NO_LOSS_TP_VIOLATION"
+        if proposal.action == "OPEN_HEDGE":
+            await self._cancel_all_resting_grid()
+            await self._cancel_resting_tp()
+        elif proposal.action == "CLOSE_BASKET":
+            await self._cancel_all_resting_grid()
+            await self._cancel_resting_tp()
         action = ("OPEN_" if opening else "CLOSE_") + side
         # Stay inside the canonical liquidation buffer at both 20x and 50x.
         sl_distance = min(.038, .95 * self.executor.risk_guard.config.liquidation_safety_factor / self.config.leverage)
@@ -325,6 +741,9 @@ class DynDCAService:
             self._apply_fill(result.filled_qty, result.avg_price)
             if proposal.action == "OPEN_HEDGE":
                 self.director.maybe_schedule(context, hedge_opened=True)
+            elif proposal.action in ("OPEN_BASKET", "ADD_DCA") and self.config.enable_resting_grid and self._positions(tick).get(side):
+                await self._ensure_resting_grid_orders(tick, features, self._positions(tick))
+                await self._ensure_resting_tp_order(tick)
         elif result.status == "REJECTED":
             state.pending = None
             self.planner.save_state()

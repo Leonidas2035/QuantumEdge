@@ -131,6 +131,7 @@ class LeanExecutor:
         protective_close: bool = False,
         dca_level_limit: int | None = None,
         immediate_or_cancel: bool = False,
+        allow_concurrent_dca_grid: bool = False,
         post_only: bool = False,
         thesis_invalidated: bool = False,
         opposing_hedge_ev_bps: float | None = None,
@@ -201,8 +202,10 @@ class LeanExecutor:
                 return reject("UNTRACKED_DCA_POSITION")
             if matched and any(p.get("leverage") is None or float(p["leverage"]) != decision.leverage for p in matched):
                 return reject("DCA_LEVERAGE_MISMATCH")
-            if any(same_symbol(o) and o.get("reduceOnly") is not True
-                   and leg(o) in (side, "", "BUY", "SELL") for o in open_orders or []):
+            if not (allow_concurrent_dca_grid and matched) and any(
+                same_symbol(o) and o.get("reduceOnly") is not True
+                and leg(o) in (side, "", "BUY", "SELL") for o in open_orders or []
+            ):
                 return reject("DCA_ENTRY_ORDER_ALREADY_OPEN")
             try:
                 position_margins, open_entry_margin = self._snapshot_margin(open_positions or [], open_orders or [])
@@ -285,7 +288,8 @@ class LeanExecutor:
                        if self.risk_guard.config.shark_demo else {}),
                     **(dict(allow_same_side_dca=True, max_dca_levels=limit, capital_budget_vst=self.capital_budget_vst,
                             entry_margin_vst=entry_margin, leverage=decision.leverage,
-                            position_margins=position_margins, open_entry_margin=open_entry_margin) if dca else {}))
+                            position_margins=position_margins, open_entry_margin=open_entry_margin,
+                            allow_concurrent_dca_grid=bool(allow_concurrent_dca_grid and matched)) if dca else {}))
             except Exception as exc:
                 self.ledger.update_status(coid, status='REJECTED', error=str(exc))
                 return reject(str(exc) if dca and isinstance(exc, ValueError) else f"FSM_RESERVATION_FAILED: {exc}")
@@ -324,10 +328,11 @@ class LeanExecutor:
         params = _build_safe_bingx_wire_params(mapped, coid, decision.order_type, post_only, immediate_or_cancel)
 
         if decision.action in ("OPEN_LONG", "OPEN_SHORT") and not mapped["reduceOnly"]:
-            if decision.sl_price is not None:
-                params["stopLoss"] = {"triggerPrice": float(decision.sl_price)}
-            if decision.tp_price is not None:
-                params["takeProfit"] = {"triggerPrice": float(decision.tp_price)}
+            if not (dca and allow_concurrent_dca_grid and matched):
+                if decision.sl_price is not None:
+                    params["stopLoss"] = {"triggerPrice": float(decision.sl_price)}
+                if decision.tp_price is not None:
+                    params["takeProfit"] = {"triggerPrice": float(decision.tp_price)}
 
         order_type = decision.order_type.lower()
         ref_price = (
@@ -496,19 +501,22 @@ class LeanExecutor:
                         self.order_fsm.transition(decision.symbol, OrderThesisState.OPEN_PROTECTED,
                                                   side=side, reason="EXCHANGE_POSITION_CONFIRMED")
                         cur_st = OrderThesisState.OPEN_PROTECTED
-                    if cur_st != OrderThesisState.FLAT:
+                    if cur_st != OrderThesisState.FLAT and not (
+                        self.allow_same_side_dca and protective_close and final_status == "SUBMITTED"
+                    ):
                         target_st = (
                             OrderThesisState.FLAT
                             if full_close
                             else OrderThesisState.CLOSING
                         )
-                        self.order_fsm.transition(
-                            decision.symbol,
-                            target_st,
-                            reason=f"EXECUTOR_{decision.action}:{final_status}",
-                            entry_order_id=ex_id,
-                            side=side if self.allow_hedge else None,
-                        )
+                        if cur_st != target_st:
+                            self.order_fsm.transition(
+                                decision.symbol,
+                                target_st,
+                                reason=f"EXECUTOR_{decision.action}:{final_status}",
+                                entry_order_id=ex_id,
+                                side=side if self.allow_hedge else None,
+                            )
             except Exception as exc:
                 logging.getLogger(__name__).exception('FSM update failed for %s', coid)
                 return OrderResult(client_order_id=coid, symbol=decision.symbol, action=decision.action,

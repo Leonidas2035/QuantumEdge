@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -36,6 +36,8 @@ class BasketState:
     hedge_entry_costs_vst: float = 0.0
     pending: dict | None = None
     last_absorption_id: str | None = None
+    resting_grid_orders: list[dict] = field(default_factory=list)
+    resting_tp_order: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +84,12 @@ class XrpDcaHedgePlanner:
             raise ValueError('Gamma must be finite and at least one')
         if not math.isfinite(self.config.hurst_entry_max) or not 0.0 < self.config.hurst_entry_max < 1.0:
             raise ValueError('hurst_entry_max must be finite and in (0, 1)')
+        if not math.isfinite(self.config.dca_freeze_hurst) or not 0.0 < self.config.dca_freeze_hurst < 1.0:
+            raise ValueError('dca_freeze_hurst must be finite and in (0, 1)')
+        if not math.isfinite(self.config.hedge_trigger_adverse_pct) or self.config.hedge_trigger_adverse_pct <= 0:
+            raise ValueError('hedge_trigger_adverse_pct must be positive and finite')
+        if not math.isfinite(self.config.entry_order_ttl_sec) or self.config.entry_order_ttl_sec <= 0:
+            raise ValueError('entry_order_ttl_sec must be positive and finite')
         self.grid = GridManager(self.config)
         self.dca = DCAEngine(self.config.grid_spacing_pct, self.config.gamma)
         numeric = (capital_budget_vst, base_margin_vst, target_net_tp_vst, trailing_pullback_vst, base_step_bps, max_allowed_spread_bps)
@@ -143,7 +151,18 @@ class XrpDcaHedgePlanner:
         used = state.basket_margin_used + state.hedge_margin_used
         pair_cap = self.config.pair_margin_cap_vst
         margin_cap = .96 * pair_cap
-        if state.basket_side and not state.hedge_active and state.dca_levels_filled >= 3 and basket_unrealized_pnl < 0 and hurst > .58:
+        freeze_hurst = self.config.dca_freeze_hurst
+        adverse_from_avg_pct = 0.0
+        if state.basket_side and state.basket_avg_entry > 0:
+            if state.basket_side == 'LONG':
+                adverse_from_avg_pct = (state.basket_avg_entry - price) / state.basket_avg_entry * 100.0
+            else:
+                adverse_from_avg_pct = (price - state.basket_avg_entry) / state.basket_avg_entry * 100.0
+        hedge_ready = (
+            state.dca_levels_filled >= 3
+            or adverse_from_avg_pct >= self.config.hedge_trigger_adverse_pct
+        )
+        if state.basket_side and not state.hedge_active and hedge_ready and basket_unrealized_pnl < 0 and hurst > freeze_hurst:
             breakout = ofi <= -.30 if state.basket_side == 'LONG' else ofi >= .30
             if breakout:
                 side: Side = 'SHORT' if state.basket_side == 'LONG' else 'LONG'
@@ -165,9 +184,9 @@ class XrpDcaHedgePlanner:
             if margin > .6 * pair_cap:
                 return TradeProposal('HOLD', 'CAPITAL_BUDGET_EXCEEDED', grid_step_bps=step)
             return TradeProposal('OPEN_BASKET', 'ABSORPTION_OR_SWEEP', side, margin, margin * self.leverage / price, step)
-        if hurst > .55:
+        if hurst > freeze_hurst:
             return TradeProposal('HOLD', 'DCA_FROZEN_HIGH_HURST', grid_step_bps=step)
-        if state.hedge_active or state.dca_levels_filled >= min(4, directive.max_dca_levels) or hurst > self.config.hurst_entry_max:
+        if state.hedge_active or state.dca_levels_filled >= min(4, directive.max_dca_levels):
             return TradeProposal('HOLD', 'DCA_LEVEL_OR_REGIME_LIMIT', grid_step_bps=step)
         if directive.regime == 'LONG_DCA_ONLY' and state.basket_side != 'LONG' or directive.regime == 'SHORT_DCA_ONLY' and state.basket_side != 'SHORT':
             return TradeProposal('HOLD', 'DIRECTOR_RESTRICTS_ENTRY', grid_step_bps=step)
@@ -180,3 +199,70 @@ class XrpDcaHedgePlanner:
                 return TradeProposal('ADD_DCA', 'ADVERSE_MOVE_AND_ABSORPTION', state.basket_side, margin, margin * self.leverage / price, step)
             return TradeProposal('HOLD', 'CAPITAL_BUDGET_EXCEEDED', grid_step_bps=step)
         return TradeProposal('HOLD', 'WAIT_FOR_SETUP', grid_step_bps=step)
+
+    def plan_resting_grid_levels(
+        self,
+        *,
+        bid: float,
+        ask: float,
+        tick_size: float,
+        yang_zhang_bps: float = 0.0,
+        grid_spacing_mult: float = 1.0,
+        directive: RegimeDirectiveV1,
+        walls: dict | None = None,
+    ) -> list[dict]:
+        """Compute deterministic passive L2-L4 resting limit levels for the open basket."""
+        state = self.state
+        if not state.basket_side or state.basket_qty <= 0 or state.basket_avg_entry <= 0 or state.hedge_active:
+            return []
+        max_levels = min(4, max(1, int(directive.max_dca_levels)))
+        side = state.basket_side
+        buy = side == 'LONG'
+        order_side = 'buy' if buy else 'sell'
+        pair_cap = self.config.pair_margin_cap_vst
+        basket_cap = 0.60 * pair_cap
+        occupied_levels = {int(o.get('level', 0)) for o in state.resting_grid_orders}
+        existing_margin = sum(float(o.get('margin_vst', 0.0)) for o in state.resting_grid_orders)
+        projected_basket_margin = state.basket_margin_used + existing_margin
+        projected_count = state.dca_levels_filled + len(state.resting_grid_orders)
+        anchor = state.last_entry if state.last_entry > 0 else state.basket_avg_entry
+        mult = max(1.0, float(grid_spacing_mult)) * float(directive.grid_spacing_mult)
+        planned: list[dict] = []
+        cum_offset_pct = 0.0
+        for lvl in (2, 3, 4):
+            if lvl > max_levels:
+                break
+            step_bps = self.dca.spacing_bps(lvl - 2, mult, yang_zhang_bps)
+            cum_offset_pct += step_bps / 100.0
+            if lvl <= state.dca_levels_filled or lvl in occupied_levels:
+                continue
+            if projected_count >= max_levels:
+                break
+            margin = float(self.config.safety_margins_vst[lvl - 2])
+            if projected_basket_margin + margin > basket_cap or projected_basket_margin + state.hedge_margin_used + margin > 0.96 * pair_cap:
+                break
+            raw_px = anchor * (1.0 - cum_offset_pct / 100.0) if buy else anchor * (1.0 + cum_offset_pct / 100.0)
+            if raw_px <= 0:
+                continue
+            if self.config.enable_magnet_effect and walls:
+                mag_px = self.dca.magnet_price(raw_px, walls, order_side)
+            else:
+                mag_px = self.dca.magnet_price(raw_px, {}, order_side)
+            # Clamp strictly passive on the losing side of current top-of-book
+            if buy:
+                passive_px = min(mag_px, round(bid - tick_size, 8))
+            else:
+                passive_px = max(mag_px, round(ask + tick_size, 8))
+            if passive_px <= 0:
+                continue
+            planned.append({
+                'level': lvl,
+                'side': side,
+                'price': passive_px,
+                'margin_vst': margin,
+                'qty': margin * self.leverage / passive_px,
+                'step_bps': step_bps,
+            })
+            projected_basket_margin += margin
+            projected_count += 1
+        return planned

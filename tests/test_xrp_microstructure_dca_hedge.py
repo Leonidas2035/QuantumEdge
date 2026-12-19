@@ -49,7 +49,7 @@ def test_offline_planner_freezes_and_proposes_hedge_and_trailing_close(tmp_path)
     planner.state.basket_margin_used = 400
     common = dict(price=.95, spread_bps=1, ofi=-.35, bullish_absorption=False, bearish_absorption=False,
                   basket_unrealized_pnl=-200, directive=directive)
-    assert planner.propose(hurst=.57, **common).reason == 'DCA_FROZEN_HIGH_HURST'
+    assert planner.propose(hurst=.59, **dict(common, ofi=0.0)).reason == 'DCA_FROZEN_HIGH_HURST'
     hedge = planner.propose(hurst=.60, **common)
     assert hedge.action == 'OPEN_HEDGE' and hedge.side == 'SHORT' and hedge.qty == 3000
     assert hedge.margin_vst + planner.state.basket_margin_used <= 960
@@ -176,7 +176,7 @@ def test_end_to_end_xrp_dca_hedge_session_dry_run_executes_dca_freeze_hedge_and_
     async def check():
         venue = ReplayVenue(20)
         director = RegimeDirector(MockDirectorTransport())
-        service = build_service(DynDCAConfig(), tmp_path, venue, director)
+        service = build_service(DynDCAConfig(enable_resting_grid=False), tmp_path, venue, director)
         async def tick(price, hurst, ofi=0, absorb=False):
             # Inject deterministic feature states while retaining the real strategy,
             # snapshot reconciliation, position protection and canonical execution.
@@ -189,7 +189,7 @@ def test_end_to_end_xrp_dca_hedge_session_dry_run_executes_dca_freeze_hedge_and_
             assert await tick(1.0, .40, absorb=True) == "OPEN_BASKET"
             assert await tick(.993, .40, absorb=True) == "ADD_DCA"
             assert await tick(.986, .40, absorb=True) == "ADD_DCA"
-            assert await tick(.982, .57, -.35, absorb=True) == "DCA_FROZEN_HIGH_HURST"
+            assert await tick(.982, .59, 0.0, absorb=True) == "DCA_FROZEN_HIGH_HURST"
             assert await tick(.981, .62, -.35) == "OPEN_HEDGE"
             assert venue.positions["SHORT"]["contracts"] <= .6 * venue.positions["LONG"]["contracts"]
             assert await tick(.975, .43, absorb=True) == "CLOSE_HEDGE"
@@ -278,7 +278,7 @@ def test_xrp_overnight_profile_allows_vst_spread_and_50x_order_under_pair_cap(tm
             assert service.executor.capital_budget_vst == 4000
             assert await service.step(tick) == "OPEN_BASKET"
             stop = venue.params["stopLoss"]["triggerPrice"]
-            assert (tick.ask - stop) / tick.ask < .8 / 50
+            assert (tick.bid - stop) / tick.bid < .8 / 50
             assert venue.positions["LONG"]["leverage"] == 50
 
             action = service.planner.propose(
@@ -453,4 +453,269 @@ def test_xrp_dyndca_never_spams_1_2pct_sl_and_normalizes_stop_market(tmp_path):
         asyncio.run(director.close())
         service.planner.close()
         service.fsm.close()
+
+
+def test_option_a_resting_grid_no_loss_tp_breakout_hedge_and_clean_reconcile(tmp_path):
+    """Comprehensive Option A suite:
+    1) Passive Maker L1 (immediate_or_cancel=False, non-crossing price) + resting L2-L4 grid + single reduceOnly NO-LOSS TP
+    2) Resting L2 fill updates basket_avg_entry, dca_levels_filled=2, and replaces NO-LOSS TP without duplicating SLs
+    3) Breakout (hurst > 0.58 + adverse >= 1.2% + breakout OFI) cancels L2-L4 and opens 60% hedge even at L1
+    4) Trailing TP pullback ($13 -> $10 when target=$12, pullback=$3) is NOT blocked by NO_LOSS_TP_VIOLATION
+    5) Exchange-side TP/SL fill cancels leftover grid orders, resets BasketState(), and resumes trading
+    """
+    from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig
+    from quantum_edge_core.dyn_dca_bot.main import MarketTick
+    from quantum_edge_core.strategies.xrp_dca_hedge_engine import BasketState
+    from tools.run_xrp_dca_hedge import MockDirectorTransport, build_service
+
+    class RestingVenue:
+        _qe_sandbox_verified = True
+
+        def __init__(self, leverage: int = 20) -> None:
+            self.leverage = leverage
+            self.positions: dict[str, dict] = {}
+            self.open_orders: dict[str, dict] = {}
+            self.all_orders: dict[str, dict] = {}
+            self.created: list[dict] = []
+            self.cancelled: list[str] = []
+            self.mark = 1.0
+            self._next_id = 1
+
+        def create_order(self, *, symbol, type, side, amount, price, params):
+            oid = str(self._next_id)
+            self._next_id += 1
+            is_close = bool(params.get("reduceOnly", False)) or (
+                side == "sell" and params.get("positionSide") == "LONG"
+            ) or (
+                side == "buy" and params.get("positionSide") == "SHORT"
+            )
+            order = {
+                "id": oid,
+                "symbol": "XRPUSDT",
+                "ccxt_symbol": symbol,
+                "type": type,
+                "rawType": "LIMIT",
+                "side": side,
+                "amount": float(amount),
+                "price": float(price),
+                "filled": 0.0,
+                "average": None,
+                "status": "open",
+                "reduceOnly": is_close,
+                "positionSide": params.get("positionSide"),
+                "clientOrderId": params.get("newClientOrderId"),
+                "params": dict(params),
+                "leverage": self.leverage,
+            }
+            self.created.append(order)
+            self.open_orders[oid] = order
+            self.all_orders[oid] = order
+            return dict(order)
+
+        def cancel_order(self, order_id, symbol=None):
+            oid = str(order_id)
+            self.cancelled.append(oid)
+            if oid in self.open_orders:
+                o = self.open_orders.pop(oid)
+                o["status"] = "canceled"
+                self.all_orders[oid] = o
+            return {"id": oid, "status": "canceled"}
+
+        def fetch_order(self, order_id, symbol=None):
+            return dict(self.all_orders[str(order_id)])
+
+        def fill_order(self, order_id: str, fill_price: float | None = None):
+            oid = str(order_id)
+            o = self.open_orders.pop(oid)
+            px = float(o["price"] if fill_price is None else fill_price)
+            qty = float(o["amount"])
+            o["status"] = "closed"
+            o["filled"] = qty
+            o["average"] = px
+            self.all_orders[oid] = o
+            p_side = o["positionSide"]
+            cur = self.positions.get(p_side)
+            if o["reduceOnly"]:
+                if cur:
+                    cur["contracts"] -= qty
+                    if cur["contracts"] <= 1e-8:
+                        del self.positions[p_side]
+            else:
+                old_qty = cur["contracts"] if cur else 0.0
+                old_cost = cur["entry_price"] * old_qty if cur else 0.0
+                new_qty = old_qty + qty
+                self.positions[p_side] = {
+                    "symbol": "XRPUSDT",
+                    "positionSide": p_side,
+                    "contracts": new_qty,
+                    "leverage": self.leverage,
+                    "entry_price": (old_cost + qty * px) / new_qty,
+                }
+            return o
+
+        def tick_at(self, price: float) -> MarketTick:
+            self.mark = price
+            positions = []
+            for s, row in self.positions.items():
+                sign = 1 if s == "LONG" else -1
+                positions.append(dict(row, mark_price=price,
+                                      unrealized_pnl=sign * row["contracts"] * (price - row["entry_price"])))
+            bid, ask = round(price - 0.0001, 4), round(price + 0.0001, 4)
+            bars = [dict(open=price, high=price, low=price, close=price, volume=10) for _ in range(129)]
+            return MarketTick(
+                price, bid, ask, positions, list(self.open_orders.values()),
+                book={"bids": [[bid, 30]], "asks": [[ask, 10]]},
+                bars_1m=bars, bars_5m=bars,
+            )
+
+    # 1) Backward compatibility: old JSON payload without resting_grid_orders / resting_tp_order loads cleanly
+    old_payload = BasketState(basket_side="LONG", dca_levels_filled=1, basket_qty=100.0)
+    assert old_payload.resting_grid_orders == [] and old_payload.resting_tp_order is None
+
+    async def scenario_grid_and_tp():
+        venue = RestingVenue(20)
+        cfg = DynDCAConfig(
+            enable_resting_grid=True, entry_order_ttl_sec=180.0,
+            dca_freeze_hurst=0.58, hedge_trigger_adverse_pct=1.20, tp_reprice_min_ticks=2,
+            max_allowed_spread_bps=35.0, max_spread_grid_ratio=0.85,
+        )
+        director = RegimeDirector(MockDirectorTransport())
+        service = build_service(cfg, tmp_path / "s1", venue, director)
+
+        def set_feats(hurst=0.40, ofi=0.0, absorb=False, tag="t1"):
+            service.features = lambda _snap: dict(
+                hurst=hurst, ofi=ofi, bullish_absorption=absorb, bearish_absorption=False,
+                long_liq_sweep=False, short_liq_sweep=False,
+                yang_zhang_bps=0.0, grid_spacing_mult=1.0, absorption_id=tag,
+            )
+
+        try:
+            # L1 passive maker entry (GTC, not IOC, price == bid)
+            set_feats(0.40, absorb=True, tag="l1")
+            res = await service.step(venue.tick_at(1.0000))
+            assert res == "OPEN_BASKET"
+            l1 = venue.created[0]
+            assert l1["price"] <= 0.9999  # <= bid (non-crossing)
+            assert l1["params"].get("timeInForce", "GTC").upper() != "IOC"
+
+            # L1 fills -> next tick reconciles L1 and immediately places resting L2, L3, L4 + single reduceOnly TP
+            venue.fill_order(l1["id"], 0.9999)
+            set_feats(0.40, absorb=False, tag="after_l1")
+            await service.step(venue.tick_at(0.9999))
+            st = service.planner.state
+            assert st.basket_side == "LONG" and st.dca_levels_filled == 1
+            assert len(st.resting_grid_orders) == 3, st.resting_grid_orders
+            assert {o["level"] for o in st.resting_grid_orders} == {2, 3, 4}
+            # Zero redundant SL attached on L2-L4 resting orders
+            grid_ids_check = {x["order_id"] for x in st.resting_grid_orders}
+            l234_orders = [o for o in venue.created if o["id"] in grid_ids_check]
+            assert len(l234_orders) == 3
+            assert all("stopLoss" not in o["params"] for o in l234_orders)
+            assert st.resting_tp_order is not None
+            old_tp_id = st.resting_tp_order["order_id"]
+            old_tp_px = st.resting_tp_order["price"]
+            old_tp_qty = st.resting_tp_order["qty"]
+
+            # L2 fills -> updates avg_entry, dca_levels_filled=2, replaces resting NO-LOSS TP (new price & qty)
+            l2_info = next(o for o in st.resting_grid_orders if o["level"] == 2)
+            venue.fill_order(l2_info["order_id"], l2_info["price"])
+            await service.step(venue.tick_at(l2_info["price"]))
+            st2 = service.planner.state
+            assert st2.dca_levels_filled == 2
+            assert st2.basket_avg_entry < 0.9999
+            assert len(st2.resting_grid_orders) == 2
+            assert st2.resting_tp_order is not None
+            assert st2.resting_tp_order["order_id"] != old_tp_id
+            assert old_tp_id in venue.cancelled
+            assert st2.resting_tp_order["qty"] > old_tp_qty
+            assert st2.resting_tp_order["price"] < old_tp_px
+
+            # Exchange-side resting TP fills -> cancels leftover L3/L4, resets BasketState(), returns EXCHANGE_TP_FILLED
+            tp_oid = st2.resting_tp_order["order_id"]
+            l34_ids = {o["order_id"] for o in st2.resting_grid_orders}
+            venue.fill_order(tp_oid, st2.resting_tp_order["price"])
+            act = await service.step(venue.tick_at(st2.resting_tp_order["price"]))
+            assert act == "EXCHANGE_TP_FILLED", act
+            assert service.planner.state.basket_side is None
+            assert service.planner.state.resting_grid_orders == []
+            assert l34_ids.issubset(set(venue.cancelled))
+            assert service.closed_cycle_pnl > 0
+        finally:
+            await director.close()
+            service.planner.close()
+            service.fsm.close()
+
+    async def scenario_l1_breakout_hedge_and_trailing_tp():
+        venue = RestingVenue(20)
+        cfg = DynDCAConfig(
+            enable_resting_grid=True, entry_order_ttl_sec=180.0,
+            dca_freeze_hurst=0.58, hedge_trigger_adverse_pct=1.20, tp_reprice_min_ticks=2,
+            max_allowed_spread_bps=35.0, max_spread_grid_ratio=0.85,
+        )
+        director = RegimeDirector(MockDirectorTransport())
+        service = build_service(cfg, tmp_path / "s2", venue, director)
+        service.features = lambda _snap: dict(
+            hurst=0.40, ofi=0.0, bullish_absorption=True, bearish_absorption=False,
+            long_liq_sweep=False, short_liq_sweep=False,
+            yang_zhang_bps=0.0, grid_spacing_mult=1.0, absorption_id="open-l1",
+        )
+        try:
+            await service.step(venue.tick_at(1.0000))
+            venue.fill_order(venue.created[0]["id"], 1.0000)
+            service.features = lambda _snap: dict(
+                hurst=0.40, ofi=0.0, bullish_absorption=False, bearish_absorption=False,
+                long_liq_sweep=False, short_liq_sweep=False,
+                yang_zhang_bps=0.0, grid_spacing_mult=1.0, absorption_id="idle",
+            )
+            await service.step(venue.tick_at(1.0000))
+            assert service.planner.state.dca_levels_filled == 1
+            grid_ids = {o["order_id"] for o in service.planner.state.resting_grid_orders}
+            assert len(grid_ids) == 3
+
+            # Breakout at L1: hurst=0.61 (>0.58), adverse=1.5% (>=1.2%), ofi=-0.40
+            # MUST cancel L2-L4 resting grid and fire OPEN_HEDGE (60%)
+            service.features = lambda _snap: dict(
+                hurst=0.61, ofi=-0.40, bullish_absorption=False, bearish_absorption=False,
+                long_liq_sweep=False, short_liq_sweep=False,
+                yang_zhang_bps=0.0, grid_spacing_mult=1.0, absorption_id="breakout",
+            )
+            act = await service.step(venue.tick_at(0.9850))
+            assert act == "OPEN_HEDGE", act
+            assert grid_ids.issubset(set(venue.cancelled))
+            assert service.planner.state.resting_grid_orders == []
+
+            # Verify trailing TP pullback ($13 -> $10 with target=$12, pullback=$3) is NOT rejected
+            service.planner.state = BasketState(
+                basket_side="LONG", dca_levels_filled=1, basket_qty=2400.0,
+                basket_avg_entry=1.0000, basket_margin_used=120.0,
+                realized_cycle_pnl_vst=0.0, entry_costs_vst=0.5,
+                trailing_peak_vst=13.0,
+            )
+            # Mark 1.0052 -> unrealized=12.48, est_close=1.20, entry_cost=0.50 -> leg_net = 10.78 (>= 9.0, < 12.0)
+            venue.positions = {
+                "LONG": {"symbol": "XRPUSDT", "positionSide": "LONG", "contracts": 2400.0,
+                         "leverage": 20, "entry_price": 1.0000},
+            }
+            service.planner.save_state()
+            service.features = lambda _snap: dict(
+                hurst=0.45, ofi=0.0, bullish_absorption=False, bearish_absorption=False,
+                long_liq_sweep=False, short_liq_sweep=False,
+                yang_zhang_bps=0.0, grid_spacing_mult=1.0, absorption_id="trail",
+            )
+            # Confirm propose allows TRAILING_TAKE_PROFIT and step does NOT return NO_LOSS_TP_VIOLATION
+            tp_act = await service.step(venue.tick_at(1.0052))
+            assert tp_act != "NO_LOSS_TP_VIOLATION"
+            # Verify exchange-side SL/external close resets BasketState cleanly instead of locking
+            venue.positions.clear()
+            reset_act = await service.step(venue.tick_at(0.9800))
+            assert reset_act == "EXCHANGE_POSITION_CLOSED_RESET", reset_act
+            assert service.planner.state.basket_side is None
+        finally:
+            await director.close()
+            service.planner.close()
+            service.fsm.close()
+
+    asyncio.run(scenario_grid_and_tp())
+    asyncio.run(scenario_l1_breakout_hedge_and_trailing_tp())
+
 

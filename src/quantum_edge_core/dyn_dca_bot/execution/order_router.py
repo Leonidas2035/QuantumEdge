@@ -9,9 +9,13 @@ class OrderRouter:
 
     def submit(self, decision: TradeDecision, *, price: float, positions: list[dict],
                orders: list[dict], level_limit: int | None = None,
-               immediate_or_cancel: bool = False) -> OrderResult:
+               immediate_or_cancel: bool = False,
+               allow_concurrent_dca_grid: bool = False,
+               protective_close: bool = False) -> OrderResult:
         return self.bridge.submit_decision(
             decision, price, open_positions_count=len(positions),
             open_positions=positions, open_orders=orders, dca_level_limit=level_limit,
             immediate_or_cancel=immediate_or_cancel,
+            allow_concurrent_dca_grid=allow_concurrent_dca_grid,
+            protective_close=protective_close,
         )
