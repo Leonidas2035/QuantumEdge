@@ -1133,6 +1133,10 @@ def apply_ws_signal_preserving_vst_spread(
     ws_age = _opt_float(ws_snap.get("age_sec"))
     if ws_age is not None:
         out["signal_ws_age_sec"] = float(ws_age)
+    if isinstance(ws_snap.get("orderflow"), Mapping):
+        out["orderflow"] = dict(ws_snap["orderflow"])
+    if isinstance(ws_snap.get("recent_books"), list) and ws_snap["recent_books"]:
+        out["recent_books"] = list(ws_snap["recent_books"])
 
     if bool(ws_snap.get("spread_override_allowed", False)):
         eff_bid = ws_bid if (ws_bid is not None and ws_bid > 0) else float(ws_last)
@@ -1472,6 +1476,18 @@ def fetch_full_vst_context(
         "timestamp": orderbook_raw.get("timestamp"),
         "datetime": orderbook_raw.get("datetime"),
     }
+    if isinstance(ws_snap, Mapping):
+        if isinstance(ws_snap.get("orderflow"), Mapping):
+            orderbook_dict["orderflow"] = dict(ws_snap["orderflow"])
+        if isinstance(ws_snap.get("recent_books"), list) and ws_snap["recent_books"]:
+            orderbook_dict["recent_books"] = list(ws_snap["recent_books"])
+        elif market_bridge is not None and hasattr(market_bridge, "get_recent_orderbooks"):
+            hist_books = market_bridge.get_recent_orderbooks(compact_symbol, limit=10)
+            if hist_books:
+                orderbook_dict["recent_books"] = hist_books
+        if not ws_spread_override_ok and float(ws_snap.get("last_price") or 0.0) > 0:
+            # Signal Feed vs Execution Feed isolation: count WS signal update while preserving VST spread!
+            target_stats.inc_ws_update(1)
 
     if include_analytics:
         analytics = compute_market_analytics(
@@ -1486,6 +1502,11 @@ def fetch_full_vst_context(
         provider_gets += int(analytics.pop("_provider_gets", 0))
         microstructure["analytics_enabled"] = True
         microstructure.update(analytics)
+        lm_sec = analytics.get("liqmap") or {}
+        microstructure["liq_sweep_reclaim_confirmed"] = bool(
+            lm_sec.get("liq_sweep_reclaim_confirmed") is True
+            or str(lm_sec.get("sweep_reclaim_signal") or "NONE") != "NONE"
+        )
     else:
         microstructure["analytics_enabled"] = False
 

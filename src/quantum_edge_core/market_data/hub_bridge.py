@@ -191,6 +191,7 @@ class HubSnapshotBridge:
                 "feed_venue_id": str(payload.get("feed_venue_id") or self.feed_venue_id).upper(),
                 "orderflow": dict(payload.get("orderflow") or prev.get("orderflow") or {}),
                 "derivs": dict(payload.get("derivs") or prev.get("derivs") or {}),
+                "recent_books": list(payload.get("recent_books") or prev.get("recent_books") or [])[-16:],
                 "updated_at": ref_now,
                 "last_topic": topic,
             }
@@ -282,6 +283,67 @@ class HubSnapshotBridge:
         with self._lock:
             buf = self._buffers.get(sym)
             return buf.snapshot() if buf is not None else []
+
+    def get_recent_orderbooks(self, symbol: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Return multi-snapshot L2 book history from RAM ring buffer for iceberg/spoof detectors."""
+        n = max(1, int(limit))
+        hist = self.get_ring_history(symbol)
+        books: list[dict[str, Any]] = []
+        for snap in hist[-max(n, 32):]:
+            if snap.get("bids") or snap.get("asks"):
+                books.append(
+                    {
+                        "type": "book",
+                        "timestamp": int(snap.get("ts_exchange_ms") or snap.get("timestamp") or 0),
+                        "bids": [list(lvl) for lvl in (snap.get("bids") or [])[:20]],
+                        "asks": [list(lvl) for lvl in (snap.get("asks") or [])[:20]],
+                    }
+                )
+        if not books:
+            fresh = self.get_fresh_snapshot(symbol)
+            if fresh and fresh.get("recent_books"):
+                return list(fresh["recent_books"])[-n:]
+        return books[-n:]
+
+    def build_microstructure_flow_v1(self, symbol: str) -> Any | None:
+        """Return typed MicrostructureFlowV1 from fresh RAM snapshot if available."""
+        from quantum_edge_core.contracts.optimization import MicrostructureFlowV1
+
+        snap = self.get_fresh_snapshot(symbol)
+        if not snap:
+            return None
+        of = snap.get("orderflow") or {}
+        if not isinstance(of, Mapping):
+            return None
+        venue = str(snap.get("feed_venue_id") or self.feed_venue_id).upper()
+        src = (
+            "BYBIT_PUBLIC_WS"
+            if "BYBIT" in venue
+            else ("HISTORICAL_PROXY" if "PROXY" in venue or "MOCK" in venue else "BINGX_MAINNET_WS")
+        )
+        vpin_pct = float(of.get("vpin_pct", 50.0))
+        vpin_tier = of.get("vpin_tier") or ("H" if vpin_pct >= 85.0 else ("M" if vpin_pct >= 50.0 else "L"))
+        abs_side = str(of.get("absorption_side") or "NONE").upper()
+        if abs_side not in ("NONE", "BID", "ASK"):
+            abs_side = "NONE"
+        return MicrostructureFlowV1(
+            symbol=normalize_compact_symbol(symbol) or str(symbol).upper(),
+            signal_feed_source=src,  # type: ignore[arg-type]
+            ofi5_z=float(of.get("ofi5_z", 0.0)),
+            imbalance_weighted=max(-1.0, min(1.0, float(of.get("imbalance_weighted", of.get("imbalance_top10", 0.0))))),
+            cvd_usd_5m=float(of.get("cvd_usd_5m", of.get("cvd_usd_60s", 0.0))),
+            cvd_ratio_60s=max(-1.0, min(1.0, float(of.get("cvd_ratio_60s", 0.0)))),
+            cvd_z_5m=float(of.get("cvd_z_5m", 0.0)),
+            vpin_pct=max(0.0, min(100.0, vpin_pct)),
+            vpin_tier=vpin_tier,  # type: ignore[arg-type]
+            hawkes_ratio=max(0.0, float(of.get("hawkes_ratio", snap.get("hawkes_ratio", 1.0)))),
+            absorption_score=max(0.0, min(1.0, float(of.get("absorption_score", 0.0)))),
+            absorption_side=abs_side,  # type: ignore[arg-type]
+            nearest_bid_wall_px=of.get("nearest_bid_wall_px"),
+            nearest_bid_wall_age_sec=of.get("nearest_bid_wall_age_sec"),
+            nearest_ask_wall_px=of.get("nearest_ask_wall_px"),
+            nearest_ask_wall_age_sec=of.get("nearest_ask_wall_age_sec"),
+        )
 
     async def run_subscriber(
         self,

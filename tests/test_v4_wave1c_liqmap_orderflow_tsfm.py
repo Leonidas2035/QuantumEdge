@@ -40,7 +40,7 @@ def test_analytics_enricher_sweep_reclaim_signal_liq_skew_and_composite_disabled
     out=compute_liqmap_orderflow_signals(liq,{'orderflow':{'cvd_ratio_60s':.2}}, {})
     assert out['sweep_reclaim_signal']=='BULL_SQUEEZE_SETUP' and out['liq_skew']==.6
     result=compute_market_analytics('XRPUSDT',{'1h':bars()}, {'bids':[], 'asks':[]}, {})
-    assert result['composite_signal']['status']=='DISABLED'
+    assert "composite_signal" not in result
 
 
 def test_orderflow_v2_tick_aware_iceberg_spoofing_absorption_and_liquidity_grab():

@@ -435,10 +435,12 @@ class MarketDataHubService(BaseService):
         snap['tick_size'], snap['qty_step'] = tick, step
         if tick:
             snap['orderflow'] = calc.snapshot_v2(sym, snap['bids'], snap['asks'], ts_ns, tick)
+            snap['recent_books'] = calc.get_recent_book_snapshots(limit=10)
         snap['derivs'] = dict(self._derivs_by_symbol.get(sym, {}))
         # Count every arrival before throttling the published aggregate.
         if sym not in self._shm_hawkes:
-            self._shm_hawkes[sym] = HawkesTracker()
+            # DR v2 Section 3.1: beta=0.20 s^-1, alpha/beta=0.65 -> alpha=0.13
+            self._shm_hawkes[sym] = HawkesTracker(mu=2.0, alpha=0.13, beta=0.20)
         tracker = self._shm_hawkes[sym]
         if isinstance(event, (TradeEvent, MarketTrade)):
             tracker.on_trade(now)

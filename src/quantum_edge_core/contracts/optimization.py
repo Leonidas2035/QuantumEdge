@@ -655,6 +655,54 @@ class BarrierScenarioV2(BaseModel):
     best_ev_bps: float
     passes_ev_floor: bool
 
+class MicrostructureFlowV1(BaseModel):
+    """Causal real-time orderflow & liquidity packet sourced strictly from Mainnet Signal Feed."""
+
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
+
+    symbol: str
+    signal_feed_source: Literal["BINGX_MAINNET_WS", "BYBIT_PUBLIC_WS", "HISTORICAL_PROXY"] = (
+        "BINGX_MAINNET_WS"
+    )
+    ofi5_z: float = 0.0
+    imbalance_weighted: float = Field(0.0, ge=-1.0, le=1.0)
+    cvd_usd_5m: float = 0.0
+    cvd_ratio_60s: float = Field(0.0, ge=-1.0, le=1.0)
+    cvd_z_5m: float = 0.0
+    vpin_pct: float = Field(50.0, ge=0.0, le=100.0)
+    vpin_tier: Literal["L", "M", "H"] = "M"
+    hawkes_ratio: float = Field(1.0, ge=0.0)
+    absorption_score: float = Field(0.0, ge=0.0, le=1.0)
+    absorption_side: Literal["NONE", "BID", "ASK"] = "NONE"
+    nearest_bid_wall_px: float | None = None
+    nearest_bid_wall_age_sec: float | None = None
+    nearest_ask_wall_px: float | None = None
+    nearest_ask_wall_age_sec: float | None = None
+
+    def to_compact_prompt_line(self) -> str:
+        """Render canonical FLOW_V1 wire line for Stage-1/Stage-2 prompts."""
+
+        def _fmt_wall(px: float | None, age: float | None) -> str:
+            if px is None or px <= 0:
+                return "NA"
+            age_s = 0 if age is None else max(0, int(round(age)))
+            return f"{px:g}({age_s}s)"
+
+        cvd_k = self.cvd_usd_5m / 1000.0
+        abs_val = self.absorption_side if self.absorption_side in ("BID", "ASK") else "NONE"
+        return (
+            f"FLOW_V1|{self.symbol.upper()}"
+            f"|ofi5={self.ofi5_z:+.1f}z"
+            f"|imbW={self.imbalance_weighted:+.2f}"
+            f"|cvd5m={self.cvd_z_5m:+.1f}z({cvd_k:+.0f}k)"
+            f"|vpin={self.vpin_pct:.0f}%({self.vpin_tier})"
+            f"|hawk={self.hawkes_ratio:.1f}x"
+            f"|wallB={_fmt_wall(self.nearest_bid_wall_px, self.nearest_bid_wall_age_sec)}"
+            f"|wallA={_fmt_wall(self.nearest_ask_wall_px, self.nearest_ask_wall_age_sec)}"
+            f"|abs={abs_val}"
+        )
+
+
 class SymbolScenariosV1(BaseModel):
     """Paired LONG and SHORT ScenarioEvalV1 evaluations for one symbol."""
 
@@ -709,6 +757,7 @@ __all__ = [
     "ExternalAdvisoryV1",
     "ForecastBundleV1",
     "HoldBlockerCode",
+    "MicrostructureFlowV1",
     "MarketFeatureSetV1",
     "RequestStatus",
     "ScenarioEvalV1",

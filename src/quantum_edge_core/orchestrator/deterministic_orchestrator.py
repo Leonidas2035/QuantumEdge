@@ -561,8 +561,14 @@ def format_btc_leader_line(market_leader: Mapping[str, Any] | None) -> str:
 
 
 def compute_btc_liqmap(bars_1h: Sequence[Any], *, now_ms: float, current_price: float) -> dict[str, Any]:
-    """Nearest estimated BTC liquidation zones from fully closed hourly bars."""
-    from tools.liqmap.model import build_heatmap as compute_liq_map
+    """Nearest estimated BTC liquidation zones from fully closed hourly bars (LiqMap V2 + PAVA confidence)."""
+    from tools.liqmap.cli import (
+        _bucket as _liq_bucket,
+        _dist_bucket as _liq_dist_bucket,
+        _load_confidence as _load_liq_confidence,
+    )
+    from tools.liqmap.model import build_heatmap as compute_liq_map, classify_regime
+
     closed = []
     for bar in bars_1h:
         if isinstance(bar, Mapping):
@@ -576,13 +582,23 @@ def compute_btc_liqmap(bars_1h: Sequence[Any], *, now_ms: float, current_price: 
     if len(closed) < 2 or current_price <= 0:
         return result
     closed.sort(key=lambda row: row[0])
-    zones = compute_liq_map(closed)['zones']
+    current_regime = classify_regime(closed, len(closed))
+    zones = compute_liq_map(closed, symbol='BTCUSDT')['zones']
     for key, side, above in [('up','SHORT_LIQ',True), ('dn','LONG_LIQ',False)]:
         candidates = [z for z in zones if z['side'] == side and (z['price'] > current_price if above else z['price'] < current_price)]
         if candidates:
             zone = min(candidates, key=lambda z: abs(z['price'] - current_price))
+            b = _liq_bucket(zone.get('intensity'))
+            d = _liq_dist_bucket(zone.get('dist_pct'))
+            cal_conf = _load_liq_confidence(current_regime, d, b, side) if (b and d) else None
             # tools.liqmap.model reports dist_pct in percent. Recompute in bps.
-            result[key] = {**zone, **classify_pava_liqmap_distance(zone.get('dist_pct'),zone.get('calibrated_confidence')), 'dist_bps': round((zone['price']/current_price-1)*10000, 2)}
+            result[key] = {
+                **zone,
+                'confidence': cal_conf,
+                'calibrated_confidence': cal_conf,
+                **classify_pava_liqmap_distance(zone.get('dist_pct'), cal_conf),
+                'dist_bps': round((zone['price']/current_price-1)*10000, 2),
+            }
     return result
 
 
@@ -2887,7 +2903,11 @@ class DeterministicTradingOrchestrator:
                             **diffs, btc_15m_bps=leader.get("chg_15m_bps",0.),
                             btc_4h_live_bps=leader.get("btc_4h_live_ret_bps",0.),
                             btc_impulse_conflict=leader.get("btc_impulse_conflict",False),
-                            liq_sweep_reclaim_confirmed=micro.get("liq_sweep_reclaim_confirmed") is True,
+                            liq_sweep_reclaim_confirmed=(
+                                micro.get("liq_sweep_reclaim_confirmed") is True
+                                or (micro.get("liqmap") or {}).get("liq_sweep_reclaim_confirmed") is True
+                                or str((micro.get("liqmap") or {}).get("sweep_reclaim_signal") or "NONE") != "NONE"
+                            ),
                             cvd_value=float((micro.get("orderflow") or {}).get("cvd_or_delta") or 0),
                             adx_15m=float(profile15["adx14"]) if profile15.get("adx14") is not None else math.nan,
                             is_hedge_or_lock_step=self.allow_hedge and any(

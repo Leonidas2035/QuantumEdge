@@ -1,9 +1,10 @@
 """BingX Perpetual Swap WebSocket Feed.
 
-Subscribes to BingX streams per symbol:
-    - trade
-    - depth20@100ms
+Subscribes to BingX Mainnet full-snapshot streams per symbol (NEVER @incrDepth):
+    - trade (with string trade ID t preserved for IDs > 2^53; m=True -> sell, m=False -> buy)
+    - depth20@200ms (BTC/ETH) / depth20@500ms (alts)
     - kline_1m
+    - markPrice
 
 Emits MarketTrade, OrderBookUpdate, and KlineEvent objects into the EventBus.
 """
@@ -31,6 +32,9 @@ from quantum_edge_core.events import (
     WhaleWall,
 )
 
+MAX_TOPICS_PER_CONNECTION = 200
+FAST_DEPTH_SYMBOLS = frozenset({"BTCUSDT", "ETHUSDT"})
+
 
 def to_bingx_symbol(symbol: str) -> str:
     """Convert BTCUSDT to BTC-USDT."""
@@ -47,6 +51,43 @@ def from_bingx_symbol(symbol: str) -> str:
     return symbol.replace("-", "").upper()
 
 
+def depth_stream_for_symbol(symbol: str) -> str:
+    """Return full-snapshot BingX depth stream (NEVER @incrDepth)."""
+    compact = from_bingx_symbol(symbol)
+    interval = "200ms" if compact in FAST_DEPTH_SYMBOLS else "500ms"
+    return f"{to_bingx_symbol(compact)}@depth20@{interval}"
+
+
+def build_subscription_topics(
+    symbols: List[str],
+    *,
+    max_topics: int = MAX_TOPICS_PER_CONNECTION,
+    logger: logging.Logger | None = None,
+) -> List[Dict[str, str]]:
+    """Build BingX Mainnet WS subscription messages respecting the 200-topic cap."""
+    subs: List[Dict[str, str]] = []
+    cap = max(1, min(int(max_topics), MAX_TOPICS_PER_CONNECTION))
+    for raw_sym in symbols:
+        sym = from_bingx_symbol(raw_sym)
+        bx_sym = to_bingx_symbol(sym)
+        candidates = (
+            {"id": f"trade_{sym}", "reqType": "sub", "dataType": f"{bx_sym}@trade"},
+            {"id": f"depth_{sym}", "reqType": "sub", "dataType": depth_stream_for_symbol(sym)},
+            {"id": f"kline_{sym}", "reqType": "sub", "dataType": f"{bx_sym}@kline_1m"},
+            {"id": f"mark_{sym}", "reqType": "sub", "dataType": f"{bx_sym}@markPrice"},
+        )
+        for msg in candidates:
+            if len(subs) >= cap:
+                if logger is not None:
+                    logger.warning(
+                        "BingX WS topic cap (%d) reached; rotate excess symbols onto a second connection.",
+                        cap,
+                    )
+                return subs
+            subs.append(msg)
+    return subs
+
+
 class BingXLiveFeed(BaseFeed):
     """
     Connects to BingX Perpetual Swap WebSocket streams and emits typed
@@ -57,12 +98,26 @@ class BingXLiveFeed(BaseFeed):
 
     def __init__(self, config: HubConfig, bus: EventBus) -> None:
         super().__init__(config, bus)
-        self.symbols = [s.upper() for s in config.symbols]
+        self.symbols = [from_bingx_symbol(s) for s in config.symbols]
         self.ws_url = os.getenv("BINGX_WS_URL", self.DEFAULT_WS_URL)
         self.logger = logging.getLogger("BingXLiveFeed")
         self._lob: Dict[str, OrderBookManager] = {
             s: OrderBookManager(symbol=s) for s in self.symbols
         }
+        self._mark_prices: Dict[str, float] = {}
+        self._last_trade_ids: Dict[str, str] = {}
+        self._last_topic_warn_ts: float = 0.0
+        self.ws_messages_received: int = 0
+        self.pongs_sent: int = 0
+
+    def get_subscription_messages(self) -> List[Dict[str, str]]:
+        """Return validated subscription payloads (never @incrDepth, <= 200 topics)."""
+        now = time.monotonic()
+        use_logger = self.logger if (now - self._last_topic_warn_ts) >= 60.0 else None
+        msgs = build_subscription_topics(self.symbols, logger=use_logger)
+        if len(self.symbols) * 4 > MAX_TOPICS_PER_CONNECTION and use_logger is not None:
+            self._last_topic_warn_ts = now
+        return msgs
 
     async def _run(self) -> None:
         """Main run loop with reconnection logic."""
@@ -88,30 +143,8 @@ class BingXLiveFeed(BaseFeed):
             async with session.ws_connect(self.ws_url) as ws:
                 self.logger.info("Connected to BingX WS")
 
-                # Subscribe to streams for each symbol
-                for s in self.symbols:
-                    bx_sym = to_bingx_symbol(s)
-
-                    # 1. Subscribe to trades
-                    await ws.send_json({
-                        "id": f"trade_{s}",
-                        "reqType": "sub",
-                        "dataType": f"{bx_sym}@trade"
-                    })
-
-                    # 2. Subscribe to depth20@100ms
-                    await ws.send_json({
-                        "id": f"depth_{s}",
-                        "reqType": "sub",
-                        "dataType": f"{bx_sym}@depth20@100ms"
-                    })
-
-                    # 3. Subscribe to kline_1m
-                    await ws.send_json({
-                        "id": f"kline_{s}",
-                        "reqType": "sub",
-                        "dataType": f"{bx_sym}@kline_1m"
-                    })
+                for sub_msg in self.get_subscription_messages():
+                    await ws.send_json(sub_msg)
 
                 # Listen to incoming messages
                 while not self._stop_event.is_set():
@@ -139,9 +172,10 @@ class BingXLiveFeed(BaseFeed):
             self.logger.error("Failed to decompress BingX WS message: %s", e)
             return
 
-        if "Ping" in data_str:
+        if "Ping" in data_str or data_str.strip().lower() == "ping":
             try:
                 await ws.send_str("Pong")
+                self.pongs_sent += 1
             except Exception as e:
                 self.logger.error("Failed to send Pong: %s", e)
             return
@@ -170,22 +204,35 @@ class BingXLiveFeed(BaseFeed):
         symbol = from_bingx_symbol(bx_sym)
 
         # Get payload data
-        data_list = payload.get("data")
-        if not data_list:
+        data_obj = payload.get("data")
+        if not data_obj:
             return
 
+        self.ws_messages_received += 1
         if stream_type == "trade":
-            await self._handle_trades(symbol, data_list)
+            trades_list = data_obj if isinstance(data_obj, list) else [data_obj]
+            await self._handle_trades(symbol, trades_list)
         elif stream_type.startswith("depth"):
-            await self._handle_depth(symbol, data_list, payload.get("ts", 0))
+            await self._handle_depth(symbol, data_obj, payload.get("ts", 0))
         elif stream_type.startswith("kline"):
-            await self._handle_klines(symbol, data_list)
+            kline_list = data_obj if isinstance(data_obj, list) else [data_obj]
+            await self._handle_klines(symbol, kline_list)
+        elif stream_type.startswith("markPrice"):
+            await self._handle_mark_price(symbol, data_obj)
 
     async def _handle_trades(self, symbol: str, trades: list) -> None:
         for t in trades:
+            if not isinstance(t, dict):
+                continue
             price = float(t["p"])
             qty = float(t["q"])
+            # BingX/Binance invariant: m=True (buyer is maker) -> aggressive SELL (-1)
+            # m=False (seller is maker) -> aggressive BUY (+1)
             is_buyer_maker = bool(t.get("m", False))
+            raw_tid = t.get("t")
+            trade_id_str = str(raw_tid) if raw_tid is not None else ""
+            if trade_id_str:
+                self._last_trade_ids[symbol] = trade_id_str
             timestamp = float(t.get("T", time.time() * 1000)) / 1000.0
 
             event = MarketTrade(
@@ -195,10 +242,24 @@ class BingXLiveFeed(BaseFeed):
                 symbol=symbol,
                 price=price,
                 quantity=qty,
-                side="buy" if is_buyer_maker else "sell",
+                side="sell" if is_buyer_maker else "buy",
                 timestamp=timestamp,
             )
             await self.bus.publish(event)
+
+    async def _handle_mark_price(self, symbol: str, data: Any) -> None:
+        row = data[0] if isinstance(data, list) and data else data
+        if not isinstance(row, dict):
+            return
+        raw_px = row.get("p") or row.get("markPrice") or row.get("price")
+        if raw_px is None:
+            return
+        try:
+            px = float(raw_px)
+        except (TypeError, ValueError):
+            return
+        if px > 0:
+            self._mark_prices[symbol] = px
 
     async def _handle_depth(self, symbol: str, depth_data: dict, ts_ms: int) -> None:
         try:

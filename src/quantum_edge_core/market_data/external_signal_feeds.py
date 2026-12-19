@@ -18,6 +18,10 @@ from typing import Any, Callable, Literal
 import httpx
 
 BYBIT_OI_URL = "https://api.bybit.com/v5/market/open-interest"
+BYBIT_ACCOUNT_RATIO_URL = "https://api.bybit.com/v5/market/account-ratio"
+OKX_LIQUIDATIONS_URL = "https://www.okx.com/api/v5/public/liquidation-orders"
+BINGX_LIQ_STATS_URL = "https://open-api.bingx.com/openApi/swap/v2/quote/liquidationStats"
+BINGX_LS_RATIO_URL = "https://open-api.bingx.com/openApi/swap/v1/longShortRatio/history"
 BINANCE_FAPI_OI_URL = "https://fapi.binance.com/futures/data/openInterestHist"
 BINANCE_VISION_SPOT_URL = "https://data-api.binance.vision/api/v3/ticker/price"
 BYBIT_SPOT_TICKER_URL = "https://api.bybit.com/v5/market/tickers"
@@ -74,6 +78,8 @@ class PublicSignalFeedClient:
             headers={"User-Agent": "QuantumEdge-SignalFeed/2.0"},
         )
         self._deribit_cache: dict[str, tuple[float, DeribitForwardSnapshot]] = {}
+        self._account_ratio_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._liq_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self.stats: dict[str, int] = {
             "oi_bybit_ok": 0,
             "oi_binance_failover_ok": 0,
@@ -81,6 +87,9 @@ class PublicSignalFeedClient:
             "spot_bybit_failover_ok": 0,
             "deribit_live_ok": 0,
             "deribit_cache_hits": 0,
+            "account_ratio_ok": 0,
+            "liquidations_ok": 0,
+            "bingx_probe_ok": 0,
             "errors": 0,
         }
 
@@ -349,9 +358,184 @@ class PublicSignalFeedClient:
         self.stats["deribit_live_ok"] += 1
         return snap
 
+    def fetch_account_ratio(
+        self,
+        symbol: str,
+        *,
+        period: str = "15min",
+        limit: int = 20,
+        ttl_sec: float = 300.0,
+    ) -> dict[str, Any] | None:
+        """Fetch Bybit V5 public long/short account ratio with RAM TTL cache (fail-soft)."""
+        sym = _clean_symbol(symbol)
+        now_mono = float(self._clock_fn())
+        cached = self._account_ratio_cache.get(sym)
+        if cached is not None and (now_mono - cached[0]) < max(0.0, float(ttl_sec)):
+            return cached[1]
+        try:
+            resp = self._client.get(
+                BYBIT_ACCOUNT_RATIO_URL,
+                params={"category": "linear", "symbol": sym, "period": period, "limit": str(max(1, min(int(limit), 100)))},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            rows = ((body.get("result") or {}).get("list") or []) if isinstance(body, dict) else []
+            if rows and isinstance(rows[0], dict):
+                buy_r = float(rows[0].get("buyRatio") or 0.5)
+                sell_r = float(rows[0].get("sellRatio") or 0.5)
+                out = {
+                    "symbol": sym,
+                    "buy_ratio": buy_r,
+                    "sell_ratio": sell_r,
+                    "ls_ratio": round(buy_r / max(sell_r, 1e-6), 4),
+                    "ts_ms": int(rows[0].get("timestamp") or int(time.time() * 1000)),
+                    "source": "bybit_v5_account_ratio",
+                }
+                self._account_ratio_cache[sym] = (now_mono, out)
+                self.stats["account_ratio_ok"] += 1
+                return out
+        except Exception:
+            self.stats["errors"] += 1
+        return cached[1] if cached is not None else None
+
+    def fetch_public_liquidations(
+        self,
+        uly: str = "BTC-USDT",
+        *,
+        limit: int = 50,
+        ttl_sec: float = 30.0,
+    ) -> list[dict[str, Any]]:
+        """Fetch OKX V5 public liquidation orders with RAM TTL cache (fail-soft)."""
+        key = str(uly or "BTC-USDT").strip().upper()
+        now_mono = float(self._clock_fn())
+        cached = self._liq_cache.get(key)
+        if cached is not None and (now_mono - cached[0]) < max(0.0, float(ttl_sec)):
+            return cached[1]
+        try:
+            resp = self._client.get(
+                OKX_LIQUIDATIONS_URL,
+                params={"instType": "SWAP", "uly": key, "state": "filled", "limit": str(max(1, min(int(limit), 100)))},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            data = (body.get("data") or []) if isinstance(body, dict) else []
+            out: list[dict[str, Any]] = []
+            for group in data:
+                details = group.get("details") if isinstance(group, dict) else []
+                for d in details or []:
+                    if not isinstance(d, dict):
+                        continue
+                    out.append(
+                        {
+                            "side": str(d.get("side") or "").upper(),
+                            "pos_side": str(d.get("posSide") or "").upper(),
+                            "price": float(d.get("bkPx") or 0.0),
+                            "size": float(d.get("sz") or 0.0),
+                            "ts_ms": int(d.get("ts") or 0),
+                            "source": "okx_v5_liq",
+                        }
+                    )
+            self._liq_cache[key] = (now_mono, out)
+            self.stats["liquidations_ok"] += 1
+            return out
+        except Exception:
+            self.stats["errors"] += 1
+            return cached[1] if cached is not None else []
+
+    def probe_bingx_derivatives(
+        self,
+        symbol: str,
+        *,
+        enable_bingx_probe: bool = False,
+    ) -> dict[str, Any]:
+        """Opt-in fail-soft BingX Mainnet probe (disabled by default in offline tests)."""
+        if not enable_bingx_probe:
+            return {"status": "DISABLED", "liquidation_stats": None, "long_short_ratio": None}
+        bx_sym = _clean_symbol(symbol)
+        if bx_sym.endswith("USDT") and "-" not in bx_sym:
+            bx_sym = f"{bx_sym[:-4]}-USDT"
+        liq_stats: Any = None
+        ls_ratio: Any = None
+        try:
+            r1 = self._client.get(BINGX_LIQ_STATS_URL, params={"symbol": bx_sym})
+            r1.raise_for_status()
+            liq_stats = r1.json().get("data")
+        except Exception:
+            self.stats["errors"] += 1
+        try:
+            r2 = self._client.get(BINGX_LS_RATIO_URL, params={"symbol": bx_sym, "period": "15m"})
+            r2.raise_for_status()
+            ls_ratio = r2.json().get("data")
+        except Exception:
+            self.stats["errors"] += 1
+        if liq_stats is not None or ls_ratio is not None:
+            self.stats["bingx_probe_ok"] += 1
+        return {
+            "status": "OK" if (liq_stats is not None or ls_ratio is not None) else "UNAVAILABLE",
+            "liquidation_stats": liq_stats,
+            "long_short_ratio": ls_ratio,
+        }
+
+
+def classify_oi_price_quadrant(
+    price_delta_pct: float | None,
+    oi_delta_pct: float | None,
+    *,
+    eps: float = 0.0,
+) -> Literal["LONG_BUILD", "SHORT_COVER", "SHORT_BUILD", "LONG_CAP", "NEUTRAL"]:
+    """DR v2 Sec 3.2: 4-quadrant (delta_P, delta_OI) positioning taxonomy."""
+    if price_delta_pct is None or oi_delta_pct is None:
+        return "NEUTRAL"
+    dp = float(price_delta_pct)
+    do = float(oi_delta_pct)
+    if not (math.isfinite(dp) and math.isfinite(do)):
+        return "NEUTRAL"
+    if dp > eps and do > eps:
+        return "LONG_BUILD"
+    if dp > eps and do < -eps:
+        return "SHORT_COVER"
+    if dp < -eps and do > eps:
+        return "SHORT_BUILD"
+    if dp < -eps and do < -eps:
+        return "LONG_CAP"
+    return "NEUTRAL"
+
+
+def compute_mad_funding_zscores(
+    funding_rate_history: dict[str, list[float]],
+    current_rates: dict[str, float],
+    *,
+    eps: float = 1e-6,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute 30d MAD-robust funding z-score and cross-sectional deviation vs universe median."""
+    import numpy as np
+
+    z_by_sym: dict[str, float] = {}
+    for sym, rate in current_rates.items():
+        hist = [float(x) for x in funding_rate_history.get(sym, []) if math.isfinite(float(x))]
+        if len(hist) < 5 or not math.isfinite(float(rate)):
+            z_by_sym[sym] = 0.0
+            continue
+        arr = np.asarray(hist, dtype=np.float64)
+        med = float(np.median(arr))
+        mad = float(np.median(np.abs(arr - med)))
+        denom = max(1.4826 * mad, eps)
+        z_by_sym[sym] = round(float((float(rate) - med) / denom), 4)
+
+    if z_by_sym:
+        import numpy as np
+
+        univ_med = float(np.median(list(z_by_sym.values())))
+        rel_by_sym = {sym: round(val - univ_med, 4) for sym, val in z_by_sym.items()}
+    else:
+        rel_by_sym = {}
+    return z_by_sym, rel_by_sym
+
 
 __all__ = [
     "DeribitForwardSnapshot",
     "PublicSignalFeedClient",
     "SpotPriceQuote",
+    "classify_oi_price_quadrant",
+    "compute_mad_funding_zscores",
 ]

@@ -2290,6 +2290,27 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
                 last_reconciled_ts_ms=group.get("last_reconciled_ts_ms",0))
 
 
+def evaluate_vpin_passive_guard(
+    vpin_pct: float | None,
+    *,
+    threshold_pct: float = 85.0,
+    base_post_only_offset_bps: float = 2.0,
+    toxic_offset_mult: float = 2.5,
+) -> dict[str, Any]:
+    """DR v2 Section 3.1: At VPIN >= 85% (H), block passive counter-trend averaging and widen PostOnly offset."""
+    val = float(vpin_pct) if vpin_pct is not None and math.isfinite(float(vpin_pct)) else 0.0
+    high_toxicity = val >= float(threshold_pct)
+    return {
+        "vpin_pct": round(val, 2),
+        "high_toxicity": high_toxicity,
+        "block_passive_averaging": high_toxicity,
+        "post_only_offset_bps": round(
+            float(base_post_only_offset_bps) * (float(toxic_offset_mult) if high_toxicity else 1.0),
+            4,
+        ),
+    }
+
+
 def check_monotonic_sl_update(
     side: str,
     live_sl: float | None,

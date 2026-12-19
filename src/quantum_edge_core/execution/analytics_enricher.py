@@ -35,12 +35,14 @@ from tools.liqmap.cli import (
 )
 from tools.liqmap.model import build_heatmap, classify_regime
 from tools.orderflow.detectors import (
+    detect_absorption,
     detect_book_imbalance,
     detect_icebergs,
     detect_layering,
     detect_liquidity_grab,
     detect_spoofing,
     detect_trades_delta,
+    detect_trades_delta_usd,
 )
 
 
@@ -399,7 +401,22 @@ def _compute_liqmap_section(
     paired_oi = _build_paired_oi_series(ohlcv_rows, aligned_oi)
     used_real_oi = paired_oi is not None
 
-    hm = build_heatmap(ohlcv_rows, price_bins=140, oi_series=paired_oi, symbol=symbol, tick_size=tick_size)
+    from quantum_edge_core.execution.venue_profile import build_venue_profile
+    eff_tick = tick_size
+    if eff_tick is None or float(eff_tick) <= 0:
+        eff_tick = float(build_venue_profile("BINGX_MAINNET").get_spec(symbol).tick_size)
+    funding_z = float((derivatives or {}).get("funding_z") or 0.0)
+    atr_1d_pct = (derivatives or {}).get("atr_1d_pct")
+
+    hm = build_heatmap(
+        ohlcv_rows,
+        price_bins=140,
+        oi_series=paired_oi,
+        symbol=symbol,
+        tick_size=eff_tick,
+        funding_z=funding_z,
+        atr_1d_pct=float(atr_1d_pct) if atr_1d_pct is not None else None,
+    )
     current_regime = classify_regime(ohlcv_rows, len(ohlcv_rows))
     last_price = float(hm["meta"]["last_price"])
     price_decimals = 6 if last_price < 1.0 else (4 if last_price < 100.0 else 2)
@@ -542,6 +559,37 @@ def _compute_orderflow_section(
     cvd_windows: dict[str, float | None] = {"5m": None, "15m": None, "1h": None}
     z_cvd_5m: float | None = None
     delta_short_proxy: float = 0.0
+    cvd_usd_window = 0.0
+    cvd_ratio_60s = 0.0
+    abs_hits: list[dict[str, Any]] = []
+    absorption_score = 0.0
+    absorption_side = "NONE"
+
+    # Build multi-snapshot book history for iceberg/spoofing detectors (BUG-01)
+    raw_recent_books = orderbook.get("recent_books") or []
+    hist_books: list[dict[str, Any]] = []
+    for rb in raw_recent_books:
+        if isinstance(rb, Mapping) and (rb.get("bids") or rb.get("asks")):
+            hist_books.append(
+                {
+                    "type": "book",
+                    "timestamp": int(rb.get("timestamp") or book_ts),
+                    "bids": [[float(p), float(s)] for p, s in (rb.get("bids") or [])],
+                    "asks": [[float(p), float(s)] for p, s in (rb.get("asks") or [])],
+                }
+            )
+    if not hist_books:
+        hist_books = [book_snap]
+
+    upstream_of = orderbook.get("orderflow") if isinstance(orderbook.get("orderflow"), Mapping) else {}
+    wall_age_opt = None
+    if upstream_of:
+        ages = [
+            float(a)
+            for a in (upstream_of.get("nearest_bid_wall_age_sec"), upstream_of.get("nearest_ask_wall_age_sec"))
+            if a is not None
+        ]
+        wall_age_opt = max(ages) if ages else None
 
     if trade_events:
         first_ts = int(trade_events[0]["timestamp"] or 0)
@@ -550,12 +598,19 @@ def _compute_orderflow_section(
             window_coverage_sec = round((last_ts - first_ts) / 1000.0, 2)
         if book_snap["timestamp"] <= 0:
             book_snap["timestamp"] = first_ts
-        events = [book_snap, *trade_events]
+        events = sorted([*hist_books, *trade_events], key=lambda e: int(e.get("timestamp") or 0))
         signed_vols = [
             float(t["amount"]) * (1.0 if t["side"] == "buy" else -1.0)
             for t in trade_events
         ]
         delta_short_proxy = float(sum(signed_vols))
+        cvd_usd_window, cvd_ratio_60s = detect_trades_delta_usd(events, window_ms=60_000)
+        tick_sz = float(orderbook.get("tick_size") or 0.01)
+        abs_hits = detect_absorption(events, tick_size=tick_sz, wall_age_sec=wall_age_opt)
+        if abs_hits:
+            best_abs = max(abs_hits, key=lambda h: float(h.get("absorption_score") or 0.0))
+            absorption_score = float(best_abs.get("absorption_score") or 0.0)
+            absorption_side = str(best_abs.get("absorption_side") or "NONE")
         # Honest timestamp-windowed CVD only when coverage meets each horizon threshold
         for w_label, w_ms, min_cov_s in (("5m", 300_000, 240.0), ("15m", 900_000, 720.0), ("1h", 3_600_000, 2700.0)):
             if window_coverage_sec >= min_cov_s and last_ts > 0:
@@ -586,10 +641,18 @@ def _compute_orderflow_section(
             window_coverage_sec = round(max(0.0, (float(fast_rows[-1][0]) - float(fast_rows[0][0])) / 1000.0), 2)
         cvd_val = float(_compute_ohlcv_intrabar_delta(fast_rows, lookback=20)) if fast_rows else 0.0
         delta_short_proxy = cvd_val
-        icebergs = []
-        spoofing = []
+        icebergs = detect_icebergs(hist_books) if len(hist_books) >= 2 else []
+        spoofing = detect_spoofing(hist_books) if len(hist_books) >= 2 else []
         grabs = []
         delta_source = f"ohlcv_{tf_fast or 'na'}_clv_proxy"
+
+    # Prefer live upstream Mainnet WS microstructure metrics when present
+    if upstream_of:
+        if upstream_of.get("cvd_ratio_60s") is not None and not trade_events:
+            cvd_ratio_60s = float(upstream_of["cvd_ratio_60s"])
+        if upstream_of.get("absorption_score") is not None and absorption_score == 0.0:
+            absorption_score = float(upstream_of["absorption_score"])
+            absorption_side = str(upstream_of.get("absorption_side") or "NONE")
 
     bias = "BID_DOMINANT" if imb_top10 > 0.1 else ("ASK_DOMINANT" if imb_top10 < -0.1 else "BALANCED")
     summary = (
@@ -614,6 +677,11 @@ def _compute_orderflow_section(
                 "icebergs": icebergs,
                 "spoofing": spoofing,
                 "liquidity_grabs": grabs,
+                "absorption_hits": abs_hits,
+                "absorption_score": round(absorption_score, 4),
+                "absorption_side": absorption_side,
+                "cvd_usd_window": round(float(cvd_usd_window), 2),
+                "cvd_ratio_60s": round(float(cvd_ratio_60s), 6),
                 "trades_sampled": len(trade_events),
                 "delta_source": delta_source,
                 "cvd_source": delta_source,
@@ -624,6 +692,9 @@ def _compute_orderflow_section(
             },
             "imbalance": round(imb_top10, 6),
             "cvd_or_delta": round(cvd_val, 6),
+            "cvd_ratio_60s": round(float(cvd_ratio_60s), 6),
+            "absorption_score": round(absorption_score, 4),
+            "absorption_side": absorption_side,
             "cvd_source": delta_source,
             "window_coverage_sec": window_coverage_sec,
             "summary": summary,
@@ -751,7 +822,30 @@ def compute_market_analytics(
             "error": str(exc),
         }
 
-    liqmap_section.update(compute_liqmap_orderflow_signals(liqmap_section, orderbook, derivatives))
+    # BUG-02 fix: compute oi_delta_1h_pct BEFORE compute_liqmap_orderflow_signals()!
+    oi_cur_raw = (derivatives or {}).get("open_interest")
+    oi_cur = float(oi_cur_raw) if oi_cur_raw is not None else None
+    d1h, d4h, hist_pts = _compute_oi_deltas_from_history(
+        oi_cur, (derivatives or {}).get("oi_history")
+    )
+    enriched_derivs = dict(derivatives or {})
+    if d1h is not None and enriched_derivs.get("oi_delta_1h_pct") is None:
+        enriched_derivs["oi_delta_1h_pct"] = d1h
+    if d4h is not None and enriched_derivs.get("oi_delta_4h_pct") is None:
+        enriched_derivs["oi_delta_4h_pct"] = d4h
+
+    # Synchronize flow keys for BUG-02 sweep_reclaim evaluation
+    of_for_sig = dict(orderbook or {})
+    if orderflow_section.get("status") == "OK":
+        of_metrics = orderflow_section.get("metrics") or {}
+        merged_flow = dict(of_for_sig.get("orderflow") or {})
+        merged_flow.setdefault("absorption_score", of_metrics.get("absorption_score", 0.0))
+        merged_flow.setdefault("absorption_side", of_metrics.get("absorption_side", "NONE"))
+        merged_flow.setdefault("cvd_ratio_60s", of_metrics.get("cvd_ratio_60s", 0.0))
+        of_for_sig["orderflow"] = merged_flow
+
+    liqmap_section.update(compute_liqmap_orderflow_signals(liqmap_section, of_for_sig, enriched_derivs))
+    liq_sweep_confirmed = bool(liqmap_section.get("liq_sweep_reclaim_confirmed", False))
     liq_zones = (
         liqmap_section.get("zones")
         if liqmap_section.get("status") == "OK"
@@ -761,7 +855,7 @@ def compute_market_analytics(
         composite_section = _compute_composite_section(
             symbol=symbol,
             ohlcv_by_tf=ohlcv_by_tf,
-            derivatives=derivatives,
+            derivatives=enriched_derivs,
             liq_zones=liq_zones,
         ) if enable_composite_signal else {"status": "DISABLED", "score": None, "components": {}, "error": None}
     except Exception as exc:
@@ -773,11 +867,13 @@ def compute_market_analytics(
             "error": str(exc),
         }
 
-    oi_cur_raw = (derivatives or {}).get("open_interest")
-    oi_cur = float(oi_cur_raw) if oi_cur_raw is not None else None
-    d1h, d4h, hist_pts = _compute_oi_deltas_from_history(
-        oi_cur, (derivatives or {}).get("oi_history")
-    )
+    # 4-quadrant OI-price taxonomy (FEAT_V1)
+    from quantum_edge_core.market_data.external_signal_feeds import classify_oi_price_quadrant
+    _, px_1h_rows = _select_timeframe(ohlcv_by_tf, preferred=("1h", "15m", "5m"), min_bars=2)
+    px_delta_1h_pct: float | None = None
+    if len(px_1h_rows) >= 2 and float(px_1h_rows[-2][4]) > 0:
+        px_delta_1h_pct = (float(px_1h_rows[-1][4]) - float(px_1h_rows[-2][4])) / float(px_1h_rows[-2][4]) * 100.0
+    oi_price_quad = classify_oi_price_quadrant(px_delta_1h_pct, d1h)
 
     beta_metrics = BtcBetaMetrics(
         beta_to_btc=1.0,
@@ -794,6 +890,9 @@ def compute_market_analytics(
         "oi_current": oi_cur,
         "oi_delta_1h_pct": d1h,
         "oi_delta_4h_pct": d4h,
+        "oi_price_quadrant": oi_price_quad,
+        "funding_z": float(enriched_derivs.get("funding_z") or 0.0),
+        "liq_sweep_reclaim_confirmed": liq_sweep_confirmed,
         "oi_series_points": max(int(liqmap_section.get("oi_series_points") or 0), hist_pts),
         "liqmap_used_real_oi": bool(liqmap_section.get("used_real_oi", False)),
         "beta_to_btc": beta_metrics.beta_to_btc,
@@ -1007,4 +1106,9 @@ def compute_liqmap_orderflow_signals(liqmap, orderbook, derivatives):
     price = liqmap.get("last_price",0)
     magnet = min(zones, key=lambda z:abs(z["price"]-price)) if zones else None
     blocked = bool(magnet and median>0 and any(min(price,magnet["price"])<float(p)<max(price,magnet["price"]) and float(q)>=3*median for p,q in levels))
-    return dict(liq_skew=round((short-long)/max(short+long,1e-9),3), path_wall_block=blocked, sweep_reclaim_signal=signal)
+    return dict(
+        liq_skew=round((short-long)/max(short+long,1e-9),3),
+        path_wall_block=blocked,
+        sweep_reclaim_signal=signal,
+        liq_sweep_reclaim_confirmed=(signal != "NONE"),
+    )
