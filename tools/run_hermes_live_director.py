@@ -211,6 +211,16 @@ def validate_and_bootstrap_hermes_home(
     }
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return float(default)
+    try:
+        out = float(val)
+        return out if (out == out and abs(out) != float("inf")) else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def evaluate_alarm_trigger_on_snapshot(
     snapshot: Mapping[str, Any],
     *,
@@ -219,22 +229,30 @@ def evaluate_alarm_trigger_on_snapshot(
     elapsed_sleep_sec: float,
 ) -> tuple[bool, str]:
     """Pure deterministic evaluator checking whether an alarm event should wake Hermes early."""
-    sched = snapshot.get("wakeup_schedule") or {}
-    pt = snapshot.get("provider_truth") or {}
+    if not isinstance(snapshot, Mapping):
+        return False, ""
+    sched = snapshot.get("wakeup_schedule") if isinstance(snapshot.get("wakeup_schedule"), Mapping) else {}
+    pt = snapshot.get("provider_truth") if isinstance(snapshot.get("provider_truth"), Mapping) else {}
     has_active = bool(pt.get("open_positions") or pt.get("open_orders"))
-    wake_in_sec = float(sched.get("wake_in_sec") or (45.0 if has_active else 60.0))
+    wake_in_sec = _safe_float(sched.get("wake_in_sec"), 45.0 if has_active else 60.0)
+    if wake_in_sec <= 0.0:
+        wake_in_sec = 45.0 if has_active else 60.0
     on_fill = bool(sched.get("on_fill", True))
-    runaway_thresh = float(sched.get("limit_runaway_bps") or 15.0)
+    runaway_thresh = _safe_float(sched.get("limit_runaway_bps"), 15.0)
+    if runaway_thresh <= 0.0:
+        runaway_thresh = 15.0
     price_triggers = sched.get("price_triggers") or []
     cur_positions: dict[tuple[str, str], float] = {}
     for pos in pt.get("open_positions") or []:
+        if not isinstance(pos, Mapping):
+            continue
         sym = str(pos.get("symbol") or "").upper()
-        side = str(pos.get("side") or "").upper()
-        qty = float(pos.get("qty") or 0.0)
+        side = str(pos.get("side") or pos.get("positionSide") or "").upper()
+        qty = _safe_float(pos.get("qty") if pos.get("qty") is not None else pos.get("contracts"), 0.0)
         if sym and qty > 0:
             cur_positions[(sym, side)] = qty
 
-    cur_orders = pt.get("open_orders") or []
+    cur_orders = [o for o in (pt.get("open_orders") or []) if isinstance(o, Mapping)]
     cur_limit_ids = {
         str(o.get("id") or "")
         for o in cur_orders
@@ -257,7 +275,9 @@ def evaluate_alarm_trigger_on_snapshot(
 
     # 2) Limit Runaway (>= limit_runaway_bps without fill)
     for esc in snapshot.get("limit_escalations") or []:
-        r_bps = float(esc.get("runaway_bps") or 0.0)
+        if not isinstance(esc, Mapping):
+            continue
+        r_bps = _safe_float(esc.get("runaway_bps"), 0.0)
         if r_bps >= runaway_thresh:
             return (
                 True,
@@ -266,10 +286,10 @@ def evaluate_alarm_trigger_on_snapshot(
     for ord_obj in cur_orders:
         if str(ord_obj.get("type") or "").upper() == "LIMIT" and not ord_obj.get("ro"):
             r_bps = ord_obj.get("runaway_bps")
-            if isinstance(r_bps, (int, float)) and float(r_bps) >= runaway_thresh:
+            if isinstance(r_bps, (int, float)) and _safe_float(r_bps, 0.0) >= runaway_thresh:
                 return (
                     True,
-                    f"LIMIT_RUNAWAY:{ord_obj.get('symbol')}:{ord_obj.get('id')}:{float(r_bps):.1f}bps",
+                    f"LIMIT_RUNAWAY:{ord_obj.get('symbol')}:{ord_obj.get('id')}:{_safe_float(r_bps, 0.0):.1f}bps",
                 )
 
     # 3) Price alerts
@@ -356,6 +376,9 @@ class HermesLiveDirectorOrchestrator:
     active_resume_session_id: str | None = None
     last_stderr: str = ""
     compaction_checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    _last_confirmed_positions: dict[tuple[str, str], float] | None = None
+    _last_confirmed_limit_ids: set[str] | None = None
+    _consecutive_bridge_errors: int = 0
 
     @property
     def current_session_id(self) -> str:
@@ -608,34 +631,105 @@ class HermesLiveDirectorOrchestrator:
             compacted_before_turn=(ckpt is not None),
         )
 
+    @staticmethod
+    def _extract_pos_and_limits(snap: Mapping[str, Any]) -> tuple[dict[tuple[str, str], float], set[str]]:
+        pt = snap.get("provider_truth") if isinstance(snap.get("provider_truth"), Mapping) else {}
+        pos_map: dict[tuple[str, str], float] = {}
+        for p in pt.get("open_positions") or []:
+            if not isinstance(p, Mapping):
+                continue
+            sym = str(p.get("symbol") or "").upper()
+            side = str(p.get("side") or p.get("positionSide") or "").upper()
+            qty = _safe_float(p.get("qty") if p.get("qty") is not None else p.get("contracts"), 0.0)
+            if sym and qty > 0:
+                pos_map[(sym, side)] = qty
+        lim_ids = {
+            str(o.get("id") or "")
+            for o in (pt.get("open_orders") or [])
+            if isinstance(o, Mapping) and str(o.get("type") or "").upper() == "LIMIT" and not o.get("ro")
+        }
+        return pos_map, lim_ids
+
     def wait_for_next_alarm(
         self,
         *,
         snapshot_fetcher: Callable[[], dict[str, Any]],
         max_wait_sec: float | None = None,
     ) -> str:
-        """Sleep with low-overhead RAM snapshot polling until event or timer fires."""
-        initial = snapshot_fetcher()
-        pt = initial.get("provider_truth") or {}
-        base_pos = {
-            (str(p.get("symbol") or "").upper(), str(p.get("side") or "").upper()): float(p.get("qty") or 0.0)
-            for p in (pt.get("open_positions") or [])
-            if p.get("symbol") and float(p.get("qty") or 0.0) > 0
-        }
-        base_lims = {
-            str(o.get("id") or "")
-            for o in (pt.get("open_orders") or [])
-            if str(o.get("type") or "").upper() == "LIMIT" and not o.get("ro")
-        }
-        sched = initial.get("wakeup_schedule") or {}
-        target_sleep = float(sched.get("wake_in_sec") or 60.0)
+        """Sleep with low-overhead RAM snapshot polling until event or timer fires.
+
+        Preserves `_last_confirmed_positions` across turns so fills occurring during a turn or
+        transient poll retry are never masked, and uses bounded exponential backoff (5s->15s->30s)
+        on bridge errors instead of a 5s wakeup storm.
+        """
+        t0 = time.monotonic()
+        backoff_steps = (5.0, 15.0, 30.0)
+        err_streak = 0
+        initial: dict[str, Any] | None = None
+
+        while initial is None:
+            try:
+                cand = snapshot_fetcher()
+                if isinstance(cand, Mapping):
+                    initial = dict(cand)
+                    err_streak = 0
+                    self._consecutive_bridge_errors = 0
+                    break
+                raise ValueError("Non-mapping snapshot response")
+            except Exception:
+                err_streak += 1
+                self._consecutive_bridge_errors += 1
+                elapsed = time.monotonic() - t0
+                if max_wait_sec is not None and elapsed >= max_wait_sec:
+                    return f"SESSION_DEADLINE_REACHED:{elapsed:.1f}s"
+                wait_s = backoff_steps[min(err_streak - 1, len(backoff_steps) - 1)]
+                if max_wait_sec is not None:
+                    wait_s = min(wait_s, max(0.05, max_wait_sec - elapsed))
+                time.sleep(wait_s)
+
+        init_pos, init_lims = self._extract_pos_and_limits(initial)
+        if self._last_confirmed_positions is None:
+            base_pos = dict(init_pos)
+            base_lims = set(init_lims)
+            self._last_confirmed_positions = dict(init_pos)
+            self._last_confirmed_limit_ids = set(init_lims)
+        else:
+            # Compare against last confirmed state across turns so mid-turn fills fire FILL_DETECTED immediately
+            base_pos = dict(self._last_confirmed_positions)
+            base_lims = set(self._last_confirmed_limit_ids or set())
+
+        sched = initial.get("wakeup_schedule") if isinstance(initial.get("wakeup_schedule"), Mapping) else {}
+        target_sleep = _safe_float(sched.get("wake_in_sec"), 60.0)
+        if target_sleep <= 0.0:
+            target_sleep = 60.0
         if max_wait_sec is not None:
             target_sleep = min(target_sleep, max(0.0, float(max_wait_sec)))
 
-        t0 = time.monotonic()
+        first_iter = True
         while True:
             elapsed = time.monotonic() - t0
-            snap = snapshot_fetcher() if elapsed > 0 else initial
+            if first_iter:
+                snap = initial
+                first_iter = False
+            else:
+                try:
+                    cand = snapshot_fetcher()
+                    if not isinstance(cand, Mapping):
+                        raise ValueError("Non-mapping snapshot response")
+                    snap = dict(cand)
+                    err_streak = 0
+                    self._consecutive_bridge_errors = 0
+                except Exception:
+                    err_streak += 1
+                    self._consecutive_bridge_errors += 1
+                    if max_wait_sec is not None and elapsed >= max_wait_sec:
+                        return f"SESSION_DEADLINE_REACHED:{elapsed:.1f}s"
+                    wait_s = backoff_steps[min(err_streak - 1, len(backoff_steps) - 1)]
+                    if max_wait_sec is not None:
+                        wait_s = min(wait_s, max(0.05, max_wait_sec - elapsed))
+                    time.sleep(wait_s)
+                    continue
+
             fired, reason = evaluate_alarm_trigger_on_snapshot(
                 snap,
                 baseline_positions=base_pos,
@@ -643,6 +737,9 @@ class HermesLiveDirectorOrchestrator:
                 elapsed_sleep_sec=elapsed,
             )
             if fired:
+                cur_pos, cur_lims = self._extract_pos_and_limits(snap)
+                self._last_confirmed_positions = dict(cur_pos)
+                self._last_confirmed_limit_ids = set(cur_lims)
                 return reason
             if max_wait_sec is not None and elapsed >= max_wait_sec:
                 return f"SESSION_DEADLINE_REACHED:{elapsed:.1f}s"
@@ -704,8 +801,11 @@ class HermesLiveDirectorOrchestrator:
                     snapshot_fetcher=_fetch_snap,
                     max_wait_sec=rem,
                 )
+                self._consecutive_bridge_errors = 0
             except Exception as exc:
-                time.sleep(min(5.0, max(0.1, rem)))
+                self._consecutive_bridge_errors += 1
+                backoff_s = (5.0, 15.0, 30.0)[min(self._consecutive_bridge_errors - 1, 2)]
+                time.sleep(min(backoff_s, max(0.1, rem)))
                 wake_reason = f"BRIDGE_POLL_RETRY:{type(exc).__name__}"
 
         return {

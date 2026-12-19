@@ -103,7 +103,7 @@ def test_wave1_min_sl_guard_rejects_tight_sl_and_accepts_quantized_retry(tmp_pat
             "action": "OPEN_LONG",
             "order_type": "LIMIT",
             "entry_price": 2000.0,
-            "sl_price": 1998.0,
+            "sl_price": 1991.0,  # 45 bps (>= 0.60 * 62.5 = 37.5 bps -> smooth auto-clamp to 62.5 bps)
             "tp_price": 2050.0,
         },
         "rationale": "Test tight SL auto-clamp",
@@ -236,7 +236,7 @@ def test_wave1_auto_journal_ownership_watcher_sync_and_llm_guard(tmp_path: Path)
     after_watch = journal.get_entry(plan_id)
     assert after_watch.status == "ACTIVE"
     assert after_watch.mfe_r >= 1.0
-    assert after_watch.live_sl == 2010.0
+    assert after_watch.live_sl == 2018.0
     assert after_watch.notes == "Watching 1h high resistance at 2085"
     assert "VWAP reclaim" in after_watch.entry_thesis
 
@@ -1031,7 +1031,7 @@ def test_ref_brackets_excludes_avoid_symbols_and_auto_clamp_forwards_to_critic(t
             "action": "OPEN_LONG",
             "order_type": "LIMIT",
             "entry_price": 44000.0,
-            "sl_price": 43890.0,  # 25 bps < 0.85 * 60 = 51 bps
+            "sl_price": 43840.0,  # 36.4 bps (>= 0.60 * 51 = 30.6 bps -> smooth auto-clamp to 51 bps)
             "tp_price": 44250.0,  # ~57 bps (< 2.0R after SL clamp)
         },
     })
@@ -1214,7 +1214,7 @@ def test_micro_scalp_30tp_ref_brackets_risk24_critic_reversal_and_fast_cadence(t
             "action": "OPEN_LONG",
             "order_type": "LIMIT",
             "entry_price": 44000.0,
-            "sl_price": 43950.0,  # ~11.4 bps -> auto-clamped to min_sl
+            "sl_price": 43880.0,  # ~27.3 bps (>= 0.60 * 34 = 20.4 bps -> auto-clamped to min_sl)
             "tp_price": 44100.0,
         },
     })
@@ -1467,3 +1467,169 @@ def test_multi_agent_isolation_short_repair_critic_telemetry_and_fill_reconcile(
         income_rows=[], avg_entry_by_side={},
     )
     assert res_rec["quarantined_fills_count"] == 0 and res_rec["fills_applied"] == 1
+
+
+def test_32h_audit_p0_p1_p2_fixes_and_3setup_playbook(tmp_path: Path, monkeypatch) -> None:
+    """Regression suite for all 6 unfixed 32h audit bugs (P0/P1/P2) + 3-Setup Playbook + Asia-open throttle + 45m flip-flop lock."""
+    import asyncio
+    import time
+    from unittest.mock import patch
+    from tools.run_hermes_live_director import HermesLiveDirectorOrchestrator
+
+    # 1) P0 #1: _cancel_resting_limit refuses STOP_MARKET / TAKE_PROFIT_MARKET / reduceOnly=True,
+    #    and REPLACE_LIMIT validates follow_payload (incl. string trade_intent) BEFORE cancelling.
+    bundle = _make_dry_bundle()
+    bundle.contexts_by_symbol["BNBUSDT"] = {
+        "market_snapshot": {"symbol": "BNBUSDT", "last_price": 435.0, "spread_bps": 18.0},
+        "microstructure_and_liquidity": {"institutional_features": {"atr_15m_bps": 40.0}},
+    }
+    bundle.contexts_by_symbol["LINKUSDT"] = {
+        "market_snapshot": {"symbol": "LINKUSDT", "last_price": 7.0, "spread_bps": 18.0},
+        "microstructure_and_liquidity": {"institutional_features": {"atr_15m_bps": 40.0}},
+    }
+    bundle.vst_status["open_orders"] = [
+        {"id": "sl-999", "symbol": "BNBUSDT", "rawType": "STOP_MARKET", "type": "stop_market", "reduceOnly": True, "positionSide": "SHORT"},
+        {"id": "tp-888", "symbol": "BNBUSDT", "rawType": "TAKE_PROFIT_MARKET", "type": "take_profit_market", "reduceOnly": True, "positionSide": "SHORT"},
+        {"id": "lim-111", "symbol": "BNBUSDT", "rawType": "LIMIT", "type": "limit", "reduceOnly": False, "positionSide": "LONG", "price": 433.0},
+    ]
+    server, watcher, _journal = _build_bridge(tmp_path / "p0_bridge")
+    server.allowed_symbols = frozenset({"BNBUSDT", "LINKUSDT", "AAVEUSDT"})
+    watcher.allowed_symbols = ("BNBUSDT", "LINKUSDT", "AAVEUSDT")
+    server._now_utc_fn = lambda: datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+    server.publish(bundle)
+
+    st_sl, res_sl = server._mutate({
+        "kind": "MANAGE_LIMIT_ORDER", "snapshot_id": bundle.snapshot_id, "symbol": "BNBUSDT",
+        "payload": {"directive": "CANCEL_AND_MARKET", "order_id": "sl-999"},
+    })
+    assert st_sl == 422 and res_sl["code"] == "PROTECTIVE_ORDER_CANCEL_FORBIDDEN", res_sl
+    st_tp, res_tp = server._mutate({
+        "kind": "MANAGE_LIMIT_ORDER", "snapshot_id": bundle.snapshot_id, "symbol": "BNBUSDT",
+        "payload": {"directive": "CANCEL_LIMIT", "order_id": "tp-888"},
+    })
+    assert st_tp == 422 and res_tp["code"] == "PROTECTIVE_ORDER_CANCEL_FORBIDDEN", res_tp
+
+    # REPLACE_LIMIT with invalid payload (missing entry_price) MUST preserve lim-111 (not cancelled!)
+    st_bad_rep, res_bad_rep = server._mutate({
+        "kind": "MANAGE_LIMIT_ORDER", "snapshot_id": bundle.snapshot_id, "symbol": "BNBUSDT",
+        "payload": {"directive": "REPLACE_LIMIT", "order_id": "lim-111", "trade_intent": "not-json-string"},
+    })
+    assert st_bad_rep == 422 and res_bad_rep["code"] == "MISSING_REPLACEMENT_PRICE", res_bad_rep
+    assert any(o["id"] == "lim-111" for o in bundle.vst_status["open_orders"])
+
+    # 2) P0 #2 & P1 #5: Missing-SL repair loop + _planned_sl_by_pos recovery + R-based +0.60R BE & +1.00R trail
+    watcher_events: list[dict[str, Any]] = []
+    watcher.event_sink = lambda ev: watcher_events.append(ev)
+    watcher.dry_run = False
+    placed_sls: list[float] = []
+
+    def _fake_move_sl(client, *, symbol, position_side, contracts, new_stop_price, **kwargs):
+        placed_sls.append(float(new_stop_price))
+        return {"id": f"sl-{len(placed_sls)}", "stopPrice": float(new_stop_price)}
+
+    fake_status_missing = {
+        "sandbox": True, "status_complete": True,
+        "balance_vst": {"free": 10000.0, "total": 10000.0, "equity": 10000.0},
+        "open_positions": [{"symbol": "BNBUSDT", "side": "long", "positionSide": "LONG", "contracts": 10.0, "entry_price": 430.0, "mark_price": 431.0, "leverage": 10.0}],
+        "open_orders": [],
+    }
+    with patch("quantum_edge_core.execution.position_protection.move_vst_stop_loss", side_effect=_fake_move_sl), \
+         patch("quantum_edge_core.execution.position_protection.get_symbol_tick_size", return_value=0.01):
+        actions_rep = asyncio.run(watcher.check_once(fake_status_missing))["actions"]
+    assert any("WATCHER_REPAIRED_MISSING_SL:BNBUSDT:LONG" in a for a in actions_rep), actions_rep
+    assert any(e.get("event") == "WATCHER_REPAIRED_MISSING_SL" for e in watcher_events)
+    assert len(placed_sls) == 1
+
+    # Recover _planned_sl_by_pos from exchange STOP_MARKET (420.0 -> 1R = 10.0) and verify +0.60R -> BE+0.08R & +1.00R -> +0.45R
+    watcher._planned_sl_by_pos.clear()
+    watcher._be_moved_positions.clear()
+    watcher._trailing_tier_by_pos.clear()
+    placed_sls.clear()
+    fake_status_r060 = {
+        "sandbox": True, "status_complete": True,
+        "balance_vst": {"free": 10000.0, "total": 10000.0, "equity": 10000.0},
+        "open_positions": [{"symbol": "BNBUSDT", "side": "long", "positionSide": "LONG", "contracts": 10.0, "entry_price": 430.0, "mark_price": 436.2, "leverage": 10.0}],
+        "open_orders": [{"id": "qe-sl-1", "clientOrderId": "qe-sl-1", "symbol": "BNBUSDT", "rawType": "STOP_MARKET", "positionSide": "LONG", "reduceOnly": True, "stopPrice": 420.0}],
+    }
+    with patch("quantum_edge_core.execution.position_protection.move_vst_stop_loss", side_effect=_fake_move_sl), \
+         patch("quantum_edge_core.execution.position_protection.get_symbol_tick_size", return_value=0.01):
+        act_be = asyncio.run(watcher.check_once(fake_status_r060))["actions"]
+    assert watcher._planned_sl_by_pos[("BNBUSDT", "LONG")] == 420.0
+    assert any("WATCHER_BE_R060:BNBUSDT" in a for a in act_be), act_be
+    assert placed_sls[-1] >= 430.8  # entry + 0.08 * 10 = 430.8
+
+    fake_status_r100 = dict(fake_status_r060)
+    fake_status_r100["open_positions"] = [{"symbol": "BNBUSDT", "side": "long", "positionSide": "LONG", "contracts": 10.0, "entry_price": 430.0, "mark_price": 440.5, "leverage": 10.0}]
+    with patch("quantum_edge_core.execution.position_protection.move_vst_stop_loss", side_effect=_fake_move_sl), \
+         patch("quantum_edge_core.execution.position_protection.get_symbol_tick_size", return_value=0.01):
+        act_tr = asyncio.run(watcher.check_once(fake_status_r100))["actions"]
+    assert any("TRAILED_SL_R1:BNBUSDT" in a for a in act_tr), act_tr
+    assert placed_sls[-1] >= 434.5  # entry + 0.45 * 10 = 434.5
+
+    # 3) P1 #4: wait_for_next_alarm handles ValueError cleanly with backoff (no 5s storm) & detects cross-turn fills
+    runner = HermesLiveDirectorOrchestrator(poll_interval_sec=0.01)
+    runner._last_confirmed_positions = {}
+    runner._last_confirmed_limit_ids = set()
+    calls = {"n": 0}
+    sleeps: list[float] = []
+    def _flaky_fetcher():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("transient json glitch")
+        return {
+            "wakeup_schedule": {"wake_in_sec": 60, "on_fill": True},
+            "provider_truth": {"open_positions": [{"symbol": "BNBUSDT", "side": "LONG", "qty": 5.0}], "open_orders": []},
+        }
+    with patch("tools.run_hermes_live_director.time.sleep", side_effect=lambda s: sleeps.append(s)):
+        wake_r = runner.wait_for_next_alarm(snapshot_fetcher=_flaky_fetcher, max_wait_sec=30.0)
+    assert wake_r.startswith("FILL_DETECTED:BNBUSDT:LONG"), wake_r
+    assert sleeps == [5.0]  # Backoff waited once, then recovered and detected the fill
+
+    # 4) Strategy Discipline: <0.60*min_sl_dist rejected, 45m flip-flop lock, Asia-open 20-24 UTC $12 risk cap
+    st_tight, res_tight = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "BNBUSDT",
+        "payload": {"symbol": "BNBUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 435.0, "sl_price": 434.5, "tp_price": 438.0},
+    })
+    assert st_tight == 422 and res_tight["code"] == "THESIS_TOO_TIGHT_FOR_SPREAD", res_tight
+
+    # Record a LONG close 35 min ago -> past 30m same-side cooldown, but still inside 45m flip-flop lock for SHORT!
+    server.record_symbol_close("LINKUSDT", realized_pnl_vst=10.0, side="LONG", now_ts=time.time() - 35 * 60)
+    st_ff, res_ff = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "LINKUSDT",
+        "payload": {"symbol": "LINKUSDT", "action": "OPEN_SHORT", "order_type": "LIMIT", "entry_price": 7.0, "sl_price": 7.06, "tp_price": 6.88},
+    })
+    assert st_ff == 422 and res_ff["code"] == "FLIP_FLOP_COOLDOWN_ACTIVE", res_ff
+
+    # Asia-open 20:00-24:00 UTC halves risk to $12
+    bundle.vst_status["open_orders"] = []
+    bundle.vst_status["open_positions"] = []
+    watcher.latest_vst_status = None
+    server.publish(bundle)
+    monkeypatch.setenv("QE_ASIA_OPEN_RISK_MULT", "0.5")
+    server._now_utc_fn = lambda: datetime(2026, 12, 19, 21, 30, tzinfo=timezone.utc)
+    st_asia, res_asia = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "BNBUSDT",
+        "payload": {"symbol": "BNBUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 435.0, "sl_price": 432.5, "tp_price": 440.0, "ev_net_bps": 12.0},
+    })
+    assert st_asia == 200 and res_asia["ok"] is True, res_asia
+    assert res_asia["details"]["risk_at_sl_vst"] <= 12.5
+    assert any("SESSION_RISK_THROTTLE_ASIA_OPEN" in n for n in res_asia["details"]["clamp_notes"])
+
+    # 5) P2 #6: Explicit thesis-invalidated CLOSE_LONG on a losing position (> 60s old) is allowed even with no_llm_loss_close=True
+    server._mutations.clear()
+    server.bridge.executor.no_llm_loss_close = True
+    bundle.vst_status["open_positions"] = [{"symbol": "BNBUSDT", "side": "long", "positionSide": "LONG", "contracts": 2.0, "entry_price": 435.0, "mark_price": 433.0, "unrealized_pnl": -10.0}]
+    server.publish(bundle)
+    st_cls, res_cls = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "BNBUSDT",
+        "rationale": "Thesis invalidated by HTF breakdown",
+        "payload": {"symbol": "BNBUSDT", "action": "CLOSE_LONG", "order_type": "MARKET", "thesis_invalidated": True},
+    })
+    assert st_cls == 200 and res_cls["ok"] is True, res_cls
+
+    # 6) 3-Setup Playbook present in P0 prompt and strictly <= 800 SP tokens
+    from quantum_edge_core.orchestrator.prompts import build_p0_v45_constitution
+    p0 = build_p0_v45_constitution()
+    for setup_name in ("S1_VWAP_PULLBACK", "S2_SWEEP_REVERSAL", "S3_RANGE_EXTREME"):
+        assert setup_name in p0
+    assert len(p0.split()) < 400

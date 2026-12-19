@@ -993,12 +993,12 @@ def test_autosize_1r_journal_preserve_trailing_sl_and_report_table(tmp_path: Pat
     pos = [{"symbol": "ETHUSDT", "side": "LONG", "positionSide": "LONG", "qty": 1.0, "contracts": 1.0, "entry_price": 2000.0, "entryPrice": 2000.0, "mark_price": 2042.0, "markPrice": 2042.0}]
     ord_sl = [{"id": "sl-1", "symbol": "ETHUSDT", "type": "STOP_MARKET", "stopPrice": 1960.0, "reduceOnly": True, "positionSide": "LONG", "clientOrderId": "qe-sl-1"}]
     r1 = asyncio.run(watcher.check_once({"open_positions": pos, "open_orders": ord_sl}))
-    assert any(a.startswith("DRY_TRAILED_SL_R1:ETHUSDT->2010") for a in r1["actions"]), r1["actions"]
+    assert any(a.startswith("DRY_TRAILED_SL_R1:ETHUSDT->2018") for a in r1["actions"]), r1["actions"]
 
     pos[0]["mark_price"] = pos[0]["markPrice"] = 2062.0  # +1.55R
-    ord_sl[0]["stopPrice"] = 2010.0
+    ord_sl[0]["stopPrice"] = 2018.0
     r15 = asyncio.run(watcher.check_once({"open_positions": pos, "open_orders": ord_sl}))
-    assert any(a.startswith("DRY_TRAILED_SL_R15:ETHUSDT->2030") for a in r15["actions"]), r15["actions"]
+    assert any(a.startswith("DRY_TRAILED_SL_R15:ETHUSDT->2038") for a in r15["actions"]), r15["actions"]
 
     # 4) PolicyBridge Executed Actions section rendered in session report
     md = _render_session_report({

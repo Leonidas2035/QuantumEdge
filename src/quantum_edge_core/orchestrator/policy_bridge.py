@@ -427,7 +427,8 @@ class DaemonPolicyBridgeServer:
         hourly_strategist: Any = None,
         enforce_strategist_ttl: bool = True,
         allocated_budget_vst: float | None = None,
-        symbol_cooldown_sec: float = 1500.0,
+        symbol_cooldown_sec: float = 1800.0,
+        flip_flop_cooldown_sec: float = 2700.0,
         symbol_loss_brake_count: int = 2,
         symbol_loss_pause_sec: float = 5400.0,
     ):
@@ -479,12 +480,15 @@ class DaemonPolicyBridgeServer:
             else None
         )
         self.symbol_cooldown_sec: float = max(0.0, float(symbol_cooldown_sec))
+        self.flip_flop_cooldown_sec: float = max(0.0, float(flip_flop_cooldown_sec))
         self.symbol_loss_brake_count: int = max(1, int(symbol_loss_brake_count))
         self.symbol_loss_pause_sec: float = max(0.0, float(symbol_loss_pause_sec))
         self._agent_realized_pnl_vst: float = 0.0
         self._symbol_last_close_ts: dict[str, float] = {}
+        self._symbol_last_close_side: dict[str, str] = {}
         self._symbol_consec_losses: dict[str, int] = {}
         self._symbol_loss_pause_until: dict[str, float] = {}
+        self._now_utc_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
         self._last_norm_notes: list[str] = []
         self._last_chart_meta: dict[str, Any] = {}
         self.max_concurrent_positions: int = 3
@@ -618,9 +622,10 @@ class DaemonPolicyBridgeServer:
         symbol: str,
         realized_pnl_vst: float = 0.0,
         *,
+        side: str | None = None,
         now_ts: float | None = None,
     ) -> None:
-        """Record an owned-symbol close for virtual budget PnL, 25m cooldown, and 2-loss 90m brake."""
+        """Record an owned-symbol close for virtual budget PnL, 30m cooldown, 45m flip-flop lock, and 2-loss 90m brake."""
         sym_u = str(symbol or "").strip().upper()
         if not sym_u or sym_u not in self.allowed_symbols:
             return
@@ -628,6 +633,8 @@ class DaemonPolicyBridgeServer:
         pnl = float(realized_pnl_vst or 0.0)
         self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst + pnl, 6)
         self._symbol_last_close_ts[sym_u] = ts
+        if side and str(side).strip().upper() in ("LONG", "SHORT"):
+            self._symbol_last_close_side[sym_u] = str(side).strip().upper()
         if pnl < 0.0:
             losses = self._symbol_consec_losses.get(sym_u, 0) + 1
             self._symbol_consec_losses[sym_u] = losses
@@ -1050,6 +1057,18 @@ class DaemonPolicyBridgeServer:
         entry = self.journal.upsert_entry(merged, owner="system")
         return entry.plan_id
 
+    @staticmethod
+    def _is_protective_order(order: Mapping[str, Any] | None) -> bool:
+        """Return True if an exchange order is protective or reduceOnly (NEVER cancellable by MANAGE_LIMIT_ORDER)."""
+        if not isinstance(order, Mapping):
+            return False
+        if bool(order.get("reduceOnly")):
+            return True
+        raw_t = str(order.get("rawType") or order.get("type") or "").strip().upper()
+        if raw_t and raw_t != "LIMIT":
+            return True
+        return False
+
     def _cancel_resting_limit(self, symbol: str, order_id: str, status: dict[str, Any]) -> tuple[bool, str]:
         executor = self.bridge.executor
         client = executor.exchange_client
@@ -1058,6 +1077,12 @@ class DaemonPolicyBridgeServer:
             (o for o in orders if str(o.get("id") or "") == str(order_id) and str(o.get("symbol") or "").upper() == symbol),
             None,
         )
+        if target is not None and self._is_protective_order(target):
+            raw_t = str(target.get("rawType") or target.get("type") or "UNKNOWN").upper()
+            return (
+                False,
+                f"PROTECTIVE_ORDER_CANCEL_FORBIDDEN: order {order_id!r} on {symbol} is {raw_t} (reduceOnly={bool(target.get('reduceOnly'))})",
+            )
         if target is None and not isinstance(client, PaperExchangeClient):
             return False, f"Resting LIMIT order {order_id!r} not found on {symbol}"
         order_side = str((target or {}).get("positionSide") or "").upper()
@@ -1204,7 +1229,7 @@ class DaemonPolicyBridgeServer:
                     detail=f"Active Hourly Strategist directive avoids {req.symbol.upper()}",
                     details={"avoid_symbols": sorted(avoid_list)},
                 )
-            # Enforce per-symbol 25m post-close cooldown & 2-loss 90m brake
+            # Enforce per-symbol 30m post-close cooldown, 45m flip-flop lock, & 2-loss 90m brake
             now_wall = time.time()
             sym_u = req.symbol.upper()
             pause_until = self._symbol_loss_pause_until.get(sym_u, 0.0)
@@ -1216,6 +1241,20 @@ class DaemonPolicyBridgeServer:
                     detail=f"{sym_u} paused for {rem_min}m after {self._symbol_consec_losses.get(sym_u, 0)} consecutive losses",
                 )
             last_close_ts = self._symbol_last_close_ts.get(sym_u, 0.0)
+            last_close_side = self._symbol_last_close_side.get(sym_u)
+            if (
+                self.flip_flop_cooldown_sec > 0
+                and last_close_ts > 0
+                and last_close_side
+                and last_close_side != side
+                and (now_wall - last_close_ts) < self.flip_flop_cooldown_sec
+            ):
+                rem_min = round((self.flip_flop_cooldown_sec - (now_wall - last_close_ts)) / 60.0, 1)
+                return result(
+                    False,
+                    "FLIP_FLOP_COOLDOWN_ACTIVE",
+                    detail=f"{sym_u} directional flip-flop {last_close_side}->{side} locked ({rem_min}m remaining of 45m lock)",
+                )
             if self.symbol_cooldown_sec > 0 and last_close_ts > 0 and (now_wall - last_close_ts) < self.symbol_cooldown_sec:
                 rem_min = round((self.symbol_cooldown_sec - (now_wall - last_close_ts)) / 60.0, 1)
                 return result(
@@ -1293,6 +1332,22 @@ class DaemonPolicyBridgeServer:
                     max(raw_min_sl, 1e-8),
                     "FLOOR" if side == "LONG" else "CEIL",
                 )
+                if sl_dist_bps + 1e-6 < 0.60 * min_sl_bps:
+                    self.deterministic_pre_vetos += 1
+                    cmp_op = "<=" if side == "LONG" else ">="
+                    return result(
+                        False,
+                        "THESIS_TOO_TIGHT_FOR_SPREAD",
+                        detail=(
+                            f"THESIS_TOO_TIGHT_FOR_SPREAD: requested sl_dist={sl_dist_bps:.1f}bps < "
+                            f"0.60 * min_sl_bps ({0.60 * min_sl_bps:.1f}bps). Set sl_price {cmp_op} {min_sl_price} and retry."
+                        ),
+                        details={
+                            "min_sl_price": float(min_sl_price),
+                            "min_sl_bps": round(min_sl_bps, 2),
+                            "requested_sl_dist_bps": round(sl_dist_bps, 2),
+                        },
+                    )
                 eff_sl = float(min_sl_price)
                 decision["sl_price"] = eff_sl
                 auto_clamped_sl_tp = True
@@ -1344,6 +1399,31 @@ class DaemonPolicyBridgeServer:
                 float(getattr(guard.config, "max_risk_per_trade_vst", default_micro_risk) or default_micro_risk),
                 default_micro_risk,
             )
+            now_utc = self._now_utc_fn()
+            asia_open_window = 20 <= int(now_utc.hour) < 24
+            if asia_open_window:
+                try:
+                    asia_mult = min(1.0, max(0.1, float(os.environ.get("QE_ASIA_OPEN_RISK_MULT", "0.5"))))
+                except (TypeError, ValueError):
+                    asia_mult = 0.5
+                if asia_mult < 1.0:
+                    max_risk_cap = round(max_risk_cap * asia_mult, 2)
+                    auto_clamped_sl_tp = True
+                    clamp_notes.append(f"SESSION_RISK_THROTTLE_ASIA_OPEN(mult={asia_mult:.2f},cap={max_risk_cap:.2f})")
+                ev_chk = trade_payload.get("ev_net_bps")
+                if ev_chk is None and isinstance(trade_payload.get("scenario_eval"), Mapping):
+                    ev_chk = trade_payload["scenario_eval"].get("ev_net_bps")
+                if ev_chk is not None:
+                    try:
+                        if float(ev_chk) < 8.0:
+                            self.deterministic_pre_vetos += 1
+                            return result(
+                                False,
+                                "ASIA_OPEN_MIN_EV_NOT_MET",
+                                detail=f"SESSION_RISK_THROTTLE_ASIA_OPEN (20:00-24:00 UTC) requires ev_net_bps >= 8.0 (got {float(ev_chk):.1f})",
+                            )
+                    except (TypeError, ValueError):
+                        pass
             if intent.margin_vst is None or float(intent.margin_vst) <= 25.0:
                 pair_budget = float(guard.config.pair_capital_budget_vst or self.budget_envelope.pair_budget_vst or 1000.0)
                 min_risk = min(float(getattr(guard.config, "min_risk_per_trade_vst", 12.0) or 12.0), max_risk_cap)
@@ -1355,7 +1435,7 @@ class DaemonPolicyBridgeServer:
                 except (TypeError, ValueError):
                     cppi_mult = 1.0
                 base_risk = max(min_risk, min(max_risk, pair_budget * r_pct))
-                target_risk_vst = min(max_risk_cap, max(10.0, base_risk * cppi_mult))
+                target_risk_vst = min(max_risk_cap, max(min(10.0, max_risk_cap), base_risk * cppi_mult))
                 max_notional = min(
                     float(getattr(guard.config, "max_notional_per_pair_vst", 10_000.0) or 10_000.0),
                     pair_budget * float(getattr(guard.config, "max_effective_leverage_per_pair", 10.0) or 10.0),
@@ -1607,7 +1687,48 @@ class DaemonPolicyBridgeServer:
         lean = TradeDecision.model_validate(decision)
         if not self.dry_run and self.watcher.latest_vst_status:
             self._last_order_status_timestamp = self.watcher.latest_vst_status[0]
-        executor.bind_next_execution_context(decision_id, venue_profile=self.venue, live_spread_bps=spread)
+        close_thesis_invalidated = False
+        if not opening:
+            close_text = " ".join(
+                str(x or "")
+                for x in (
+                    req.rationale,
+                    trade_payload.get("rationale"),
+                    trade_payload.get("primary_edge"),
+                    trade_payload.get("counter_thesis"),
+                )
+            ).lower()
+            explicit_inv = bool(trade_payload.get("thesis_invalidated")) or any(
+                tok in close_text for tok in ("inval", "broken", "flip", "cut", "stop", "exit", "wrong", "revers")
+            )
+            pos_age_sec: float | None = None
+            try:
+                active_plan = next(
+                    (
+                        e for e in self.journal.list_active_entries()
+                        if str(e.symbol or "").upper() == req.symbol.upper()
+                    ),
+                    None,
+                )
+                if active_plan and active_plan.opened_utc:
+                    opened_dt = datetime.fromisoformat(str(active_plan.opened_utc).replace("Z", "+00:00"))
+                    pos_age_sec = max(0.0, (self._now_utc_fn() - opened_dt).total_seconds())
+            except Exception:
+                pos_age_sec = None
+            leg_upnl = sum(
+                float(p.get("unrealized_pnl") or 0.0)
+                for p in legs
+                if str(p.get("positionSide") or p.get("side") or "").upper() == side
+            )
+            loss_r = leg_upnl / 24.0
+            if (explicit_inv or loss_r <= -0.35) and (pos_age_sec is None or pos_age_sec >= 60.0):
+                close_thesis_invalidated = True
+        executor.bind_next_execution_context(
+            decision_id,
+            venue_profile=self.venue,
+            live_spread_bps=spread,
+            thesis_invalidated=close_thesis_invalidated,
+        )
         owned_open_positions = [
             p for p in (status.get("open_positions") or [])
             if isinstance(p, Mapping) and str(p.get("symbol") or "").upper() in self.allowed_symbols
@@ -1667,6 +1788,13 @@ class DaemonPolicyBridgeServer:
                     "opened_utc": datetime.now(timezone.utc).isoformat() if opening else None,
                 },
             )
+            if opening and exec_sl_px and hasattr(self.watcher, "register_planned_sl"):
+                try:
+                    self.watcher.register_planned_sl(req.symbol, side, float(exec_sl_px))
+                except Exception:
+                    pass
+            elif not opening:
+                self.record_symbol_close(req.symbol, 0.0, side=side)
         return result(
             accepted,
             "ORDER_ACCEPTED" if accepted else "ORDER_NOT_ACCEPTED",
@@ -1785,25 +1913,51 @@ class DaemonPolicyBridgeServer:
             if directive == "CANCEL_LIMIT":
                 ok_c, msg_c = self._cancel_resting_limit(req.symbol, oid, status)
                 if not ok_c:
-                    return result(False, "CANCEL_LIMIT_FAILED", detail=msg_c)
+                    code_c = "PROTECTIVE_ORDER_CANCEL_FORBIDDEN" if "PROTECTIVE_ORDER_CANCEL_FORBIDDEN" in msg_c else "CANCEL_LIMIT_FAILED"
+                    return result(False, code_c, detail=msg_c)
                 pid = self._sync_journal_from_payload(
                     symbol=req.symbol, payload=req.payload, default_status="CANCELLED", order_id=oid
                 )
                 return result(True, "LIMIT_CANCELLED", order_status="CANCELLED", plan_id=pid)
 
-            # Both REPLACE_LIMIT and CANCEL_AND_MARKET open a replacement order -> check cutoff first
+            # Both REPLACE_LIMIT and CANCEL_AND_MARKET open a replacement order -> check cutoff & protective guard FIRST
             cutoff_on, cutoff_reason = self._check_entry_cutoff()
             if cutoff_on:
                 return result(False, "NO_NEW_ENTRIES_BEFORE_SESSION_END", detail=cutoff_reason)
             if self.entries_paused:
                 return result(False, "ENTRIES_PAUSED", detail="Entries are paused; use CANCEL_LIMIT instead")
 
-            ok_c, msg_c = self._cancel_resting_limit(req.symbol, oid, status)
-            if not ok_c:
-                return result(False, "CANCEL_BEFORE_REPLACE_FAILED", detail=msg_c)
+            target_ord = next(
+                (o for o in (status.get("open_orders") or []) if str(o.get("id") or "") == str(oid) and str(o.get("symbol") or "").upper() == req.symbol),
+                None,
+            )
+            if target_ord is not None and self._is_protective_order(target_ord):
+                return result(
+                    False,
+                    "PROTECTIVE_ORDER_CANCEL_FORBIDDEN",
+                    detail=f"PROTECTIVE_ORDER_CANCEL_FORBIDDEN: order {oid!r} on {req.symbol} is protective/reduceOnly",
+                )
 
-            follow_payload = dict(req.payload.get("trade_intent") or req.payload)
+            raw_ti = req.payload.get("trade_intent")
+            if isinstance(raw_ti, str):
+                try:
+                    parsed_ti = json.loads(raw_ti)
+                    follow_payload = dict(parsed_ti) if isinstance(parsed_ti, Mapping) else dict(req.payload)
+                except Exception:
+                    follow_payload = dict(req.payload)
+            elif isinstance(raw_ti, Mapping):
+                follow_payload = dict(raw_ti)
+            else:
+                follow_payload = dict(req.payload)
             follow_payload["symbol"] = req.symbol
+            if not follow_payload.get("action") and target_ord is not None:
+                pside = str(target_ord.get("positionSide") or "").upper()
+                if pside in ("LONG", "SHORT"):
+                    follow_payload["action"] = f"OPEN_{pside}"
+            follow_payload.setdefault("confidence", 0.72)
+            follow_payload.setdefault("regime_read", str(req.payload.get("regime_read") or req.rationale or "LIMIT_REPLACE"))
+            follow_payload.setdefault("primary_edge", str(req.payload.get("primary_edge") or req.rationale or "LIMIT_REPLACE"))
+            follow_payload.setdefault("counter_thesis", str(req.payload.get("counter_thesis") or "SL invalidation"))
             if directive == "CANCEL_AND_MARKET":
                 follow_payload["order_type"] = "MARKET"
                 follow_payload.pop("entry_price", None)
@@ -1811,6 +1965,21 @@ class DaemonPolicyBridgeServer:
                 follow_payload["order_type"] = "LIMIT"
                 if follow_payload.get("entry_price") is None:
                     return result(False, "MISSING_REPLACEMENT_PRICE", detail="REPLACE_LIMIT requires entry_price")
+
+            # Validate follow_payload BEFORE cancelling the resting LIMIT order
+            try:
+                norm_follow = self._normalize_policy_request_data(
+                    {"kind": "SUBMIT_TRADE_INTENT", "symbol": req.symbol, "payload": follow_payload, "rationale": req.rationale}
+                )
+                TradeDecisionV2.model_validate(norm_follow.get("payload") or follow_payload)
+            except Exception as exc:
+                return result(False, "INVALID_POLICY_OR_INTENT", detail=f"Replacement payload invalid (original LIMIT preserved): {exc}")
+
+            ok_c, msg_c = self._cancel_resting_limit(req.symbol, oid, status)
+            if not ok_c:
+                code_c = "PROTECTIVE_ORDER_CANCEL_FORBIDDEN" if "PROTECTIVE_ORDER_CANCEL_FORBIDDEN" in msg_c else "CANCEL_BEFORE_REPLACE_FAILED"
+                return result(False, code_c, detail=msg_c)
+
             res = self._submit_validated_trade_payload(
                 req=req, trade_payload=follow_payload, ctx=ctx, status=status, ref=ref, spread=spread
             )

@@ -104,7 +104,9 @@ class PositionProtectionWatcher:
         partial_tp_lock_sl_r: float = 0.30,
         flat_time_stop_min: float = 180.0,
         flat_time_stop_max_abs_r: float = 0.25,
+        event_sink: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
+        self.event_sink = event_sink
         self.market_data_provider = market_data_provider
         self.active_market_symbols: tuple[str, ...] = ()
         self.latest_vst_status: tuple[int, Mapping[str, Any]] | None = None
@@ -1357,6 +1359,90 @@ class PositionProtectionWatcher:
                             actions_taken.append(f"STEPPED_TRAIL_SL:{sym}->{q_sl}")
                         continue
 
+            # P0 Missing-SL Repair Loop: if an open position in allowed_symbols has NO active STOP_MARKET, re-attach immediately
+            entry_chk = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
+            is_long_chk = "LONG" in side
+            is_short_chk = "SHORT" in side
+            if qty > 0 and mark > 0 and entry_chk > 0 and (is_long_chk or is_short_chk) and not has_sl:
+                pos_side_rep = "LONG" if is_long_chk else "SHORT"
+                pos_key_rep = (sym, pos_side_rep)
+                rep_sl_raw: float | None = None
+                rep_source = "emergency_1_2pct"
+                planned_cand = self._planned_sl_by_pos.get(pos_key_rep)
+                if planned_cand is not None and (
+                    (is_long_chk and planned_cand < mark) or (is_short_chk and planned_cand > mark)
+                ):
+                    rep_sl_raw = float(planned_cand)
+                    rep_source = "planned_sl"
+                elif self.trading_journal is not None and hasattr(self.trading_journal, "list_active_entries"):
+                    try:
+                        j_entry = next(
+                            (
+                                e for e in self.trading_journal.list_active_entries()
+                                if str(e.symbol or "").upper() == sym
+                                and str(e.side or "").upper() == pos_side_rep
+                            ),
+                            None,
+                        )
+                        j_sl = (
+                            getattr(j_entry, "live_sl", None)
+                            or getattr(j_entry, "initial_sl", None)
+                            or getattr(j_entry, "sl_price", None)
+                        )
+                        if j_sl is not None and float(j_sl) > 0 and (
+                            (is_long_chk and float(j_sl) < mark) or (is_short_chk and float(j_sl) > mark)
+                        ):
+                            rep_sl_raw = float(j_sl)
+                            rep_source = "journal_sl"
+                    except Exception:
+                        pass
+                if rep_sl_raw is None:
+                    lev_rep = max(1.0, float(pos.get("leverage") or 10.0))
+                    # Cap emergency stop safely before isolated liquidation distance
+                    safe_dist_pct = min(0.012, (0.80 / lev_rep))
+                    anchor_px = min(entry_chk, mark) if is_long_chk else max(entry_chk, mark)
+                    rep_sl_raw = anchor_px * (1.0 - safe_dist_pct) if is_long_chk else anchor_px * (1.0 + safe_dist_pct)
+                    rep_source = "emergency_1_2pct"
+                repaired_sl = self._quantize_price(sym, max(rep_sl_raw, 1e-8), pos_side_rep)
+                if (is_long_chk and repaired_sl < mark) or (is_short_chk and repaired_sl > mark):
+                    if not self.dry_run:
+                        try:
+                            await asyncio.to_thread(
+                                move_vst_stop_loss,
+                                self.client,
+                                symbol=sym,
+                                position_side=pos_side_rep,
+                                contracts=qty,
+                                new_stop_price=repaired_sl,
+                                old_order_id=None,
+                                old_order_ids=[],
+                                decision_id=f"repair-{int(now_ts)}",
+                            )
+                        except Exception as rep_exc:
+                            logger.warning("Missing-SL repair placement failed for %s %s: %s", sym, pos_side_rep, rep_exc)
+                    self._planned_sl_by_pos.setdefault(pos_key_rep, float(repaired_sl))
+                    actions_taken.append(f"WATCHER_REPAIRED_MISSING_SL:{sym}:{pos_side_rep}->{repaired_sl}({rep_source})")
+                    logger.warning(
+                        "WATCHER_REPAIRED_MISSING_SL symbol=%s side=%s repaired_sl_price=%s source=%s",
+                        sym,
+                        pos_side_rep,
+                        repaired_sl,
+                        rep_source,
+                    )
+                    if self.event_sink is not None:
+                        try:
+                            self.event_sink({
+                                "event": "WATCHER_REPAIRED_MISSING_SL",
+                                "ts_utc": datetime.now(timezone.utc).isoformat(),
+                                "symbol": sym,
+                                "side": pos_side_rep,
+                                "repaired_sl_price": float(repaired_sl),
+                                "source": rep_source,
+                            })
+                        except Exception:
+                            pass
+                    has_sl = True
+
             if not (self.enable_breakeven_sl and qty > 0 and mark > 0):
                 continue
             entry = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
@@ -1377,8 +1463,56 @@ class PositionProtectionWatcher:
             )
             orphan_profit = sym in getattr(self, "_dual_lock_symbols", set()) and fav_move_pct > 0
 
-            # Determine initial 1R risk distance for stepped trailing SL
+            # Determine initial 1R risk distance for R-based BE & stepped trailing SL; recover dynamically if missing
             init_sl = self._planned_sl_by_pos.get(pos_key)
+            if init_sl is None:
+                # 1) Recover from active exchange STOP_MARKET order on the losing side of entry
+                for sl_cand_ord in sym_orders:
+                    raw_t_c = str(sl_cand_ord.get("rawType") or sl_cand_ord.get("type") or "").upper()
+                    if "STOP" not in raw_t_c or "PROFIT" in raw_t_c:
+                        continue
+                    ps_c = str(sl_cand_ord.get("positionSide") or "").upper()
+                    if ps_c and ps_c != pos_side:
+                        continue
+                    info_c = sl_cand_ord.get("info") if isinstance(sl_cand_ord.get("info"), Mapping) else {}
+                    for px_c in (
+                        sl_cand_ord.get("stopPrice"),
+                        sl_cand_ord.get("triggerPrice"),
+                        info_c.get("stopPrice"),
+                        info_c.get("triggerPrice"),
+                        sl_cand_ord.get("price"),
+                    ):
+                        if px_c is None:
+                            continue
+                        try:
+                            val_c = float(px_c)
+                        except (TypeError, ValueError):
+                            continue
+                        if val_c > 0 and ((is_long and val_c < entry) or (is_short and val_c > entry)):
+                            init_sl = val_c
+                            self._planned_sl_by_pos[pos_key] = val_c
+                            break
+                    if init_sl is not None:
+                        break
+            if init_sl is None and self.trading_journal is not None and hasattr(self.trading_journal, "list_active_entries"):
+                # 2) Recover from active trading_journal plan
+                try:
+                    j_ent = next(
+                        (
+                            e for e in self.trading_journal.list_active_entries()
+                            if str(e.symbol or "").upper() == sym
+                            and str(e.side or "").upper() == pos_side
+                        ),
+                        None,
+                    )
+                    j_init_sl = getattr(j_ent, "initial_sl", None) or getattr(j_ent, "sl_price", None)
+                    if j_init_sl is not None and float(j_init_sl) > 0:
+                        val_j = float(j_init_sl)
+                        if (is_long and val_j < entry) or (is_short and val_j > entry):
+                            init_sl = val_j
+                            self._planned_sl_by_pos[pos_key] = val_j
+                except Exception:
+                    pass
             r_dist = abs(entry - init_sl) if (init_sl is not None and abs(entry - init_sl) > 1e-9) else 0.0
             current_r = (((mark - entry) if is_long else (entry - mark)) / r_dist) if r_dist > 0.0 else 0.0
 
@@ -1398,11 +1532,13 @@ class PositionProtectionWatcher:
 
             if r_dist > 0.0 and current_r >= 2.2:
                 tier_level, lock_r, step_tag = 3, 1.4, "TRAILED_SL_R22"
-            elif r_dist > 0.0 and current_r >= 1.5:
-                tier_level, lock_r, step_tag = 2, 0.75, "TRAILED_SL_R15"
-            elif r_dist > 0.0 and current_r >= 1.0:
-                tier_level, lock_r, step_tag = 1, 0.25, "TRAILED_SL_R1"
-            elif fav_move_pct >= self.breakeven_trigger_pct or orphan_profit:
+            elif r_dist > 0.0 and current_r >= 1.50:
+                tier_level, lock_r, step_tag = 2, 0.95, "TRAILED_SL_R15"
+            elif r_dist > 0.0 and current_r >= 1.00:
+                tier_level, lock_r, step_tag = 1, 0.45, "TRAILED_SL_R1"
+            elif r_dist > 0.0 and current_r >= 0.60:
+                tier_level, lock_r, step_tag = 0, 0.08, "WATCHER_BE_R060"
+            elif r_dist <= 0.0 and (fav_move_pct >= self.breakeven_trigger_pct or orphan_profit):
                 tier_level, lock_r, step_tag = 0, None, "MOVED_BE_SL"
             else:
                 continue

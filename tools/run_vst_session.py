@@ -1281,6 +1281,7 @@ async def run_persistent_session(
         cpu_llm_lock=shared_cpu_llm_lock,
         allocated_budget_vst=getattr(args, "allocated_budget_vst", None),
     ) if policy_port else None
+    watcher.event_sink = _handle_bridge_event
 
     replay_arg = getattr(args, "record_replay", None)
     replay_recorder: MarketSnapshotRecorder | None = None

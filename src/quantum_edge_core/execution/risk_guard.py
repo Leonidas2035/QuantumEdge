@@ -317,6 +317,7 @@ class LeanRiskGuard:
         adverse_decision_reached: bool = False,
         opposing_hedge_ev_bps: float | None = None,
         min_ev_floor_bps: float = 8.0,
+        position_age_sec: float | None = None,
         venue_profile: VenueProfile | None = None,
         live_spread_bps: float | None = None,
     ) -> tuple[bool, str]:
@@ -340,9 +341,11 @@ class LeanRiskGuard:
             and decision.action in ("CLOSE_LONG", "CLOSE_SHORT")
             and open_position_unrealized_pnl_vst is not None
             and open_position_unrealized_pnl_vst < 0
-            and not can_exit_at_loss
         ):
-            return False, "HOLD_LOSING_POSITION_NO_LOSS_CLOSE"
+            if position_age_sec is not None and float(position_age_sec) < 60.0 and not adverse_decision_reached:
+                return False, "HOLD_LOSING_POSITION_NO_LOSS_CLOSE"
+            if not can_exit_at_loss:
+                return False, "HOLD_LOSING_POSITION_NO_LOSS_CLOSE"
         # Exits and HOLD are never blocked by entry limits
         if decision.action in ("HOLD", "CLOSE_LONG", "CLOSE_SHORT"):
             return True, "OK"
