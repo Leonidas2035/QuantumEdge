@@ -248,6 +248,7 @@ class UsageLedger:
         since_utc: str | None = None,
         transport: str | None = None,
         model_provider_id: str | None = None,
+        session_hours: float | None = None,
     ) -> dict[str, Any]:
         rows = self.fetch_usage_rows(
             since_utc=since_utc,
@@ -261,7 +262,15 @@ class UsageLedger:
                 "local_requests_count": 0,
                 "cloud_requests_count": 0,
                 "local_cache_read_tokens": 0,
+                "local_kv_reuse_pct": 0.0,
+                "cloud_provider_input_tokens": 0,
+                "cloud_cache_read_tokens": 0,
+                "cloud_cache_hit_pct": 0.0,
+                "cloud_visible_output_tokens": 0,
+                "cloud_thinking_tokens": 0,
                 "cloud_iecu": 0.0,
+                "cloud_iecu_total": 0.0,
+                "cloud_iecu_per_hour": 0.0,
                 "est_direct_api_usd": 0.0,
             }
 
@@ -278,11 +287,40 @@ class UsageLedger:
 
         sum_in = sum(int(r["provider_input_tokens"]) for r in native_ok)
         sum_cache = sum(int(r["cache_read_tokens"] or 0) for r in native_ok)
+        local_in = sum(int(r["provider_input_tokens"]) for r in local_native_ok)
         local_cache_read = sum(int(r["cache_read_tokens"] or 0) for r in local_native_ok)
+        cloud_in = sum(int(r["provider_input_tokens"]) for r in cloud_native_ok)
+        cloud_cache_read = sum(int(r["cache_read_tokens"] or 0) for r in cloud_native_ok)
+        cloud_vis_out = sum(int(r["output_tokens"] or 0) for r in cloud_native_ok)
+        cloud_think = sum(int(r["thinking_tokens"] or 0) for r in cloud_native_ok)
         sum_out = sum(int(r["output_tokens"] or 0) for r in native_ok)
         sum_think = sum(int(r["thinking_tokens"] or 0) for r in native_ok)
         cloud_iecu = sum(float(r["iecu"]) for r in cloud_native_ok if r["iecu"] is not None)
         sum_iecu = sum(float(r["iecu"]) for r in native_ok if r["iecu"] is not None)
+
+        cloud_cache_hit_pct = (
+            round((cloud_cache_read / max(cloud_in, 1)) * 100.0, 2) if cloud_in > 0 else 0.0
+        )
+        local_kv_reuse_pct = (
+            round((local_cache_read / max(local_in, 1)) * 100.0, 2) if local_in > 0 else 0.0
+        )
+
+        # Elapsed hours for cloud_iecu_per_hour
+        if session_hours is not None and float(session_hours) > 0.0:
+            eff_hours = float(session_hours)
+        elif len(cloud_native_ok) >= 2:
+            from datetime import datetime
+
+            try:
+                t_first = datetime.fromisoformat(str(cloud_native_ok[0]["ts_utc"]))
+                t_last = datetime.fromisoformat(str(cloud_native_ok[-1]["ts_utc"]))
+                span_s = max(60.0, (t_last - t_first).total_seconds())
+                eff_hours = span_s / 3600.0
+            except Exception:
+                eff_hours = 1.0
+        else:
+            eff_hours = 1.0
+        cloud_iecu_per_hour = round(cloud_iecu / max(eff_hours, 1e-6), 2)
 
         cache_hits = sum(1 for r in native_ok if int(r["cache_read_tokens"] or 0) > 0)
         cache_token_fraction = (sum_cache / sum_in) if sum_in > 0 else 0.0
@@ -314,11 +352,19 @@ class UsageLedger:
             "sum_provider_input_tokens": sum_in,
             "sum_cache_read_tokens": sum_cache,
             "local_cache_read_tokens": local_cache_read,
+            "local_kv_reuse_pct": local_kv_reuse_pct,
+            "cloud_provider_input_tokens": cloud_in,
+            "cloud_cache_read_tokens": cloud_cache_read,
+            "cloud_cache_hit_pct": cloud_cache_hit_pct,
+            "cloud_visible_output_tokens": cloud_vis_out,
+            "cloud_thinking_tokens": cloud_think,
             "sum_fresh_input_tokens": max(0, sum_in - sum_cache),
             "sum_output_tokens": sum_out,
             "sum_thinking_tokens": sum_think,
             "sum_iecu": round(sum_iecu, 2),
             "cloud_iecu": round(cloud_iecu, 2),
+            "cloud_iecu_total": round(cloud_iecu, 2),
+            "cloud_iecu_per_hour": cloud_iecu_per_hour,
             "est_direct_api_usd": round(sum(estimate_direct_api_usd(r["model_provider_id"], r["iecu"]) or 0.0 for r in rows), 6),
             "cache_token_fraction": round(cache_token_fraction, 4),
             "cache_request_hit_rate": round(cache_req_hit_rate, 4),

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -495,6 +496,254 @@ class SnapshotStore:
 
 
 _SP_TOKEN_ESTIMATOR: Any = None
+
+
+def estimate_sp_tokens_pessimistic(text: str) -> int:
+    """Pessimistic SentencePiece estimator (split_digits=True: each digit & symbol = 1 token)."""
+    if not text:
+        return 0
+    toks = 0
+    for m in re.finditer(r"[0-9]|[A-Za-z_]+|[^\sA-Za-z0-9_]", text):
+        s = m.group(0)
+        toks += 1 if len(s) == 1 else max(1, (len(s) + 3) // 4)
+    return toks
+
+
+def format_flow_v1_line(
+    symbol: str,
+    ctx: Mapping[str, Any] | None = None,
+    *,
+    flow_obj: Any | None = None,
+) -> str:
+    """Render canonical V5 FLOW_V1 wire line (~91 SP)."""
+    from quantum_edge_core.contracts.optimization import MicrostructureFlowV1
+
+    if isinstance(flow_obj, MicrostructureFlowV1):
+        return flow_obj.to_compact_prompt_line()
+    micro = (ctx or {}).get("microstructure_and_liquidity") or {}
+    of = micro.get("orderflow") or {}
+    metrics = of.get("metrics") if isinstance(of.get("metrics"), Mapping) else {}
+    src = flow_obj if isinstance(flow_obj, Mapping) else {**metrics, **of}
+    vpin_pct = float(src.get("vpin_pct") if src.get("vpin_pct") is not None else 50.0)
+    vpin_pct = max(0.0, min(100.0, vpin_pct))
+    tier = str(src.get("vpin_tier") or ("H" if vpin_pct >= 85.0 else ("M" if vpin_pct >= 50.0 else "L")))
+    if tier not in ("L", "M", "H"):
+        tier = "M"
+    abs_side = str(src.get("absorption_side") or "NONE").upper()
+    if abs_side not in ("NONE", "BID", "ASK"):
+        abs_side = "NONE"
+    model = MicrostructureFlowV1(
+        symbol=str(symbol).upper(),
+        signal_feed_source="BINGX_MAINNET_WS",
+        ofi5_z=float(src.get("ofi5_z") or 0.0),
+        imbalance_weighted=max(
+            -1.0, min(1.0, float(src.get("imbalance_weighted", src.get("imbalance", 0.0)) or 0.0))
+        ),
+        cvd_usd_5m=float(src.get("cvd_usd_5m", src.get("cvd_usd_window", 0.0)) or 0.0),
+        cvd_ratio_60s=max(-1.0, min(1.0, float(src.get("cvd_ratio_60s") or 0.0))),
+        cvd_z_5m=float(src.get("cvd_z_5m", src.get("z_cvd_5m", 0.0)) or 0.0),
+        vpin_pct=vpin_pct,
+        vpin_tier=tier,  # type: ignore[arg-type]
+        hawkes_ratio=max(0.0, float(src.get("hawkes_ratio") or 1.0)),
+        absorption_score=max(0.0, min(1.0, float(src.get("absorption_score") or 0.0))),
+        absorption_side=abs_side,  # type: ignore[arg-type]
+        nearest_bid_wall_px=src.get("nearest_bid_wall_px"),
+        nearest_bid_wall_age_sec=src.get("nearest_bid_wall_age_sec"),
+        nearest_ask_wall_px=src.get("nearest_ask_wall_px"),
+        nearest_ask_wall_age_sec=src.get("nearest_ask_wall_age_sec"),
+    )
+    return model.to_compact_prompt_line()
+
+
+def format_feat_v1_line(
+    symbol: str,
+    feat_obj: Any | None = None,
+    ctx: Mapping[str, Any] | None = None,
+    *,
+    btc_4h_bps: float | None = None,
+) -> str:
+    """Render canonical V5 FEAT_V1 wire line (~83 SP)."""
+    micro = (ctx or {}).get("microstructure_and_liquidity") or {}
+    mf = micro.get("market_features") or {}
+    if isinstance(feat_obj, Mapping):
+        src = {**mf, **feat_obj}
+    elif feat_obj is not None and hasattr(feat_obj, "model_dump"):
+        src = {**mf, **feat_obj.model_dump()}
+    else:
+        src = dict(mf)
+    derivs = (ctx or {}).get("derivatives") or {}
+    oi = src.get("oi_current", derivs.get("open_interest"))
+    oi_str = f"{float(oi) / 1e6:.1f}M" if oi is not None and float(oi) > 0 else "NA"
+    d1h = src.get("oi_delta_1h_pct")
+    d4h = src.get("oi_delta_4h_pct")
+    quad = str(src.get("oi_price_quadrant") or "NEUTRAL")
+    fz = float(src.get("funding_z", derivs.get("funding_z", 0.0)) or 0.0)
+    real_oi = "Y" if bool(src.get("liqmap_used_real_oi", False)) else "N"
+    beta = float(src.get("beta_to_btc", 1.0) or 1.0)
+    corr = float(src.get("corr_to_btc", 0.0) or 0.0)
+    ra4h = float(src.get("resid_alpha_4h_bps", 0.0) or 0.0)
+    b4 = float(btc_4h_bps if btc_4h_bps is not None else (src.get("btc_4h_bps") or 0.0))
+    return (
+        f"FEAT_V1|{str(symbol).upper()}"
+        f"|oi={oi_str}"
+        f"|d1h={f'{float(d1h):+.1f}%' if d1h is not None else 'NA'}"
+        f"|d4h={f'{float(d4h):+.1f}%' if d4h is not None else 'NA'}"
+        f"|quad={quad}"
+        f"|fz={fz:+.1f}"
+        f"|real_oi={real_oi}"
+        f"|b={beta:.2f}"
+        f"|c={corr:.2f}"
+        f"|ra4h={ra4h:+.0f}"
+        f"|btc4h={b4:+.0f}"
+    )
+
+
+def format_forecast_v1_line(symbol: str, forecast: Any | None = None) -> str:
+    """Render canonical V5 FORECAST_V1 wire line (~122 SP)."""
+    if forecast is None:
+        return f"FORECAST_V1|{str(symbol).upper()}|15m|reg=NA|vol=NA|q=NA|tb=NA|mfe=NA|mae=NA|aci=NA"
+    fc = forecast.model_dump() if hasattr(forecast, "model_dump") else dict(forecast)
+    rp = fc.get("regime_probs") or {}
+    q = fc.get("return_quantiles_bps") or {}
+    bp = fc.get("barrier_probs") or {}
+    mfe = fc.get("expected_mfe_bps") or {}
+    mae = fc.get("expected_mae_bps") or {}
+    aci = fc.get("aci_interval_bps") or fc.get("conformal_interval_bps")
+    vol = fc.get("cond_vol_bps", 0.0)
+    reg_s = f"{float(rp.get('UP', 0.33)):.2f}/{float(rp.get('RANGE', 0.34)):.2f}/{float(rp.get('DOWN', 0.33)):.2f}"
+    q_s = f"{float(q.get('q10', 0.0)):+.0f}/{float(q.get('q50', 0.0)):+.0f}/{float(q.get('q90', 0.0)):+.0f}"
+    tb_s = f"{float(bp.get('up_first', 0.33)):.2f}/{float(bp.get('down_first', 0.33)):.2f}/{float(bp.get('neither', 0.34)):.2f}"
+    mfe_s = f"{float(mfe.get('q50', 0.0)):.0f}/{float(mfe.get('q90', 0.0)):.0f}"
+    mae_s = f"{float(mae.get('q50', 0.0)):.0f}/{float(mae.get('q90', 0.0)):.0f}"
+    if isinstance(aci, (list, tuple)) and len(aci) == 2:
+        aci_s = f"{float(aci[0]):+.0f},{float(aci[1]):+.0f}"
+    else:
+        aci_s = f"{float(q.get('q10', -20.0)):+.0f},{float(q.get('q90', 20.0)):+.0f}"
+    return (
+        f"FORECAST_V1|{str(symbol).upper()}|15m"
+        f"|reg={reg_s}"
+        f"|vol={float(vol):.0f}"
+        f"|q={q_s}"
+        f"|tb={tb_s}"
+        f"|mfe={mfe_s}"
+        f"|mae={mae_s}"
+        f"|aci={aci_s}"
+    )
+
+
+def format_scen_v1_line(symbol: str, scen: Any | None = None) -> str:
+    """Render canonical V5 SCEN_V1 wire line (~74 SP) from BarrierScenarioV2 or SymbolScenariosV1."""
+    sym_u = str(symbol).upper()
+    if scen is None:
+        return f"SCEN_V1|{sym_u}|L:NA|S:NA|best=NONE|pass=N"
+    if hasattr(scen, "long_eval") and hasattr(scen, "short_eval"):
+        le, se = scen.long_eval, scen.short_eval
+        l_rec = "LIM" if str(le.recommended_order_type).upper().startswith("LIM") else "MKT"
+        s_rec = "LIM" if str(se.recommended_order_type).upper().startswith("LIM") else "MKT"
+        l_tau = getattr(le, "expected_hold_hours", 1.0)
+        s_tau = getattr(se, "expected_hold_hours", 1.0)
+        l_ptp = getattr(le, "p_hit_tp", getattr(le, "p_win", 0.5))
+        s_ptp = getattr(se, "p_hit_tp", getattr(se, "p_win", 0.5))
+        best_side, best_rec, best_ev, best_pass = (
+            ("L", l_rec, float(le.best_ev_bps), bool(le.passes_ev_floor))
+            if float(le.best_ev_bps) >= float(se.best_ev_bps)
+            else ("S", s_rec, float(se.best_ev_bps), bool(se.passes_ev_floor))
+        )
+        return (
+            f"SCEN_V1|{sym_u}"
+            f"|L:{l_rec},ev={float(le.best_ev_bps):+.1f},pTP={float(l_ptp):.2f},tau={float(l_tau):.1f}h"
+            f"|S:{s_rec},ev={float(se.best_ev_bps):+.1f},pTP={float(s_ptp):.2f},tau={float(s_tau):.1f}h"
+            f"|best={best_side}:{best_rec}({best_ev:+.1f})"
+            f"|pass={'Y' if best_pass else 'N'}"
+        )
+    if isinstance(scen, Mapping):
+        l_ev = float(scen.get("ev_long_bps", 0.0))
+        s_ev = float(scen.get("ev_short_bps", 0.0))
+        best_side, best_ev = ("L", l_ev) if l_ev >= s_ev else ("S", s_ev)
+        return (
+            f"SCEN_V1|{sym_u}"
+            f"|L:LIM,ev={l_ev:+.1f},pTP=.50,tau=1.0h"
+            f"|S:LIM,ev={s_ev:+.1f},pTP=.50,tau=1.0h"
+            f"|best={best_side}:LIM({best_ev:+.1f})"
+            f"|pass={'Y' if best_ev >= 8.0 else 'N'}"
+        )
+    # Single BarrierScenarioV2
+    d_tag = "L" if str(getattr(scen, "direction", "LONG")).upper() == "LONG" else "S"
+    rec = "LIM" if str(getattr(scen, "recommended_order_type", "LIMIT")).upper().startswith("LIM") else "MKT"
+    return (
+        f"SCEN_V1|{sym_u}"
+        f"|{d_tag}:{rec},ev={float(scen.best_ev_bps):+.1f},pTP={float(scen.p_hit_tp):.2f},tau={float(scen.expected_hold_hours):.1f}h"
+        f"|best={d_tag}:{rec}({float(scen.best_ev_bps):+.1f})"
+        f"|pass={'Y' if scen.passes_ev_floor else 'N'}"
+    )
+
+
+def format_liqmap_src_line(symbol: str, liq: Mapping[str, Any] | None, *, mmr: float = 0.005) -> str:
+    """Render canonical V5 LIQMAP_SRC wire line (~84 SP)."""
+    sym_u = str(symbol).upper()
+    lm = liq or {}
+    used_oi = "Y" if bool(lm.get("used_real_oi", False)) else "N"
+    eff_mmr = float((lm.get("meta") or {}).get("tier1_mmr", mmr))
+
+    def _fz(zone: Any, skew: float | None = None) -> str:
+        if not isinstance(zone, Mapping):
+            return "NA"
+        tier_raw = str(zone.get("pava_tier") or "")
+        tier = "T1" if "TIER1" in tier_raw else ("T2" if "TIER2" in tier_raw else "T3")
+        conf = zone.get("calibrated_confidence", zone.get("confidence"))
+        conf_s = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else "NA"
+        sk_s = f",sk={skew:+.2f}" if skew is not None else ""
+        return f"{float(zone['price']):g}({float(zone.get('dist_pct', 0.0)):+.2f}%,{tier},{conf_s}{sk_s})"
+
+    sk_val = lm.get("liq_skew")
+    sk_f = float(sk_val) if isinstance(sk_val, (int, float)) else None
+    swp = str(lm.get("sweep_reclaim_signal") or "NONE")
+    return (
+        f"LIQMAP_SRC|{sym_u}"
+        f"|src=SYNTH_V2(oi={used_oi},mmr={eff_mmr:.3f})"
+        f"|L={_fz(lm.get('nearest_long_liq'), sk_f)}"
+        f"|S={_fz(lm.get('nearest_short_liq'))}"
+        f"|swp={swp}"
+    )
+
+
+def format_risk_brief_line(
+    symbol: str,
+    side: str,
+    order_type: str,
+    *,
+    entry_px: float,
+    sl_px: float,
+    eff_sl_px: float,
+    tp_px: float,
+    liq_px: float,
+    c_win_bps: float,
+    c_lose_bps: float,
+    net_r: float,
+    ev_ok: bool,
+    qty: float,
+    margin_vst: float,
+    leverage: int,
+) -> str:
+    """Render canonical V5 RISK_BRIEF wire line (~108 SP) for CPU Adversarial Critic (:8082)."""
+    s_tag = "L" if str(side).upper().startswith("L") else "S"
+    o_tag = "LIM" if str(order_type).upper().startswith("LIM") else "MKT"
+    sl_bps = abs(sl_px - entry_px) / max(entry_px, 1e-9) * 10_000.0
+    esl_bps = abs(eff_sl_px - entry_px) / max(entry_px, 1e-9) * 10_000.0
+    tp_bps = abs(tp_px - entry_px) / max(entry_px, 1e-9) * 10_000.0
+    liq_bps = abs(liq_px - entry_px) / max(entry_px, 1e-9) * 10_000.0
+    return (
+        f"RISK_BRIEF|{str(symbol).upper()}:{s_tag}|{o_tag}"
+        f"|e={entry_px:g}"
+        f"|sl={sl_px:g}({sl_bps:.0f})"
+        f"|eSL={eff_sl_px:g}({esl_bps:.0f})"
+        f"|tp={tp_px:g}({tp_bps:.0f})"
+        f"|liq={liq_px:g}({liq_bps:.0f})"
+        f"|cW={c_win_bps:.0f}|cL={c_lose_bps:.0f}"
+        f"|netR={net_r:.2f}"
+        f"|evOK={'Y' if ev_ok else 'N'}"
+        f"|qty={qty:g}|m={margin_vst:.1f}|{int(leverage)}x"
+    )
 
 
 def _estimate_sp_tokens_cached(text: str) -> int:
@@ -2010,10 +2259,13 @@ class PrefixContextAssembler:
                 "spr_bps": snap.get("spread_bps"),
                 "of_imb10": (micro.get("orderflow") or {}).get("imbalance"),
                 "cvd": (micro.get("orderflow") or {}).get("cvd_or_delta"),
-                "comp_sig": (micro.get("composite_signal") or {}).get("signal"),
-                "comp_score": (micro.get("composite_signal") or {}).get("score"),
                 "funding": (ctx.get("derivatives") or {}).get("funding_rate"),
             }
+            comp_sec = micro.get("composite_signal") or {}
+            if comp_sec.get("signal") is not None:
+                row["comp_sig"] = comp_sec.get("signal")
+            if comp_sec.get("score") is not None:
+                row["comp_score"] = comp_sec.get("score")
             if not isinstance(fc_fmt, str):
                 row["forecast"] = fc_fmt
             p2_parts.append(
@@ -2159,6 +2411,173 @@ class PrefixContextAssembler:
         p2_parts.append("OUTPUT_CONTRACT: Return ONLY valid JSON matching STAGE2_SCHEMA.")
         return self._finalize(p1_slow, "\n".join(p2_parts), images, ResyncMode.CACHE_HIT)
 
+    def _build_v5_p1_macro(
+        self,
+        bundle: Any,
+        *,
+        bucket: int,
+    ) -> str:
+        """Byte-stable 4h V5 P1 macro block (~1,000-1,500 SP across 7 pairs; zero dynamic timestamps)."""
+        from quantum_edge_core.execution.analytics_enricher import closed_analytics_bars
+
+        cutoff_ms = float(bucket * 14_400_000)
+        lines: list[str] = ["=== P1_4H_MACRO_V5 ==="]
+        for sym in sorted(bundle.contexts_by_symbol.keys()):
+            ohlcv = (bundle.contexts_by_symbol[sym].get("ohlcv_by_tf") or {})
+            for tf in ("4h", "1d"):
+                step = 14_400_000 if tf == "4h" else 86_400_000
+                bars = closed_analytics_bars(ohlcv.get(tf) or [], step, now_ms=cutoff_ms)
+                if bars:
+                    prof = self.serializer.build_structural_profile(tf, bars)
+                    lines.append(
+                        f"MACRO|{sym}|{tf}|" + self.serializer.encode_structural_profile_wire(prof)
+                    )
+        return "\n".join(lines)
+
+    def assemble_v5_stage1(
+        self,
+        *,
+        bundle: Any,
+        forecasts_by_symbol: Mapping[str, Any] | None = None,
+        flow_by_symbol: Mapping[str, Any] | None = None,
+        account_risk_ctx: Mapping[str, Any] | None = None,
+        current_seq: int = 0,
+        regime_signature: str = "DEFAULT",
+        now_ts: float | None = None,
+    ) -> AssembledPrompt:
+        """Canonical V5 Stage-1 assembler:
+        - P0 (build_p0_v5_prefix) >= 4,096 SP, byte-stable
+        - P0 + P1 strictly in [4,096, 7,500] SP with zero P1 -> P2 spillover
+        - P2_S1 <= 3,200 SP (7 pairs x FLOW+FEAT+FORECAST+SCEN + header; ZERO comp_sig:null, ZERO DELTA_BPS_V1!)
+        """
+        from quantum_edge_core.orchestrator.prompts import build_p0_v5_prefix
+
+        ts_val = time.time() if now_ts is None else float(now_ts)
+        bucket = int(ts_val // 14_400)
+        p0_v5 = build_p0_v5_prefix()
+        if self._macro_bucket != bucket or not self._macro_text.startswith("=== P1_4H_MACRO_V5 ==="):
+            self._macro_text = self._build_v5_p1_macro(bundle, bucket=bucket)
+            self._macro_bucket = bucket
+        p1_v5 = self._macro_text
+        # Hard guard: keep P0+P1 <= 7,500 SP strictly without pushing lines into P2
+        p0_tok = estimate_sp_tokens_pessimistic(p0_v5 + "\n")
+        if p0_tok + estimate_sp_tokens_pessimistic(p1_v5) > 7500:
+            rem = max(0, 7500 - p0_tok)
+            kept: list[str] = []
+            for ln in p1_v5.splitlines():
+                lt = estimate_sp_tokens_pessimistic(ln + "\n")
+                if rem - lt < 0:
+                    break
+                kept.append(ln)
+                rem -= lt
+            p1_v5 = "\n".join(kept)
+
+        btc_line = format_btc_leader_line(getattr(bundle, "market_leader", None))
+        ext_line = format_external_advisory_line(getattr(bundle, "external_advisory", None))
+        acc_risk = account_risk_ctx if account_risk_ctx is not None else getattr(bundle, "account_risk_ctx", None)
+        acc_line = format_acc_risk_wire(acc_risk) if isinstance(acc_risk, Mapping) and acc_risk else "ACC_RISK|eq=NA|dd=0%"
+        btc_4h_bps = float((getattr(bundle, "market_leader", None) or {}).get("chg_4h_bps") or 0.0)
+
+        p2_lines: list[str] = ["=== P2_V5_STAGE1 ==="]
+        if btc_line:
+            p2_lines.append(btc_line)
+        if ext_line:
+            p2_lines.append(ext_line)
+        p2_lines.append(acc_line)
+
+        for sym in sorted(bundle.contexts_by_symbol.keys()):
+            ctx = bundle.contexts_by_symbol[sym]
+            p2_lines.append(format_flow_v1_line(sym, ctx, flow_obj=(flow_by_symbol or {}).get(sym)))
+            feat_obj = (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
+            p2_lines.append(format_feat_v1_line(sym, feat_obj, ctx, btc_4h_bps=btc_4h_bps))
+            p2_lines.append(format_forecast_v1_line(sym, (forecasts_by_symbol or {}).get(sym)))
+            p2_lines.append(format_scen_v1_line(sym, (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)))
+
+        p2_v5 = "\n".join(p2_lines)
+        p0_hash = hashlib.sha256(p0_v5.encode("utf-8")).hexdigest()[:16]
+        p1_hash = hashlib.sha256(p1_v5.encode("utf-8")).hexdigest()[:16]
+        prefix_hash = hashlib.sha256((p0_v5 + "\n" + p1_v5).encode("utf-8")).hexdigest()[:16]
+        context_hash = hashlib.sha256((prefix_hash + "\n" + p2_v5).encode("utf-8")).hexdigest()[:16]
+        return AssembledPrompt(
+            p0_static=p0_v5,
+            p1_slow=p1_v5,
+            p2_dynamic=p2_v5,
+            images=[],
+            prefix_hash=prefix_hash,
+            p0_prefix_hash=p0_hash,
+            p1_context_hash=p1_hash,
+            context_hash=context_hash,
+            resync_mode=ResyncMode.CACHE_HIT if current_seq > 0 else ResyncMode.RESYNC,
+            estimated_p2_tokens=estimate_sp_tokens_pessimistic(p2_v5),
+        )
+
+    def assemble_v5_stage2(
+        self,
+        *,
+        bundle: Any,
+        candidate_symbol: str,
+        forecast: Any | None = None,
+        flow_obj: Any | None = None,
+        account_risk_ctx: Mapping[str, Any] | None = None,
+        now_ts: float | None = None,
+    ) -> AssembledPrompt:
+        """Canonical V5 Stage-2 assembler: 1 pair x 6 wire lines + L2_TOP15 + 25-bar OHLCV_TICK_V1 (>= 2,050 SP)."""
+        from quantum_edge_core.orchestrator.prompts import build_p0_v5_prefix
+
+        ts_val = time.time() if now_ts is None else float(now_ts)
+        bucket = int(ts_val // 14_400)
+        p0_v5 = build_p0_v5_prefix()
+        if self._macro_bucket != bucket or not self._macro_text.startswith("=== P1_4H_MACRO_V5 ==="):
+            self._macro_text = self._build_v5_p1_macro(bundle, bucket=bucket)
+            self._macro_bucket = bucket
+        p1_v5 = self._macro_text
+        sym = candidate_symbol.upper()
+        ctx = bundle.contexts_by_symbol[sym]
+        micro = ctx.get("microstructure_and_liquidity") or {}
+        btc_4h_bps = float((getattr(bundle, "market_leader", None) or {}).get("chg_4h_bps") or 0.0)
+        acc_risk = account_risk_ctx if account_risk_ctx is not None else getattr(bundle, "account_risk_ctx", None)
+
+        p2_lines: list[str] = [f"=== P2_V5_STAGE2|{sym} ==="]
+        if isinstance(acc_risk, Mapping) and acc_risk:
+            p2_lines.append(format_acc_risk_wire(acc_risk))
+        p2_lines.append(format_flow_v1_line(sym, ctx, flow_obj=flow_obj))
+        p2_lines.append(format_feat_v1_line(sym, (getattr(bundle, "features_by_symbol", None) or {}).get(sym), ctx, btc_4h_bps=btc_4h_bps))
+        p2_lines.append(format_forecast_v1_line(sym, forecast))
+        p2_lines.append(format_scen_v1_line(sym, (getattr(bundle, "scenarios_by_symbol", None) or {}).get(sym)))
+        levels = ctx.get("structural_levels") or micro.get("structural_levels") or {}
+        p2_lines.append(
+            format_struct_v1_line(
+                sym,
+                levels.get("vwap_metrics") or {},
+                levels.get("avwap_lock"),
+                levels.get("vbp_swings") or {},
+                levels.get("hedge_trigger_bps"),
+            )
+            + (f"|atr15={float(levels['atr_15m_bps']):.0f}" if levels.get("atr_15m_bps") is not None else "")
+        )
+        p2_lines.append(format_liqmap_src_line(sym, micro.get("liqmap")))
+        cand_text, images = serialize_stage2_candidate(
+            self.serializer, ctx, include_images=self.include_images, ohlcv_tail=25
+        )
+        p2_lines.append(cand_text)
+        p2_v5 = "\n".join(p2_lines)
+        p0_hash = hashlib.sha256(p0_v5.encode("utf-8")).hexdigest()[:16]
+        p1_hash = hashlib.sha256(p1_v5.encode("utf-8")).hexdigest()[:16]
+        prefix_hash = hashlib.sha256((p0_v5 + "\n" + p1_v5).encode("utf-8")).hexdigest()[:16]
+        context_hash = hashlib.sha256((prefix_hash + "\n" + p2_v5).encode("utf-8")).hexdigest()[:16]
+        return AssembledPrompt(
+            p0_static=p0_v5,
+            p1_slow=p1_v5,
+            p2_dynamic=p2_v5,
+            images=images,
+            prefix_hash=prefix_hash,
+            p0_prefix_hash=p0_hash,
+            p1_context_hash=p1_hash,
+            context_hash=context_hash,
+            resync_mode=ResyncMode.CACHE_HIT,
+            estimated_p2_tokens=estimate_sp_tokens_pessimistic(p2_v5),
+        )
+
     def observe_cache_result(
         self,
         cache_read_tokens: int | None,
@@ -2238,10 +2657,17 @@ __all__ = [
     "SnapshotStore",
     "THESIS_SCHEMA_SQL",
     "ThesisMemoryStore",
+    "estimate_sp_tokens_pessimistic",
     "format_acc_risk_wire",
+    "format_feat_v1_line",
+    "format_flow_v1_line",
+    "format_forecast_v1_line",
+    "format_liqmap_src_line",
     "format_lock_state_wire",
     "format_macro_global_v45",
     "format_p1_mac_v45",
     "format_pair_v2_wire",
+    "format_risk_brief_line",
+    "format_scen_v1_line",
     "format_trajectory_v1_line",
 ]

@@ -39,7 +39,7 @@ CMD=(
     --cache-type-k q8_0
     --cache-type-v q8_0
     --slot-prompt-similarity 0.50
-    --cache-ram 2048
+    --cache-ram 0
     --chat-template-kwargs '{"enable_thinking": false}'
     --metrics
     --no-webui

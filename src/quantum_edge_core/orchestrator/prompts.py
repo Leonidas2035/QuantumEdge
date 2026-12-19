@@ -157,6 +157,78 @@ def build_p0_static_prefix(extra_reference_playbook: str = "", *, persona: Liter
     return "\n\n".join(parts)
 
 
+def build_p0_v5_prefix() -> str:
+    """Byte-stable V5 P0 static constitution (>= 4,096 SP pessimistic, zero timestamps/UUIDs).
+
+    Covers: execution invariants, isolated-margin safety, all 7 canonical V5 wire formats,
+    Stage-0/1/2 gating discipline, and compact JSON output schemas.
+    """
+    schema_block = (
+        "## OUTPUT_SCHEMAS\n"
+        "STAGE1_SCHEMA="
+        + json.dumps(
+            _compact_json_schema(ScreeningDecisionV1.model_json_schema()),
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        + "\nSTAGE2_SCHEMA="
+        + json.dumps(
+            _compact_json_schema(TradeDecisionV2.model_json_schema()),
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    )
+    wire_spec = """## V5 CANONICAL WIRE FORMATS (SINGLE SOURCE OF TRUTH)
+1. FLOW_V1|<SYM>|ofi5=<+z>|imbW=<+w>|cvd5m=<+z>(<$k>)|vpin=<pct>(L/M/H)|hawk=<x>|wallB=<px(age)|NA>|wallA=<px(age)|NA>|abs=<BID|ASK|NONE>
+   - Mainnet WS Signal Feed ONLY (NEVER overwrite VST execution spread with Mainnet 0.35 bps).
+   - ofi5: L1-L5 MLOFI MAD z-score (dt<=2s, spoofing cancels to 0).
+   - imbW: distance-weighted USD L2 imbalance (top-20, kappa=0.08 bps^-1).
+   - cvd5m: rolling 5m USD CVD and MAD z-score (full trade tape, explicit cvd_source).
+   - vpin: 50 equal-dollar buckets percentile; H>=85% blocks passive counter-trend averaging.
+   - hawk: O(1) Hawkes trade arrival intensity ratio (beta=0.20, alpha/beta=0.65).
+   - wallB/wallA: nearest persistent L2 bid/ask wall price and age in seconds.
+   - abs: aggressive cluster absorbed by persistent wall (>=60s, disp<0.25 ATR5m).
+2. FEAT_V1|<SYM>|oi=<M>|d1h=<+%>|d4h=<+%>|quad=<LONG_BUILD|SHORT_COVER|SHORT_BUILD|LONG_CAP>|fz=<+z>|real_oi=<Y/N>|b=<b>|c=<c>|ra4h=<+bps>|btc4h=<+bps>
+   - 4-quadrant (dP, dOI) positioning taxonomy + 30d MAD-robust funding z-score.
+   - Strict timestamp inner-join for beta (b), correlation (c), and 4h residual alpha (ra4h).
+3. FORECAST_V1|<SYM>|15m|reg=<U/R/D>|vol=<bps>|q=<q10/q50/q90>|tb=<up/dn/ne>|mfe=<q50/q90>|mae=<q50/q90>|aci=<lo,hi>
+   - Causal StickyCausalHMM (15m/1h isolated), 50/50 GJR-GARCH + Log-HAR-RV volatility.
+   - 12 orthogonal features, regularized LGBM blended with Quantile Ridge + online DtACI interval.
+4. SCEN_V1|<SYM>|L:<LIM|MKT>,ev=<+bps>,pTP=<p>,tau=<h>h|S:<LIM|MKT>,ev=<+bps>,pTP=<p>,tau=<h>h|best=<L|S>:<TYPE>(<+bps>)|pass=<Y|N>
+   - Dimensionally coherent Crank-Nicolson backward Kolmogorov PDE (41x24 grid).
+   - Exact first-passage limit_fill_prob, e_tau_h funding cost, and asymmetric Maker/Taker fees.
+5. STRUCT_V1|<SYM>|vwD=<px>,s=<std>,z=<z>|avL=<px|NA>|poc=<px>,va=<val:vah>|swH=<px>,swL=<px>|atr15=<bps>|hTrig=<bps>
+   - Causal UTC-midnight Welford VWAP, volume-by-price POC/VAL/VAH, 1h swing highs/lows.
+6. LIQMAP_SRC|<SYM>|src=SYNTH_V2(oi=<Y/N>,mmr=<mmr>)|L=<px(dist%,tier,conf,sk)>|S=<px(dist%,tier,conf)>|swp=<NONE|BULL_SQUEEZE_SETUP|BEAR_SQUEEZE_SETUP>
+   - Exact per-symbol tier1_mmr via VenueProfile.calc_isolated_liquidation(), 24h half-life decay.
+   - Directional CLV + funding skew; volatility-normalized distance decay lambda_d=max(0.8%,0.65*ATR1d).
+7. RISK_BRIEF|<SYM>:<L|S>|<LIM|MKT>|e=<px>|sl=<px(bps)>|eSL=<px(bps)>|tp=<px(bps)>|liq=<px(bps)>|cW=<bps>|cL=<bps>|netR=<r>|evOK=<Y|N>|qty=<q>|m=<vst>|lev=<x>
+   - Deterministic pre-execution brief fed to CPU Adversarial Critic (:8082) with exact costed net R.
+
+## V5 EXECUTION, RISK & GATING DISCIPLINE
+- Stage-0 Pre-Filter: HOLD at 0 cloud tokens when max(best_ev_bps)<min_ev_floor, no invalidation breach, no dual-leg lock, and no hourly macro sync.
+- Stage-1 Screening (local-first): Respect valid HOLD blockers including EXHAUSTION_HIGH_MAE, NEGATIVE_EV_NET, SPREAD_EXCEEDS_EDGE, CONFLICTING_HTF_REGIME, NO_LIQ_ASYMMETRY, ACTIVE_POSITION_ON_TRACK.
+- Stage-2 Deep Drilldown: Trigger only on qualifying DRILL_DOWN edge, genuine dual-leg lock (Q_L>0 and Q_S>0), or invalidation_price breach; NEVER escalate healthy SINGLE_LEG positions.
+- Signal vs Execution Feed: VST spread (22-28 bps) governs execution sizing, order type, and SL floor; MainnetWS (0.35 bps) governs FLOW_V1 indicators only.
+- Venue Safety: REAL_TRADING=false strictly enforced; isolated margin only; mandatory reduceOnly=True on SL/TP exits; never cancel protective STOP_MARKET or TAKE_PROFIT_MARKET orders.
+- Sizing: 1R risk budgeting within CPPI drawdown limits; leverage bounded by min(venue_max, floor(1 / (MMR + close_fee + sl_dist/safety))).
+- Passive Execution: On wide-spread alts (>=12 bps) prefer LIMIT at structural retests; abort averaging if VPIN >= 85% (H).
+- Output Contract: Respond with compact valid JSON matching schema (<=350 visible output tokens). Zero markdown prose, zero tool calls.
+
+## V5 PLAYBOOK CHECKLIST (EVALUATE ONCE)
+1. Macro Check (P1): Confirm 4h/1d directional bias, BTC leader impulse, and Deribit/CoinGecko risk posture.
+2. Edge Check (FLOW_V1 + FEAT_V1 + FORECAST_V1 + SCEN_V1): Require net EV >= floor after spread, fees, slippage, and e_tau_h funding.
+3. Structure Check (STRUCT_V1 + LIQMAP_SRC): Place entry near POC/VWAP/wall support; place TP inside magnet; place SL outside invalidation and >= min_sl_bps.
+4. Trap Check (Counter-Thesis): Flag opposite absorption, hostile funding z-score, VPIN>=85% toxicity, or path wall blocking target.
+5. Management Check: Hold winners to TP/ratchet; reduce/close immediately on invalidation_price breach when hedge EV is negative."""
+    parts = [
+        SYSTEM_PROMPT_P0_CORE.strip(),
+        wire_spec.strip(),
+        schema_block,
+    ]
+    return "\n\n".join(parts)
+
+
 __all__ = [
     "CANONICAL_FEW_SHOT_EXAMPLES",
     "HERMES_CORE_DNA_V5",
@@ -166,6 +238,7 @@ __all__ = [
     "SYSTEM_PROMPT_P0_V45",
     "build_p0_static_prefix",
     "build_p0_v45_constitution",
+    "build_p0_v5_prefix",
 ]
 
 

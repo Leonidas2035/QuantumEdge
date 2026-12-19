@@ -1516,6 +1516,79 @@ def parse_structured_model_json(raw_text: str, model_cls: type[ModelT]) -> Model
     return model_cls.model_validate_json(stripped)
 
 
+def evaluate_stage0_prefilter(
+    scenarios_by_symbol: Mapping[str, Any] | None,
+    open_positions: Sequence[Mapping[str, Any]] | None,
+    lock_snapshots_map: Mapping[str, Any] | None,
+    invalidated_symbols: set[Any] | None,
+    *,
+    min_ev_floor_bps: float = 8.0,
+    force_macro_sync: bool = False,
+) -> tuple[bool, float, str]:
+    """DR v2 Stage-0 Deterministic Pre-Filter (0 LLM tokens).
+
+    Returns ``(should_hold, max_best_ev_bps, reason)``.
+    Holds immediately when ALL hold:
+      (a) max(best_ev_bps) < min_ev_floor_bps
+      (b) no open position has breached invalidation_price
+      (c) no symbol holds a genuine dual-leg lock (long_qty > 0 and short_qty > 0)
+      (d) no hourly force_macro_sync boundary is due
+    """
+    max_ev = -1e9
+    has_scen = False
+    for scen in (scenarios_by_symbol or {}).values():
+        if scen is None:
+            continue
+        if hasattr(scen, "long_eval") and hasattr(scen, "short_eval"):
+            cand_ev = max(float(scen.long_eval.best_ev_bps), float(scen.short_eval.best_ev_bps))
+        elif hasattr(scen, "best_ev_bps"):
+            cand_ev = float(scen.best_ev_bps)
+        elif isinstance(scen, Mapping):
+            cand_ev = max(float(scen.get("ev_long_bps", -1e9)), float(scen.get("ev_short_bps", -1e9)))
+        else:
+            continue
+        if math.isfinite(cand_ev):
+            has_scen = True
+            max_ev = max(max_ev, cand_ev)
+    if not has_scen:
+        max_ev = 0.0
+
+    if force_macro_sync:
+        return False, max_ev, "FORCE_MACRO_SYNC"
+    if invalidated_symbols:
+        return False, max_ev, "INVALIDATION_BREACHED"
+
+    by_sym_sides: dict[str, dict[str, float]] = {}
+    for p in open_positions or ():
+        if not isinstance(p, Mapping):
+            continue
+        sym = str(p.get("symbol") or "").upper()
+        side = str(p.get("positionSide") or p.get("side") or "").upper()
+        qty = float(p.get("contracts") or p.get("qty") or 0.0)
+        if sym and qty > 0.0:
+            slot = by_sym_sides.setdefault(sym, {"LONG": 0.0, "SHORT": 0.0})
+            if "LONG" in side:
+                slot["LONG"] += qty
+            elif "SHORT" in side:
+                slot["SHORT"] += qty
+    if any(s["LONG"] > 0.0 and s["SHORT"] > 0.0 for s in by_sym_sides.values()):
+        return False, max_ev, "GENUINE_DUAL_LEG_LOCK"
+
+    for snap in (lock_snapshots_map or {}).values():
+        if snap is None:
+            continue
+        get = (lambda k, d=None: snap.get(k, d)) if isinstance(snap, Mapping) else (lambda k, d=None: getattr(snap, k, d))
+        l_q = float(get("long_qty", 0.0) or 0.0)
+        s_q = float(get("short_qty", 0.0) or 0.0)
+        st = str(get("state", "FLAT") or "FLAT").upper()
+        if (l_q > 0.0 and s_q > 0.0) or st not in ("FLAT", "FL", "SINGLE_LEG"):
+            return False, max_ev, "GENUINE_DUAL_LEG_LOCK"
+
+    if max_ev < float(min_ev_floor_bps):
+        return True, max_ev, "DETERMINISTIC_PREFILTER_HOLD"
+    return False, max_ev, "EV_ABOVE_FLOOR"
+
+
 def select_stage2_lock_escalation(
     lock_snapshots: Mapping[str, Any] | None,
     *,
@@ -1525,11 +1598,13 @@ def select_stage2_lock_escalation(
     btc_impulse_conflict: bool = False,
     history: dict[str, tuple[str | None, int, bool, bool, float]] | None = None,
     lock_escalation_cooldown_ms: int = 300_000,
+    invalidation_breached_symbols: set[str] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Independent Stage-2 lock trigger (breaks 6/6 legs paralysis regardless of LEGS_AVAIL)."""
+    """Independent Stage-2 lock trigger (BUG-14 fix: ONLY genuine dual-leg locks or invalidation breaches)."""
     if not lock_snapshots:
         return None, None
     ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    inv_syms = {str(s).upper() for s in (invalidation_breached_symbols or set())}
     triggered = []
     for sym, snap in sorted(lock_snapshots.items()):
         if snap is None:
@@ -1537,6 +1612,13 @@ def select_stage2_lock_escalation(
         get = (lambda k, d=None: snap.get(k, d)) if isinstance(snap, Mapping) else (lambda k, d=None: getattr(snap, k, d))
         state = str(get("state", "FLAT") or "FLAT").upper()
         if state in ("FLAT", "FL"):
+            continue
+        key = str(sym).upper()
+        l_q = float(get("long_qty", 0.0) or 0.0)
+        s_q = float(get("short_qty", 0.0) or 0.0)
+        is_dual_leg = (l_q > 0.0 and s_q > 0.0) or state not in ("SINGLE_LEG",)
+        # Never escalate healthy SINGLE_LEG positions to cloud Stage-2 (BUG-14)
+        if not is_dual_leg and key not in inv_syms:
             continue
         exp_ms = get("policy_expires_at_ms", 0) or 0
         bank_avail = float(get("realized_bank_avail_vst", 0.0) or 0.0)
@@ -1596,6 +1678,8 @@ class DeterministicTradingOrchestrator:
         venue_profile: VenueProfile | None = None,
         scenario_engine: ScenarioEngine | None = None,
         enable_scenario_ev_pre_filter: bool = True,
+        enable_stage0_prefilter: bool = True,
+        stage0_min_ev_floor_bps: float | None = None,
         local_transport: LocalLlamaCppTransport | LLMTransport | None = None,
         dual_local_router: Any | None = None,
         enable_local_stage1: bool = True,
@@ -1642,6 +1726,13 @@ class DeterministicTradingOrchestrator:
         self.scalp_tp_vst = scalp_tp_vst
         self.min_ev_floor_bps = min_ev_floor_bps
         self.enable_scenario_ev_pre_filter = bool(enable_scenario_ev_pre_filter)
+        self.enable_stage0_prefilter = bool(enable_stage0_prefilter)
+        self.stage0_min_ev_floor_bps = (
+            float(min_ev_floor_bps) if stage0_min_ev_floor_bps is None else float(stage0_min_ev_floor_bps)
+        )
+        self.stage0_prefilter_holds_total: int = 0
+        self.stage1_cycles_total: int = 0
+        self.stage1_escalations_total: int = 0
         self.local_transport = local_transport
         self.dual_local_router = dual_local_router
         self.enable_local_stage1 = bool(enable_local_stage1)
@@ -1881,6 +1972,59 @@ class DeterministicTradingOrchestrator:
             account_risk_ctx=getattr(bundle, "account_risk_ctx", None),
         )
 
+        # === STAGE 0: Deterministic Pre-Filter (0 LLM tokens, 0.0 IECU) ===
+        if self.enable_stage0_prefilter and scenarios_map:
+            s0_hold, s0_max_ev, s0_reason = evaluate_stage0_prefilter(
+                scenarios_map,
+                scoped_vst.get("open_positions") or [],
+                getattr(scoped_bundle, "lock_snapshots", None),
+                invalidated_symbols,
+                min_ev_floor_bps=self.stage0_min_ev_floor_bps,
+                force_macro_sync=force_macro_sync,
+            )
+            if s0_hold:
+                self.stage0_prefilter_holds_total += 1
+                fallback_sym = next(iter(scoped_bundle.contexts_by_symbol.keys()), "BTCUSDT")
+                s0_dec = TradeDecisionV2(
+                    regime_read=f"Stage-0 pre-filter hold: max EV {s0_max_ev:+.1f} bps < floor {self.stage0_min_ev_floor_bps:.1f} bps.",
+                    primary_edge="Zero cloud tokens burned when no pair clears EV floor.",
+                    counter_thesis="Escalates automatically on EV breakout, invalidation breach, dual-leg lock, or hourly sync.",
+                    action="HOLD",
+                    symbol=fallback_sym,
+                    hold_blocker_code=HoldBlockerCode.NEGATIVE_EV_NET,
+                    thesis_status="CONFIRMED",
+                    confidence=0.90,
+                )
+                s0_payload = s0_dec.model_dump(mode="json")
+                s0_payload["stage1_backend"] = "stage0_prefilter"
+                s0_payload["max_best_ev_bps"] = round(s0_max_ev, 4)
+                audit = DecisionAuditV1(
+                    decision_id=decision_id,
+                    snapshot_id=scoped_bundle.snapshot_id,
+                    context_hash="stage0-prefilter",
+                    prefix_hash="stage0-prefilter",
+                    model_provider_id="deterministic_stage0",
+                    thinking_level=ThinkingLevel.LOW,
+                    usage_record_ids=[],
+                    decision_payload=s0_payload,
+                    validator_passed=True,
+                    validator_reason="DETERMINISTIC_PREFILTER_HOLD",
+                    execution_result={
+                        "status": "SKIPPED_HOLD",
+                        "reason": s0_reason,
+                        "max_best_ev_bps": round(s0_max_ev, 4),
+                    },
+                )
+                self.ledger.record_decision_audit(audit)
+                self._record_recent_cycle_memory(
+                    scoped_bundle,
+                    symbol=fallback_sym,
+                    action="HOLD",
+                    blocker="DETERMINISTIC_PREFILTER_HOLD",
+                )
+                return audit
+
+        self.stage1_cycles_total += 1
         # === STAGE 1: Cross-Asset Screening (Local-First with fail-soft Cloud fallback) ===
         s1_prompt = self.assembler.assemble_stage1(
             bundle=scoped_bundle,
@@ -2010,11 +2154,12 @@ class DeterministicTradingOrchestrator:
         lock_ddn_mode = self.trading_style == "shark-lock-ddn"
         legs = leg_availability(scoped_bundle) if (shark or lock_ddn_mode) else {}
         free_symbols = [symbol for (symbol, side), state in legs.items() if state == "FREE"]
-        shark_drill = bool(free_symbols) and sum(state != "FREE" for state in legs.values()) < risk_cfg.max_open_positions
+        # BUG-14 fix: only shark-cross-hedge may auto-drill free legs; shark-lock-ddn respects valid HOLDs!
+        shark_drill = shark and bool(free_symbols) and sum(state != "FREE" for state in legs.values()) < risk_cfg.max_open_positions
         stage1_audit = {"stage1_action": screen.action, "stage1_blocker": screen.hold_blocker_code.value}
         respect_hold = lock_ddn_mode and screen.action == "HOLD" and screen.hold_blocker_code.value in {
             "CONFLICTING_HTF_REGIME", "SPREAD_EXCEEDS_EDGE", "NEGATIVE_EV_NET",
-            "ACTIVE_POSITION_ON_TRACK", "NO_LIQ_ASYMMETRY",
+            "ACTIVE_POSITION_ON_TRACK", "NO_LIQ_ASYMMETRY", "EXHAUSTION_HIGH_MAE",
         }
         if respect_hold or (lock_ddn_mode and screen.action == "MANAGE_LOCK"):
             shark_drill = False
@@ -2048,6 +2193,7 @@ class DeterministicTradingOrchestrator:
                 btc_impulse_conflict=btc_impulse_conflict,
                 history=self._lock_escalation_history if lock_ddn_mode else None,
                 lock_escalation_cooldown_ms=self.lock_escalation_cooldown_ms,
+                invalidation_breached_symbols={s[0] if isinstance(s, tuple) else str(s) for s in invalidated_symbols},
             )
             if not lock_ddn_mode and lock_esc_sym is None and screen.action == "MANAGE_LOCK" and screen.candidate_symbol:
                 lock_esc_sym = screen.candidate_symbol
@@ -2181,6 +2327,7 @@ class DeterministicTradingOrchestrator:
             )
             return audit
 
+        self.stage1_escalations_total += 1
         # === STAGE 2: Candidate Deep Drill-Down ===
         cand_sym = str(screen.candidate_symbol or "").strip().upper()
         if lock_stage2_forced and lock_esc_sym:

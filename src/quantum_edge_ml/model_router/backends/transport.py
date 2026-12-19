@@ -172,6 +172,17 @@ class AgyProxyTransport(LLMTransport):
         try:
             resp = await self._http.post(
                 f"{self.base_url}/chat/completions",
+        if req.response_schema is not None:
+            raw_title = str(req.response_schema.get("title") or f"{req.stage}_schema")
+            safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", raw_title)[:64] or "structured_output"
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": safe_name,
+                    "strict": True,
+                    "schema": req.response_schema,
+                },
+            }
                 json=payload,
                 timeout=req.timeout_sec,
             )
@@ -181,13 +192,17 @@ class AgyProxyTransport(LLMTransport):
             u = data.get("usage") or {}
             p_det = u.get("prompt_tokens_details") or {}
             c_det = u.get("completion_tokens_details") or {}
-            think_tok = c_det.get("reasoning_tokens")
+            raw_think = c_det.get("reasoning_tokens")
+            if raw_think is None:
+                raw_think = u.get("thinking_tokens")
             raw_comp = u.get("completion_tokens")
-            out_tok = (
-                max(0, int(raw_comp) - int(think_tok or 0))
-                if raw_comp is not None
-                else None
-            )
+            if raw_comp is not None:
+                think_clamped = max(0, min(int(raw_comp), int(raw_think or 0)))
+                out_tok: int | None = max(0, int(raw_comp) - think_clamped)
+                think_tok: int | None = think_clamped if raw_think is not None else 0
+            else:
+                out_tok = None
+                think_tok = int(raw_think) if raw_think is not None else None
             usage = UsageRecordV1(
                 record_id=rec_id,
                 decision_id=req.decision_id,
@@ -201,7 +216,7 @@ class AgyProxyTransport(LLMTransport):
                 provider_input_tokens=u.get("prompt_tokens"),
                 cache_read_tokens=p_det.get("cached_tokens"),
                 output_tokens=out_tok,
-                thinking_tokens=int(think_tok) if think_tok is not None else None,
+                thinking_tokens=think_tok,
                 total_tokens=u.get("total_tokens"),
                 input_chars=input_chars,
                 output_chars=len(text),

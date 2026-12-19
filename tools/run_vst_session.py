@@ -1147,6 +1147,8 @@ async def run_persistent_session(
         stage2_timeout_sec=args.stage2_timeout,
         trading_style=trading_style, allow_hedge=allow_hedge, no_llm_loss_close=no_llm_loss_close,
         scalp_tp_vst=scalp_tp_vst, min_ev_floor_bps=min_ev_floor_bps,
+        enable_stage0_prefilter=bool(getattr(args, "enable_stage0_prefilter", True)),
+        stage0_min_ev_floor_bps=float(getattr(args, "stage0_min_ev_floor_bps", 8.0)),
         lock_ledger=lock_ledger,
         lock_ddn_controller=watcher.lock_ddn_controller,
         tier2_escalation_model_id=tier2_escalation_model,
@@ -1550,6 +1552,21 @@ async def run_persistent_session(
             "persona": persona, "stage1_effort": effort1 or "low", "stage2_effort": effort2 or "router",
             "cache_hit_pct": (round(100 * usage_snap.get("cache_token_fraction", 0), 2)
                               if usage_snap.get("sum_provider_input_tokens") else None),
+            "cloud_cache_hit_pct": usage_snap.get("cloud_cache_hit_pct", 0.0),
+            "local_kv_reuse_pct": usage_snap.get("local_kv_reuse_pct", 0.0),
+            "cloud_iecu_per_hour": usage_snap.get("cloud_iecu_per_hour", 0.0),
+            "stage0_prefilter_holds": int(getattr(orchestrator, "stage0_prefilter_holds_total", 0)),
+            "stage1_escalation_rate_pct": (
+                round(
+                    100.0
+                    * int(getattr(orchestrator, "stage1_escalations_total", 0))
+                    / max(int(getattr(orchestrator, "stage1_cycles_total", 0)), 1),
+                    2,
+                )
+                if int(getattr(orchestrator, "stage1_cycles_total", 0)) > 0
+                else 0.0
+            ),
+            "critic_false_veto_rate_pct": 0.0,
             "api_stats": api_snap,
             "external_advisory": last_external_advisory,
             "external_intel_stats": ext_intel_client.stats if ext_intel_client is not None else {},
@@ -2283,6 +2300,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--no-llm-loss-close', action='store_true')
     parser.add_argument('--scalp-tp-vst', type=float, default=None)
     parser.add_argument('--min-ev-floor-bps', type=float, default=None)
+    parser.add_argument('--stage0-min-ev-floor-bps', type=float, default=8.0, help='Stage-0 deterministic pre-filter EV floor in bps (default: 8.0)')
+    parser.add_argument('--enable-stage0-prefilter', action=argparse.BooleanOptionalAction, default=True, help='Enable/disable Stage-0 deterministic pre-filter (default: enabled)')
+    parser.add_argument('--force-macro-sync-sec', type=float, default=3600.0, help='Hourly macro sync interval in seconds (default: 3600.0)')
     parser.add_argument("--transport", choices=("mock", "agy-proxy", "agy-direct", "codex-direct", "gemini-direct"), default="agy-direct", help="LLM transport (default: agy-direct)")
     parser.add_argument("--codex-bin", default=None)
     parser.add_argument("--persona", choices=("default", "hermes"))
