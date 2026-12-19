@@ -105,8 +105,12 @@ class PositionProtectionWatcher:
         flat_time_stop_min: float = 180.0,
         flat_time_stop_max_abs_r: float = 0.25,
         event_sink: Callable[[dict[str, Any]], None] | None = None,
+        on_exchange_close: Callable[..., None] | None = None,
     ) -> None:
         self.event_sink = event_sink
+        self.on_exchange_close = on_exchange_close
+        self._last_seen_open_positions: dict[tuple[str, str], dict[str, Any]] = {}
+        self._fill_closed_keys_recent: dict[tuple[str, str], float] = {}
         self.market_data_provider = market_data_provider
         self.active_market_symbols: tuple[str, ...] = ()
         self.latest_vst_status: tuple[int, Mapping[str, Any]] | None = None
@@ -536,9 +540,30 @@ class PositionProtectionWatcher:
                          if isinstance(fill, Mapping) and str(fill.get("order")) in trim_ids else fill
                          for fill in fills]
             income = await self._read_reconciliation_income(symbol, since)
+            def _on_fill_close(rec: dict[str, Any]) -> None:
+                sym_c = str(rec.get("symbol") or "").upper()
+                side_c = str(rec.get("side") or "").upper()
+                self._fill_closed_keys_recent[(sym_c, side_c)] = time.time()
+                if self.on_exchange_close is not None:
+                    closed_ts: float | None = None
+                    try:
+                        if rec.get("closed_at_utc"):
+                            closed_ts = datetime.fromisoformat(str(rec["closed_at_utc"]).replace("Z", "+00:00")).timestamp()
+                    except Exception:
+                        closed_ts = None
+                    self.on_exchange_close(
+                        sym_c,
+                        side_c,
+                        float(rec.get("realized_net_pnl_vst") or 0.0),
+                        str(rec.get("exit_reason") or "RECONCILED_FLAT"),
+                        closed_ts,
+                        close_id=str(rec.get("trade_id") or ""),
+                    )
+
             results[symbol] = reconcile_fills_by_cursor(self.lock_ledger,self.order_ledger,symbol,fills,income,
                 self._entry_by_symbol.get(symbol, {}), order_fsm=self.order_fsm,
-                session_start_ms=self.reconciliation_since_ms or since or 0)
+                session_start_ms=self.reconciliation_since_ms or since or 0,
+                on_close_callback=_on_fill_close)
             self.quarantined_fills_total += results[symbol]["new_quarantined_fills_count"]
         if self.usage_ledger is not None:
             totals = {}
@@ -803,6 +828,32 @@ class PositionProtectionWatcher:
             del self._partial_tp_done[stale_ptp]
         for stale_seen in [k for k in self._position_first_seen_ts if k not in active_pos_keys]:
             del self._position_first_seen_ts[stale_seen]
+        # Notify PolicyBridge on any owned position that transitioned from open -> flat without a recent cursor fill
+        now_close_wall = time.time()
+        for disappeared_key in list(self._last_seen_open_positions.keys()):
+            if disappeared_key not in active_pos_keys:
+                prev_pos = self._last_seen_open_positions.pop(disappeared_key)
+                recent_fill_ts = self._fill_closed_keys_recent.get(disappeared_key, 0.0)
+                if self.on_exchange_close is not None and (now_close_wall - recent_fill_ts) > 15.0:
+                    try:
+                        est_pnl = float(prev_pos.get("unrealized_pnl") or 0.0)
+                    except (TypeError, ValueError):
+                        est_pnl = 0.0
+                    try:
+                        self.on_exchange_close(
+                            disappeared_key[0],
+                            disappeared_key[1],
+                            est_pnl,
+                            "RECONCILED_FLAT",
+                            now_close_wall,
+                        )
+                    except Exception:
+                        pass
+        for p in positions:
+            sym_p = str(p.get("symbol") or "").strip().upper()
+            if sym_p and float(p.get("contracts") or 0.0) > 0:
+                side_p = "LONG" if "LONG" in str(p.get("positionSide") or p.get("side") or "").upper() else "SHORT"
+                self._last_seen_open_positions[(sym_p, side_p)] = dict(p)
         scoped_orders = [
             o for o in all_orders if str(o.get("symbol") or "").upper() in self.allowed_symbols
         ]
@@ -1799,7 +1850,8 @@ def _coerce_row_list(payload: Any) -> list[dict[str, Any]]:
 
 
 def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_rows,
-                              avg_entry_by_side, ensure_primary_notional_vst=None, *, order_fsm=None, session_start_ms=0):
+                              avg_entry_by_side, ensure_primary_notional_vst=None, *, order_fsm=None, session_start_ms=0,
+                              on_close_callback=None):
     """Reconcile valid rows independently. Persist unresolved identities for replay."""
     fills_applied = funding_applied = quarantined = newly_quarantined = 0
     raw_fills = _coerce_row_list(fills)
@@ -1948,9 +2000,15 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
                       exit_reason=close_reason, closed_at_utc=closed_at)
         if close:
             logger.info("Reconciled closed fill %s %s close_reason=%s realized_pnl_vst=%.4f", symbol, side, close_reason, realized_net)
-        fills_applied += lock_ledger.record_cashflow_idempotent(uid,symbol,"FILL_CLOSE" if close else "FILL_OPEN",
+        applied_now = lock_ledger.record_cashflow_idempotent(uid,symbol,"FILL_CLOSE" if close else "FILL_OPEN",
             ts,side,qty,price,gross,fee,order_id=str(fill.get("order") or ""),
             is_losing_leg_trim=bool(fill.get("is_losing_leg_trim")),closed_trade=record)
+        fills_applied += applied_now
+        if close and applied_now > 0 and on_close_callback is not None:
+            try:
+                on_close_callback(record)
+            except Exception:
+                pass
         with lock_ledger.transaction() as conn:
             conn.execute("DELETE FROM lock_fill_quarantine WHERE event_uid=?", (uid,))
     for row in clean_income_rows:

@@ -66,6 +66,7 @@ class DynDCAService:
         self.actions: deque[str] = deque(maxlen=500)
         self.closed_cycle_pnl = 0.0
         self.last_watch = -math.inf
+        self.last_features: dict = {}
 
     def _positions(self, tick: MarketTick) -> dict[str, dict]:
         return {str(pos.get("positionSide") or pos.get("side")).upper(): pos
@@ -212,6 +213,7 @@ class DynDCAService:
         if not math.isfinite(tick.price) or tick.price <= 0 or not math.isfinite(tick.spread_bps):
             return "INVALID_MARKET_DATA"
         features = self.features(tick)
+        self.last_features = features
         context = {"symbol": self.config.symbol, "spread_bps": tick.spread_bps,
                    "btc_15m_bps": tick.btc_15m_bps, **features}
         self.director.maybe_schedule(context, btc_15m_bps=tick.btc_15m_bps)

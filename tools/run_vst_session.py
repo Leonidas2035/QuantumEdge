@@ -1288,6 +1288,9 @@ async def run_persistent_session(
         allocated_budget_vst=getattr(args, "allocated_budget_vst", None),
     ) if policy_port else None
     watcher.event_sink = _handle_bridge_event
+    if policy_bridge is not None:
+        watcher.trading_journal = policy_bridge.journal
+        watcher.on_exchange_close = policy_bridge.record_exchange_close
 
     replay_arg = getattr(args, "record_replay", None)
     replay_recorder: MarketSnapshotRecorder | None = None

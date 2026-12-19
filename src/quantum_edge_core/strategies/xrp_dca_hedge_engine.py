@@ -54,11 +54,13 @@ class XrpDcaHedgePlanner:
                  leverage: int = 20, base_margin_vst: float = 120.0,
                  target_net_tp_vst: float = 12.0, trailing_pullback_vst: float = 3.0,
                  base_step_bps: float = 45.0, max_allowed_spread_bps: float = 12.0,
+                 hurst_entry_max: float = 0.52,
                  config: DynDCAConfig | None = None) -> None:
         self.config = config or DynDCAConfig(
             capital_budget_vst=capital_budget_vst, leverage=leverage, base_margin_vst=base_margin_vst,
             target_net_tp_vst=target_net_tp_vst, trailing_pullback_vst=trailing_pullback_vst,
             grid_spacing_pct=base_step_bps / 100, max_allowed_spread_bps=max_allowed_spread_bps,
+            hurst_entry_max=hurst_entry_max,
         )
         capital_budget_vst = self.config.capital_budget_vst
         leverage = self.config.leverage
@@ -78,6 +80,8 @@ class XrpDcaHedgePlanner:
             raise ValueError('Three positive safety margins are required')
         if not math.isfinite(self.config.gamma) or self.config.gamma < 1:
             raise ValueError('Gamma must be finite and at least one')
+        if not math.isfinite(self.config.hurst_entry_max) or not 0.0 < self.config.hurst_entry_max < 1.0:
+            raise ValueError('hurst_entry_max must be finite and in (0, 1)')
         self.grid = GridManager(self.config)
         self.dca = DCAEngine(self.config.grid_spacing_pct, self.config.gamma)
         numeric = (capital_budget_vst, base_margin_vst, target_net_tp_vst, trailing_pullback_vst, base_step_bps, max_allowed_spread_bps)
@@ -152,7 +156,7 @@ class XrpDcaHedgePlanner:
         if directive.regime in ('HEDGE_ONLY', 'PAUSE_VOLATILITY'):
             return TradeProposal('HOLD', 'DIRECTOR_RESTRICTS_ENTRY', grid_step_bps=step)
         if state.basket_side is None:
-            if hurst >= .52:
+            if hurst >= self.config.hurst_entry_max:
                 return TradeProposal('HOLD', 'HURST_ENTRY_FILTER', grid_step_bps=step)
             side = 'LONG' if bullish_absorption or long_liq_sweep else 'SHORT' if bearish_absorption or short_liq_sweep else None
             if not side or (directive.regime == 'LONG_DCA_ONLY' and side != 'LONG') or (directive.regime == 'SHORT_DCA_ONLY' and side != 'SHORT'):
@@ -163,7 +167,7 @@ class XrpDcaHedgePlanner:
             return TradeProposal('OPEN_BASKET', 'ABSORPTION_OR_SWEEP', side, margin, margin * self.leverage / price, step)
         if hurst > .55:
             return TradeProposal('HOLD', 'DCA_FROZEN_HIGH_HURST', grid_step_bps=step)
-        if state.hedge_active or state.dca_levels_filled >= min(4, directive.max_dca_levels) or hurst > .52:
+        if state.hedge_active or state.dca_levels_filled >= min(4, directive.max_dca_levels) or hurst > self.config.hurst_entry_max:
             return TradeProposal('HOLD', 'DCA_LEVEL_OR_REGIME_LIMIT', grid_step_bps=step)
         if directive.regime == 'LONG_DCA_ONLY' and state.basket_side != 'LONG' or directive.regime == 'SHORT_DCA_ONLY' and state.basket_side != 'SHORT':
             return TradeProposal('HOLD', 'DIRECTOR_RESTRICTS_ENTRY', grid_step_bps=step)

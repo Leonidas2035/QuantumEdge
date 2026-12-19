@@ -147,7 +147,11 @@ def test_dyn_dca_magnet_effect_no_loss_tp_and_no_unsafe_reduce_only_fallback(tmp
             self.attempts = []
 
         def create_order(self, **kwargs):
-            self.attempts.append(kwargs["params"]["reduceOnly"])
+            p = kwargs["params"]
+            d = p.get("positionSide")
+            s = kwargs.get("side")
+            is_ro = p.get("reduceOnly", (s == "sell" and d == "LONG") or (s == "buy" and d == "SHORT"))
+            self.attempts.append(bool(is_ro))
             raise RuntimeError("ReduceOnly rejected")
 
     venue = RejectingVenue()

@@ -51,7 +51,11 @@ class ReplayVenue:
         direction = params["positionSide"]
         current = self.positions.get(direction)
         fill_price = price if price is not None else self.mark
-        if params["reduceOnly"]:
+        is_reduce = params.get(
+            "reduceOnly",
+            (side == "sell" and direction == "LONG") or (side == "buy" and direction == "SHORT"),
+        )
+        if is_reduce:
             if current is None or current["contracts"] < amount:
                 raise ValueError("Invalid simulated reduce-only quantity")
             current["contracts"] -= amount
@@ -225,6 +229,7 @@ async def run(args, path: Path) -> None:
     deadline = loop.time() + 60 * args.duration_minutes
     first = True
     last_action = None
+    last_heartbeat_ts = -math.inf
     try:
         while not stop.is_set() and loop.time() < deadline:
             tick = await asyncio.to_thread(snapshot)
@@ -235,9 +240,26 @@ async def run(args, path: Path) -> None:
                       f"spread_bps={tick.spread_bps:.2f} budget_vst={config.capital_budget_vst}", flush=True)
                 first = False
             action = await service.step(tick)
-            if action != last_action:
-                print(f"[XRP] action={action} spread_bps={tick.spread_bps:.2f}", flush=True)
+            now_mono = loop.time()
+            if action != last_action or (now_mono - last_heartbeat_ts) >= 60.0:
+                feats = getattr(service, "last_features", None) or {}
+                hurst_val = float(feats.get("hurst", 0.5))
+                ofi_val = float(feats.get("ofi", 0.0))
+                st = service.planner.state
+                if st.basket_side and st.basket_qty > 0:
+                    pos_tag = f"{st.basket_side}:L{st.dca_levels_filled}:q={st.basket_qty:.1f}"
+                    if st.hedge_active:
+                        pos_tag += f"+HEDGE({st.hedge_side})"
+                else:
+                    pos_tag = "FLAT"
+                print(
+                    f"[XRP] action={action} px={tick.price:.4f} spread_bps={tick.spread_bps:.2f} "
+                    f"hurst={hurst_val:.3f} (max={config.hurst_entry_max:.2f}) ofi={ofi_val:+.2f} "
+                    f"bars_1m={len(tick.bars_1m)} pos={pos_tag}",
+                    flush=True,
+                )
                 last_action = action
+                last_heartbeat_ts = now_mono
             try:
                 await asyncio.wait_for(stop.wait(), timeout=min(args.tick_interval_sec,
                                                                max(0, deadline - loop.time())))

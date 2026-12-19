@@ -14,13 +14,16 @@ import os
 from pathlib import Path
 import shutil
 import uuid
-from typing import Any, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir
 
 JournalTactic = Literal[
+    "S1_VWAP_PULLBACK",
+    "S2_SWEEP_REVERSAL",
+    "S3_RANGE_EXTREME",
     "T1_TREND_PULLBACK",
     "T2_BREAKOUT_INTERCEPT",
     "T3_RANGE_SWEEP",
@@ -372,8 +375,13 @@ class TradingJournal:
         status: Mapping[str, Any] | None,
         *,
         grace_sec: float = 0.0,
+        on_position_closed: Callable[[JournalEntry], None] | None = None,
     ) -> list[str]:
-        """Mark stale ACTIVE/PENDING_LIMIT/PYRAMIDED plans CANCELLED when exchange shows pos=0 and ord=0."""
+        """Reconcile stale plans when exchange shows pos=0 and ord=0.
+
+        Unfilled `PENDING_LIMIT` entries become `CANCELLED`; previously filled
+        `ACTIVE` / `PYRAMIDED` positions become `CLOSED` (`RECONCILED_FLAT`).
+        """
         if not isinstance(status, Mapping):
             return []
         if "open_positions" not in status or "open_orders" not in status:
@@ -402,8 +410,10 @@ class TradingJournal:
 
         now_dt = datetime.now(timezone.utc)
         reconciled: list[str] = []
+        closed_entries: list[JournalEntry] = []
         for entry in list(self.list_active_entries()):
             sym = entry.symbol.strip().upper()
+            was_filled_pos = entry.status in ("ACTIVE", "PYRAMIDED")
             if entry.status == "PENDING_LIMIT":
                 if sym in active_entry_order_syms:
                     continue
@@ -422,14 +432,27 @@ class TradingJournal:
                 except (TypeError, ValueError):
                     pass
             merged = entry.model_dump(mode="json")
-            merged["status"] = "CANCELLED"
+            if was_filled_pos:
+                merged["status"] = "CLOSED"
+                merged["exit_cause"] = str(merged.get("exit_cause") or "RECONCILED_FLAT")
+            else:
+                merged["status"] = "CANCELLED"
             merged["outcome_notes"] = note
             merged["pos_rev"] = int(merged.get("pos_rev") or 0) + 1
             merged["updated_at_utc"] = _utc_now_iso()
-            self._entries[entry.plan_id] = JournalEntry.model_validate(merged)
+            validated = JournalEntry.model_validate(merged)
+            self._entries[entry.plan_id] = validated
             reconciled.append(entry.plan_id)
+            if was_filled_pos:
+                closed_entries.append(validated)
         if reconciled:
             self._persist()
+        if on_position_closed is not None:
+            for c_ent in closed_entries:
+                try:
+                    on_position_closed(c_ent)
+                except Exception:
+                    pass
         return reconciled
 
     def compact_for_snapshot(

@@ -798,9 +798,9 @@ def test_p0_examples_4b_normalization_and_ghost_journal_reconciliation(tmp_path:
     server.publish(bundle)
     snap = server.snapshot()
     assert snap is not None
-    # Ghost SOLUSDT plan is reconciled to CANCELLED when provider_truth has pos=0, ord=0
+    # Ghost ACTIVE SOLUSDT plan is reconciled to CLOSED when provider_truth has pos=0, ord=0
     assert snap["trading_journal"]["active_count"] == 0
-    assert journal.get_entry("plan_sol_ghost").status == "CANCELLED"
+    assert journal.get_entry("plan_sol_ghost").status == "CLOSED"
     assert "RECONCILED_FLAT" in journal.get_entry("plan_sol_ghost").outcome_notes
 
     # 1) Exact P0 example payloads pass PolicyBridge with ok=True

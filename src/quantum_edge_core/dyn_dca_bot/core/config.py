@@ -23,6 +23,7 @@ class DynDCAConfig:
     max_allowed_spread_bps: float = 12.0
     max_spread_grid_ratio: float = 0.35
     enable_magnet_effect: bool = True
+    hurst_entry_max: float = 0.52
 
     @property
     def pair_margin_cap_vst(self) -> float:

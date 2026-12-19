@@ -1586,6 +1586,10 @@ def test_32h_audit_p0_p1_p2_fixes_and_3setup_playbook(tmp_path: Path, monkeypatc
     assert sleeps == [5.0]  # Backoff waited once, then recovered and detected the fill
 
     # 4) Strategy Discipline: <0.60*min_sl_dist rejected, 45m flip-flop lock, Asia-open 20-24 UTC $12 risk cap
+    bundle.vst_status["open_orders"] = []
+    bundle.vst_status["open_positions"] = []
+    watcher.latest_vst_status = None
+    server.publish(bundle)
     st_tight, res_tight = server._mutate({
         "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "BNBUSDT",
         "payload": {"symbol": "BNBUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 435.0, "sl_price": 434.5, "tp_price": 438.0},
@@ -1687,3 +1691,166 @@ def test_qe_start_sh_cli_flags_pass_validate_shark_startup() -> None:
     args.max_open_legs = 14
     with pytest.raises(ValueError, match="max_open_legs=14 > max_allowed=6"):
         validate_shark_startup(args, owned_symbols)
+
+
+def test_live_hour1_gaps_exchange_close_pre_critic_guards_and_xrp_hurst(tmp_path: Path) -> None:
+    """Regression suite for all 4 Hour-1 live gaps:
+    1) record_exchange_close -> virtual equity/dd% in ACC_RISK, 30m/45m/2-loss cooldowns, and CLOSED + S2_SWEEP_REVERSAL journal;
+    2) Duplicate-leg, off-market LIMIT, and severe negative-EV (< -12 bps) rejected BEFORE calling CPU Critic (critic_calls == 0);
+    3) Rich Critic payload includes ev_net_long_bps, ev_net_short_bps, mark_price, entry_vs_mark_bps, spread_bps;
+    4) XrpDcaHedgePlanner respects custom hurst_entry_max from DynDCAConfig.
+    """
+    import time
+    from types import SimpleNamespace
+    from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig
+    from quantum_edge_core.orchestrator.regime_director import RegimeDirectiveV1
+    from quantum_edge_core.strategies.xrp_dca_hedge_engine import XrpDcaHedgePlanner
+
+    bundle = _make_dry_bundle()
+    for sym, px in (("BNBUSDT", 435.0), ("LINKUSDT", 7.0), ("AAVEUSDT", 90.0)):
+        bundle.contexts_by_symbol[sym] = {
+            "market_snapshot": {"symbol": sym, "last_price": px, "spread_bps": 18.0},
+            "microstructure_and_liquidity": {"institutional_features": {"atr_15m_bps": 40.0}, "orderflow": {"imbalance": 0.25}},
+        }
+    bundle.scenarios_by_symbol["LINKUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=14.5),
+        short_eval=SimpleNamespace(best_ev_bps=-6.2),
+    )
+    bundle.scenarios_by_symbol["BNBUSDT"] = SimpleNamespace(
+        long_eval=SimpleNamespace(best_ev_bps=-18.7),
+        short_eval=SimpleNamespace(best_ev_bps=9.0),
+    )
+
+    server, watcher, journal = _build_bridge(tmp_path / "h1_bridge")
+    server.allowed_symbols = frozenset({"BNBUSDT", "LINKUSDT", "AAVEUSDT"})
+    watcher.allowed_symbols = ("BNBUSDT", "LINKUSDT", "AAVEUSDT")
+    server.allocated_budget_vst = 10_000.0
+    server.snapshot_format = "v45"
+    server._now_utc_fn = lambda: datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+
+    critic_calls: list[dict[str, Any]] = []
+
+    class _RecordingCritic:
+        enabled = True
+        def evaluate_trade_sync(self, **kwargs: Any) -> dict[str, Any]:
+            critic_calls.append(kwargs)
+            return {"verdict": "APPROVE", "size_mult": 1.0, "reason": "ok", "error": False}
+
+    server.local_critic = _RecordingCritic()
+    server.publish(bundle)
+
+    # A) Pre-Critic Guards: duplicate slot, off-market LIMIT, and extreme negative EV MUST NOT touch :8082
+    bundle.vst_status["open_positions"] = [
+        {"symbol": "AAVEUSDT", "side": "long", "positionSide": "LONG", "contracts": 2.0, "entry_price": 90.0, "mark_price": 90.0, "unrealized_pnl": 0.0}
+    ]
+    server.publish(bundle)
+    st_dup, res_dup = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "AAVEUSDT",
+        "payload": {"symbol": "AAVEUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 89.8, "sl_price": 89.2, "tp_price": 91.0},
+    })
+    assert st_dup == 422 and res_dup["code"] == "SAME_SIDE_LEG_ALREADY_OPEN", res_dup
+    assert len(critic_calls) == 0
+
+    bundle.vst_status["open_positions"] = []
+    server.publish(bundle)
+
+    # Off-market SHORT LIMIT priced well below mark (7.0 -> 6.95 = -71 bps < -18 bps tol) -> LIMIT_SELL_BELOW_MARKET
+    st_off, res_off = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "LINKUSDT",
+        "payload": {"symbol": "LINKUSDT", "action": "OPEN_SHORT", "order_type": "LIMIT", "entry_price": 6.95, "sl_price": 7.01, "tp_price": 6.84},
+    })
+    assert st_off == 422 and res_off["code"] == "LIMIT_SELL_BELOW_MARKET", res_off
+    assert len(critic_calls) == 0
+
+    # Severe negative EV on BNBUSDT LONG (-18.7 bps < -12.0 floor) -> DETERMINISTIC_PRE_VETO_NEGATIVE_EV
+    st_nev, res_nev = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "BNBUSDT",
+        "payload": {"symbol": "BNBUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 435.0, "sl_price": 432.5, "tp_price": 440.0},
+    })
+    assert st_nev == 422 and res_nev["code"] == "DETERMINISTIC_PRE_VETO_NEGATIVE_EV", res_nev
+    assert len(critic_calls) == 0
+
+    # B) Valid LINKUSDT OPEN_LONG with S2_SWEEP_REVERSAL calls Critic ONCE with rich numeric payload & preserves tactic
+    st_ok, res_ok = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "LINKUSDT",
+        "rationale": "S2_SWEEP_REVERSAL reclaim",
+        "payload": {
+            "symbol": "LINKUSDT", "action": "OPEN_LONG", "order_type": "LIMIT",
+            "entry_price": 6.995, "sl_price": 6.945, "tp_price": 7.10,
+            "primary_edge": "S2_SWEEP_REVERSAL",
+        },
+    })
+    assert st_ok == 200 and res_ok["ok"] is True, res_ok
+    assert len(critic_calls) == 1
+    c_payload = critic_calls[0]
+    assert c_payload["ev_net_long_bps"] == 14.5
+    assert c_payload["ev_net_short_bps"] == -6.2
+    assert c_payload["mark_price"] == 7.0
+    assert isinstance(c_payload["entry_vs_mark_bps"], float)
+    assert c_payload["spread_bps"] == 18.0
+
+    plan_id = res_ok["plan_id"]
+    j_before = journal.get_entry(plan_id)
+    assert j_before is not None and j_before.tactic == "S2_SWEEP_REVERSAL"
+    # Simulate fill transitioning PENDING_LIMIT -> ACTIVE
+    journal.sync_from_watcher("LINKUSDT", side="LONG", avg_fill_price=6.995, qty=100.0, mark_price=6.95, status="ACTIVE")
+
+    # C) Exchange close via record_exchange_close updates virtual equity/dd% in ACC_RISK, journal CLOSED, & cooldowns
+    now_t = time.time()
+    server.record_exchange_close("LINKUSDT", "LONG", -67.80, "SL_HIT", now_t, close_id="fill-close-link-1")
+    assert round(server.agent_realized_pnl_vst, 2) == -67.80
+    j_after = journal.get_entry(plan_id)
+    assert j_after is not None and j_after.status == "CLOSED", j_after
+    assert j_after.exit_cause == "SL_HIT" and "-67.80" in j_after.outcome_notes
+    md_text = journal.render_markdown()
+    assert "S2_SWEEP_REVERSAL" in md_text and "CLOSED" in md_text
+
+    snap_live = server.snapshot()
+    p2_dyn = snap_live["v45_p2_dynamic"]
+    acc_line = next(ln for ln in p2_dyn.splitlines() if ln.startswith("ACC_RISK|"))
+    assert "eq=9932" in acc_line or "eq=9.93k" in acc_line or "9932.2" in acc_line, acc_line
+    assert "dd=0.0%" not in acc_line, acc_line
+
+    # 30m cooldown & 45m flip-flop lock armed
+    server._mutations.clear()
+    st_cd, res_cd = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "LINKUSDT",
+        "payload": {"symbol": "LINKUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 6.995, "sl_price": 6.945, "tp_price": 7.10},
+    })
+    assert st_cd == 422 and res_cd["code"] == "SYMBOL_COOLDOWN_ACTIVE"
+
+    server._symbol_last_close_ts["LINKUSDT"] = now_t - 35 * 60
+    st_ff, res_ff = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "LINKUSDT",
+        "payload": {"symbol": "LINKUSDT", "action": "OPEN_SHORT", "order_type": "LIMIT", "entry_price": 7.005, "sl_price": 7.06, "tp_price": 6.89},
+    })
+    assert st_ff == 422 and res_ff["code"] == "FLIP_FLOP_COOLDOWN_ACTIVE"
+
+    # Second consecutive loss triggers 2-loss 90m brake
+    server.record_exchange_close("LINKUSDT", "LONG", -24.0, "SL_HIT", now_t, close_id="fill-close-link-2")
+    st_br, res_br = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "snapshot_id": bundle.snapshot_id, "symbol": "LINKUSDT",
+        "payload": {"symbol": "LINKUSDT", "action": "OPEN_LONG", "order_type": "LIMIT", "entry_price": 6.995, "sl_price": 6.945, "tp_price": 7.10},
+    })
+    assert st_br == 422 and res_br["code"] == "SYMBOL_LOSS_BRAKE_ACTIVE"
+
+    # D) XrpDcaHedgePlanner respects custom hurst_entry_max from DynDCAConfig (and dca.yaml loads cleanly)
+    loaded_cfg = DynDCAConfig.load()
+    assert loaded_cfg.hurst_entry_max == 0.52
+    custom_cfg = DynDCAConfig(hurst_entry_max=0.56, max_allowed_spread_bps=35.0, max_spread_grid_ratio=0.85)
+    planner = XrpDcaHedgePlanner(tmp_path / "xrp_state.sqlite3", config=custom_cfg)
+    directive = RegimeDirectiveV1(regime="ALLOW_BOTH_DCA", max_dca_levels=4, grid_spacing_mult=1.0, rationale="test")
+    # At hurst=0.54: default 0.52 would block with HURST_ENTRY_FILTER, but custom 0.56 allows OPEN_BASKET!
+    prop_ok = planner.propose(
+        price=0.75, spread_bps=10.0, hurst=0.54, ofi=0.4,
+        bullish_absorption=True, bearish_absorption=False, long_liq_sweep=False, short_liq_sweep=False,
+        yang_zhang_bps=30.0, grid_spacing_mult=1.0, directive=directive,
+    )
+    assert prop_ok.action == "OPEN_BASKET" and prop_ok.side == "LONG", prop_ok
+    prop_blk = planner.propose(
+        price=0.75, spread_bps=10.0, hurst=0.57, ofi=0.4,
+        bullish_absorption=True, bearish_absorption=False, long_liq_sweep=False, short_liq_sweep=False,
+        yang_zhang_bps=30.0, grid_spacing_mult=1.0, directive=directive,
+    )
+    assert prop_blk.action == "HOLD" and prop_blk.reason == "HURST_ENTRY_FILTER", prop_blk
+    planner.close()

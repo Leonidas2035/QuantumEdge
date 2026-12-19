@@ -171,31 +171,62 @@ class LocalCpuRiskCritic:
         btc_wire: str = "",
         strat_line: str = "",
         risk_vst: float | None = None,
+        order_type: str = "LIMIT",
+        mark_price: float | None = None,
+        entry_vs_mark_bps: float | None = None,
+        rr: float | None = None,
+        ev_net_long_bps: float | None = None,
+        ev_net_short_bps: float | None = None,
+        htf_1h: str = "",
+        t5m: str = "",
+        p4_imbalance: float | str | None = None,
+        primary_edge: str = "",
     ) -> str:
         sl_bps = abs(entry_price - sl_price) / max(entry_price, 1e-9) * 10_000.0
         tp_bps = abs(tp_price - entry_price) / max(entry_price, 1e-9) * 10_000.0
-        rr = tp_bps / max(sl_bps, 1e-6)
+        eff_rr = float(rr) if rr is not None else (tp_bps / max(sl_bps, 1e-6))
         side_dir = "LONG" if "LONG" in str(action or "").upper() else ("SHORT" if "SHORT" in str(action or "").upper() else str(action))
+        eff_mark = float(mark_price) if (mark_price is not None and float(mark_price) > 0) else entry_price
+        eff_evm = (
+            float(entry_vs_mark_bps)
+            if entry_vs_mark_bps is not None
+            else ((entry_price - eff_mark) / max(eff_mark, 1e-9) * 10_000.0)
+        )
+        side_ev = ev_net_long_bps if side_dir == "LONG" else ev_net_short_bps
+        payload_facts = {
+            "symbol": symbol,
+            "action": action,
+            "order_type": order_type,
+            "entry_price": round(entry_price, 6),
+            "mark_price": round(eff_mark, 6),
+            "entry_vs_mark_bps": round(eff_evm, 2),
+            "sl_price": round(sl_price, 6),
+            "tp_price": round(tp_price, 6),
+            "rr": round(eff_rr, 2),
+            "spread_bps": round(spread_bps, 2),
+            "ev_net_long_bps": round(float(ev_net_long_bps), 2) if isinstance(ev_net_long_bps, (int, float)) else "NA",
+            "ev_net_short_bps": round(float(ev_net_short_bps), 2) if isinstance(ev_net_short_bps, (int, float)) else "NA",
+            "htf_1h": htf_1h or htf_line or "NA",
+            "t5m": t5m or "NA",
+            "p4_imbalance": p4_imbalance if p4_imbalance is not None else "NA",
+            "primary_edge": (primary_edge or rationale or "NA")[:80],
+        }
         risk_tag = f" risk_vst={float(risk_vst):.2f}" if risk_vst is not None else ""
         btc_block = btc_wire or btc_context or "NA"
         return (
-            "You are the Adversarial Risk Critic for QuantumEdge perpetual futures (Micro-Scalp ~$30 TP Mode). "
-            f"Evaluate STRICTLY the submitted {side_dir} direction ({action}) on 4 checks: "
-            "(a) entry vs HTF 1h/4h/24h resistance/support, "
-            "(b) BTC trend (INFORMATIONAL context only, NOT a directional ban — counter-trend reversal scalps LONG at bottom/support when T5M/CVD/bid wall turns positive or SHORT on exhausted bounces are EXPLICITLY ALLOWED), "
-            "(c) SL distance vs spread & ATR, "
-            "(d) P4 orderflow (cvd5/abs/wB/wA/ob). "
-            "Judge strictly on the data provided. NEVER VETO due to missing/NA optional fields (like funding or missing strategist). "
-            "APPROVE valid micro-scalp setups by default. VETO ONLY on clear structural traps visible in the provided data: "
-            "(1) entering directly into a dominant opposing orderbook wall (wA/wB), (2) toxic spread > 30 bps, or (3) inverted/broken geometry.\n"
-            f"ORDER: {symbol} {action} ({side_dir}) entry={entry_price} sl={sl_price} ({sl_bps:.1f}bps) tp={tp_price} ({tp_bps:.1f}bps) R:R={rr:.2f}{risk_tag}\n"
-            f"FRICTION: spread={spread_bps:.1f}bps atr15m={atr_15m_bps:.1f}bps\n"
+            "You are the Adversarial Risk Critic for QuantumEdge perpetual futures. Do NOT rubber-stamp!\n"
+            f"Evaluate STRICTLY the submitted {side_dir} ({action}, side_ev_bps={side_ev if side_ev is not None else 'NA'}) using these MANDATORY rules:\n"
+            "1. VETO if: (a) requested side has ev_net < -5.0 bps, OR (b) spread_bps > 30.0, OR "
+            "(c) LIMIT chases wrong side of mark (entry_vs_mark_bps > +15 for LONG or < -15 for SHORT), OR "
+            "(d) direct triple-conflict (HTF + T5M + P4 all oppose the trade) or dominant opposing wall trap.\n"
+            "2. DOWNSIZE (size_mult=0.5) if: ev_net is marginal (-5.0 .. +2.0 bps) with spread_bps >= 20.0, OR counter-HTF reversal (BTC trend is INFORMATIONAL context only; counter-trend reversal scalps are allowed when T5M/P4 confirm).\n"
+            "3. APPROVE (size_mult=1.0) ONLY when geometry + spread + at least 2 market pillars support the trade. NEVER VETO due to missing/NA optional fields.\n"
+            f"FACTS_JSON: {json.dumps(payload_facts, separators=(',', ':'))}\n"
+            f"ORDER: {symbol} {action} {order_type} ({side_dir}) entry={entry_price} mark={eff_mark} (d={eff_evm:+.1f}bps) "
+            f"sl={sl_price} ({sl_bps:.1f}bps) tp={tp_price} ({tp_bps:.1f}bps) R:R={eff_rr:.2f} atr15m={atr_15m_bps:.1f}bps{risk_tag}\n"
             f"BTC: {btc_block}" + (f" | {btc_context}" if btc_wire and btc_context else "") + "\n"
             f"TARGET_WIRE: {pair_wire or 'NA'}\n"
-            f"HTF: {htf_line or 'NA'}\n"
-            f"P4: {p4_line or 'NA'}\n"
-            f"STRAT_1H: {strat_line or 'NONE'}\n"
-            f"RATIONALE: {rationale[:160]}\n"
+            f"HTF: {htf_line or 'NA'} | P4: {p4_line or 'NA'} | STRAT_1H: {strat_line or 'NONE'}\n"
             'Respond STRICT JSON ONLY: {"verdict":"APPROVE"|"DOWNSIZE"|"VETO","size_mult":1.0|0.5|0.0,"reason":"<=18 words"}'
         )
 
@@ -225,7 +256,7 @@ class LocalCpuRiskCritic:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": "Strict JSON risk critic for micro-scalp perpetuals. BTC trend is informational only; counter-trend reversal scalps are allowed. APPROVE valid setups by default; VETO only on opposing wall traps, spread>30bps, or broken geometry. Never veto for missing/NA optional fields. Output JSON only."},
+                {"role": "system", "content": "Strict adversarial JSON risk critic for perpetual futures. VETO if side ev_net<-5bps, spread>30bps, LIMIT chases mark (>+15bps LONG / <-15bps SHORT), or HTF+T5M+P4 triple-conflict. DOWNSIZE (0.5) if ev_net in [-5,+2]bps with spread>=20bps or counter-HTF reversal. APPROVE only when geometry+spread+>=2 pillars align. Never veto solely for NA optional fields. Output JSON only."},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.0,
@@ -262,6 +293,16 @@ class LocalCpuRiskCritic:
         btc_wire: str = "",
         strat_line: str = "",
         risk_vst: float | None = None,
+        order_type: str = "LIMIT",
+        mark_price: float | None = None,
+        entry_vs_mark_bps: float | None = None,
+        rr: float | None = None,
+        ev_net_long_bps: float | None = None,
+        ev_net_short_bps: float | None = None,
+        htf_1h: str = "",
+        t5m: str = "",
+        p4_imbalance: float | str | None = None,
+        primary_edge: str = "",
     ) -> dict[str, Any]:
         if not self.enabled:
             return {"verdict": "APPROVE", "size_mult": 1.0, "reason": "CRITIC_DISABLED", "error": False}
@@ -281,6 +322,16 @@ class LocalCpuRiskCritic:
             btc_wire=btc_wire,
             strat_line=strat_line,
             risk_vst=risk_vst,
+            order_type=order_type,
+            mark_price=mark_price,
+            entry_vs_mark_bps=entry_vs_mark_bps,
+            rr=rr,
+            ev_net_long_bps=ev_net_long_bps,
+            ev_net_short_bps=ev_net_short_bps,
+            htf_1h=htf_1h,
+            t5m=t5m,
+            p4_imbalance=p4_imbalance,
+            primary_edge=primary_edge,
         )
         t0 = time.monotonic()
         self.stats["total"] += 1
@@ -488,7 +539,15 @@ class DaemonPolicyBridgeServer:
         self._symbol_last_close_side: dict[str, str] = {}
         self._symbol_consec_losses: dict[str, int] = {}
         self._symbol_loss_pause_until: dict[str, float] = {}
+        # Alias attributes for exchange-close telemetry & introspection
+        self._last_close_ts_by_symbol = self._symbol_last_close_ts
+        self._last_close_side_by_symbol = self._symbol_last_close_side
+        self._consecutive_losses_by_symbol = self._symbol_consec_losses
+        self._recorded_close_ids: set[str] = set()
+        self._recent_exchange_closes: dict[str, tuple[float, float, int, str]] = {}
         self._now_utc_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+        if hasattr(watcher, "on_exchange_close") and getattr(watcher, "on_exchange_close", None) is None:
+            watcher.on_exchange_close = self.record_exchange_close
         self._last_norm_notes: list[str] = []
         self._last_chart_meta: dict[str, Any] = {}
         self.max_concurrent_positions: int = 3
@@ -617,32 +676,117 @@ class DaemonPolicyBridgeServer:
             legs[side] = (qty, notional / qty if qty else 0.0)
         return self.ledger.compute_snapshot(symbol, mark, *legs["LONG"], *legs["SHORT"], spread or 0)
 
-    def record_symbol_close(
+    @property
+    def agent_realized_pnl_vst(self) -> float:
+        return self._agent_realized_pnl_vst
+
+    def record_exchange_close(
         self,
         symbol: str,
-        realized_pnl_vst: float = 0.0,
-        *,
         side: str | None = None,
-        now_ts: float | None = None,
+        realized_pnl_vst: float = 0.0,
+        close_reason: str = "RECONCILED_FLAT",
+        closed_at_ts: float | None = None,
+        *,
+        close_id: str | None = None,
     ) -> None:
-        """Record an owned-symbol close for virtual budget PnL, 30m cooldown, 45m flip-flop lock, and 2-loss 90m brake."""
+        """Unified hook for exchange-reconciled position closures (`RECONCILED_FLAT` / cursor fills).
+
+        Updates virtual budget `agent_realized_pnl_vst` (`ACC_RISK` `eq`/`dd%`), `30m` cooldown,
+        `45m` `FLIP_FLOP_COOLDOWN_ACTIVE`, `2`-loss `90m` brake, and marks matching `trading_journal`
+        plan `CLOSED` with `close_reason` + `realized_pnl_vst`.
+        """
         sym_u = str(symbol or "").strip().upper()
         if not sym_u or sym_u not in self.allowed_symbols:
             return
-        ts = time.time() if now_ts is None else float(now_ts)
+        if close_id and str(close_id).strip():
+            cid = str(close_id).strip()
+            if cid in self._recorded_close_ids:
+                return
+            self._recorded_close_ids.add(cid)
+
+        ts = time.time() if closed_at_ts is None else float(closed_at_ts)
         pnl = float(realized_pnl_vst or 0.0)
-        self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst + pnl, 6)
+        side_u = str(side or "").strip().upper() if side and str(side).strip().upper() in ("LONG", "SHORT") else None
+        reason_u = str(close_reason or "RECONCILED_FLAT").strip() or "RECONCILED_FLAT"
+
+        # If a fast position-disappearance RECONCILED_FLAT close fired within the last 90s and an exact cursor fill
+        # now arrives for that same close, reconcile only the PnL delta and avoid double-counting consecutive losses.
+        prev_rec = self._recent_exchange_closes.get(sym_u)
+        if (
+            prev_rec is not None
+            and abs(ts - prev_rec[0]) <= 90.0
+            and close_id
+            and prev_rec[3] == "RECONCILED_FLAT"
+            and reason_u != "RECONCILED_FLAT"
+        ):
+            prev_ts, prev_pnl, prev_losses_before, _ = prev_rec
+            self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst - prev_pnl + pnl, 6)
+            base_losses = prev_losses_before
+        else:
+            base_losses = self._symbol_consec_losses.get(sym_u, 0)
+            self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst + pnl, 6)
+
         self._symbol_last_close_ts[sym_u] = ts
-        if side and str(side).strip().upper() in ("LONG", "SHORT"):
-            self._symbol_last_close_side[sym_u] = str(side).strip().upper()
+        if side_u:
+            self._symbol_last_close_side[sym_u] = side_u
+
         if pnl < 0.0:
-            losses = self._symbol_consec_losses.get(sym_u, 0) + 1
+            losses = base_losses + 1
             self._symbol_consec_losses[sym_u] = losses
             if losses >= self.symbol_loss_brake_count:
                 self._symbol_loss_pause_until[sym_u] = ts + self.symbol_loss_pause_sec
         elif pnl > 0.0:
             self._symbol_consec_losses[sym_u] = 0
             self._symbol_loss_pause_until.pop(sym_u, None)
+
+        self._recent_exchange_closes[sym_u] = (ts, pnl, base_losses, reason_u)
+
+        # Mark matching filled journal plan CLOSED (not CANCELLED) with close_reason & realized_pnl_vst
+        target = self.journal.find_latest_active(sym_u, side=side_u)
+        if target is None or target.status == "PENDING_LIMIT":
+            # Also check most recently reconciled CLOSED/CANCELLED non-pending plan for this symbol
+            for cand in self.journal.list_all_entries():
+                if cand.symbol.upper() == sym_u and (side_u is None or cand.side == side_u):
+                    if cand.status in ("ACTIVE", "PYRAMIDED", "CLOSED") and "RECONCILED_FLAT_PENDING" not in cand.outcome_notes:
+                        target = cand
+                        break
+        if target is not None and target.status != "PENDING_LIMIT":
+            if not side_u and target.side in ("LONG", "SHORT"):
+                self._symbol_last_close_side[sym_u] = target.side
+            res_r: float | None = None
+            if target.risk_1r_vst and float(target.risk_1r_vst) > 0:
+                res_r = round(pnl / float(target.risk_1r_vst), 2)
+            note = f"{reason_u} | realized_pnl_vst={pnl:+.2f}"
+            try:
+                self.journal.update_entry(
+                    target.plan_id,
+                    owner="system",
+                    status="CLOSED",
+                    exit_cause=reason_u,
+                    outcome_notes=note,
+                    **({"result_r": res_r} if res_r is not None else {}),
+                )
+            except Exception:
+                pass
+
+    def record_symbol_close(
+        self,
+        symbol: str,
+        realized_pnl_vst: float = 0.0,
+        *,
+        side: str | None = None,
+        close_reason: str = "DIRECTOR_CLOSE",
+        now_ts: float | None = None,
+    ) -> None:
+        """Backward-compatible wrapper around `record_exchange_close`."""
+        self.record_exchange_close(
+            symbol=symbol,
+            side=side,
+            realized_pnl_vst=realized_pnl_vst,
+            close_reason=close_reason,
+            closed_at_ts=now_ts,
+        )
 
     def compute_virtual_equity_vst(self, status: Mapping[str, Any]) -> float | None:
         """Compute isolated virtual equity from allocated_budget_vst + owned PnL (immune to external bots)."""
@@ -884,9 +1028,22 @@ class DaemonPolicyBridgeServer:
         cutoff_on, cutoff_reason = self._check_entry_cutoff()
         live_status = self._position_status()
         if isinstance(live_status, Mapping):
+            def _on_journal_pos_closed(closed_entry: Any) -> None:
+                sym_j = str(getattr(closed_entry, "symbol", "") or "").upper()
+                if sym_j in self.allowed_symbols and sym_j not in self._recent_exchange_closes:
+                    self.record_exchange_close(
+                        sym_j,
+                        getattr(closed_entry, "side", None),
+                        0.0,
+                        "RECONCILED_FLAT",
+                        close_id=f"jrec-{getattr(closed_entry, 'plan_id', sym_j)}",
+                    )
+
+            was_startup_reconciled = self._startup_journal_reconciled
             self.journal.reconcile_with_provider_truth(
                 live_status,
-                grace_sec=0.0 if not self._startup_journal_reconciled else 60.0,
+                grace_sec=0.0 if not was_startup_reconciled else 60.0,
+                on_position_closed=(_on_journal_pos_closed if was_startup_reconciled else None),
             )
             self._startup_journal_reconciled = True
         price_map = {
@@ -931,9 +1088,19 @@ class DaemonPolicyBridgeServer:
             if self.allocated_budget_vst is not None and isinstance(live_status, Mapping):
                 real_equity = self.compute_virtual_equity_vst(live_status)
             elif self.allocated_budget_vst is not None:
-                real_equity = self._last_equity_vst or self.allocated_budget_vst
+                real_equity = (self.allocated_budget_vst + self._agent_realized_pnl_vst)
             else:
                 real_equity = live_bal.get("equity", live_bal.get("total", live_bal.get("free", self._last_equity_vst)))
+            live_dd_pct = float((self._snapshot.get("cppi_status") or {}).get("drawdown_pct", 0.0) or 0.0)
+            live_cushion_pct = float((self._snapshot.get("cppi_status") or {}).get("buffer_pct", 20.0) or 20.0)
+            if isinstance(real_equity, (int, float)) and float(real_equity) > 0:
+                if self._start_equity_vst is None:
+                    self._start_equity_vst = float(real_equity)
+                base_peak = max(float(self._peak_equity_vst or 0.0), float(self.allocated_budget_vst or 0.0), float(real_equity))
+                self._peak_equity_vst = base_peak
+                live_dd_pct = round(max(0.0, (base_peak - float(real_equity)) / base_peak * 100.0), 4)
+                live_cppi = compute_cppi_multiplier(envelope=self.budget_envelope, drawdown_pct=live_dd_pct)
+                live_cushion_pct = float(live_cppi.to_dict().get("buffer_pct", live_cushion_pct))
             v45_prompt = self._v45_assembler.assemble_v45_snapshot(
                 bundle=self._bundle,
                 trigger_summary=eff_wake_reason[:40],
@@ -952,8 +1119,8 @@ class DaemonPolicyBridgeServer:
                 account_risk_ctx={
                     "equity_vst": real_equity,
                     "pair_cap_vst": self.budget_envelope.pair_budget_vst,
-                    "cppi_cushion_pct": (self._snapshot.get("cppi_status") or {}).get("buffer_pct", 20.0),
-                    "drawdown_pct": (self._snapshot.get("cppi_status") or {}).get("drawdown_pct", 0.0),
+                    "cppi_cushion_pct": live_cushion_pct,
+                    "drawdown_pct": live_dd_pct,
                 },
             )
             v45_fields["v45_p1_slow"] = v45_prompt.p1_slow
@@ -1032,6 +1199,36 @@ class DaemonPolicyBridgeServer:
         merged["symbol"] = symbol
         merged["status"] = default_status
         merged["order_type"] = default_order_type
+        if not merged.get("tactic"):
+            valid_tactics = (
+                "S1_VWAP_PULLBACK",
+                "S2_SWEEP_REVERSAL",
+                "S3_RANGE_EXTREME",
+                "T1_TREND_PULLBACK",
+                "T2_BREAKOUT_INTERCEPT",
+                "T3_RANGE_SWEEP",
+            )
+            short_map = {
+                "S1": "S1_VWAP_PULLBACK",
+                "S2": "S2_SWEEP_REVERSAL",
+                "S3": "S3_RANGE_EXTREME",
+            }
+            chosen_tactic: str | None = None
+            for src_val in (payload.get("tactic"), payload.get("primary_edge"), payload.get("rationale")):
+                s_up = str(src_val or "").strip().upper()
+                if not s_up:
+                    continue
+                for vt in valid_tactics:
+                    if vt in s_up:
+                        chosen_tactic = vt
+                        break
+                if chosen_tactic:
+                    break
+                if s_up in short_map:
+                    chosen_tactic = short_map[s_up]
+                    break
+            if chosen_tactic:
+                merged["tactic"] = chosen_tactic
         if side in ("LONG", "SHORT"):
             merged["side"] = side
         if order_id:
@@ -1175,6 +1372,12 @@ class DaemonPolicyBridgeServer:
             if k in TradeDecisionV2.model_fields
         }
         intent = TradeDecisionV2.model_validate(clean_payload)
+        if req.symbol.upper() not in self.allowed_symbols:
+            return result(
+                False,
+                "SYMBOL_OUTSIDE_AGENT_SCOPE",
+                detail=f"{req.symbol.upper()} is outside owned allowed_symbols {sorted(self.allowed_symbols)}",
+            )
         if intent.symbol != req.symbol or intent.action not in ("OPEN_LONG", "OPEN_SHORT", "CLOSE_LONG", "CLOSE_SHORT"):
             return result(False, "TRADE_INTENT_NOT_ALLOWED", detail="action must be OPEN_LONG, OPEN_SHORT, CLOSE_LONG, or CLOSE_SHORT matching symbol")
         opening = intent.action.startswith("OPEN_")
@@ -1262,7 +1465,40 @@ class DaemonPolicyBridgeServer:
                     "SYMBOL_COOLDOWN_ACTIVE",
                     detail=f"{sym_u} post-close cooldown active ({rem_min}m remaining)",
                 )
-            # Enforce max_concurrent_positions=3 across distinct OWNED symbols for fresh entries
+            # Fast duplicate-leg / pending-order & max_concurrent_positions=3 check BEFORE calling CPU Critic (:8082)
+            if dca_level_limit is None:
+                same_side_open = any(
+                    float(p.get("contracts") or 0.0) > 0
+                    and (
+                        not executor.allow_hedge
+                        or str(p.get("positionSide") or p.get("side") or "").upper() == side
+                    )
+                    for p in legs
+                )
+                if same_side_open:
+                    return result(
+                        False,
+                        "SAME_SIDE_LEG_ALREADY_OPEN",
+                        detail=f"Position already open on {sym_u} ({side})",
+                    )
+                pending_same_entry = any(
+                    str(o.get("symbol") or "").upper() == sym_u
+                    and not bool(o.get("reduceOnly"))
+                    and str(o.get("rawType") or o.get("type") or "").upper() == "LIMIT"
+                    and (
+                        not executor.allow_hedge
+                        or not str(o.get("positionSide") or "").strip()
+                        or str(o.get("positionSide") or "").upper() == side
+                    )
+                    for o in (status.get("open_orders") or [])
+                    if isinstance(o, Mapping)
+                )
+                if pending_same_entry:
+                    return result(
+                        False,
+                        "SAME_SIDE_LEG_ALREADY_OPEN",
+                        detail=f"Pending non-reduceOnly entry LIMIT order already open on {sym_u} ({side})",
+                    )
             if not legs:
                 open_syms = {
                     str(p.get("symbol") or "").upper()
@@ -1306,6 +1542,52 @@ class DaemonPolicyBridgeServer:
                 entry = float(ref)
                 auto_clamped_sl_tp = True
                 clamp_notes.append("PROMOTED_TO_MARKET_TIGHT_SPREAD")
+            # Passive LIMIT price sanity BEFORE CPU Critic (:8082)
+            if str(decision.get("order_type") or intent.order_type).upper() == "LIMIT" and ref is not None and float(ref) > 0.0:
+                lim_tol_bps = max(live_spread_bps, 8.0)
+                if side == "LONG" and float(entry) > float(ref) * (1.0 + lim_tol_bps / 10_000.0):
+                    return result(
+                        False,
+                        "LIMIT_BUY_ABOVE_MARKET",
+                        detail=f"LIMIT_BUY_ABOVE_MARKET: entry={entry} > mark={ref} + {lim_tol_bps:.1f}bps tolerance",
+                    )
+                if side == "SHORT" and float(entry) < float(ref) * (1.0 - lim_tol_bps / 10_000.0):
+                    return result(
+                        False,
+                        "LIMIT_SELL_BELOW_MARKET",
+                        detail=f"LIMIT_SELL_BELOW_MARKET: entry={entry} < mark={ref} - {lim_tol_bps:.1f}bps tolerance",
+                    )
+            # Hard deterministic negative-EV pre-veto BEFORE CPU Critic (:8082)
+            ev_long_live: float | None = None
+            ev_short_live: float | None = None
+            if self._bundle is not None:
+                scen_obj = (getattr(self._bundle, "scenarios_by_symbol", None) or {}).get(req.symbol)
+                if scen_obj is not None:
+                    ev_long_live = _number(getattr(getattr(scen_obj, "long_eval", None), "best_ev_bps", None))
+                    ev_short_live = _number(getattr(getattr(scen_obj, "short_eval", None), "best_ev_bps", None))
+            if (ev_long_live is None or ev_short_live is None) and self._snapshot is not None:
+                psum = ((self._snapshot.get("pairs_summary") or {}).get(req.symbol) or {})
+                if ev_long_live is None:
+                    ev_long_live = _number(psum.get("ev_l_bps"))
+                if ev_short_live is None:
+                    ev_short_live = _number(psum.get("ev_s_bps"))
+            side_ev_check: float | None = _number(trade_payload.get("ev_net_bps"))
+            if side_ev_check is None and isinstance(trade_payload.get("scenario_eval"), Mapping):
+                side_ev_check = _number(trade_payload["scenario_eval"].get("ev_net_bps"))
+            if side_ev_check is None:
+                side_ev_check = ev_long_live if side == "LONG" else ev_short_live
+            try:
+                neg_ev_floor = float(os.environ.get("QE_PRE_VETO_MIN_EV_BPS", "-12.0"))
+            except (TypeError, ValueError):
+                neg_ev_floor = -12.0
+            if side_ev_check is not None and float(side_ev_check) < neg_ev_floor:
+                self.deterministic_pre_vetos += 1
+                return result(
+                    False,
+                    "DETERMINISTIC_PRE_VETO_NEGATIVE_EV",
+                    detail=f"DETERMINISTIC_PRE_VETO_NEGATIVE_EV: {req.symbol} {side} ev_net_bps={float(side_ev_check):.2f} < {neg_ev_floor:.1f}",
+                    details={"ev_net_bps": round(float(side_ev_check), 2), "min_ev_floor_bps": neg_ev_floor, "side": side},
+                )
             micro_ctx = ctx.get("microstructure_and_liquidity") or {}
             inst_ctx = micro_ctx.get("institutional_features") or {}
             struct_ctx = ctx.get("structural_levels") or micro_ctx.get("structural_levels") or {}
@@ -1587,6 +1869,7 @@ class DaemonPolicyBridgeServer:
                 strat_line = next((ln for ln in p2_wire.splitlines() if ln.startswith("STRAT_1H|")), "")
                 htf_seg = next((p for p in sym_wire.split("|") if p.startswith("HTF:")), "")
                 p4_seg = next((p for p in sym_wire.split("|") if p.startswith("P4:")), "")
+                t5m_seg = next((p for p in sym_wire.split("|") if p.startswith("T5M:")), "")
                 if not htf_seg:
                     h1_lo = struct_ctx.get("h1_low") or struct_ctx.get("1h_low")
                     h1_hi = struct_ctx.get("h1_high") or struct_ctx.get("1h_high")
@@ -1594,18 +1877,34 @@ class DaemonPolicyBridgeServer:
                     h4_hi = struct_ctx.get("h4_high") or struct_ctx.get("4h_high")
                     if h1_lo is not None or h4_lo is not None:
                         htf_seg = f"HTF:h1={h1_lo}/{h1_hi},h4={h4_lo}/{h4_hi}"
-                if not p4_seg:
-                    of = micro_ctx.get("orderflow") or {}
-                    if of:
-                        p4_seg = f"P4:cvd5={of.get('cvd_or_delta', 'NA')},imb={of.get('imbalance', 'NA')}"
+                of_dict = micro_ctx.get("orderflow") or {}
+                p4_imb_val = _number((ctx.get("microstructure") or {}).get("imbalance_top10")) or _number(of_dict.get("imbalance"))
+                if not p4_seg and of_dict:
+                    p4_seg = f"P4:cvd5={of_dict.get('cvd_or_delta', 'NA')},imb={of_dict.get('imbalance', 'NA')}"
+                mark_px_c = float(ref) if (ref is not None and float(ref) > 0.0) else float(entry)
+                evm_bps_c = round((float(entry) - mark_px_c) / max(mark_px_c, 1e-9) * 10_000.0, 2)
+                rr_c = round(abs(eff_tp - float(entry)) / max(abs(float(entry) - eff_sl), 1e-9), 2)
+                eff_otype_c = str(decision.get("order_type") or intent.order_type).upper()
+                ev_l_c = _number(trade_payload.get("ev_net_bps")) if side == "LONG" and trade_payload.get("ev_net_bps") is not None else ev_long_live
+                ev_s_c = _number(trade_payload.get("ev_net_bps")) if side == "SHORT" and trade_payload.get("ev_net_bps") is not None else ev_short_live
                 critic_res = self.local_critic.evaluate_trade_sync(
                     symbol=req.symbol,
                     action=("PYRAMID_ADD" if dca_level_limit is not None else intent.action),
+                    order_type=eff_otype_c,
                     entry_price=float(entry),
+                    mark_price=mark_px_c,
+                    entry_vs_mark_bps=evm_bps_c,
                     sl_price=eff_sl,
                     tp_price=eff_tp,
+                    rr=rr_c,
                     spread_bps=live_spread_bps,
                     atr_15m_bps=eff_atr_15m_bps,
+                    ev_net_long_bps=ev_l_c,
+                    ev_net_short_bps=ev_s_c,
+                    htf_1h=htf_seg,
+                    t5m=t5m_seg,
+                    p4_imbalance=p4_imb_val,
+                    primary_edge=str(intent.primary_edge or req.rationale or ""),
                     btc_context=btc_ctx,
                     htf_line=htf_seg,
                     p4_line=p4_seg,
