@@ -242,7 +242,8 @@ def test_scenario_engine_short_uses_downside_mae_for_tp_and_signed_funding() -> 
     assert scen_zero_fund.short_eval.best_ev_bps < 0.0
     assert scen_zero_fund.long_eval.best_ev_bps > 20.0
 
-    # Positive 8h funding (+8.0 bps over 8h hold): LONG pays 8 bps, SHORT receives +8 bps rebate
+    # Positive 8h funding (+8.0 bps): PDE uses exact expected holding time e_tau_h (0 < delta < 8.0),
+    # LONG pays funding and SHORT receives equal-sign rebate with exact +8/-8 symmetry.
     scen_pos_fund = eng.evaluate_from_bundle(
         symbol="BTCUSDT",
         forecast=fc_bull,
@@ -251,14 +252,12 @@ def test_scenario_engine_short_uses_downside_mae_for_tp_and_signed_funding() -> 
         atr_15m_bps=15.0,
         hold_hours=8.0,
     )
-    assert (
-        scen_zero_fund.long_eval.ev_net_market_bps - scen_pos_fund.long_eval.ev_net_market_bps
-    ) == pytest.approx(8.0, abs=0.05)
-    assert (
-        scen_pos_fund.short_eval.ev_net_market_bps - scen_zero_fund.short_eval.ev_net_market_bps
-    ) == pytest.approx(8.0, abs=0.05)
+    long_pos_cost = scen_zero_fund.long_eval.ev_net_market_bps - scen_pos_fund.long_eval.ev_net_market_bps
+    short_pos_rebate = scen_pos_fund.short_eval.ev_net_market_bps - scen_zero_fund.short_eval.ev_net_market_bps
+    assert 0.0 < long_pos_cost <= 8.0
+    assert 0.0 < short_pos_rebate <= 8.0
 
-    # Negative 8h funding (-8.0 bps over 8h hold): LONG receives +8 bps rebate, SHORT pays 8 bps
+    # Negative 8h funding (-8.0 bps): LONG receives rebate, SHORT pays funding symmetrically.
     scen_neg_fund = eng.evaluate_from_bundle(
         symbol="BTCUSDT",
         forecast=fc_bull,
@@ -267,12 +266,10 @@ def test_scenario_engine_short_uses_downside_mae_for_tp_and_signed_funding() -> 
         atr_15m_bps=15.0,
         hold_hours=8.0,
     )
-    assert (
-        scen_neg_fund.long_eval.ev_net_market_bps - scen_zero_fund.long_eval.ev_net_market_bps
-    ) == pytest.approx(8.0, abs=0.05)
-    assert (
-        scen_zero_fund.short_eval.ev_net_market_bps - scen_neg_fund.short_eval.ev_net_market_bps
-    ) == pytest.approx(8.0, abs=0.05)
+    long_neg_rebate = scen_neg_fund.long_eval.ev_net_market_bps - scen_zero_fund.long_eval.ev_net_market_bps
+    short_neg_cost = scen_zero_fund.short_eval.ev_net_market_bps - scen_neg_fund.short_eval.ev_net_market_bps
+    assert long_neg_rebate == pytest.approx(long_pos_cost, abs=0.05)
+    assert short_neg_cost == pytest.approx(short_pos_rebate, abs=0.05)
 
     # Passive maker TP exit lowers round-trip cost vs conservative taker-both-sides
     scen_taker_exit = eng.evaluate_from_bundle(
@@ -292,10 +289,10 @@ def test_forecast_pipeline_warms_aci_cqr_and_uses_ram_model_cache(
 ) -> None:
     df = _make_synthetic_ohlcv_with_exog(n_bars=160, seed=7)
 
-    # 1. Verify 19 strictly backward-looking features (zero look-ahead before shock index 110)
-    assert len(ForecastPipeline.FEATURE_NAMES) == 19
+    # 1. Verify 12 strictly backward-looking orthogonal features (zero look-ahead before shock index 110)
+    assert len(ForecastPipeline.FEATURE_NAMES) == 12
     hmm_X_base, lgbm_X_base = ForecastPipeline.build_causal_features(df)
-    assert lgbm_X_base.shape == (160, 19)
+    assert lgbm_X_base.shape == (160, 12)
 
     df_shock = df.copy()
     df_shock.loc[110:, "close"] *= 5.0

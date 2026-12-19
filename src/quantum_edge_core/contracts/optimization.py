@@ -631,6 +631,30 @@ class ScenarioEvalV1(BaseModel):
         )
 
 
+
+class BarrierScenarioV2(BaseModel):
+    """Dimensionally coherent Crank-Nicolson PDE barrier evaluation replacing 45m override."""
+
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
+
+    symbol: str
+    direction: Literal["LONG", "SHORT"]
+    drift_model: Literal["DECAYING_DRIFT", "ORNSTEIN_UHLENBECK"]
+    recommended_order_type: Literal["LIMIT", "MARKET"]
+    p_hit_tp: float = Field(..., ge=0.0, le=1.0)
+    p_hit_sl: float = Field(..., ge=0.0, le=1.0)
+    p_timeout: float = Field(..., ge=0.0, le=1.0)
+    expected_hold_hours: float = Field(..., ge=0.0)
+    ev_gross_bps: float
+    win_cost_bps: float = Field(..., ge=0.0)
+    lose_cost_bps: float = Field(..., ge=0.0)
+    limit_fill_prob: float = Field(..., ge=0.0, le=1.0)
+    ev_net_market_bps: float
+    ev_net_limit_filled_bps: float
+    ev_uncond_limit_bps: float
+    best_ev_bps: float
+    passes_ev_floor: bool
+
 class SymbolScenariosV1(BaseModel):
     """Paired LONG and SHORT ScenarioEvalV1 evaluations for one symbol."""
 
@@ -678,6 +702,7 @@ class CritiqueVerdictV1(BaseModel):
 
 
 __all__ = [
+    "BarrierScenarioV2",
     "CritiqueVerdictV1",
     "DecisionAuditV1",
     "DecisionEventV1",

@@ -95,31 +95,59 @@ def purged_walk_forward_splits(
 
 @dataclass(slots=True)
 class AdaptiveConformalCalibrator:
-    """Unified Online Adaptive Conformal Inference (Gibbs & Candes, 2021) + CQR."""
+    """Online Multi-Expert Dynamically-Tuned ACI (DtACI; Gibbs & Candès, JMLR 2024) + CQR.
+
+    Maintains K=6 parallel learning-rate experts updated via pinball loss exponential weights,
+    automatically adapting step size across calm regimes and sudden volatility shocks while
+    preserving full backward compatibility with the legacy ``alpha_t`` / ``scores`` API.
+    """
 
     alpha_target: float = 0.20
     gamma: float = 0.02
     window: int = 100
     alpha_t: float = 0.20
+    gammas: tuple[float, ...] = (0.005, 0.01, 0.02, 0.04, 0.08, 0.16)
+    sigma_mix: float = 0.02
+    eta: float = 2.0
     scores: deque[float] = field(default_factory=lambda: deque(maxlen=100))
+    _expert_alphas: list[float] = field(default_factory=list)
+    _expert_weights: list[float] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.scores.maxlen != self.window:
             self.scores = deque(self.scores, maxlen=self.window)
+        k = max(1, len(self.gammas))
+        if len(self._expert_alphas) != k:
+            self._expert_alphas = [float(self.alpha_t)] * k
+        if len(self._expert_weights) != k:
+            self._expert_weights = [1.0 / float(k)] * k
+
+    def _select_alpha(self) -> float:
+        if not self._expert_alphas or not self._expert_weights:
+            return float(self.alpha_t)
+        w = np.asarray(self._expert_weights, dtype=np.float64)
+        a = np.asarray(self._expert_alphas, dtype=np.float64)
+        w_sum = float(np.sum(w))
+        if w_sum <= 0.0 or not math.isfinite(w_sum):
+            return float(self.alpha_t)
+        return float(np.clip(np.dot(w / w_sum, a), 0.005, 0.995))
+
+    def _quantile_for_alpha(self, arr: np.ndarray, alpha_val: float) -> float:
+        q_lvl = float(np.clip(1.0 - float(alpha_val), 0.0, 1.0))
+        n = len(arr)
+        adj_lvl = min(1.0, math.ceil((n + 1) * q_lvl) / n) if q_lvl < 1.0 else 1.0
+        return (
+            float(np.quantile(arr, adj_lvl, method="higher"))
+            if adj_lvl < 1.0
+            else float(np.max(arr))
+        )
 
     def calibrate_interval(self, q_lo: float, q_hi: float) -> tuple[float, float]:
         """Adjust raw quantile bounds using conformal non-conformity score quantile."""
         if len(self.scores) < 20:
             return float(q_lo), float(q_hi)
         arr = np.asarray(self.scores, dtype=np.float64)
-        q_lvl = float(np.clip(1.0 - self.alpha_t, 0.0, 1.0))
-        n = len(arr)
-        adj_lvl = min(1.0, math.ceil((n + 1) * q_lvl) / n) if q_lvl < 1.0 else 1.0
-        q_hat = (
-            float(np.quantile(arr, adj_lvl, method="higher"))
-            if adj_lvl < 1.0
-            else float(np.max(arr))
-        )
+        q_hat = self._quantile_for_alpha(arr, self.alpha_t)
         return float(q_lo) - q_hat, float(q_hi) + q_hat
 
     # Backward-compatible alias used in Phase 6 tests and ForecastPipeline
@@ -133,17 +161,60 @@ class AdaptiveConformalCalibrator:
         cal_q_lo: float | None = None,
         cal_q_hi: float | None = None,
     ) -> None:
-        """Observe realized outcome and update online miscoverage level alpha_t."""
-        if cal_q_lo is None or cal_q_hi is None:
-            lo_eff, hi_eff = self.calibrate_interval(raw_q_lo, raw_q_hi)
+        """Observe realized outcome and update all K DtACI experts and mixture weights."""
+        y_f = float(y_true)
+        lo_r, hi_r = float(raw_q_lo), float(raw_q_hi)
+        score_t = max(lo_r - y_f, y_f - hi_r)
+
+        if len(self.scores) >= 20:
+            arr = np.asarray(self.scores, dtype=np.float64)
+            # Compute per-expert pinball loss on current outcome BEFORE updating alphas
+            k_n = len(self.gammas)
+            losses = np.empty(k_n, dtype=np.float64)
+            errs = np.empty(k_n, dtype=np.float64)
+            for idx_k in range(k_n):
+                a_k = self._expert_alphas[idx_k]
+                q_k = self._quantile_for_alpha(arr, a_k)
+                err_k = 0.0 if (lo_r - q_k <= y_f <= hi_r + q_k) else 1.0
+                errs[idx_k] = err_k
+                # DtACI pinball loss L(beta_t, alpha_k) for beta_t = 1{err_k==1}
+                # Equivalently rho_{alpha_target}(a_k - err_k_effective)
+                beta_t = self.alpha_target - err_k
+                losses[idx_k] = max(
+                    self.alpha_target * (err_k - a_k),
+                    (self.alpha_target - 1.0) * (err_k - a_k),
+                )
+                self._expert_alphas[idx_k] = float(
+                    np.clip(a_k + self.gammas[idx_k] * beta_t, 0.005, 0.995)
+                )
+            w_prev = np.asarray(self._expert_weights, dtype=np.float64)
+            scaled = -self.eta * (losses - float(np.min(losses)))
+            w_raw = w_prev * np.exp(np.clip(scaled, -30.0, 0.0))
+            z = float(np.sum(w_raw))
+            if z > 0.0 and math.isfinite(z):
+                w_norm = w_raw / z
+            else:
+                w_norm = np.full(k_n, 1.0 / float(k_n), dtype=np.float64)
+            w_mix = (1.0 - self.sigma_mix) * w_norm + (self.sigma_mix / float(k_n))
+            self._expert_weights = [float(x) for x in w_mix]
+            self.alpha_t = self._select_alpha()
         else:
-            lo_eff, hi_eff = float(cal_q_lo), float(cal_q_hi)
-        err_t = 0.0 if (lo_eff <= float(y_true) <= hi_eff) else 1.0
-        score_t = max(float(raw_q_lo) - float(y_true), float(y_true) - float(raw_q_hi))
+            if cal_q_lo is None or cal_q_hi is None:
+                lo_eff, hi_eff = self.calibrate_interval(lo_r, hi_r)
+            else:
+                lo_eff, hi_eff = float(cal_q_lo), float(cal_q_hi)
+            err_t = 0.0 if (lo_eff <= y_f <= hi_eff) else 1.0
+            for idx_k, g_k in enumerate(self.gammas):
+                self._expert_alphas[idx_k] = float(
+                    np.clip(
+                        self._expert_alphas[idx_k] + g_k * (self.alpha_target - err_t),
+                        0.005,
+                        0.995,
+                    )
+                )
+            self.alpha_t = self._select_alpha()
+
         self.scores.append(score_t)
-        self.alpha_t = float(
-            np.clip(self.alpha_t + self.gamma * (self.alpha_target - err_t), 0.005, 0.995)
-        )
 
 
 def pinball_loss(y_true: np.ndarray, q_pred: np.ndarray, tau: float) -> float:
@@ -416,22 +487,23 @@ def run_purged_walk_forward_baseline(
         if len(tr_idx) < 30:
             continue
         hmm = CausalHMMFilter(n_states=3, random_state=random_state).fit(hmm_X_all[tr_idx])
+        # BUG-11 fix: pass fold-fitted hmm_15m into build_causal_features (zero leakage, no dead `_ = hmm`)
+        _, lgbm_X_fold = ForecastPipeline.build_causal_features(df, hmm=hmm)
         egarch = EGARCHVolatilityModel(seed=random_state)
-        lgbm = MultiHeadLGBMForecaster(random_state=random_state, n_estimators=50).fit_causal(
-            lgbm_X_all[tr_idx],
+        lgbm = MultiHeadLGBMForecaster(random_state=random_state, n_estimators=40).fit_causal(
+            lgbm_X_fold[tr_idx],
             labels_all["y_zret"][tr_idx],
             labels_all["y_tb"][tr_idx],
             labels_all["y_mfe_bps"][tr_idx],
             labels_all["y_mae_bps"][tr_idx],
         )
         aci = AdaptiveConformalCalibrator(alpha_target=0.20, gamma=0.04, window=100)
-        _ = hmm
 
         for idx_t in te_idx:
             win_start = max(0, int(idx_t) - 240)
             log_ret_t = np.diff(np.log(np.maximum(closes[win_start : int(idx_t) + 1], 1e-12)))
             vol_bps, _ = egarch.forecast_vol_bps(log_ret_t, horizon_steps=h)
-            pred = lgbm.predict_row(lgbm_X_all[int(idx_t)], vol_bps)
+            pred = lgbm.predict_row(lgbm_X_fold[int(idx_t)], vol_bps)
             q_map = pred["quantiles_bps"]
             raw_lo, raw_mid, raw_hi = float(q_map["q10"]), float(q_map["q50"]), float(q_map["q90"])
             cal_lo, cal_hi = aci.calibrate_interval(raw_lo, raw_hi)
@@ -471,13 +543,165 @@ def run_purged_walk_forward_baseline(
     return cal_metrics
 
 
+class CombinatorialPurgedKFoldCV:
+    """Combinatorial Purged K-Fold CV (CPCV(N, k); López de Prado, 2018).
+
+    Generates all C(n_groups, k_test) purged + embargoed splits (15 splits for CPCV(6, 2))
+    and exposes ``n_paths`` backtest paths (5 paths for CPCV(6, 2)).
+    """
+
+    def __init__(
+        self,
+        *,
+        n_groups: int = 6,
+        k_test: int = 2,
+        purge_bars: int = 3,
+        embargo_bars: int = 6,
+    ) -> None:
+        if n_groups < 3:
+            raise ValueError(f"n_groups must be >= 3, got {n_groups}")
+        if not 1 <= k_test < n_groups:
+            raise ValueError(f"k_test must be in [1, {n_groups - 1}], got {k_test}")
+        if purge_bars < 0 or embargo_bars < 0:
+            raise ValueError("purge_bars and embargo_bars must be >= 0")
+        self.n_groups = int(n_groups)
+        self.k_test = int(k_test)
+        self.purge_bars = int(purge_bars)
+        self.embargo_bars = int(embargo_bars)
+
+    @property
+    def n_splits(self) -> int:
+        return math.comb(self.n_groups, self.k_test)
+
+    @property
+    def n_paths(self) -> int:
+        return math.comb(self.n_groups - 1, self.k_test - 1)
+
+    def split(self, n_samples: int) -> list[WalkForwardFold]:
+        from itertools import combinations
+
+        n = int(n_samples)
+        if n < self.n_groups * max(1, self.purge_bars + self.embargo_bars + 2):
+            raise ValueError(f"Insufficient samples ({n}) for CPCV({self.n_groups},{self.k_test})")
+
+        bounds = np.array_split(np.arange(n, dtype=np.int64), self.n_groups)
+        folds: list[WalkForwardFold] = []
+        gap = self.purge_bars + self.embargo_bars
+        for fold_id, test_groups in enumerate(combinations(range(self.n_groups), self.k_test)):
+            test_mask = np.zeros(n, dtype=bool)
+            for g in test_groups:
+                test_mask[bounds[g]] = True
+            train_mask = ~test_mask
+            # Purge before every test block & embargo after every test block
+            for g in test_groups:
+                g_start = int(bounds[g][0])
+                g_end = int(bounds[g][-1]) + 1
+                if g_start > 0 and self.purge_bars > 0:
+                    p_lo = max(0, g_start - self.purge_bars)
+                    train_mask[p_lo:g_start] = False
+                if g_end < n and gap > 0:
+                    e_hi = min(n, g_end + gap)
+                    train_mask[g_end:e_hi] = False
+            tr_idx = np.nonzero(train_mask)[0].astype(np.int64)
+            te_idx = np.nonzero(test_mask)[0].astype(np.int64)
+            if len(tr_idx) == 0 or len(te_idx) == 0:
+                raise ValueError(f"Empty CPCV fold {fold_id}")
+            folds.append(
+                WalkForwardFold(
+                    fold_id=fold_id,
+                    train_idx=tr_idx,
+                    test_idx=te_idx,
+                    purge_gap=gap,
+                )
+            )
+        return folds
+
+
+def compute_pbo(performance_matrix: np.ndarray) -> float:
+    """Probability of Backtest Overfitting (Bailey et al., 2017) from CPCV IS/OOS matrix.
+
+    Accepts ``(n_splits, n_strategies)`` matrix of per-split OOS scores OR a tuple
+    ``(is_scores, oos_scores)`` of identical shape ``(n_splits, n_strategies)``.
+    For a single ``(n_splits, n_strategies)`` matrix, uses CSCV even/odd half-split ranking.
+    """
+    if isinstance(performance_matrix, (tuple, list)) and len(performance_matrix) == 2:
+        mat_is = np.asarray(performance_matrix[0], dtype=np.float64)
+        mat_oos = np.asarray(performance_matrix[1], dtype=np.float64)
+    else:
+        mat = np.asarray(performance_matrix, dtype=np.float64)
+        if mat.ndim != 2 or mat.shape[0] < 2 or mat.shape[1] < 2:
+            return 0.5
+        n_s = mat.shape[0]
+        # Construct leave-one-split-out IS mean vs held-out OOS row for each split
+        total = np.sum(mat, axis=0, keepdims=True)
+        mat_is = (total - mat) / float(n_s - 1)
+        mat_oos = mat
+
+    n_splits, n_strat = mat_is.shape
+    if n_splits < 1 or n_strat < 2:
+        return 0.5
+    overfit_count = 0
+    for s in range(n_splits):
+        best_is = int(np.argmax(mat_is[s]))
+        oos_row = mat_oos[s]
+        # Rank OOS score of IS winner (0 = worst, 1 = best)
+        rank = float(np.sum(oos_row < oos_row[best_is]) + 0.5 * np.sum(oos_row == oos_row[best_is]))
+        omega_c = float(np.clip(rank / float(n_strat), 1e-6, 1.0 - 1e-6))
+        if omega_c <= 0.5:
+            overfit_count += 1
+    return float(overfit_count / float(n_splits))
+
+
+def compute_deflated_sharpe_ratio(
+    returns: Sequence[float] | np.ndarray,
+    *,
+    n_trials: int = 10,
+    sr_benchmark: float = 0.0,
+) -> float:
+    """Deflated Sharpe Ratio (Bailey & López de Prado, 2014) adjusted for skewness, kurtosis & multiplicity."""
+    from scipy.stats import norm
+
+    r = np.asarray(returns, dtype=np.float64)
+    r = r[np.isfinite(r)]
+    n = len(r)
+    if n < 5:
+        return 0.0
+    std = float(np.std(r, ddof=1))
+    if std <= 1e-12:
+        return 0.0
+    sr_hat = float(np.mean(r)) / std
+    z = (r - float(np.mean(r))) / std
+    skew = float(np.mean(z ** 3))
+    kurt = float(np.mean(z ** 4))
+
+    m = max(1, int(n_trials))
+    if m > 1:
+        euler_gamma = 0.5772156649015329
+        sr_var = 1.0 / max(n - 1, 1)
+        sr0 = math.sqrt(sr_var) * (
+            (1.0 - euler_gamma) * float(norm.ppf(1.0 - 1.0 / m))
+            + euler_gamma * float(norm.ppf(1.0 - 1.0 / (m * math.e)))
+        )
+        eff_bench = max(float(sr_benchmark), sr0)
+    else:
+        eff_bench = float(sr_benchmark)
+
+    denom_sq = 1.0 - skew * sr_hat + ((kurt - 1.0) / 4.0) * (sr_hat ** 2)
+    denom = math.sqrt(max(denom_sq, 1e-6))
+    z_stat = (sr_hat - eff_bench) * math.sqrt(float(n - 1)) / denom
+    return float(np.clip(norm.cdf(z_stat), 0.0, 1.0))
+
+
 __all__ = [
     "AdaptiveConformalCalibrator",
     "CalibrationMetrics",
+    "CombinatorialPurgedKFoldCV",
     "PurgedWalkForwardCV",
     "WalkForwardFold",
     "brier_score",
     "compute_calibration_metrics",
+    "compute_deflated_sharpe_ratio",
+    "compute_pbo",
     "crps_from_quantiles",
     "expected_calibration_error",
     "interval_coverage",

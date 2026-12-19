@@ -154,6 +154,11 @@ class LocalForecastProvider:
         self._hmm_1h: dict[str, tuple[float, Any]] = {}
         self.last_used_tf_by_symbol: dict[str, str] = {}
         self.last_hmm_tf_by_symbol: dict[str, str] = {}
+        # RAM-only pending-horizon online DtACI resolution buffers: sym -> deque[(resolve_ts_ms, p0, raw_q10_bps, raw_q90_bps)]
+        from collections import deque
+        self._pending_aci_horizons: dict[str, deque[tuple[float, float, float, float]]] = {}
+        self._last_enqueued_bar_ts: dict[str, float] = {}
+        self.aci_online_updates_total: int = 0
 
     def reset_ram_caches(self) -> None:
         self.model_cache.invalidate()
@@ -161,6 +166,9 @@ class LocalForecastProvider:
         self._hmm_1h.clear()
         self.last_used_tf_by_symbol.clear()
         self.last_hmm_tf_by_symbol.clear()
+        self._pending_aci_horizons.clear()
+        self._last_enqueued_bar_ts.clear()
+        self.aci_online_updates_total = 0
 
     @staticmethod
     def _bars_to_ohlcv_df(bars: Sequence[Any]) -> pd.DataFrame:
@@ -189,7 +197,9 @@ class LocalForecastProvider:
                     }
                 )
         rows.sort(key=lambda r: r["ts"])
-        return pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"]).astype(float)
+        if not rows:
+            return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"]).astype(float)
+        return pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"]).astype(float)
 
     def build_forecasts(
         self,
@@ -220,31 +230,23 @@ class LocalForecastProvider:
                 continue
             self.last_used_tf_by_symbol[sym] = chosen_tf
             try:
+                from collections import deque
+
                 df = self._bars_to_ohlcv_df(bars)
                 if len(df) < 40 or df["close"].nunique() < 5:
                     continue
-                micro = (ctx or {}).get("microstructure_and_liquidity") or {}
-                of_sec = micro.get("orderflow") or {}
-                of_m = of_sec.get("metrics") or {}
-                feat_sym = (getattr(bundle, "features_by_symbol", None) or {}).get(sym)
-                df["imbalance_top10"] = float(
-                    of_m.get("imbalance_top10", of_sec.get("imbalance", 0.0)) or 0.0
-                )
-                df["cvd_ratio_60s"] = float(
-                    of_m.get("cvd_ratio_60s", of_sec.get("cvd_ratio_60s", 0.0)) or 0.0
-                )
-                df["oi_delta_4h"] = float(
-                    (getattr(feat_sym, "oi_delta_4h_pct", None) if feat_sym is not None else None) or 0.0
-                )
-                df["funding_rate"] = float(
-                    ((ctx or {}).get("derivatives") or {}).get("funding_rate", 0.0) or 0.0
-                )
+                # BUG-08 fix: NEVER broadcast live scalar microstructure metrics across historical OHLCV rows!
+                # BUG-07 fix: strict timestamp inner-join alignment with BTCUSDT bars (never positional [-len(df):]).
                 btc_ctx = bundle.contexts_by_symbol.get("BTCUSDT") or {}
                 btc_bars = ((btc_ctx.get("ohlcv_by_tf") or {}).get(chosen_tf)) or []
-                if len(btc_bars) >= len(df):
-                    btc_df = self._bars_to_ohlcv_df(btc_bars)
-                    if len(btc_df) >= len(df):
-                        df["btc_close"] = btc_df["close"].values[-len(df) :]
+                btc_df: pd.DataFrame | None = None
+                if btc_bars:
+                    btc_df_cand = self._bars_to_ohlcv_df(btc_bars)
+                    if len(btc_df_cand) >= 10:
+                        btc_df = btc_df_cand
+                        aligned_btc = ForecastPipeline.align_btc_close_by_ts(df, btc_df)
+                        if aligned_btc is not None:
+                            df["btc_close"] = aligned_btc.values
 
                 cached = self._pipelines.get(sym)
                 if cached is None or (now - cached[0]) >= self.refit_interval_sec:
@@ -259,6 +261,20 @@ class LocalForecastProvider:
                     )
                 else:
                     pipe = cached[1]
+
+                # Online DtACI resolution: resolve any matured pending horizon on closed bars in RAM
+                last_bar_ts = float(df["ts"].iloc[-1]) if "ts" in df.columns and len(df) else 0.0
+                last_close = float(df["close"].iloc[-1]) if len(df) else 0.0
+                tf_step_ms = {"5m": 300_000.0, "15m": 900_000.0, "1h": 3_600_000.0}.get(chosen_tf, 900_000.0)
+                if last_bar_ts > 0.0 and last_close > 0.0:
+                    q_buf = self._pending_aci_horizons.get(sym)
+                    if q_buf:
+                        while q_buf and last_bar_ts >= q_buf[0][0]:
+                            _res_ts, p0, raw_lo, raw_hi = q_buf.popleft()
+                            if p0 > 0.0:
+                                y_true_bps = (last_close - p0) / p0 * 10_000.0
+                                pipe.update_aci_online(y_true_bps, raw_lo, raw_hi)
+                                self.aci_online_updates_total += 1
 
                 hmm_features_override: np.ndarray | None = None
                 self.last_hmm_tf_by_symbol[sym] = chosen_tf
@@ -279,13 +295,30 @@ class LocalForecastProvider:
                         hmm_features_override = hmm_1h_x
                         self.last_hmm_tf_by_symbol[sym] = "1h"
 
-                out[sym] = pipe.predict_bundle(
+                fc_bundle = pipe.predict_bundle(
                     symbol=sym,
                     ohlcv_df=df,
                     hmm_features=hmm_features_override,
                     horizon=self.horizon,
                     horizon_steps=self.horizon_steps,
                 )
+                out[sym] = fc_bundle
+                # Enqueue new bar horizon into RAM-only DtACI pending buffer
+                if (
+                    last_bar_ts > 0.0
+                    and last_close > 0.0
+                    and last_bar_ts > self._last_enqueued_bar_ts.get(sym, -1.0)
+                    and pipe.last_raw_q10_bps is not None
+                    and pipe.last_raw_q90_bps is not None
+                ):
+                    q_buf = self._pending_aci_horizons.setdefault(sym, deque(maxlen=64))
+                    q_buf.append((
+                        last_bar_ts + self.horizon_steps * tf_step_ms,
+                        last_close,
+                        float(pipe.last_raw_q10_bps),
+                        float(pipe.last_raw_q90_bps),
+                    ))
+                    self._last_enqueued_bar_ts[sym] = last_bar_ts
             except Exception as exc:
                 logger.warning("LocalForecastProvider failed soft for %s: %s", sym, exc)
         return out
@@ -1132,9 +1165,10 @@ class PreFetchCoordinator:
                 sym,
                 self.risk_config,
                 ("1m", "5m", "15m", "1h", "4h", "1d"),
-                100,
+                350,
                 50,
                 include_analytics,
+                history_bars_for_ml=350,
                 ohlcv_cache=self.ohlcv_cache,
                 market_bridge=self.market_bridge,
                 shared_vst_status=raw_vst_status,
@@ -1240,10 +1274,17 @@ class PreFetchCoordinator:
             mf_raw = dict(micro.get("market_features") or {})
             ohlcv_sym = ctx.get("ohlcv_by_tf") or {}
             sym_bars_15m = ohlcv_sym.get("15m") or ohlcv_sym.get("1h") or []
-            sym_closes = [float(b["close"]) for b in sym_bars_15m if isinstance(b, Mapping) and b.get("close")]
+            btc_bars_ts = ((contexts.get("BTCUSDT") or {}).get("ohlcv_by_tf") or {}).get("15m") or []
             if sym == "BTCUSDT":
                 beta_val, corr_val, ra_last, ra_4h = 1.0, 1.0, 0.0, 0.0
-            elif len(sym_closes) >= 10 and len(btc_closes_15m) >= 10:
+            elif len(sym_bars_15m) >= 10 and len(btc_bars_ts) >= 10:
+                bm = compute_btc_beta(sym_bars_15m, btc_bars_ts)
+                beta_val = bm.beta_to_btc
+                corr_val = bm.corr_to_btc
+                ra_last = bm.resid_alpha_last_bps
+                ra_4h = bm.resid_alpha_4h_bps
+            elif len(sym_bars_15m) >= 10 and len(btc_closes_15m) >= 10:
+                sym_closes = [float(b["close"]) for b in sym_bars_15m if isinstance(b, Mapping) and b.get("close")]
                 bm = compute_btc_beta(sym_closes, btc_closes_15m)
                 beta_val = bm.beta_to_btc
                 corr_val = bm.corr_to_btc

@@ -13,11 +13,15 @@ Key guarantees:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import math
 from typing import Any, Literal
 
+import numpy as np
+from scipy.linalg import solve_banded
+
 from quantum_edge_core.contracts.optimization import (
+    BarrierScenarioV2,
     ForecastBundleV1,
     ScenarioEvalV1,
     SymbolScenariosV1,
@@ -43,6 +47,112 @@ def _quantile_expected_return_bps(
     raw = [float(return_quantiles_bps[k]) for k in _QUANTILE_KEYS]
     dir_quantiles = raw if str(direction).upper() == "LONG" else [-x for x in reversed(raw)]
     return float(sum(w * x for w, x in zip(_QUANTILE_WEIGHTS, dir_quantiles)))
+
+
+def solve_barrier_kolmogorov_pde(
+    *,
+    tp_bps: float,
+    sl_bps: float,
+    sigma_per_hour_bps: float,
+    t_max_hours: float = 4.0,
+    drift_fn: Callable[[np.ndarray, float], np.ndarray],
+    n_grid: int = 41,
+    n_time: int = 24,
+) -> tuple[float, float, float, float, float]:
+    """Exact Crank-Nicolson backward PDE on [-SL, +TP] returning (p_tp, p_sl, p_to, ev_gross_bps, e_tau_h)."""
+    u_bar = max(1.0, float(tp_bps))
+    l_bar = max(1.0, float(sl_bps))
+    sig = max(5.0, float(sigma_per_hour_bps))
+    t_max = max(0.25, float(t_max_hours))
+    x = np.linspace(-l_bar, u_bar, int(n_grid), dtype=np.float64)
+    dx = float(x[1] - x[0])
+    dt = t_max / float(n_time)
+    m = len(x) - 2
+    x_int = x[1:-1]
+    sig2 = sig * sig
+    bc_l = np.array([0.0, 1.0, -l_bar, 0.0], dtype=np.float64)
+    bc_r = np.array([1.0, 0.0, +u_bar, 0.0], dtype=np.float64)
+    u = np.zeros((m, 4), dtype=np.float64)
+    u[:, 2] = x_int
+    for step in range(int(n_time) - 1, -1, -1):
+        mu = np.asarray(drift_fn(x_int, (step + 0.5) * dt), dtype=np.float64)
+        a = 0.5 * sig2 / (dx * dx) - mu / (2.0 * dx)
+        b = np.full(m, -sig2 / (dx * dx), dtype=np.float64)
+        c = 0.5 * sig2 / (dx * dx) + mu / (2.0 * dx)
+        rhs = np.empty_like(u)
+        rhs[0] = (1.0 + 0.5 * dt * b[0]) * u[0] + (0.5 * dt * c[0]) * u[1] + dt * a[0] * bc_l
+        rhs[-1] = (0.5 * dt * a[-1]) * u[-2] + (1.0 + 0.5 * dt * b[-1]) * u[-1] + dt * c[-1] * bc_r
+        rhs[1:-1] = (
+            (0.5 * dt * a[1:-1, None]) * u[:-2]
+            + (1.0 + 0.5 * dt * b[1:-1, None]) * u[1:-1]
+            + (0.5 * dt * c[1:-1, None]) * u[2:]
+        )
+        rhs[:, 3] += dt
+        ab = np.zeros((3, m), dtype=np.float64)
+        ab[0, 1:] = -0.5 * dt * c[:-1]
+        ab[1, :] = 1.0 - 0.5 * dt * b
+        ab[2, :-1] = -0.5 * dt * a[1:]
+        u = solve_banded((1, 1), ab, rhs)
+    p_tp = float(np.clip(np.interp(0.0, x, np.concatenate(([0.0], u[:, 0], [1.0]))), 0.0, 1.0))
+    p_sl = float(np.clip(np.interp(0.0, x, np.concatenate(([1.0], u[:, 1], [0.0]))), 0.0, 1.0))
+    p_to = max(0.0, 1.0 - p_tp - p_sl)
+    ev_gross = float(np.interp(0.0, x, np.concatenate(([-l_bar], u[:, 2], [+u_bar]))))
+    e_tau_h = max(0.0, float(np.interp(0.0, x, np.concatenate(([0.0], u[:, 3], [0.0])))))
+    return p_tp, p_sl, p_to, ev_gross, e_tau_h
+
+
+def make_decaying_drift_fn(
+    mu_45m_bps: float,
+    *,
+    half_life_hours: float = 1.5,
+) -> Callable[[np.ndarray, float], np.ndarray]:
+    """Trend drift model: mu(x, t) = kappa * M_inf * exp(-kappa * t)."""
+    kappa = math.log(2.0) / max(0.1, float(half_life_hours))
+    denom = max(1.0 - math.exp(-0.75 * kappa), 1e-6)
+    m_inf = float(mu_45m_bps) / denom
+
+    def _drift(x_arr: np.ndarray, t: float) -> np.ndarray:
+        return np.full_like(x_arr, kappa * m_inf * math.exp(-kappa * max(0.0, float(t))), dtype=np.float64)
+
+    return _drift
+
+
+def make_ou_drift_fn(
+    x_eq_bps: float,
+    *,
+    theta_per_hour: float = 0.8,
+) -> Callable[[np.ndarray, float], np.ndarray]:
+    """Range Ornstein-Uhlenbeck drift model: mu(x, t) = -theta * (x - x_eq)."""
+    theta = float(np.clip(theta_per_hour, 0.4, 1.2))
+    eq = float(x_eq_bps)
+
+    def _drift(x_arr: np.ndarray, _t: float) -> np.ndarray:
+        return -theta * (x_arr - eq)
+
+    return _drift
+
+
+def estimate_limit_fill_prob(
+    d_bps: float,
+    ttl_min: float = 20.0,
+    drift_bps_per_min: float = 0.0,
+    sigma_1m_bps: float = 5.0,
+) -> float:
+    """First-passage probability that price crosses distance d_bps toward passive LIMIT within ttl_min."""
+    d = max(0.0, float(d_bps))
+    if d <= 1e-6:
+        return 0.98
+    t_m = max(1.0, float(ttl_min))
+    sig = max(0.5, float(sigma_1m_bps))
+    mu = float(drift_bps_per_min)
+    s_sqrt_t = sig * math.sqrt(t_m)
+    z1 = (-d + mu * t_m) / s_sqrt_t
+    z2 = (-d - mu * t_m) / s_sqrt_t
+    cdf1 = 0.5 * (1.0 + math.erf(z1 / math.sqrt(2.0)))
+    cdf2 = 0.5 * (1.0 + math.erf(z2 / math.sqrt(2.0)))
+    expo = max(-40.0, min(40.0, 2.0 * mu * d / (sig * sig)))
+    prob = cdf1 + math.exp(expo) * cdf2
+    return float(np.clip(prob, 0.05, 0.98))
 
 
 def _martingale_barrier_win_prob(
@@ -182,6 +292,102 @@ class ScenarioEngine:
             limit_fill_prob=p_fill if range_drift > 0 else None,
         )
 
+    def evaluate_barrier_v2(
+        self,
+        *,
+        symbol: str,
+        direction: Literal["LONG", "SHORT"],
+        tp_bps: float,
+        sl_bps: float,
+        sigma_45m_bps: float,
+        mu_45m_bps: float = 0.0,
+        live_spread_bps: float,
+        funding_8h_bps: float = 1.0,
+        drift_model: Literal["DECAYING_DRIFT", "ORNSTEIN_UHLENBECK"] = "DECAYING_DRIFT",
+        x_eq_bps: float = 0.0,
+        ou_theta: float = 0.8,
+        t_max_hours: float = 4.0,
+        limit_offset_bps: float | None = None,
+        limit_ttl_min: float = 20.0,
+        adverse_selection_bps: float = 1.5,
+        maker_tp_exit: bool = True,
+        n_grid: int = 41,
+        n_time: int = 24,
+    ) -> BarrierScenarioV2:
+        """Exact Crank-Nicolson PDE barrier evaluation returning BarrierScenarioV2."""
+        sym = str(symbol or "").strip().upper()
+        dir_u: Literal["LONG", "SHORT"] = "LONG" if str(direction).upper() == "LONG" else "SHORT"
+        tp = max(1.0, float(tp_bps))
+        sl = max(1.0, float(sl_bps))
+        sig_1h = max(5.0, float(sigma_45m_bps) / math.sqrt(0.75))
+        if drift_model == "ORNSTEIN_UHLENBECK":
+            drift_fn = make_ou_drift_fn(x_eq_bps, theta_per_hour=ou_theta)
+            mu_per_min = (ou_theta * x_eq_bps) / 60.0
+        else:
+            drift_fn = make_decaying_drift_fn(mu_45m_bps)
+            mu_per_min = float(mu_45m_bps) / 45.0
+
+        p_tp, p_sl, p_to, ev_gross, e_tau_h = solve_barrier_kolmogorov_pde(
+            tp_bps=tp,
+            sl_bps=sl,
+            sigma_per_hour_bps=sig_1h,
+            t_max_hours=t_max_hours,
+            drift_fn=drift_fn,
+            n_grid=n_grid,
+            n_time=n_time,
+        )
+
+        spr = max(0.0, float(live_spread_bps))
+        f_maker = float(self.venue.maker_fee_bps)
+        f_taker = float(self.venue.taker_fee_bps)
+        slip = float(self.market_slippage_bps)
+
+        c_out_tp = f_maker if maker_tp_exit else (f_taker + 0.5 * spr + slip)
+        c_out_sl = f_taker + 0.5 * spr + slip
+        c_out_bar = p_tp * c_out_tp + (1.0 - p_tp) * c_out_sl
+
+        win_cost_bps = round(f_maker + c_out_tp, 4)
+        lose_cost_bps = round(f_maker + c_out_sl, 4)
+
+        signed_funding = float(funding_8h_bps) if dir_u == "LONG" else -float(funding_8h_bps)
+        funding_cost = signed_funding * (max(0.0, e_tau_h) / 8.0)
+
+        sig_1m = sig_1h / math.sqrt(60.0)
+        d_lim = max(0.0, float(limit_offset_bps)) if limit_offset_bps is not None else max(1.0, 0.25 * spr)
+        p_fill = estimate_limit_fill_prob(d_lim, limit_ttl_min, -mu_per_min, sig_1m)
+
+        ev_net_market = ev_gross - c_out_sl - c_out_bar - funding_cost
+        ev_lmt_filled = ev_gross - float(adverse_selection_bps) - f_maker - c_out_bar - funding_cost
+        ev_uncond_limit = p_fill * ev_lmt_filled
+
+        prefer_limit = bool(self.venue.should_prefer_limit(sym, observed_spread_bps=spr))
+        if prefer_limit or (ev_uncond_limit > ev_net_market + 3.0):
+            rec_type: Literal["LIMIT", "MARKET"] = "LIMIT"
+            best_ev = ev_uncond_limit
+        else:
+            rec_type = "MARKET"
+            best_ev = ev_net_market
+
+        return BarrierScenarioV2(
+            symbol=sym,
+            direction=dir_u,
+            drift_model=drift_model,
+            recommended_order_type=rec_type,
+            p_hit_tp=round(p_tp, 4),
+            p_hit_sl=round(p_sl, 4),
+            p_timeout=round(p_to, 4),
+            expected_hold_hours=round(e_tau_h, 4),
+            ev_gross_bps=round(ev_gross, 4),
+            win_cost_bps=win_cost_bps,
+            lose_cost_bps=lose_cost_bps,
+            limit_fill_prob=round(p_fill, 4),
+            ev_net_market_bps=round(ev_net_market, 4),
+            ev_net_limit_filled_bps=round(ev_lmt_filled, 4),
+            ev_uncond_limit_bps=round(ev_uncond_limit, 4),
+            best_ev_bps=round(best_ev, 4),
+            passes_ev_floor=bool(best_ev >= self.min_ev_floor_bps),
+        )
+
     def evaluate_from_bundle(
         self,
         *,
@@ -271,6 +477,9 @@ class ScenarioEngine:
 
         long_override: float | None = None
         long_p_hit: float | None = None
+        long_hold_h = float(hold_hours)
+        long_fill_p = float(limit_fill_prob)
+        sig_1h = max(5.0, sigma_bps / math.sqrt(0.75))
         if mu_long is not None:
             eff_mu_long = float(mu_long)
             # Rebalance macro 1d DI < 0 bearish drag when intraday 15m/1h momentum confirms a LONG rally
@@ -293,18 +502,39 @@ class ScenarioEngine:
                 p_up_tb <= p_dn_tb + 0.10 or regime_lbl == "TREND_DN" or p_hmm_dn >= 0.60
             ):
                 eff_mu_long = min(eff_mu_long, 0.0)
-            long_override = max(-sl_long_bps, min(tp_long_bps, eff_mu_long))
-            long_p_hit = _martingale_barrier_win_prob(
-                eff_mu_long, sigma_bps, tp_long_bps, sl_long_bps
+            drift_l = (
+                make_ou_drift_fn(eff_range_long)
+                if eff_range_long > 0 and not is_trend_dn
+                else make_decaying_drift_fn(eff_mu_long)
             )
+            p_tp_l, _p_sl_l, _p_to_l, ev_g_l, tau_l = solve_barrier_kolmogorov_pde(
+                tp_bps=tp_long_bps,
+                sl_bps=sl_long_bps,
+                sigma_per_hour_bps=sig_1h,
+                t_max_hours=4.0,
+                drift_fn=drift_l,
+            )
+            long_override = max(-sl_long_bps, min(tp_long_bps, ev_g_l))
+            long_p_hit = p_tp_l
+            long_hold_h = max(0.05, tau_l)
+            long_fill_p = estimate_limit_fill_prob(max(1.0, 0.25 * spr), 20.0, -eff_mu_long / 45.0, sig_1h / math.sqrt(60.0))
         elif is_trend_dn and not is_trend_up and p_up_tb <= p_dn_tb + 0.10:
-            long_override = min(0.0, p_up_tb * tp_long_bps - p_dn_tb * sl_long_bps)
-            long_p_hit = _martingale_barrier_win_prob(
-                long_override, sigma_bps, tp_long_bps, sl_long_bps
+            est_mu_l = min(0.0, p_up_tb * tp_long_bps - p_dn_tb * sl_long_bps)
+            p_tp_l, _p_sl_l, _p_to_l, ev_g_l, tau_l = solve_barrier_kolmogorov_pde(
+                tp_bps=tp_long_bps,
+                sl_bps=sl_long_bps,
+                sigma_per_hour_bps=sig_1h,
+                t_max_hours=4.0,
+                drift_fn=make_decaying_drift_fn(est_mu_l),
             )
+            long_override = ev_g_l
+            long_p_hit = p_tp_l
+            long_hold_h = max(0.05, tau_l)
 
         short_override: float | None = None
         short_p_hit: float | None = None
+        short_hold_h = float(hold_hours)
+        short_fill_p = float(limit_fill_prob)
         if mu_short is not None:
             eff_mu_short = float(mu_short)
             if is_trend_dn and not is_trend_up and (
@@ -321,20 +551,38 @@ class ScenarioEngine:
                 p_dn_tb <= p_up_tb + 0.10 or regime_lbl == "TREND_UP" or p_hmm_up >= 0.60
             ):
                 eff_mu_short = min(eff_mu_short, 0.0)
-            short_override = max(-sl_short_bps, min(tp_short_bps, eff_mu_short))
-            short_p_hit = _martingale_barrier_win_prob(
-                eff_mu_short, sigma_bps, tp_short_bps, sl_short_bps
+            drift_s = (
+                make_ou_drift_fn(eff_range_short)
+                if eff_range_short > 0 and not is_trend_up
+                else make_decaying_drift_fn(eff_mu_short)
             )
+            p_tp_s, _p_sl_s, _p_to_s, ev_g_s, tau_s = solve_barrier_kolmogorov_pde(
+                tp_bps=tp_short_bps,
+                sl_bps=sl_short_bps,
+                sigma_per_hour_bps=sig_1h,
+                t_max_hours=4.0,
+                drift_fn=drift_s,
+            )
+            short_override = max(-sl_short_bps, min(tp_short_bps, ev_g_s))
+            short_p_hit = p_tp_s
+            short_hold_h = max(0.05, tau_s)
+            short_fill_p = estimate_limit_fill_prob(max(1.0, 0.25 * spr), 20.0, -eff_mu_short / 45.0, sig_1h / math.sqrt(60.0))
         elif is_trend_dn and not is_trend_up and (
             p_dn_tb >= p_up_tb or (vwap_z is not None and vwap_z < -0.5)
         ):
             p_dn_eff = max(p_dn_tb, min(0.68, p_hmm_dn) if p_hmm_dn >= 0.45 else 0.55)
             p_up_eff = min(p_up_tb, max(0.10, 1.0 - p_dn_eff - p_ne * 0.5))
             eff_mu_short = min(tp_short_bps * 0.55, p_dn_eff * tp_short_bps - p_up_eff * sl_short_bps)
-            short_override = max(-sl_short_bps, min(tp_short_bps, eff_mu_short))
-            short_p_hit = _martingale_barrier_win_prob(
-                eff_mu_short, sigma_bps, tp_short_bps, sl_short_bps
+            p_tp_s, _p_sl_s, _p_to_s, ev_g_s, tau_s = solve_barrier_kolmogorov_pde(
+                tp_bps=tp_short_bps,
+                sl_bps=sl_short_bps,
+                sigma_per_hour_bps=sig_1h,
+                t_max_hours=4.0,
+                drift_fn=make_decaying_drift_fn(eff_mu_short),
             )
+            short_override = ev_g_s
+            short_p_hit = p_tp_s
+            short_hold_h = max(0.05, tau_s)
 
         long_eval = self.evaluate(
             symbol=symbol,
@@ -346,8 +594,8 @@ class ScenarioEngine:
             sl_bps=sl_long_bps,
             live_spread_bps=spr,
             funding_8h_bps=funding_8h_bps,
-            hold_hours=hold_hours,
-            limit_fill_prob=limit_fill_prob,
+            hold_hours=long_hold_h,
+            limit_fill_prob=long_fill_p,
             range_mode=eff_range_long > 0,
             range_edge_bps=eff_range_long,
             maker_tp_exit=maker_tp_exit,
@@ -364,8 +612,8 @@ class ScenarioEngine:
             sl_bps=sl_short_bps,
             live_spread_bps=spr,
             funding_8h_bps=funding_8h_bps,
-            hold_hours=hold_hours,
-            limit_fill_prob=limit_fill_prob,
+            hold_hours=short_hold_h,
+            limit_fill_prob=short_fill_p,
             range_mode=eff_range_short > 0,
             range_edge_bps=eff_range_short,
             maker_tp_exit=maker_tp_exit,
@@ -380,7 +628,12 @@ class ScenarioEngine:
 
 
 __all__ = [
+    "BarrierScenarioV2",
     "ScenarioEngine",
     "_martingale_barrier_win_prob",
     "_quantile_expected_return_bps",
+    "estimate_limit_fill_prob",
+    "make_decaying_drift_fn",
+    "make_ou_drift_fn",
+    "solve_barrier_kolmogorov_pde",
 ]
