@@ -384,3 +384,73 @@ def test_xrp_vst_market_source_caches_ohlcv_and_recovers_from_100410_rate_limit(
          patch("tools.run_xrp_dca_hedge.asyncio.wait_for", side_effect=_fast_wait_for):
         asyncio.run(run_xrp_session(args, tmp_path))
     assert tick_calls["n"] >= 2
+
+
+def test_xrp_dyndca_never_spams_1_2pct_sl_and_normalizes_stop_market(tmp_path):
+    from unittest.mock import patch
+    from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig
+    from quantum_edge_core.orchestrator.regime_director import RegimeDirector
+    from tools.run_xrp_dca_hedge import (
+        MockDirectorTransport,
+        ReplayVenue,
+        _normalize_vst_order,
+        build_service,
+    )
+
+    # 1) _normalize_vst_order preserves BingX rawType & stopPrice/triggerPrice from raw ccxt order
+    norm = _normalize_vst_order({
+        "id": "ord-sl-1",
+        "symbol": "XRP/USDT:USDT",
+        "type": "market",
+        "side": "buy",
+        "amount": 3009.0,
+        "info": {
+            "type": "STOP_MARKET",
+            "positionSide": "SHORT",
+            "stopPrice": "0.8060",
+            "leverage": "20X",
+        },
+    })
+    assert norm["symbol"] == "XRPUSDT"
+    assert norm["rawType"] == "STOP_MARKET"
+    assert norm["positionSide"] == "SHORT"
+    assert norm["stopPrice"] is not None and abs(norm["stopPrice"] - 0.8060) < 1e-9
+
+    # 2) XRP DynDCA build_service disables Missing-SL 1.2% Repair Loop -> 0 STOP_MARKET spam across repeated ticks
+    cfg = DynDCAConfig()
+    venue = ReplayVenue(cfg.leverage)
+    director = RegimeDirector(MockDirectorTransport())
+    service = build_service(cfg, tmp_path, venue, director)
+    assert service.watcher.enable_missing_sl_repair is False
+
+    placed: list[dict] = []
+    status_open_short = {
+        "sandbox": True,
+        "status_complete": True,
+        "balance_vst": {"free": 5000.0, "total": 5000.0, "equity": 5000.0},
+        "open_positions": [{
+            "symbol": "XRPUSDT",
+            "side": "short",
+            "positionSide": "SHORT",
+            "contracts": 3009.0,
+            "entry_price": 0.7964,
+            "mark_price": 0.7970,
+            "leverage": 20.0,
+            "liquidation_price": 0.8350,
+        }],
+        "open_orders": [],
+    }
+    try:
+        with patch(
+            "quantum_edge_core.execution.position_protection.move_vst_stop_loss",
+            side_effect=lambda *a, **kw: placed.append(kw) or {"id": "unexpected"},
+        ):
+            for _ in range(5):
+                res = asyncio.run(service.watcher.check_once(status_open_short))
+                assert not any("WATCHER_REPAIRED_MISSING_SL" in str(x) for x in res["actions"]), res["actions"]
+        assert placed == []
+    finally:
+        asyncio.run(director.close())
+        service.planner.close()
+        service.fsm.close()
+

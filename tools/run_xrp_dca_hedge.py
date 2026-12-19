@@ -177,9 +177,25 @@ class VstMarketSource:
 
 def _normalize_vst_order(raw: dict) -> dict:
     order = dict(raw)
-    info = order.get("info") or {}
+    info = order.get("info") if isinstance(order.get("info"), dict) else {}
     order["symbol"] = str(order["symbol"]).split(":")[0].replace("/", "")
     order["positionSide"] = order.get("positionSide") or info.get("positionSide")
+    order["rawType"] = (
+        order.get("rawType")
+        or info.get("type")
+        or info.get("rawType")
+        or order.get("type")
+    )
+    if order.get("stopPrice") is None and info.get("stopPrice") is not None:
+        try:
+            order["stopPrice"] = float(info["stopPrice"])
+        except (TypeError, ValueError):
+            pass
+    if order.get("triggerPrice") is None and info.get("triggerPrice") is not None:
+        try:
+            order["triggerPrice"] = float(info["triggerPrice"])
+        except (TypeError, ValueError):
+            pass
     if order.get("reduceOnly") is None:
         order["reduceOnly"] = info.get("reduceOnly")
     if isinstance(order.get("reduceOnly"), str):
@@ -236,7 +252,8 @@ def build_service(config, path, venue, director, *, reporter=None, tick_size=.00
         capital_budget_vst=config.capital_budget_vst)
     bridge = HarnessBridge(executor, path / "trades.jsonl")
     watcher = PositionProtectionWatcher(venue, bridge, allowed_symbols=(config.symbol,),
-        strict_prefix=True, order_fsm=fsm, allow_hedge=True, enable_breakeven_sl=False)
+        strict_prefix=True, order_fsm=fsm, allow_hedge=True, enable_breakeven_sl=False,
+        enable_missing_sl_repair=False)
     return DynDCAService(planner, OrderRouter(bridge), director, watcher,
                          reporter=reporter, tick_size=tick_size, amount_step=amount_step)
 

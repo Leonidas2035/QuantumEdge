@@ -106,6 +106,7 @@ class PositionProtectionWatcher:
         flat_time_stop_max_abs_r: float = 0.25,
         event_sink: Callable[[dict[str, Any]], None] | None = None,
         on_exchange_close: Callable[..., None] | None = None,
+        enable_missing_sl_repair: bool = True,
     ) -> None:
         self.event_sink = event_sink
         self.on_exchange_close = on_exchange_close
@@ -176,6 +177,11 @@ class PositionProtectionWatcher:
         self._last_director_activity_ts = time.time()
         self.pending_limit_escalations: dict[str, dict[str, Any]] = {}
         self.enable_breakeven_sl = bool(enable_breakeven_sl)
+        allow_dca_exec = bool(getattr(getattr(bridge, "executor", None), "allow_same_side_dca", False))
+        self.enable_missing_sl_repair = bool(enable_missing_sl_repair) and not allow_dca_exec
+        self._sl_repair_attempts: dict[tuple[str, str], dict[str, Any]] = {}
+        self.sl_repair_cooldown_sec: float = 120.0
+        self.sl_repair_max_attempts: int = 2
         self.breakeven_trigger_pct = float(breakeven_trigger_pct)
         self.breakeven_offset_pct = float(breakeven_offset_pct)
         self.venue_profile = venue_profile or build_venue_profile("BINGX_VST")
@@ -678,6 +684,88 @@ class PositionProtectionWatcher:
             return coid.startswith(self.order_id_prefix)
         return not self.strict_prefix
 
+    @staticmethod
+    def _extract_stop_trigger_price(order: Mapping[str, Any]) -> float | None:
+        """Extract positive finite stop/trigger price from normalized or raw ccxt BingX order."""
+        info = order.get("info") if isinstance(order.get("info"), Mapping) else {}
+        for cand in (
+            order.get("stopPrice"),
+            order.get("triggerPrice"),
+            info.get("stopPrice"),
+            info.get("triggerPrice"),
+            info.get("workingPrice"),
+        ):
+            if cand is None or cand == "":
+                continue
+            try:
+                val = float(cand)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and val > 0.0:
+                return val
+        return None
+
+    @staticmethod
+    def _order_effective_type(order: Mapping[str, Any]) -> str:
+        """Resolve effective uppercase order type across rawType, info.type, info.rawType, and type."""
+        info = order.get("info") if isinstance(order.get("info"), Mapping) else {}
+        candidates = [
+            str(v).strip().upper()
+            for v in (
+                order.get("rawType"),
+                info.get("type"),
+                info.get("rawType"),
+                order.get("type"),
+            )
+            if v is not None and str(v).strip()
+        ]
+        for cand in candidates:
+            if any(tok in cand for tok in ("STOP", "TRIGGER", "PROFIT")):
+                return cand
+        return candidates[0] if candidates else ""
+
+    def _has_protective_sl(
+        self,
+        pos: Mapping[str, Any],
+        sym_orders: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """Return True if any open order represents a valid protective stop-loss for `pos`."""
+        pos_side_raw = str(pos.get("positionSide") or pos.get("side") or "").upper()
+        pos_side = "LONG" if "LONG" in pos_side_raw else ("SHORT" if "SHORT" in pos_side_raw else "")
+        try:
+            entry_px = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
+        except (TypeError, ValueError):
+            entry_px = 0.0
+        for order in sym_orders:
+            info = order.get("info") if isinstance(order.get("info"), Mapping) else {}
+            o_pos_side = str(order.get("positionSide") or info.get("positionSide") or "").upper()
+            if o_pos_side in ("LONG", "SHORT") and pos_side in ("LONG", "SHORT") and o_pos_side != pos_side:
+                continue
+            o_side = str(order.get("side") or info.get("side") or "").strip().lower()
+            if o_side in ("buy", "sell"):
+                if pos_side == "LONG" and o_side != "sell":
+                    continue
+                if pos_side == "SHORT" and o_side != "buy":
+                    continue
+            eff_type = self._order_effective_type(order)
+            if "PROFIT" in eff_type:
+                continue
+            if any(
+                tok in eff_type
+                for tok in ("STOP_MARKET", "STOP", "TRAILING_STOP_MARKET", "TRIGGER_MARKET", "TRIGGER")
+            ):
+                return True
+            stop_px = self._extract_stop_trigger_price(order)
+            if stop_px is not None:
+                if entry_px > 0.0:
+                    if pos_side == "LONG" and stop_px < entry_px:
+                        return True
+                    if pos_side == "SHORT" and stop_px > entry_px:
+                        return True
+                elif order.get("reduceOnly") is True or (pos_side and o_pos_side == pos_side):
+                    return True
+        return False
+
     def touch_feed_heartbeat(self, ts_sec: float | None = None) -> None:
         self._last_feed_ts = ts_sec if ts_sec is not None else time.time()
 
@@ -856,6 +944,10 @@ class PositionProtectionWatcher:
             del self._partial_tp_done[stale_ptp]
         for stale_seen in [k for k in self._position_first_seen_ts if k not in active_pos_keys]:
             del self._position_first_seen_ts[stale_seen]
+        for stale_rep in [k for k in self._sl_repair_attempts if k not in active_pos_keys]:
+            del self._sl_repair_attempts[stale_rep]
+        for stale_pl in [k for k in self._planned_sl_by_pos if k not in active_pos_keys]:
+            del self._planned_sl_by_pos[stale_pl]
         # Notify PolicyBridge on any owned position that transitioned from open -> flat without a recent cursor fill
         now_close_wall = time.time()
         for disappeared_key in list(self._last_seen_open_positions.keys()):
@@ -906,8 +998,8 @@ class PositionProtectionWatcher:
                                 for entry in scoped_orders)))
             and (
                 o.get("reduceOnly") is True
-                or str(o.get("rawType") or o.get("type") or "").upper()
-                in ("STOP_MARKET", "TAKE_PROFIT_MARKET")
+                or self._order_effective_type(o)
+                in ("STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TRAILING_STOP_MARKET", "TRIGGER_MARKET")
             )
         ]
         if reduce_only_orphans:
@@ -1110,13 +1202,16 @@ class PositionProtectionWatcher:
 
             sym_orders = [
                 o for o in scoped_orders if str(o.get("symbol") or "").upper() == sym
-                and (not self.allow_hedge or str(o.get('positionSide') or '').upper() == pos_side)
+                and (
+                    not self.allow_hedge
+                    or str(
+                        o.get("positionSide")
+                        or (o.get("info") if isinstance(o.get("info"), dict) else {}).get("positionSide")
+                        or ""
+                    ).upper() in ("", pos_side)
+                )
             ]
-            has_sl = any(
-                "STOP" in str(o.get("rawType") or o.get("type") or "").upper()
-                and "PROFIT" not in str(o.get("rawType") or o.get("type") or "").upper()
-                for o in sym_orders
-            )
+            has_sl = self._has_protective_sl(pos, sym_orders)
 
             lev_raw = pos.get("leverage")
             lev_val = (
@@ -1311,8 +1406,8 @@ class PositionProtectionWatcher:
                     o
                     for o in sym_orders
                     if self._is_managed_order(o)
-                    and "STOP" in str(o.get("rawType") or o.get("type") or "").upper()
-                    and "PROFIT" not in str(o.get("rawType") or o.get("type") or "").upper()
+                    and "STOP" in self._order_effective_type(o)
+                    and "PROFIT" not in self._order_effective_type(o)
                 ]
                 cur_sl_sp: float | None = None
                 old_sl_id_sp: str | None = None
@@ -1442,85 +1537,134 @@ class PositionProtectionWatcher:
             entry_chk = float(pos.get("entry_price") or pos.get("entryPrice") or 0.0)
             is_long_chk = "LONG" in side
             is_short_chk = "SHORT" in side
-            if qty > 0 and mark > 0 and entry_chk > 0 and (is_long_chk or is_short_chk) and not has_sl:
+            if (
+                self.enable_missing_sl_repair
+                and qty > 0
+                and mark > 0
+                and entry_chk > 0
+                and (is_long_chk or is_short_chk)
+                and not has_sl
+            ):
                 pos_side_rep = "LONG" if is_long_chk else "SHORT"
                 pos_key_rep = (sym, pos_side_rep)
-                rep_sl_raw: float | None = None
-                rep_source = "emergency_1_2pct"
-                planned_cand = self._planned_sl_by_pos.get(pos_key_rep)
-                if planned_cand is not None and (
-                    (is_long_chk and planned_cand < mark) or (is_short_chk and planned_cand > mark)
-                ):
-                    rep_sl_raw = float(planned_cand)
-                    rep_source = "planned_sl"
-                elif self.trading_journal is not None and hasattr(self.trading_journal, "list_active_entries"):
-                    try:
-                        j_entry = next(
-                            (
-                                e for e in self.trading_journal.list_active_entries()
-                                if str(e.symbol or "").upper() == sym
-                                and str(e.side or "").upper() == pos_side_rep
-                            ),
-                            None,
-                        )
-                        j_sl = (
-                            getattr(j_entry, "live_sl", None)
-                            or getattr(j_entry, "initial_sl", None)
-                            or getattr(j_entry, "sl_price", None)
-                        )
-                        if j_sl is not None and float(j_sl) > 0 and (
-                            (is_long_chk and float(j_sl) < mark) or (is_short_chk and float(j_sl) > mark)
-                        ):
-                            rep_sl_raw = float(j_sl)
-                            rep_source = "journal_sl"
-                    except Exception:
-                        pass
-                if rep_sl_raw is None:
-                    lev_rep = max(1.0, float(pos.get("leverage") or 10.0))
-                    # Cap emergency stop safely before isolated liquidation distance
-                    safe_dist_pct = min(0.012, (0.80 / lev_rep))
-                    anchor_px = min(entry_chk, mark) if is_long_chk else max(entry_chk, mark)
-                    rep_sl_raw = anchor_px * (1.0 - safe_dist_pct) if is_long_chk else anchor_px * (1.0 + safe_dist_pct)
-                    rep_source = "emergency_1_2pct"
-                repaired_sl = self._quantize_price(sym, max(rep_sl_raw, 1e-8), pos_side_rep)
-                if (is_long_chk and repaired_sl < mark) or (is_short_chk and repaired_sl > mark):
-                    if not self.dry_run:
-                        try:
-                            await asyncio.to_thread(
-                                move_vst_stop_loss,
-                                self.client,
-                                symbol=sym,
-                                position_side=pos_side_rep,
-                                contracts=qty,
-                                new_stop_price=repaired_sl,
-                                old_order_id=None,
-                                old_order_ids=[],
-                                decision_id=f"repair-{int(now_ts)}",
-                            )
-                        except Exception as rep_exc:
-                            logger.warning("Missing-SL repair placement failed for %s %s: %s", sym, pos_side_rep, rep_exc)
-                    self._planned_sl_by_pos.setdefault(pos_key_rep, float(repaired_sl))
-                    actions_taken.append(f"WATCHER_REPAIRED_MISSING_SL:{sym}:{pos_side_rep}->{repaired_sl}({rep_source})")
-                    logger.warning(
-                        "WATCHER_REPAIRED_MISSING_SL symbol=%s side=%s repaired_sl_price=%s source=%s",
+                pos_sig_rep = (round(entry_chk, 6), round(qty, 6))
+                rep_rec = self._sl_repair_attempts.get(pos_key_rep)
+                if rep_rec is not None and rep_rec.get("sig") != pos_sig_rep:
+                    rep_rec = None
+                rep_count = int(rep_rec.get("count", 0)) if rep_rec is not None else 0
+                rep_last_ts = float(rep_rec.get("last_ts", 0.0)) if rep_rec is not None else 0.0
+                cooldown_blocked = rep_rec is not None and (now_ts - rep_last_ts) < self.sl_repair_cooldown_sec
+                cap_blocked = rep_count >= self.sl_repair_max_attempts
+                if cooldown_blocked or cap_blocked:
+                    logger.debug(
+                        "SL_REPAIR_THROTTLED symbol=%s side=%s count=%d cooldown_blocked=%s cap_blocked=%s",
                         sym,
                         pos_side_rep,
-                        repaired_sl,
-                        rep_source,
+                        rep_count,
+                        cooldown_blocked,
+                        cap_blocked,
                     )
-                    if self.event_sink is not None:
+                else:
+                    rep_sl_raw: float | None = None
+                    rep_source = "emergency_1_2pct"
+                    planned_cand = self._planned_sl_by_pos.get(pos_key_rep)
+                    if planned_cand is not None and (
+                        (is_long_chk and planned_cand < mark) or (is_short_chk and planned_cand > mark)
+                    ):
+                        rep_sl_raw = float(planned_cand)
+                        rep_source = "planned_sl"
+                    elif self.trading_journal is not None and hasattr(self.trading_journal, "list_active_entries"):
                         try:
-                            self.event_sink({
-                                "event": "WATCHER_REPAIRED_MISSING_SL",
-                                "ts_utc": datetime.now(timezone.utc).isoformat(),
-                                "symbol": sym,
-                                "side": pos_side_rep,
-                                "repaired_sl_price": float(repaired_sl),
-                                "source": rep_source,
-                            })
+                            j_entry = next(
+                                (
+                                    e for e in self.trading_journal.list_active_entries()
+                                    if str(e.symbol or "").upper() == sym
+                                    and str(e.side or "").upper() == pos_side_rep
+                                ),
+                                None,
+                            )
+                            j_sl = (
+                                getattr(j_entry, "live_sl", None)
+                                or getattr(j_entry, "initial_sl", None)
+                                or getattr(j_entry, "sl_price", None)
+                            )
+                            if j_sl is not None and float(j_sl) > 0 and (
+                                (is_long_chk and float(j_sl) < mark) or (is_short_chk and float(j_sl) > mark)
+                            ):
+                                rep_sl_raw = float(j_sl)
+                                rep_source = "journal_sl"
                         except Exception:
                             pass
-                    has_sl = True
+                    if rep_sl_raw is None:
+                        lev_rep = max(1.0, float(pos.get("leverage") or 10.0))
+                        # Cap emergency stop safely before isolated liquidation distance
+                        safe_dist_pct = min(0.012, (0.80 / lev_rep))
+                        anchor_px = min(entry_chk, mark) if is_long_chk else max(entry_chk, mark)
+                        rep_sl_raw = anchor_px * (1.0 - safe_dist_pct) if is_long_chk else anchor_px * (1.0 + safe_dist_pct)
+                        rep_source = "emergency_1_2pct"
+                    repaired_sl = self._quantize_price(sym, max(rep_sl_raw, 1e-8), pos_side_rep)
+                    dup_existing = False
+                    for existing_o in sym_orders:
+                        ex_trig = self._extract_stop_trigger_price(existing_o)
+                        if (
+                            ex_trig is not None
+                            and repaired_sl > 0
+                            and abs(ex_trig - repaired_sl) / repaired_sl <= 0.005
+                        ):
+                            dup_existing = True
+                            break
+                    if dup_existing:
+                        actions_taken.append(f"SKIP_DUPLICATE_SL_REPAIR:{sym}:{pos_side_rep}:{repaired_sl}")
+                        logger.info(
+                            "SKIP_DUPLICATE_SL_REPAIR symbol=%s side=%s repaired_sl=%s",
+                            sym,
+                            pos_side_rep,
+                            repaired_sl,
+                        )
+                        has_sl = True
+                    elif (is_long_chk and repaired_sl < mark) or (is_short_chk and repaired_sl > mark):
+                        if not self.dry_run:
+                            try:
+                                await asyncio.to_thread(
+                                    move_vst_stop_loss,
+                                    self.client,
+                                    symbol=sym,
+                                    position_side=pos_side_rep,
+                                    contracts=qty,
+                                    new_stop_price=repaired_sl,
+                                    old_order_id=None,
+                                    old_order_ids=[],
+                                    decision_id=f"repair-{int(now_ts)}",
+                                )
+                            except Exception as rep_exc:
+                                logger.warning("Missing-SL repair placement failed for %s %s: %s", sym, pos_side_rep, rep_exc)
+                        self._sl_repair_attempts[pos_key_rep] = {
+                            "last_ts": now_ts,
+                            "count": rep_count + 1,
+                            "sig": pos_sig_rep,
+                        }
+                        self._planned_sl_by_pos.setdefault(pos_key_rep, float(repaired_sl))
+                        actions_taken.append(f"WATCHER_REPAIRED_MISSING_SL:{sym}:{pos_side_rep}->{repaired_sl}({rep_source})")
+                        logger.warning(
+                            "WATCHER_REPAIRED_MISSING_SL symbol=%s side=%s repaired_sl_price=%s source=%s",
+                            sym,
+                            pos_side_rep,
+                            repaired_sl,
+                            rep_source,
+                        )
+                        if self.event_sink is not None:
+                            try:
+                                self.event_sink({
+                                    "event": "WATCHER_REPAIRED_MISSING_SL",
+                                    "ts_utc": datetime.now(timezone.utc).isoformat(),
+                                    "symbol": sym,
+                                    "side": pos_side_rep,
+                                    "repaired_sl_price": float(repaired_sl),
+                                    "source": rep_source,
+                                })
+                            except Exception:
+                                pass
+                        has_sl = True
 
             if not (self.enable_breakeven_sl and qty > 0 and mark > 0):
                 continue
@@ -1547,7 +1691,7 @@ class PositionProtectionWatcher:
             if init_sl is None:
                 # 1) Recover from active exchange STOP_MARKET order on the losing side of entry
                 for sl_cand_ord in sym_orders:
-                    raw_t_c = str(sl_cand_ord.get("rawType") or sl_cand_ord.get("type") or "").upper()
+                    raw_t_c = self._order_effective_type(sl_cand_ord)
                     if "STOP" not in raw_t_c or "PROFIT" in raw_t_c:
                         continue
                     ps_c = str(sl_cand_ord.get("positionSide") or "").upper()
@@ -1645,8 +1789,8 @@ class PositionProtectionWatcher:
                 o
                 for o in sym_orders
                 if self._is_managed_order(o)
-                and "STOP" in str(o.get("rawType") or o.get("type") or "").upper()
-                and "PROFIT" not in str(o.get("rawType") or o.get("type") or "").upper()
+                and "STOP" in self._order_effective_type(o)
+                and "PROFIT" not in self._order_effective_type(o)
                 and (
                     not str(o.get("positionSide") or "").strip()
                     or str(o.get("positionSide") or "").upper() == pos_side

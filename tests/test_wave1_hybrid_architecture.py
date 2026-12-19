@@ -1973,3 +1973,105 @@ def test_p0_single_leg_never_triggers_lock_force_exit_journal_persists_and_3pair
         assert "1.35R" not in txt
         assert "BNBUSDT, LINKUSDT, AAVEUSDT" in txt
         assert "S1_VWAP_PULLBACK" in txt and "S2_SWEEP_REVERSAL" in txt and "S3_RANGE_EXTREME" in txt
+
+
+def test_watcher_bingx_has_sl_detection_and_missing_sl_anti_spam_guard(tmp_path: Path) -> None:
+    """Regression for 62-SL spam bug: robust BingX has_sl detection + 120s cooldown & max-2 cap."""
+    import asyncio
+    from unittest.mock import patch
+
+    _server, watcher, _journal = _build_bridge(tmp_path / "sl_spam_guard")
+    watcher.allowed_symbols = frozenset({"XRPUSDT", "BNBUSDT"})
+    watcher.dry_run = False
+
+    short_pos = {
+        "symbol": "XRPUSDT",
+        "side": "short",
+        "positionSide": "SHORT",
+        "contracts": 3009.0,
+        "entry_price": 0.7964,
+        "mark_price": 0.7968,
+        "leverage": 20.0,
+    }
+    # 1) Raw ccxt BingX STOP_MARKET (type="market", rawType missing, info.type="STOP_MARKET", reduceOnly omitted)
+    raw_ccxt_sl = {
+        "id": "sl-raw-1",
+        "symbol": "XRPUSDT",
+        "type": "market",
+        "side": "buy",
+        "info": {"type": "STOP_MARKET", "positionSide": "SHORT", "stopPrice": "0.8060"},
+    }
+    assert watcher._has_protective_sl(short_pos, [raw_ccxt_sl]) is True
+
+    # 2) Trigger-price-only order on losing side of SHORT (stopPrice > entry) with positionSide="SHORT"
+    trigger_only_sl = {
+        "id": "sl-trig-1",
+        "symbol": "XRPUSDT",
+        "type": "limit",
+        "side": "buy",
+        "positionSide": "SHORT",
+        "stopPrice": 0.8060,
+    }
+    assert watcher._has_protective_sl(short_pos, [trigger_only_sl]) is True
+
+    # 3) TAKE_PROFIT_MARKET and opposite-leg STOP_MARKET MUST NOT satisfy has_sl
+    tp_order = {
+        "id": "tp-1",
+        "symbol": "XRPUSDT",
+        "type": "market",
+        "side": "buy",
+        "info": {"type": "TAKE_PROFIT_MARKET", "positionSide": "SHORT", "stopPrice": "0.7800"},
+    }
+    opposite_leg_sl = {
+        "id": "sl-long-1",
+        "symbol": "XRPUSDT",
+        "type": "market",
+        "side": "sell",
+        "info": {"type": "STOP_MARKET", "positionSide": "LONG", "stopPrice": "0.7800"},
+    }
+    assert watcher._has_protective_sl(short_pos, [tp_order, opposite_leg_sl]) is False
+
+    # 4) Anti-spam guard: broken exchange hides newly placed SLs -> at most 1 per 120s, max 2 per position lifecycle
+    placed: list[float] = []
+    fake_now = {"t": 1_797_700_000.0}
+    broken_status = {
+        "sandbox": True,
+        "status_complete": True,
+        "balance_vst": {"free": 10000.0, "total": 10000.0, "equity": 10000.0},
+        "open_positions": [{
+            "symbol": "BNBUSDT",
+            "side": "long",
+            "positionSide": "LONG",
+            "contracts": 5.0,
+            "entry_price": 450.0,
+            "mark_price": 451.0,
+            "leverage": 10.0,
+        }],
+        "open_orders": [],
+    }
+    with patch("quantum_edge_core.execution.position_protection.time.time", side_effect=lambda: fake_now["t"]), \
+         patch(
+             "quantum_edge_core.execution.position_protection.move_vst_stop_loss",
+             side_effect=lambda client, *, new_stop_price, **kw: placed.append(float(new_stop_price)) or {"id": f"sl-{len(placed)}"},
+         ), \
+         patch("quantum_edge_core.execution.position_protection.get_symbol_tick_size", return_value=0.01):
+        # 10 rapid 5-second ticks -> MUST place only 1 SL (120s cooldown blocks ticks 2..10)
+        for _ in range(10):
+            watcher.touch_feed_heartbeat(fake_now["t"])
+            asyncio.run(watcher.check_once(broken_status))
+            fake_now["t"] += 5.0
+        assert len(placed) == 1, f"Expected 1 SL during 120s cooldown, got {len(placed)}"
+
+        # Advance past 120s cooldown -> 2nd repair allowed, then hard cap of 2 blocks all further repairs
+        fake_now["t"] += 130.0
+        watcher.touch_feed_heartbeat(fake_now["t"])
+        asyncio.run(watcher.check_once(broken_status))
+        assert len(placed) == 2, f"Expected 2nd SL after cooldown, got {len(placed)}"
+
+        # Advance another 300s and run 5 more ticks -> hard cap (max 2) MUST prevent any 3rd SL
+        for _ in range(5):
+            fake_now["t"] += 150.0
+            watcher.touch_feed_heartbeat(fake_now["t"])
+            asyncio.run(watcher.check_once(broken_status))
+        assert len(placed) == 2, f"Expected max 2 SLs per position lifecycle, got {len(placed)}"
+
