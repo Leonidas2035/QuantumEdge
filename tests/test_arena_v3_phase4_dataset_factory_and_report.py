@@ -24,6 +24,7 @@ from quantum_edge_ml.distillation.qlora_pipeline import (
 from tools.run_indicator_arena import (
     ARENA_V3_REPORT_KEYS,
     build_arena_v3_report,
+    run_cli_arena_v3,
     write_arena_v3_report_atomic,
 )
 from tools.run_local_arena import evaluate_arena_v3_blind_gate
@@ -257,3 +258,63 @@ def test_ag10_8block_report_and_sla(tmp_path: Path) -> None:
     )
     assert blocked["acceptance_gates"]["ARENA_V3_VERDICT"] == "BLOCKED_FAILED_GATES"
     assert "AG-10" in blocked["acceptance_gates"]["failed_gates"]
+
+
+def test_e2e_cli_arena_v3_no_na_and_real_metrics(tmp_path: Path) -> None:
+    from tests.test_arena_v3_zero_lookahead import _build_synthetic_archive
+
+    ds_dir = tmp_path / "synthetic_arena_v3"
+    out_dir = tmp_path / "out_report"
+    scratch_dir = tmp_path / "ram_scratch"
+    export_dir = tmp_path / "dataset_factory"
+    _build_synthetic_archive(ds_dir, days=4)
+
+    rep = run_cli_arena_v3(
+        source_dataset_dir=ds_dir,
+        out_dir=out_dir,
+        scratch_dir=scratch_dir,
+        export_datasets_dir=export_dir,
+        step_minutes=15,
+    )
+
+    # All 8 canonical blocks present
+    for key in ARENA_V3_REPORT_KEYS:
+        assert key in rep
+
+    # Strategy firewall has real numeric metrics (zero N/A)
+    fw = rep["strategy_firewall"]
+    assert isinstance(fw["pbo"], float)
+    assert isinstance(fw["spa_p"], float)
+    assert isinstance(fw["n_eff"], float)
+    assert fw["n_strategies"] >= 10
+    assert fw["verdict"] in ("QUALIFIED_WINNER", "NO_QUALIFIED_WINNER")
+    assert isinstance(fw["best_strategy"]["dsr"], float)
+
+    # Regime stability + 15d Blind + isolated XRP DynDCA
+    reg = rep["regime_stability_and_xrp"]
+    assert isinstance(reg["dev_stability"]["min_lowo_pf"], float)
+    assert isinstance(reg["blind_holdout"]["blind_mainnet_ev_unc_bps"], float)
+    assert isinstance(reg["blind_holdout"]["blind_pf"], float)
+    assert reg["xrp_dyndca_gate"]["symbol"] == "XRPUSDT"
+
+    # Dataset Factory (AG-08 + AG-09) real numeric metrics & files
+    ds = rep["dataset_factory_manifest"]
+    cal = ds["calibration"]
+    sel_m = cal["selected_blind_metrics"]
+    assert cal["selected_calibrator"] in ("beta_abm", "isotonic")
+    assert isinstance(sel_m["bss"], float)
+    assert isinstance(sel_m["logloss"], float)
+    assert isinstance(sel_m["aece_10"], float)
+    assert 70.0 <= float(ds["non_entry_share_pct"]) <= 80.0
+    assert ds["numerical_faithfulness_errors"] == 0
+    assert ds["blind_rows_exported"] == 0
+    assert ds["local_llm_blind_gate"] == "PENDING_ORPO_TRAINING"
+    assert (export_dir / "tabular_meta_v3.parquet").is_file()
+    assert (export_dir / "sft_chatml_v3.jsonl").is_file()
+    assert (export_dir / "orpo_pairs_v3.jsonl").is_file()
+
+    # Markdown contains zero N/A
+    md_text = Path(rep["md_path"]).read_text(encoding="utf-8")
+    assert "N/A" not in md_text
+    assert Path(rep["json_path"]).is_file()
+
