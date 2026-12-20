@@ -371,11 +371,166 @@ def run_offline_qlora_and_export_gguf(
     return gguf_dir
 
 
+@dataclass(slots=True)
+class ORPOTrainingProfile:
+    """RTX 4060 8 GB Arena v3.0 QLoRA/ORPO profile (never merges into 4-bit NF4)."""
+
+    base_model_id: str = "unsloth/Qwen3.5-4B-unsloth-bnb-4bit"
+    method: str = "ORPO"
+    max_seq_length: int = 2048
+    per_device_batch_size: int = 1
+    gradient_accumulation_steps: int = 8
+    lora_r: int = 16
+    lora_alpha: int = 32
+    orpo_beta: float = 0.1
+    learning_rate: float = 5e-5
+    num_train_epochs: int = 2
+    estimated_vram_gib: float = 6.0
+    requires_cloud_burst: bool = False
+    merge_in_system_ram_bf16: bool = True
+    use_imatrix_q4_k_m: bool = True
+    live_server_host: str = "127.0.0.1"
+    live_server_port: int = 8081
+    output_dir: Path = Path("runtime/distillation/qwen35_4b_orpo")
+
+
+def validate_hardware_fit(
+    profile: ORPOTrainingProfile,
+    available_vram_gib: float = 8.0,
+) -> dict[str, Any]:
+    """Validate whether an ORPO/QLoRA profile fits local GPU VRAM or requires cloud burst."""
+    reasons: list[str] = []
+    model_low = str(profile.base_model_id).lower()
+    method_up = str(profile.method).strip().upper()
+    est_vram = float(profile.estimated_vram_gib)
+    avail = float(available_vram_gib)
+
+    if "8b" in model_low:
+        reasons.append("MODEL_8B_EXCEEDS_8GB_TRAIN_BUDGET")
+    if "gemma-4-e4b" in model_low or "vlm" in model_low:
+        reasons.append("VLM_OR_GEMMA4_E4B_REQUIRES_CLOUD_BURST")
+    if method_up == "GRPO":
+        reasons.append("GRPO_MULTI_ROLLOUT_REQUIRES_CLOUD_BURST")
+    if est_vram > avail - 0.8:
+        reasons.append(f"ESTIMATED_VRAM_{est_vram:.2f}G_EXCEEDS_SAFE_HEADROOM_{avail - 0.8:.2f}G")
+    if not bool(profile.merge_in_system_ram_bf16):
+        reasons.append("FORBIDDEN_4BIT_NF4_MERGE_MUST_USE_SYSTEM_RAM_BF16")
+
+    needs_cloud = bool(
+        profile.requires_cloud_burst
+        or any(r != "FORBIDDEN_4BIT_NF4_MERGE_MUST_USE_SYSTEM_RAM_BF16" for r in reasons)
+    )
+    fits_local = (not needs_cloud) and bool(profile.merge_in_system_ram_bf16)
+    return {
+        "fits_local_gpu": fits_local,
+        "requires_cloud_burst": needs_cloud,
+        "estimated_vram_gib": est_vram,
+        "available_vram_gib": avail,
+        "merge_in_system_ram_bf16": bool(profile.merge_in_system_ram_bf16),
+        "use_imatrix_q4_k_m": bool(profile.use_imatrix_q4_k_m),
+        "reasons": reasons,
+    }
+
+
+def run_offline_qlora_orpo_and_export_gguf(
+    orpo_jsonl: Path,
+    cfg: ORPOTrainingProfile | None = None,
+    *,
+    skip_live_check: bool = False,
+) -> Path:
+    """Run Unsloth NF4 QLoRA + ORPO training and export bf16-merged Q4_K_M GGUF."""
+    eff_cfg = cfg or ORPOTrainingProfile()
+    hw = validate_hardware_fit(eff_cfg, available_vram_gib=8.0)
+    if not hw["fits_local_gpu"]:
+        raise RuntimeError(f"HARDWARE_FIT_FAILED: {','.join(hw['reasons'])}")
+
+    if not skip_live_check and not check_live_local_llm_paused(
+        host=eff_cfg.live_server_host,
+        port=eff_cfg.live_server_port,
+    ):
+        raise RuntimeError("LIVE_LLAMA_SERVER_RUNNING_PAUSE_REQUIRED")
+
+    ds_path = Path(orpo_jsonl)
+    if not ds_path.is_file():
+        raise FileNotFoundError(f"ORPO dataset not found: {ds_path}")
+
+    try:
+        from datasets import load_dataset  # type: ignore[import-not-found]
+        from trl import ORPOConfig, ORPOTrainer  # type: ignore[import-not-found]
+        from unsloth import FastLanguageModel  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "OPTIONAL_QLORA_ORPO_DEPS_MISSING: install unsloth, trl, and datasets in a dedicated offline training environment."
+        ) from exc
+
+    model, tokenizer = FastLanguageModel.from_pretrained(
+        model_name=eff_cfg.base_model_id,
+        max_seq_length=eff_cfg.max_seq_length,
+        dtype=None,
+        load_in_4bit=True,
+    )
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=eff_cfg.lora_r,
+        target_modules=[
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ],
+        lora_alpha=eff_cfg.lora_alpha,
+        lora_dropout=0.0,
+        bias="none",
+        use_gradient_checkpointing="unsloth",
+        random_state=42,
+    )
+
+    raw_ds = load_dataset("json", data_files=str(ds_path), split="train")
+    out_dir = Path(eff_cfg.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    orpo_args = ORPOConfig(
+        output_dir=str(out_dir / "checkpoints"),
+        beta=eff_cfg.orpo_beta,
+        max_length=eff_cfg.max_seq_length,
+        per_device_train_batch_size=eff_cfg.per_device_batch_size,
+        gradient_accumulation_steps=eff_cfg.gradient_accumulation_steps,
+        learning_rate=eff_cfg.learning_rate,
+        num_train_epochs=eff_cfg.num_train_epochs,
+        logging_steps=10,
+        optim="adamw_8bit",
+        seed=42,
+        report_to="none",
+    )
+    trainer = ORPOTrainer(
+        model=model,
+        processing_class=tokenizer,
+        train_dataset=raw_ds,
+        args=orpo_args,
+    )
+    trainer.train()
+
+    gguf_dir = out_dir / "gguf"
+    gguf_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained_gguf(
+        str(gguf_dir),
+        tokenizer,
+        quantization_method="q4_k_m",
+    )
+    return gguf_dir
+
+
 __all__ = [
     "DISTILLATION_SYSTEM_PROMPT",
+    "ORPOTrainingProfile",
     "QLoRAConfig",
     "check_live_local_llm_paused",
     "export_distillation_jsonl",
     "export_arena_winner_distillation_jsonl",
     "run_offline_qlora_and_export_gguf",
+    "run_offline_qlora_orpo_and_export_gguf",
+    "validate_hardware_fit",
 ]

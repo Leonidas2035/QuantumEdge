@@ -14,7 +14,10 @@ Implements institutional-grade, leakage-free indicator auditing:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import json
 import math
+from pathlib import Path
+import re
 from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
@@ -1595,20 +1598,642 @@ def evaluate_regime_stability_and_btc_ablation(
     }
 
 
+# ---------------------------------------------------------------------------
+# Arena v3.0 Phase 4 — Task 1 (AG-08): O(N+T) Sample Uniqueness & Beta-abm
+# ---------------------------------------------------------------------------
+
+
+def compute_sample_uniqueness_weights(
+    t0_idx: Sequence[int] | np.ndarray,
+    t1_idx: Sequence[int] | np.ndarray,
+    y_net_r: Sequence[float] | np.ndarray,
+    *,
+    time_decay_floor: float = 0.5,
+) -> dict[str, Any]:
+    """Exact O(N + T) sample uniqueness weights via difference array + prefix sum."""
+    t0 = np.asarray(t0_idx, dtype=np.int64)
+    t1 = np.asarray(t1_idx, dtype=np.int64)
+    y_r = np.asarray(y_net_r, dtype=np.float64)
+    n = len(t0)
+    if n == 0 or len(t1) != n or len(y_r) != n:
+        raise ValueError("t0_idx, t1_idx, and y_net_r must be non-empty arrays of equal length")
+    if np.any(t0 < 0) or np.any(t1 < t0):
+        raise ValueError("Expected 0 <= t0_idx <= t1_idx for all events")
+
+    t_len = int(np.max(t1)) + 1
+    diff = np.zeros(t_len + 1, dtype=np.int64)
+    np.add.at(diff, t0, 1)
+    np.add.at(diff, t1 + 1, -1)
+    c = np.cumsum(diff)[:-1]
+
+    inv_c = np.where(c > 0, 1.0 / np.maximum(c, 1), 0.0)
+    pref = np.empty(t_len + 1, dtype=np.float64)
+    pref[0] = 0.0
+    np.cumsum(inv_c, out=pref[1:])
+
+    spans = (t1 - t0 + 1).astype(np.float64)
+    u_bar = (pref[t1 + 1] - pref[t0]) / spans
+
+    abs_y = np.abs(np.where(np.isfinite(y_r), y_r, 0.0))
+    med_abs = max(float(np.median(abs_y)), 1e-9)
+    ret_attr = 0.5 + 0.5 * (abs_y / med_abs)
+    decay = np.linspace(float(time_decay_floor), 1.0, n, dtype=np.float64)
+    w_raw = u_bar * ret_attr * decay
+
+    w_sum = float(np.sum(w_raw))
+    weights = w_raw * (float(n) / w_sum) if w_sum > 1e-12 else np.ones(n, dtype=np.float64)
+
+    mean_concurrency = float(np.mean(c[c > 0])) if np.any(c > 0) else 0.0
+    mean_uniqueness = float(np.mean(u_bar))
+    n_eff = float(np.sum(u_bar))
+    bagging_fraction = float(min(0.65, max(0.25, 3.0 * mean_uniqueness)))
+
+    return {
+        "weights": weights,
+        "u_bar": u_bar,
+        "mean_concurrency": mean_concurrency,
+        "mean_uniqueness": mean_uniqueness,
+        "n_eff": n_eff,
+        "bagging_fraction": bagging_fraction,
+    }
+
+
+class BetaAbmCalibrator:
+    """3-parameter Beta-abm probability calibrator (Kull et al., 2017).
+
+    p_hat(s) = sigmoid(a * ln(s) - b * ln(1 - s) + c), with a >= 0, b >= 0.
+    """
+
+    def __init__(self) -> None:
+        self.a_: float = 1.0
+        self.b_: float = 1.0
+        self.c_: float = 0.0
+        self.fitted_: bool = False
+
+    def fit(
+        self,
+        scores: Sequence[float] | np.ndarray,
+        y_true: Sequence[int] | np.ndarray,
+    ) -> "BetaAbmCalibrator":
+        from scipy.optimize import minimize
+
+        s = np.clip(np.asarray(scores, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+        y = np.asarray(y_true, dtype=np.float64)
+        log_s = np.log(s)
+        log_1ms = np.log(1.0 - s)
+
+        def _loss(params: np.ndarray) -> float:
+            a, b, c = float(params[0]), float(params[1]), float(params[2])
+            z = np.clip(a * log_s - b * log_1ms + c, -40.0, 40.0)
+            # Numerically stable binary cross-entropy: log(1 + exp(z)) - y * z
+            return float(np.mean(np.logaddexp(0.0, z) - y * z))
+
+        res = minimize(
+            _loss,
+            x0=np.array([1.0, 1.0, 0.0], dtype=np.float64),
+            method="L-BFGS-B",
+            bounds=[(0.0, None), (0.0, None), (None, None)],
+        )
+        self.a_ = max(0.0, float(res.x[0]))
+        self.b_ = max(0.0, float(res.x[1]))
+        self.c_ = float(res.x[2])
+        self.fitted_ = True
+        return self
+
+    def predict_proba(self, scores: Sequence[float] | np.ndarray) -> np.ndarray:
+        s = np.clip(np.asarray(scores, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+        z = np.clip(self.a_ * np.log(s) - self.b_ * np.log(1.0 - s) + self.c_, -40.0, 40.0)
+        return 1.0 / (1.0 + np.exp(-z))
+
+
+def murphy_brier_decomposition(
+    y_true: Sequence[int] | np.ndarray,
+    p_pred: Sequence[float] | np.ndarray,
+    *,
+    n_bins: int = 10,
+) -> dict[str, Any]:
+    """Exact adaptive equal-mass Murphy Brier decomposition (REL, RES, UNC, BSS) + AECE_10."""
+    y = np.asarray(y_true, dtype=np.float64)
+    p = np.clip(np.asarray(p_pred, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    n = len(y)
+    if n == 0 or len(p) != n:
+        raise ValueError("y_true and p_pred must be non-empty arrays of equal length")
+
+    p_bar = float(np.mean(y))
+    unc = float(p_bar * (1.0 - p_bar))
+    brier = float(np.mean((p - y) ** 2))
+    bss = float(1.0 - brier / max(unc, 1e-12))
+    logloss = float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p)))
+    p_base = float(np.clip(p_bar, 1e-6, 1.0 - 1e-6))
+    base_rate_logloss = float(-(p_bar * math.log(p_base) + (1.0 - p_bar) * math.log(1.0 - p_base)))
+
+    order = np.argsort(p, kind="mergesort")
+    bins = np.array_split(order, min(max(1, int(n_bins)), n))
+    aece = 0.0
+    rel = 0.0
+    res = 0.0
+    for idx in bins:
+        if len(idx) == 0:
+            continue
+        w_b = float(len(idx)) / float(n)
+        p_b = float(np.mean(p[idx]))
+        y_b = float(np.mean(y[idx]))
+        aece += w_b * abs(p_b - y_b)
+        rel += w_b * ((p_b - y_b) ** 2)
+        res += w_b * ((y_b - p_bar) ** 2)
+
+    return {
+        "aece_10": round(aece, 6),
+        "brier": round(brier, 6),
+        "reliability": round(rel, 6),
+        "resolution": round(res, 6),
+        "uncertainty": round(unc, 6),
+        "bss": round(bss, 6),
+        "logloss": round(logloss, 6),
+        "base_rate_logloss": round(base_rate_logloss, 6),
+    }
+
+
+def evaluate_calibrators_on_blind(
+    oof_scores: Sequence[float] | np.ndarray,
+    oof_y: Sequence[int] | np.ndarray,
+    blind_scores: Sequence[float] | np.ndarray,
+    blind_y: Sequence[int] | np.ndarray,
+    *,
+    n_eff_cal: float | None = None,
+) -> dict[str, Any]:
+    """Fit Beta-abm, Platt, and Isotonic strictly on OOF Dev; evaluate all 4 on Blind Holdout."""
+    from sklearn.isotonic import IsotonicRegression
+    from sklearn.linear_model import LogisticRegression
+
+    s_oof = np.clip(np.asarray(oof_scores, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    y_oof = np.asarray(oof_y, dtype=np.int64)
+    s_blind = np.clip(np.asarray(blind_scores, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    y_blind = np.asarray(blind_y, dtype=np.int64)
+
+    # 1. Beta-abm (default)
+    beta_cal = BetaAbmCalibrator().fit(s_oof, y_oof)
+    p_oof_beta = beta_cal.predict_proba(s_oof)
+    p_blind_beta = beta_cal.predict_proba(s_blind)
+
+    # 2. Platt scaling on logit(s)
+    logit_oof = np.log(s_oof / (1.0 - s_oof)).reshape(-1, 1)
+    logit_blind = np.log(s_blind / (1.0 - s_blind)).reshape(-1, 1)
+    platt = LogisticRegression(C=1e4, solver="lbfgs", max_iter=500)
+    platt.fit(logit_oof, y_oof)
+    p_blind_platt = platt.predict_proba(logit_blind)[:, 1]
+
+    # 3. Isotonic regression
+    iso = IsotonicRegression(y_min=1e-6, y_max=1.0 - 1e-6, out_of_bounds="clip")
+    iso.fit(s_oof, y_oof)
+    p_oof_iso = iso.predict(s_oof)
+    p_blind_iso = iso.predict(s_blind)
+
+    raw_metrics = murphy_brier_decomposition(y_blind, s_blind)
+    platt_metrics = murphy_brier_decomposition(y_blind, p_blind_platt)
+    iso_metrics = murphy_brier_decomposition(y_blind, p_blind_iso)
+    beta_metrics = murphy_brier_decomposition(y_blind, p_blind_beta)
+
+    oof_ll_beta = murphy_brier_decomposition(y_oof, p_oof_beta)["logloss"]
+    oof_ll_iso = murphy_brier_decomposition(y_oof, p_oof_iso)["logloss"]
+
+    isotonic_eligible = bool(n_eff_cal is not None and float(n_eff_cal) >= 1500.0)
+    if isotonic_eligible and oof_ll_iso < oof_ll_beta:
+        selected = "isotonic"
+        sel_metrics = iso_metrics
+    else:
+        selected = "beta_abm"
+        sel_metrics = beta_metrics
+
+    passes_ag08 = bool(
+        sel_metrics["bss"] > 0.02
+        and sel_metrics["logloss"] < sel_metrics["base_rate_logloss"]
+        and sel_metrics["aece_10"] <= 0.06
+        and sel_metrics["logloss"] < raw_metrics["logloss"]
+    )
+
+    return {
+        "selected_calibrator": selected,
+        "isotonic_eligible": isotonic_eligible,
+        "n_eff_cal": float(n_eff_cal) if n_eff_cal is not None else None,
+        "beta_params": {"a": round(beta_cal.a_, 5), "b": round(beta_cal.b_, 5), "c": round(beta_cal.c_, 5)},
+        "oof_logloss": {"beta_abm": oof_ll_beta, "isotonic": oof_ll_iso},
+        "blind_metrics": {
+            "raw": raw_metrics,
+            "platt": platt_metrics,
+            "isotonic": iso_metrics,
+            "beta_abm": beta_metrics,
+        },
+        "selected_blind_metrics": sel_metrics,
+        "passes_ag08": passes_ag08,
+    }
+
+
+def export_tabular_meta_parquet(
+    df: pd.DataFrame,
+    out_path: Path | str,
+    *,
+    t0_col: str = "t0_idx",
+    t1_col: str = "t1_idx",
+    y_net_r_col: str = "y_net_r",
+    split_col: str = "split",
+    time_decay_floor: float = 0.5,
+) -> dict[str, Any]:
+    """Validate zero Blind rows, attach O(N+T) uniqueness weights, and export PyArrow Parquet."""
+    if split_col in df.columns:
+        splits_lower = df[split_col].astype(str).str.strip().str.lower()
+        n_blind = int((splits_lower == "blind").sum())
+        if n_blind > 0:
+            raise ValueError(f"BLIND_LEAKAGE_DETECTED: {n_blind} blind rows present in tabular training export")
+
+    w_res = compute_sample_uniqueness_weights(
+        df[t0_col].to_numpy(dtype=np.int64),
+        df[t1_col].to_numpy(dtype=np.int64),
+        df[y_net_r_col].to_numpy(dtype=np.float64),
+        time_decay_floor=time_decay_floor,
+    )
+    out_df = df.copy()
+    out_df["uniqueness_u_bar"] = w_res["u_bar"]
+    out_df["sample_weight"] = w_res["weights"]
+
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    out_df.to_parquet(target, engine="pyarrow", index=False)
+
+    return {
+        "out_path": str(target),
+        "n_rows": int(len(out_df)),
+        "blind_rows_exported": 0,
+        "mean_concurrency": round(w_res["mean_concurrency"], 4),
+        "mean_uniqueness": round(w_res["mean_uniqueness"], 4),
+        "n_eff": round(w_res["n_eff"], 2),
+        "recommended_bagging_fraction": round(w_res["bagging_fraction"], 4),
+        "weight_sum": round(float(np.sum(w_res["weights"])), 6),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Arena v3.0 Phase 4 — Task 2 (AG-09): Contrastive LLM Dataset Factory
+# ---------------------------------------------------------------------------
+
+_LLM_QUOTAS: dict[str, float] = {
+    "OPEN_WIN": 0.25,
+    "CORRECT_HOLD": 0.35,
+    "VETO_TRAP": 0.25,
+    "INVALIDATION_EXIT": 0.15,
+}
+_L2_WALL_RE = re.compile(r"\b(wallB|wallA|orderbook\s+wall|l2\s+wall)\b", re.IGNORECASE)
+_HINDSIGHT_RE = re.compile(
+    r"\b(future_return|realized_pnl|outcome_win|next_bar|hindsight)\b", re.IGNORECASE
+)
+_BPS_CITATION_RE = re.compile(
+    r"\b(spread_bps|ev_net_bps|spread|ev_net)\s*[:=]\s*([+-]?\d+(?:\.\d+)?)\s*(?:bps)?",
+    re.IGNORECASE,
+)
+
+
+def audit_llm_sample_faithfulness(
+    assistant_payload: str | Mapping[str, Any],
+    prompt_context: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Audit numerical faithfulness (<= 1.0 bps, <= 1e-3 rel price) & L2 proxy hygiene."""
+    errors: list[str] = []
+    if isinstance(assistant_payload, str):
+        raw_text = assistant_payload
+        try:
+            obj = json.loads(assistant_payload)
+        except Exception as exc:
+            return {"passed": False, "errors": [f"INVALID_JSON:{exc}"], "error_count": 1}
+    else:
+        obj = dict(assistant_payload)
+        raw_text = json.dumps(obj, ensure_ascii=False, sort_keys=True)
+
+    if not isinstance(obj, dict):
+        return {"passed": False, "errors": ["ASSISTANT_PAYLOAD_NOT_OBJECT"], "error_count": 1}
+
+    # 1. Zero hindsight leakage
+    if _HINDSIGHT_RE.search(raw_text):
+        errors.append("HINDSIGHT_LEAKAGE_DETECTED")
+
+    # 2. L2 wall prohibition under HISTORICAL_PROXY
+    l2_src = str(prompt_context.get("l2_source", "")).strip().upper()
+    if l2_src == "HISTORICAL_PROXY" and _L2_WALL_RE.search(raw_text):
+        errors.append("L2_WALL_HALLUCINATION_UNDER_HISTORICAL_PROXY")
+
+    # 3. Non-NONE hold_blocker_code on HOLD / VETO
+    action = str(obj.get("action", "")).strip().upper()
+    blocker = str(obj.get("hold_blocker_code", "NONE")).strip().upper()
+    if action in ("HOLD", "VETO") and (not blocker or blocker == "NONE"):
+        errors.append("MISSING_HOLD_BLOCKER_CODE")
+
+    # 4. Cross-check cited_metrics dict against prompt_context
+    cited = obj.get("cited_metrics")
+    if isinstance(cited, Mapping):
+        for key in ("spread_bps", "ev_net_bps"):
+            if key in cited and key in prompt_context:
+                diff = abs(float(cited[key]) - float(prompt_context[key]))
+                if diff > 1.0:
+                    errors.append(f"BPS_DEVIATION:{key}:{diff:.3f}>1.0")
+        if "p_meta" in cited and "p_meta" in prompt_context:
+            diff_p = abs(float(cited["p_meta"]) - float(prompt_context["p_meta"]))
+            if diff_p > 0.01:
+                errors.append(f"P_META_DEVIATION:{diff_p:.4f}>0.01")
+        for pkey in ("mark_price", "entry_price"):
+            if pkey in cited and pkey in prompt_context:
+                ref_px = float(prompt_context[pkey])
+                if ref_px > 0.0:
+                    rel_err = abs(float(cited[pkey]) - ref_px) / ref_px
+                    if rel_err > 1e-3:
+                        errors.append(f"PRICE_REL_ERROR:{pkey}:{rel_err:.5f}>1e-3")
+
+    # 5. Cross-check inline text citations (spread_bps=X, ev_net_bps=Y)
+    key_map = {"spread": "spread_bps", "spread_bps": "spread_bps", "ev_net": "ev_net_bps", "ev_net_bps": "ev_net_bps"}
+    for m in _BPS_CITATION_RE.finditer(raw_text):
+        canon = key_map.get(m.group(1).lower())
+        if canon and canon in prompt_context:
+            val = float(m.group(2))
+            diff = abs(val - float(prompt_context[canon]))
+            if diff > 1.0:
+                errors.append(f"INLINE_BPS_DEVIATION:{canon}:{diff:.3f}>1.0")
+
+    return {
+        "passed": len(errors) == 0,
+        "errors": errors,
+        "error_count": len(errors),
+    }
+
+
+def _compile_rule_grounded_decision(
+    row: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Compile strictly t0 facts into (prompt_ctx, chosen_decision, rejected_decision)."""
+    cat = str(row.get("category", "CORRECT_HOLD")).strip().upper()
+    symbol = str(row.get("symbol", "BNBUSDT")).strip().upper()
+    regime = str(row.get("regime", "RANGE_CHOP")).strip().upper()
+    l2_source = str(row.get("l2_source", "HISTORICAL_PROXY")).strip().upper()
+    spread_bps = round(float(row.get("spread_bps", 4.0)), 2)
+    ev_net_bps = round(float(row.get("ev_net_bps", 0.0)), 2)
+    p_meta = round(float(row.get("p_meta", 0.50)), 4)
+    mark_price = round(float(row.get("mark_price", 100.0)), 4)
+    top3_shap = list(row.get("top3_shap") or ["ker20", "vr4", "bns_jump_ratio"])[:3]
+    risk_brief = str(row.get("risk_brief", "max_risk_1R=24VST;sl_floor=1.8x_spread"))
+    side = str(row.get("side", "LONG")).strip().upper()
+
+    prompt_ctx = {
+        "symbol": symbol,
+        "regime": regime,
+        "l2_source": l2_source,
+        "spread_bps": spread_bps,
+        "ev_net_bps": ev_net_bps,
+        "p_meta": p_meta,
+        "mark_price": mark_price,
+        "top3_shap": top3_shap,
+        "risk_brief": risk_brief,
+    }
+    inv_px = round(mark_price * (0.992 if side == "LONG" else 1.008), 4)
+    cited = {
+        "spread_bps": spread_bps,
+        "ev_net_bps": ev_net_bps,
+        "p_meta": p_meta,
+        "mark_price": mark_price,
+    }
+
+    if cat == "OPEN_WIN":
+        chosen = {
+            "regime_read": f"{regime} on {symbol}; spread_bps={spread_bps}, p_meta={p_meta}",
+            "primary_edge": f"ev_net_bps={ev_net_bps} supported by {', '.join(top3_shap)}",
+            "counter_thesis": f"Adverse drift if {symbol} breaks {inv_px}",
+            "invalidation_price": inv_px,
+            "action": f"OPEN_{side}",
+            "hold_blocker_code": "NONE",
+            "cited_metrics": cited,
+        }
+        rejected = {
+            "regime_read": f"{regime} on {symbol}",
+            "primary_edge": "No edge",
+            "counter_thesis": "Skipping valid setup",
+            "invalidation_price": inv_px,
+            "action": "HOLD",
+            "hold_blocker_code": "NONE",
+            "cited_metrics": cited,
+        }
+    elif cat == "VETO_TRAP":
+        chosen = {
+            "regime_read": f"{regime} trap risk on {symbol}; spread_bps={spread_bps}",
+            "primary_edge": f"ev_net_bps={ev_net_bps} below net-cost gate with p_meta={p_meta}",
+            "counter_thesis": f"Risk brief ({risk_brief}) blocks chasing into elevated spread",
+            "invalidation_price": inv_px,
+            "action": "VETO",
+            "hold_blocker_code": "SPREAD_OR_TRAP_VETO",
+            "cited_metrics": cited,
+        }
+        rejected = {
+            "regime_read": f"{regime} on {symbol}",
+            "primary_edge": "Chasing breakout regardless of spread",
+            "counter_thesis": "None",
+            "invalidation_price": inv_px,
+            "action": f"OPEN_{side}",
+            "hold_blocker_code": "NONE",
+            "cited_metrics": cited,
+        }
+    elif cat == "INVALIDATION_EXIT":
+        chosen = {
+            "regime_read": f"{regime} thesis invalidated on {symbol}; mark={mark_price}",
+            "primary_edge": f"Structural breach at {inv_px}; ev_net_bps={ev_net_bps}, p_meta={p_meta}",
+            "counter_thesis": "Holding past invalidation expands tail loss",
+            "invalidation_price": inv_px,
+            "action": "CLOSE_POSITION",
+            "hold_blocker_code": "THESIS_INVALIDATED",
+            "cited_metrics": cited,
+        }
+        rejected = {
+            "regime_read": f"{regime} on {symbol}",
+            "primary_edge": "Hope for bounce",
+            "counter_thesis": "None",
+            "invalidation_price": inv_px,
+            "action": "HOLD",
+            "hold_blocker_code": "NONE",
+            "cited_metrics": cited,
+        }
+    else:  # CORRECT_HOLD
+        chosen = {
+            "regime_read": f"{regime} on {symbol}; spread_bps={spread_bps}, p_meta={p_meta}",
+            "primary_edge": f"ev_net_bps={ev_net_bps} insufficient for entry; drivers={', '.join(top3_shap)}",
+            "counter_thesis": "Waiting for cleaner directional alignment",
+            "invalidation_price": inv_px,
+            "action": "HOLD",
+            "hold_blocker_code": "LOW_EV_NET",
+            "cited_metrics": cited,
+        }
+        rejected = {
+            "regime_read": f"{regime} on {symbol}",
+            "primary_edge": "Force entry in chop",
+            "counter_thesis": "None",
+            "invalidation_price": inv_px,
+            "action": f"OPEN_{side}",
+            "hold_blocker_code": "NONE",
+            "cited_metrics": cited,
+        }
+
+    return prompt_ctx, chosen, rejected
+
+
+def build_llm_dataset_factory_v3(
+    candidates: Sequence[Mapping[str, Any]] | pd.DataFrame,
+    out_dir: Path | str,
+    *,
+    target_core_size: int = 3200,
+    anti_forgetting_ratio: float = 0.20,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """AG-09: Strictly Dev-only balanced SFT ChatML + ORPO pair factory ($0.00 cloud cost)."""
+    rows = candidates.to_dict(orient="records") if isinstance(candidates, pd.DataFrame) else [dict(r) for r in candidates]
+    dev_rows: list[dict[str, Any]] = []
+    filtered_blind = 0
+    for r in rows:
+        sp = str(r.get("split", "dev")).strip().lower()
+        if sp != "dev":
+            if sp == "blind":
+                filtered_blind += 1
+            continue
+        dev_rows.append(r)
+
+    by_cat: dict[str, list[dict[str, Any]]] = {k: [] for k in _LLM_QUOTAS}
+    for r in dev_rows:
+        cat = str(r.get("category", "CORRECT_HOLD")).strip().upper()
+        if cat in by_cat:
+            by_cat[cat].append(r)
+
+    # Determine feasible core size preserving exact 25/35/25/15 quotas
+    max_feasible = int(target_core_size)
+    for cat, quota in _LLM_QUOTAS.items():
+        if len(by_cat[cat]) == 0:
+            max_feasible = 0
+            break
+        max_feasible = min(max_feasible, int(len(by_cat[cat]) / quota))
+
+    rng = np.random.default_rng(int(seed))
+    selected_core: list[dict[str, Any]] = []
+    class_counts: dict[str, int] = {k: 0 for k in _LLM_QUOTAS}
+    for cat, quota in _LLM_QUOTAS.items():
+        pool = by_cat[cat]
+        take = max(1, int(round(max_feasible * quota))) if max_feasible > 0 else 0
+        take = min(take, len(pool))
+        if take > 0:
+            idx = rng.choice(len(pool), size=take, replace=False)
+            for i in idx:
+                selected_core.append(pool[int(i)])
+            class_counts[cat] = take
+
+    # Anti-Forgetting Replay (+20% of Core)
+    n_replay = int(round(len(selected_core) * float(anti_forgetting_ratio)))
+    replay_rows: list[dict[str, Any]] = []
+    if n_replay > 0 and selected_core:
+        rep_idx = rng.choice(len(selected_core), size=n_replay, replace=len(selected_core) < n_replay)
+        replay_rows = [selected_core[int(i)] for i in rep_idx]
+
+    all_sft_rows = selected_core + replay_rows
+    sys_prompt = (
+        "You are QuantumEdge Local Trading Director (v3.0). Emit strictly valid causal "
+        "TradeDecisionV2 JSON grounded exclusively in t0 prompt metrics without <think> tags."
+    )
+
+    sft_lines: list[str] = []
+    orpo_lines: list[str] = []
+    faithfulness_errors = 0
+    rejected_unfaithful = 0
+
+    for row_idx, r in enumerate(all_sft_rows):
+        prompt_ctx, chosen, rejected = _compile_rule_grounded_decision(r)
+        audit = audit_llm_sample_faithfulness(chosen, prompt_ctx)
+        if not audit["passed"]:
+            rejected_unfaithful += 1
+            continue
+        user_str = json.dumps(prompt_ctx, ensure_ascii=False, sort_keys=True)
+        chosen_str = json.dumps(chosen, ensure_ascii=False, sort_keys=True)
+        rejected_str = json.dumps(rejected, ensure_ascii=False, sort_keys=True)
+
+        # Double-check exported sample passes auditor (guarantees 0 exported errors)
+        if not audit_llm_sample_faithfulness(chosen_str, prompt_ctx)["passed"]:
+            faithfulness_errors += 1
+            continue
+
+        sft_rec = {
+            "sample_id": f"sft_{row_idx:06d}",
+            "category": str(r.get("category", "CORRECT_HOLD")).upper(),
+            "is_replay": row_idx >= len(selected_core),
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_str},
+                {"role": "assistant", "content": chosen_str},
+            ],
+        }
+        sft_lines.append(json.dumps(sft_rec, ensure_ascii=False))
+
+        if row_idx < len(selected_core):
+            orpo_rec = {
+                "pair_id": f"orpo_{row_idx:06d}",
+                "category": str(r.get("category", "CORRECT_HOLD")).upper(),
+                "prompt": user_str,
+                "chosen": chosen_str,
+                "rejected": rejected_str,
+            }
+            orpo_lines.append(json.dumps(orpo_rec, ensure_ascii=False))
+
+    target_dir = Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    sft_path = target_dir / "sft_chatml_v3.jsonl"
+    orpo_path = target_dir / "orpo_pairs_v3.jsonl"
+    sft_path.write_text(("\n".join(sft_lines) + "\n") if sft_lines else "", encoding="utf-8")
+    orpo_path.write_text(("\n".join(orpo_lines) + "\n") if orpo_lines else "", encoding="utf-8")
+
+    total_core = max(sum(class_counts.values()), 1)
+    non_entry = class_counts["CORRECT_HOLD"] + class_counts["VETO_TRAP"] + class_counts["INVALIDATION_EXIT"]
+    non_entry_pct = round(100.0 * float(non_entry) / float(total_core), 2)
+
+    return {
+        "sft_path": str(sft_path),
+        "orpo_path": str(orpo_path),
+        "sft_count": len(sft_lines),
+        "orpo_count": len(orpo_lines),
+        "core_count": sum(class_counts.values()),
+        "replay_count": len(replay_rows),
+        "blind_rows_filtered": int(filtered_blind),
+        "blind_rows_exported": 0,
+        "class_distribution": class_counts,
+        "non_entry_share_pct": non_entry_pct,
+        "numerical_faithfulness_errors": int(faithfulness_errors),
+        "rejected_unfaithful": int(rejected_unfaithful),
+        "cloud_cost_usd": 0.0,
+        "passes_ag09_factory": bool(
+            70.0 <= non_entry_pct <= 80.0
+            and faithfulness_errors == 0
+            and len(sft_lines) > 0
+        ),
+    }
+
+
 __all__ = [
     "ArenaV3FeatureScorecard",
+    "BetaAbmCalibrator",
     "DEFAULT_HORIZONS_MIN",
     "DualVenueCostModel",
     "FOUR_WAY_REGIMES",
+    "audit_llm_sample_faithfulness",
     "audit_multicollinearity_vif",
     "benjamini_hochberg_fdr",
+    "build_llm_dataset_factory_v3",
     "classify_4way_regime",
     "compute_ic_and_halflife",
+    "compute_sample_uniqueness_weights",
     "deflated_sharpe_ratio",
+    "evaluate_calibrators_on_blind",
     "evaluate_dual_venue_signal_returns",
     "evaluate_regime_stability_and_btc_ablation",
     "evaluate_risk_veto_utility",
     "evaluate_strategy_firewall",
+    "export_tabular_meta_parquet",
+    "murphy_brier_decomposition",
     "run_indicator_arena_suite",
     "run_orthogonal_feature_selection",
     "score_feature_5roles",
