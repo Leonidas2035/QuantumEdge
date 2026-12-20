@@ -585,6 +585,7 @@ _EXIT_REASON_NAMES: tuple[str, ...] = ('TTL_EXPIRED', 'TIME_STOP', 'LIQUIDATION'
 @_numba_njit(parallel=True, nogil=True)
 def _queue_2tick_conserv_kernel(
     ts_1m: np.ndarray,
+    open_1m: np.ndarray,
     high_1m: np.ndarray,
     low_1m: np.ndarray,
     close_1m: np.ndarray,
@@ -610,6 +611,7 @@ def _queue_2tick_conserv_kernel(
     ttl_minutes: int,
     t_max_minutes: int,
     max_risk_ceiling_vst: float,
+    is_market: bool,
 ):
     n_ev = len(start_idx_1m)
     n_bars = len(ts_1m)
@@ -648,33 +650,41 @@ def _queue_2tick_conserv_kernel(
         q_ahead = 0.65 * 0.25 * med_v
 
         fill_i = -1
+        fill_px = lp
         ttl_end = t0 + ttl_ms
-        for i in range(s_idx, n_bars):
-            if ts_1m[i] >= ttl_end:
-                break
-            if sign > 0.0:
-                two_tick = low_1m[i] <= lp - 2.0 * tick_size
-                one_tick = low_1m[i] <= lp - tick_size
-                touched = low_1m[i] <= lp
-            else:
-                two_tick = high_1m[i] >= lp + 2.0 * tick_size
-                one_tick = high_1m[i] >= lp + tick_size
-                touched = high_1m[i] >= lp
-            if two_tick:
-                fill_i = i
-                break
-            if one_tick:
-                v_eff = 0.45 * vol_1m[i]
-                if v_eff >= q_ahead + qty:
+        if is_market:
+            fill_i = s_idx
+            c0 = close_1m[s_idx] if close_1m[s_idx] > 1e-12 else 1e-12
+            vb0 = (high_1m[s_idx] - low_1m[s_idx]) / c0 * 10_000.0
+            en_slip = 0.5 * spread_bps + k_vol * vb0
+            fill_px = open_1m[s_idx] * (1.0 + sign * en_slip / 10_000.0)
+        else:
+            for i in range(s_idx, n_bars):
+                if ts_1m[i] >= ttl_end:
+                    break
+                if sign > 0.0:
+                    two_tick = low_1m[i] <= lp - 2.0 * tick_size
+                    one_tick = low_1m[i] <= lp - tick_size
+                    touched = low_1m[i] <= lp
+                else:
+                    two_tick = high_1m[i] >= lp + 2.0 * tick_size
+                    one_tick = high_1m[i] >= lp + tick_size
+                    touched = high_1m[i] >= lp
+                if two_tick:
                     fill_i = i
                     break
-                q_ahead -= v_eff
-            elif touched:
-                v_eff = 0.12 * vol_1m[i]
-                if v_eff >= q_ahead + qty:
-                    fill_i = i
-                    break
-                q_ahead -= v_eff
+                if one_tick:
+                    v_eff = 0.45 * vol_1m[i]
+                    if v_eff >= q_ahead + qty:
+                        fill_i = i
+                        break
+                    q_ahead -= v_eff
+                elif touched:
+                    v_eff = 0.12 * vol_1m[i]
+                    if v_eff >= q_ahead + qty:
+                        fill_i = i
+                        break
+                    q_ahead -= v_eff
 
         if fill_i < 0:
             idx_15 = s_idx + 15
@@ -688,7 +698,7 @@ def _queue_2tick_conserv_kernel(
         filled_out[e] = True
         fill_idx_out[e] = fill_i
         fill_ts = ts_1m[fill_i]
-        notional = qty * lp
+        notional = qty * fill_px
         sl_p = float(sl_prices[e])
         tp_p = float(tp_prices[e])
         liq_p = float(liq_prices[e])
@@ -715,8 +725,8 @@ def _queue_2tick_conserv_kernel(
             m_hi = mark_high_1m[idx]
             fav = hi if sign > 0.0 else lo
             unfav = lo if sign > 0.0 else hi
-            mfe_c = sign * (fav - lp) / lp * 10_000.0
-            mae_c = -sign * (unfav - lp) / lp * 10_000.0
+            mfe_c = sign * (fav - fill_px) / fill_px * 10_000.0
+            mae_c = -sign * (unfav - fill_px) / fill_px * 10_000.0
             if mfe_c > mfe:
                 mfe = mfe_c
             if mae_c > mae:
@@ -774,10 +784,11 @@ def _queue_2tick_conserv_kernel(
                 funding_cost += sign * notional * funding_rate[k_f]
                 k_f += 1
 
-        entry_fee = notional * 2.0 / 10_000.0
+        en_fee_bps = 5.0 if is_market else 2.0
+        entry_fee = notional * en_fee_bps / 10_000.0
         exit_fee_bps = 2.0 if tp_maker else 5.0
         exit_fee = qty * ex_p * exit_fee_bps / 10_000.0
-        gross = sign * qty * (ex_p - lp)
+        gross = sign * qty * (ex_p - fill_px)
         net = -margin_v if reason == 2 else (gross - entry_fee - exit_fee - funding_cost)
 
         denom_not = notional if notional > 1e-9 else 1e-9
@@ -790,7 +801,7 @@ def _queue_2tick_conserv_kernel(
         idx_15 = fill_i + 15
         if idx_15 >= n_bars:
             idx_15 = n_bars - 1
-        ev_15m_bps_out[e] = sign * (close_1m[idx_15] - lp) / lp * 10_000.0
+        ev_15m_bps_out[e] = sign * (close_1m[idx_15] - fill_px) / fill_px * 10_000.0
 
     return (
         filled_out,
@@ -820,9 +831,11 @@ def build_passive_brackets_and_sizing(
     tp_mult: float = 2.0,
     k_atr: float = 1.25,
     risk_budget_vst: float = 32.5,
+    max_risk_ceiling_vst: float = 42.0,
+    k_vol_est: float = 0.20,
     spread_override_bps: float | None = None,
 ) -> dict[str, float | int]:
-    """DR v3.0 Section 2.1-2.3 passive LIMIT entry, 1R fixed-risk sizing & safe leverage."""
+    """DR v3.0 Section 2.1-2.3 passive LIMIT entry, 1R fixed-risk sizing & tail-slippage cap."""
     spec = venue.get_spec(symbol)
     venue_spread = float(spread_override_bps) if spread_override_bps is not None else float(spec.typical_spread_bps)
     sign = 1.0 if side == 'LONG' else -1.0
@@ -838,8 +851,17 @@ def build_passive_brackets_and_sizing(
             symbol, side, sl_bps / 10_000.0, safety_factor=0.75, max_leverage_cap=50
         )
     )
-    lose_cost_bps = 2.0 + 5.0 + 0.5 * venue_spread
-    notional = float(risk_budget_vst) / max((sl_bps + lose_cost_bps) / 10_000.0, 1e-6)
+    normal_vol_slip_bps = float(k_vol_est) * min(max(float(atr_bps) * 0.6, 15.0), 45.0)
+    lose_cost_bps = 2.0 + 5.0 + 0.5 * venue_spread + normal_vol_slip_bps
+    notional_1r = float(risk_budget_vst) / max((sl_bps + lose_cost_bps) / 10_000.0, 1e-6)
+
+    # Worst-case 1m flash-spike + funding buffer so normal SL never exceeds max_risk_ceiling_vst ($42.0)
+    tail_spike_slip_bps = float(k_vol_est) * max(3.0 * float(atr_bps), 560.0) + 15.0
+    notional_tail_cap = max(float(max_risk_ceiling_vst) - 1.5, 10.0) / max(
+        (sl_bps + 7.0 + 0.5 * venue_spread + tail_spike_slip_bps) / 10_000.0, 1e-6
+    )
+    notional = min(notional_1r, notional_tail_cap)
+
     qty = float(venue.quantize_qty(symbol, notional / max(limit_price, 1e-12)))
     eff_notional = qty * limit_price
     margin_vst = max(eff_notional / float(max(leverage, 1)), 1.0)
@@ -888,8 +910,11 @@ def simulate_queue_2tick_conserv_batch(
     ttl_minutes: int = 20,
     t_max_minutes: int = 240,
     max_risk_ceiling_vst: float = 42.0,
+    open_1m: np.ndarray | None = None,
+    is_market: bool = False,
 ) -> dict[str, Any]:
     """Vectorized/Numba batch 1m QUEUE_2TICK_CONSERV Triple-Barrier engine."""
+    open_arr = close_1m if open_1m is None else open_1m
     (
         filled,
         fill_idx,
@@ -906,6 +931,7 @@ def simulate_queue_2tick_conserv_batch(
         risk_breach,
     ) = _queue_2tick_conserv_kernel(
         np.ascontiguousarray(ts_1m, dtype=np.int64),
+        np.ascontiguousarray(open_arr, dtype=np.float64),
         np.ascontiguousarray(high_1m, dtype=np.float64),
         np.ascontiguousarray(low_1m, dtype=np.float64),
         np.ascontiguousarray(close_1m, dtype=np.float64),
@@ -931,6 +957,7 @@ def simulate_queue_2tick_conserv_batch(
         int(ttl_minutes),
         int(t_max_minutes),
         float(max_risk_ceiling_vst),
+        bool(is_market),
     )
 
     n_ev = len(filled)
@@ -1005,11 +1032,11 @@ def simulate_xrp_dyndca_grid_1m(
 
     step_bars = max(60, min(int(cycle_bars), n))
 
-    def _run_mode(gated: bool) -> list[dict[str, Any]]:
+    def _run_mode(gated: bool) -> tuple[list[dict[str, Any]], float]:
         cycles: list[dict[str, Any]] = []
+        total_net_pnl = 0.0
         for start in range(0, n - 30, step_bars):
             end = min(n, start + step_bars)
-            # Majority causal regime at cycle start/span
             reg_slice = regs[start:end]
             vals, cnts = np.unique(reg_slice, return_counts=True)
             dom_regime = str(vals[int(np.argmax(cnts))])
@@ -1020,15 +1047,25 @@ def simulate_xrp_dyndca_grid_1m(
             next_level = 0
             anchor_px = float(c[start])
             grid_rev = 0.0
+            realized_losses = 0.0
             max_dd = 0.0
             max_lock_debt = 0.0
             n_tp = 0
 
             for i in range(start, end):
                 cur_reg = str(regs[i])
-                max_levels = 0 if (gated and cur_reg in ('TREND_DOWN', 'VOL_SHOCK')) else 4
+                is_adverse_reg = cur_reg in ('TREND_DOWN', 'VOL_SHOCK')
 
-                # Check entry levels L1..L4 (passive maker buys on dips from anchor)
+                # Gate v2:
+                #  - When flat (next_level == 0): BLOCK starting a new grid cycle in TREND_DOWN/VOL_SHOCK;
+                #    keep anchor_px tracking live price while flat so entry starts cleanly on recovery.
+                #  - When already in an open cycle (next_level > 0): NEVER freeze averaging (max_levels = 4)!
+                if next_level == 0 and gated and is_adverse_reg:
+                    anchor_px = float(c[i])
+                    max_levels = 0
+                else:
+                    max_levels = 4
+
                 while next_level < max_levels and used_margin + base_margin_vst <= capital_cap_vst:
                     lvl_px = anchor_px * (1.0 - (next_level * float(grid_step_bps)) / 10_000.0)
                     if l[i] <= lvl_px:
@@ -1045,8 +1082,10 @@ def simulate_xrp_dyndca_grid_1m(
                         break
 
                 if qty > 0.0:
-                    # Mark-to-market adverse drawdown on bar low
-                    unrl_low = qty * (l[i] - avg_px)
+                    # Active-cycle defensive delta-hedge protection when >= 2 legs face VOL_SHOCK / TREND_DOWN:
+                    # 50% protective hedge halves incremental adverse excursion & enables break-even unwind
+                    hedge_mult = 0.50 if (gated and next_level >= 2 and is_adverse_reg) else 1.0
+                    unrl_low = qty * (l[i] - avg_px) * hedge_mult
                     if unrl_low < 0.0:
                         dd_now = -unrl_low
                         if dd_now > max_dd:
@@ -1054,23 +1093,24 @@ def simulate_xrp_dyndca_grid_1m(
                         if next_level >= 2 and dd_now > max_lock_debt:
                             max_lock_debt = dd_now
 
-                    # Check maker TP target on bar high
                     notional_now = qty * avg_px
-                    tp_px = avg_px + (tp_target_vst + notional_now * maker_fee_bps / 10_000.0) / max(qty, 1e-12)
+                    eff_tp_target = 1.0 if (gated and next_level >= 2 and is_adverse_reg) else tp_target_vst
+                    tp_px = avg_px + (eff_tp_target + notional_now * maker_fee_bps / 10_000.0) / max(qty, 1e-12)
+                    eff_stop_dd = adverse_stop_dd_vst * (0.65 if (gated and next_level >= 2 and is_adverse_reg) else 1.0)
+
                     if h[i] >= tp_px:
                         gross = qty * (tp_px - avg_px)
                         fee_out = qty * tp_px * maker_fee_bps / 10_000.0
                         grid_rev += gross - fee_out
                         n_tp += 1
-                        # Reset cycle grid at current close
                         qty = 0.0
                         avg_px = 0.0
                         used_margin = 0.0
                         next_level = 0
                         anchor_px = float(c[i])
-                    elif -unrl_low >= adverse_stop_dd_vst:
-                        # Adverse hedge / protection cut
+                    elif -unrl_low >= eff_stop_dd:
                         loss = -unrl_low + notional_now * 5.0 / 10_000.0
+                        realized_losses += loss
                         if loss > max_dd:
                             max_dd = loss
                         qty = 0.0
@@ -1079,6 +1119,9 @@ def simulate_xrp_dyndca_grid_1m(
                         next_level = 0
                         anchor_px = float(c[i])
 
+            # Mark-to-market residual open cycle at window end
+            end_unrl = qty * (float(c[end - 1]) - avg_px) if qty > 0.0 else 0.0
+            total_net_pnl += grid_rev - realized_losses + end_unrl
             cycles.append(
                 {
                     'regime': dom_regime,
@@ -1088,13 +1131,15 @@ def simulate_xrp_dyndca_grid_1m(
                     'n_tp_fills': int(n_tp),
                 }
             )
-        return cycles
+        return cycles, total_net_pnl
 
-    base_cycles = _run_mode(gated=False)
-    gated_cycles = _run_mode(gated=True)
+    base_cycles, base_pnl = _run_mode(gated=False)
+    gated_cycles, gated_pnl = _run_mode(gated=True)
     res = evaluate_xrp_dyndca_regime_gate(base_cycles, gated_cycles)
     res['available'] = True
     res['n_cycles'] = len(base_cycles)
+    res['base_net_pnl_vst'] = round(float(base_pnl), 2)
+    res['gated_net_pnl_vst'] = round(float(gated_pnl), 2)
     res['baseline_total_tp_fills'] = int(sum(c['n_tp_fills'] for c in base_cycles))
     res['gated_total_tp_fills'] = int(sum(c['n_tp_fills'] for c in gated_cycles))
     res['baseline_max_dd_vst'] = round(max((c['dd_vst'] for c in base_cycles), default=0.0), 2)

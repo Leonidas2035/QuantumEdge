@@ -473,3 +473,108 @@ def test_strict_ag05_empty_and_no_proxy_or_ic_sign_leak() -> None:
     assert "ic_sign =" not in src
 
 
+def test_v31_tail_slippage_zero_breaches_and_xrp_gate_v2_midcycle() -> None:
+    from quantum_edge_core.evaluation.model_arena import (
+        build_passive_brackets_and_sizing,
+        simulate_queue_2tick_conserv_batch,
+        simulate_xrp_dyndca_grid_1m,
+    )
+    from quantum_edge_core.execution.venue_profile import build_venue_profile
+
+    venue = build_venue_profile("BINGX_MAINNET")
+    spec = venue.get_spec("BNBUSDT")
+    br = build_passive_brackets_and_sizing(
+        venue, "BNBUSDT", 600.0, atr_bps=40.0, side="LONG",
+        passive_offset_bps=2.0, tp_mult=2.0, k_atr=1.25,
+        risk_budget_vst=32.5, max_risk_ceiling_vst=42.0, k_vol_est=0.20,
+    )
+    # Inject a massive 520 bps (5.2%) 1m flash-crash wick hitting SL under STRESS k_vol=0.20
+    n_bars = 40
+    ts = 1_760_000_000_000 + np.arange(n_bars, dtype=np.int64) * 60_000
+    close = np.full(n_bars, 600.0, dtype=np.float64)
+    high = np.full(n_bars, 601.0, dtype=np.float64)
+    low = np.full(n_bars, 599.0, dtype=np.float64)
+    vol = np.full(n_bars, 200.0, dtype=np.float64)
+    low[1] = float(br["limit_price"]) - 1.0  # 2-tick fill
+    low[5] = 570.0  # 520 bps flash wick hitting SL
+    high[5] = 601.2
+    close[5:] = 585.0
+
+    batch = simulate_queue_2tick_conserv_batch(
+        ts_1m=ts, high_1m=high, low_1m=low, close_1m=close, vol_1m=vol,
+        mark_high_1m=high, mark_low_1m=low,
+        funding_ts=np.empty(0, dtype=np.int64), funding_rate=np.empty(0, dtype=np.float64),
+        median_60m_vol_1m=vol, start_idx_1m=np.array([0], dtype=np.int64),
+        t0_ms=np.array([ts[0]], dtype=np.int64), sides=np.array([1], dtype=np.int8),
+        limit_prices=np.array([br["limit_price"]], dtype=np.float64),
+        sl_prices=np.array([br["sl_price"]], dtype=np.float64),
+        tp_prices=np.array([br["tp_price"]], dtype=np.float64),
+        qtys=np.array([br["qty"]], dtype=np.float64),
+        margins_vst=np.array([br["margin_vst"]], dtype=np.float64),
+        liq_prices=np.array([br["liq_price"]], dtype=np.float64),
+        risk_budgets_vst=np.array([32.5], dtype=np.float64),
+        tick_size=float(spec.tick_size), spread_bps=6.0, k_vol=0.20,
+    )
+    assert bool(batch["filled"][0]) is True
+    assert batch["summary"]["risk_cap_breaches"] == 0
+
+    # XRP Gate v2: mid-cycle TREND_DOWN flicker inside RANGE_CHOP must NOT freeze open legs
+    n_x = 2400
+    tx = np.arange(n_x, dtype=np.float64)
+    cx = np.where(tx < 1200, 0.80 + 0.008 * np.sin(tx * 0.12), 0.80 - 0.00018 * (tx - 1200))
+    hx = cx + 0.003
+    lx = cx - 0.003
+    regs_x = np.where(tx < 1200, "RANGE_CHOP", "TREND_DOWN")
+    # Inject brief TREND_DOWN flickers inside the RANGE_CHOP half while L1 is open
+    regs_x[100:140] = "TREND_DOWN"
+    regs_x[500:540] = "TREND_DOWN"
+    xrp_res = simulate_xrp_dyndca_grid_1m(
+        1_760_000_000_000 + np.arange(n_x, dtype=np.int64) * 60_000,
+        hx, lx, cx, regs_x, cycle_bars=600,
+    )
+    assert xrp_res["passes_gate"] is True
+    assert xrp_res["range_chop_revenue_retention_pct"] >= 80.0
+    assert xrp_res["trend_shock_dd_change_pct"] < 0.0
+    assert "base_net_pnl_vst" in xrp_res and "gated_net_pnl_vst" in xrp_res
+
+
+def test_v31_1h_causality_and_offset_sweep(tmp_path: Path) -> None:
+    from quantum_edge_core.market_data.replay_store import CausalArenaDatasetStore
+    from tests.test_arena_v3_zero_lookahead import ONE_DAY_MS, _build_synthetic_archive
+    from tools.run_indicator_arena import _build_v3_event_panel
+
+    d_base = tmp_path / "ds_base"
+    d_shock = tmp_path / "ds_shock"
+    meta = _build_synthetic_archive(d_base, days=7)
+    shock_ms = int(meta["eval_start_ms"]) + 5 * ONE_DAY_MS
+    _build_synthetic_archive(d_shock, days=7, mutate_after_ms=shock_ms)
+
+    s_base = CausalArenaDatasetStore(d_base)
+    s_shock = CausalArenaDatasetStore(d_shock)
+    p_base, fcols, eff_tf = _build_v3_event_panel(
+        s_base, core_symbols=["BNBUSDT", "LINKUSDT", "AAVEUSDT"], timeframe="1h", sampling_mode="calendar"
+    )
+    p_shock, _, _ = _build_v3_event_panel(
+        s_shock, core_symbols=["BNBUSDT", "LINKUSDT", "AAVEUSDT"], timeframe="1h", sampling_mode="calendar"
+    )
+    assert eff_tf == "1h"
+    pre_b = p_base[p_base["t0_ms"] <= shock_ms].reset_index(drop=True)
+    pre_s = p_shock[p_shock["t0_ms"] <= shock_ms].reset_index(drop=True)
+    max_diff = float(np.max(np.abs(pre_b[fcols].to_numpy() - pre_s[fcols].to_numpy())))
+    assert max_diff == 0.0, f"1h lookahead leak: {max_diff:.3e}"
+
+    rep = run_cli_arena_v3(
+        source_dataset_dir=d_base,
+        out_dir=tmp_path / "out_1h",
+        scratch_dir=tmp_path / "scratch_1h",
+        export_datasets_dir=tmp_path / "exp_1h",
+        timeframe="1h",
+        passive_offset_bps=2.0,
+        sampling_mode="calendar",
+    )
+    sweep = rep["execution_audit"]["offset_sweep"]
+    assert set(sweep.keys()) == {"LIMIT_0.0bps", "LIMIT_2.0bps", "LIMIT_6.0bps", "MARKET"}
+    assert rep["execution_audit"]["passes_ag04"] is True
+
+
+

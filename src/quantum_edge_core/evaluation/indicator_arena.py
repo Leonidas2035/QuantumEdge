@@ -1068,7 +1068,33 @@ def run_orthogonal_feature_selection(
             purged_folds.append((tr, fold.test_idx))
 
     if not purged_folds:
-        raise ValueError("No valid purged CPCV(6,2) folds remained after overlap purging")
+        return {
+            "selected_features": [],
+            "n_features_in": int(n_features),
+            "n_clusters": int(len(clusters)),
+            "best_k": int(best_k),
+            "silhouette_t_stat": round(float(best_t), 4),
+            "n_cpcv_folds": 0,
+            "clusters": {str(k): v for k, v in sorted(clusters.items())},
+            "cmda_by_cluster": {
+                str(cid): {
+                    "features": list(members),
+                    "mean_cmda": 0.0,
+                    "positive_fold_share": 0.0,
+                    "passes_cluster": False,
+                }
+                for cid, members in sorted(clusters.items())
+            },
+            "treeshap_importance": {c: 0.0 for c in cols},
+            "catboost_available": False,
+            "ablation": {},
+            "vif": {},
+            "max_abs_spearman": 0.0,
+            "max_vif": 0.0,
+            "ev_unc_delta_by_feature": {},
+            "failure_reason": "DEGENERATE_SINGLE_CLASS_OR_EMPTY_PURGED_FOLDS",
+            "passes_ag05": False,
+        }
 
     rng = np.random.default_rng(int(random_state))
     cmda_scores: dict[int, list[float]] = {cid: [] for cid in clusters}
@@ -1783,12 +1809,15 @@ def evaluate_calibrators_on_blind(
     p_oof_beta = beta_cal.predict_proba(s_oof)
     p_blind_beta = beta_cal.predict_proba(s_blind)
 
-    # 2. Platt scaling on logit(s)
-    logit_oof = np.log(s_oof / (1.0 - s_oof)).reshape(-1, 1)
-    logit_blind = np.log(s_blind / (1.0 - s_blind)).reshape(-1, 1)
-    platt = LogisticRegression(C=1e4, solver="lbfgs", max_iter=500)
-    platt.fit(logit_oof, y_oof)
-    p_blind_platt = platt.predict_proba(logit_blind)[:, 1]
+    # 2. Platt scaling on logit(s) (graceful fallback if y_oof is single-class)
+    if len(np.unique(y_oof)) >= 2:
+        logit_oof = np.log(s_oof / (1.0 - s_oof)).reshape(-1, 1)
+        logit_blind = np.log(s_blind / (1.0 - s_blind)).reshape(-1, 1)
+        platt = LogisticRegression(C=1e4, solver="lbfgs", max_iter=500)
+        platt.fit(logit_oof, y_oof)
+        p_blind_platt = platt.predict_proba(logit_blind)[:, 1]
+    else:
+        p_blind_platt = np.full(len(s_blind), float(np.clip(np.mean(y_oof), 1e-6, 1.0 - 1e-6)), dtype=np.float64)
 
     # 3. Isotonic regression
     iso = IsotonicRegression(y_min=1e-6, y_max=1.0 - 1e-6, out_of_bounds="clip")
