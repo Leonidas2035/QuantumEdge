@@ -44,6 +44,7 @@ from tools.download_arena_dataset import (
     fetch_bingx_contracts_snapshot,
     normalize_mark_open_timestamps,
     resample_1m_to_5m,
+    resample_1m_to_tf,
 )
 
 ONE_DAY_MS = 86_400_000
@@ -385,3 +386,44 @@ def test_ag03_resampler_bybit_oi_contracts_and_track2_indexer(tmp_path: Path) ->
     assert t2_man["symbol_overlap_windows"]["LINKUSDT"]["status"] == "INSUFFICIENT_SAMPLE_N_LT_50"
     assert len(t2_man["track2_sha256"]) == 64
     assert (t2_out / "track2_manifest.json").is_file()
+
+
+def test_v32_resample_1m_to_15m_exact_and_causal() -> None:
+    """Arena v3.2: 1m->15m resampler builds exact complete open-aligned buckets, skips partials, 0 lookahead."""
+    ts0 = (1_760_000_000_000 // 900_000) * 900_000
+    # 3 full 15m buckets (45 bars) + 7 incomplete trailing bars = 52 1m bars
+    rows = [
+        [ts0 + i * 60_000, 100.0 + i, 103.0 + i, 98.0 + i, 101.0 + i, 5.0 + (i % 3)]
+        for i in range(52)
+    ]
+    df_1m = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+    df_15m = resample_1m_to_tf(df_1m, 15)
+    assert len(df_15m) == 3
+    assert list(df_15m["ts"]) == [ts0, ts0 + 900_000, ts0 + 1_800_000]
+    assert (df_15m["ts"] % 900_000 == 0).all()
+    # Bucket 0: i = 0..14
+    assert float(df_15m.iloc[0]["open"]) == pytest.approx(100.0)
+    assert float(df_15m.iloc[0]["high"]) == pytest.approx(117.0)
+    assert float(df_15m.iloc[0]["low"]) == pytest.approx(98.0)
+    assert float(df_15m.iloc[0]["close"]) == pytest.approx(115.0)
+    assert float(df_15m.iloc[0]["volume"]) == pytest.approx(sum(5.0 + (i % 3) for i in range(15)))
+
+    # Missing 1m bar inside bucket 1 must drop bucket 1 (0 fabricated candles)
+    df_gap = df_1m.drop(index=[20]).reset_index(drop=True)
+    df_15m_gap = resample_1m_to_tf(df_gap, 15)
+    assert list(df_15m_gap["ts"]) == [ts0, ts0 + 1_800_000]
+
+    # Zero-lookahead: mutating bars strictly after bucket 1 (+40% px, 10x vol) leaves buckets 0..1 identical
+    df_mut = df_1m.copy()
+    fut = df_mut["ts"] >= ts0 + 1_800_000
+    df_mut.loc[fut, ["open", "high", "low", "close"]] *= 1.40
+    df_mut.loc[fut, "volume"] *= 10.0
+    df_15m_mut = resample_1m_to_tf(df_mut, 15)
+    diff = np.max(
+        np.abs(
+            df_15m.iloc[:2][["open", "high", "low", "close", "volume"]].to_numpy()
+            - df_15m_mut.iloc[:2][["open", "high", "low", "close", "volume"]].to_numpy()
+        )
+    )
+    assert float(diff) == 0.0
+

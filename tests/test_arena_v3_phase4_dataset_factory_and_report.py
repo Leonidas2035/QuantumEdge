@@ -577,4 +577,75 @@ def test_v31_1h_causality_and_offset_sweep(tmp_path: Path) -> None:
     assert rep["execution_audit"]["passes_ag04"] is True
 
 
+def test_v32_non_overlapping_lock_s12_filter_and_blind_table(tmp_path: Path) -> None:
+    from quantum_edge_core.evaluation.model_arena import apply_non_overlapping_symbol_lock
+    from tests.test_arena_v3_zero_lookahead import _build_synthetic_archive
+
+    # 1. Unit test: apply_non_overlapping_symbol_lock (1-pos/sym chronological lock, concurrent across symbols)
+    t0 = 1_760_000_000_000
+    df_ev = pd.DataFrame(
+        [
+            {"symbol": "BNBUSDT", "t0_ms": t0, "t1_ms": t0 + 3_600_000},            # keep (BNB busy until +60m)
+            {"symbol": "BNBUSDT", "t0_ms": t0 + 1_800_000, "t1_ms": t0 + 5_400_000},  # drop (overlaps BNB)
+            {"symbol": "LINKUSDT", "t0_ms": t0 + 1_800_000, "t1_ms": t0 + 5_400_000}, # keep (different symbol)
+            {"symbol": "BNBUSDT", "t0_ms": t0 + 3_600_000, "t1_ms": t0 + 7_200_000},  # keep (t0 == prev t1)
+            {"symbol": "LINKUSDT", "t0_ms": t0 + 3_000_000, "t1_ms": t0 + 6_000_000}, # drop (overlaps LINK)
+        ]
+    )
+    locked = apply_non_overlapping_symbol_lock(df_ev, np.ones(len(df_ev), dtype=bool))
+    assert locked.tolist() == [True, False, True, True, False]
+
+    # Verify strict zero-overlap invariant per symbol
+    kept = df_ev[locked].sort_values(["symbol", "t0_ms"])
+    for _, grp in kept.groupby("symbol"):
+        t0s = grp["t0_ms"].to_numpy()
+        t1s = grp["t1_ms"].to_numpy()
+        if len(t0s) > 1:
+            assert np.all(t0s[1:] >= t1s[:-1])
+
+    # 2. E2E Arena v3.2 verification on 7-day synthetic archive
+    ds_dir = tmp_path / "ds_v32"
+    _build_synthetic_archive(ds_dir, days=7)
+    rep = run_cli_arena_v3(
+        source_dataset_dir=ds_dir,
+        out_dir=tmp_path / "out_v32",
+        scratch_dir=tmp_path / "scratch_v32",
+        export_datasets_dir=tmp_path / "exp_v32",
+        timeframe="15m",
+        passive_offset_bps=0.0,
+        sampling_mode="calendar",
+    )
+
+    fw = rep["strategy_firewall"]
+    assert 25.0 <= float(fw["s12_active_share_pct"]) <= 75.0
+    assert isinstance(float(fw["s12_threshold"]), float)
+
+    # Micro-sample exclusion tag consistency
+    min_ev = int(fw["min_events_for_firewall"])
+    by_name = fw["strategy_execution_stats"]
+    assert "S11b_asym_btc_vol_veto_2_5R" in by_name
+    assert "S12_meta_lgbm_beta_gated" in by_name
+    assert by_name["S12_meta_lgbm_beta_gated"]["n_raw_events"] < by_name["S10_vol_veto_cluster6_2_0R"]["n_raw_events"]
+    for sname, st in by_name.items():
+        if int(st["n_trades"]) < min_ev:
+            assert st["firewall_status"] == "LOW_SAMPLE_EXCLUDED_FROM_FIREWALL"
+        else:
+            assert st["firewall_status"] == "ELIGIBLE"
+
+    # Dev stability reports raw stacked vs portfolio-locked MaxDD + isolated xrp_track_status
+    reg = rep["regime_stability_and_xrp"]
+    assert isinstance(float(reg["raw_stacked_max_dd_r"]), float)
+    assert isinstance(float(reg["portfolio_locked_max_dd_r"]), float)
+    assert float(reg["raw_stacked_max_dd_r"]) <= 0.0
+    assert float(reg["portfolio_locked_max_dd_r"]) <= 0.0
+    assert reg["xrp_track_status"] in ("PASS", "FAIL")
+
+    # Locked Blind Holdout multi-strategy table present with S11/S11b/S12 visibility
+    btable = reg["blind_holdout_table"]
+    assert isinstance(btable, list) and len(btable) >= 1
+    md_text = Path(rep["md_path"]).read_text(encoding="utf-8")
+    assert "Locked Blind Holdout — Top Mass Strategies (1-Pos/Symbol Lock)" in md_text
+
+
+
 

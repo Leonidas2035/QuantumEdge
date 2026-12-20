@@ -62,12 +62,15 @@ def _frame(rows, columns):
     return df.drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
 
 
-def resample_1m_to_5m(df_1m: pd.DataFrame) -> pd.DataFrame:
-    """Deterministically resample complete 5x 1m open-aligned buckets into closed 5m OHLCV bars.
+def resample_1m_to_tf(df_1m: pd.DataFrame, tf_minutes: int) -> pd.DataFrame:
+    """Deterministically resample complete ``tf_minutes``x 1m open-aligned buckets into closed OHLCV bars.
 
-    Only buckets containing ALL 5 underlying 1m bars (``count == 5``) are emitted.
+    Only buckets containing ALL ``tf_minutes`` underlying 1m bars (``count == tf_minutes``) are emitted.
     Zero partial or fabricated candles.
     """
+    n_min = int(tf_minutes)
+    if n_min < 1:
+        raise ValueError(f"tf_minutes must be >= 1, got {tf_minutes}")
     if df_1m is None or df_1m.empty:
         return _frame([], OHLCV_COLUMNS)
     work = df_1m[OHLCV_COLUMNS].copy()
@@ -77,10 +80,11 @@ def resample_1m_to_5m(df_1m: pd.DataFrame) -> pd.DataFrame:
     work = work[(work["ts"] % 60_000) == 0].copy()
     if work.empty:
         return _frame([], OHLCV_COLUMNS)
-    work["bucket_ts"] = (work["ts"] // FIVE_MIN_MS) * FIVE_MIN_MS
+    step_ms = n_min * 60_000
+    work["bucket_ts"] = (work["ts"] // step_ms) * step_ms
     grouped = work.groupby("bucket_ts", sort=True)
     counts = grouped["ts"].count()
-    complete_buckets = counts[counts == 5].index
+    complete_buckets = counts[counts == n_min].index
     if len(complete_buckets) == 0:
         return _frame([], OHLCV_COLUMNS)
     sub = work[work["bucket_ts"].isin(complete_buckets)]
@@ -100,6 +104,11 @@ def resample_1m_to_5m(df_1m: pd.DataFrame) -> pd.DataFrame:
     for col in OHLCV_COLUMNS[1:]:
         agg[col] = agg[col].astype("float64")
     return agg[OHLCV_COLUMNS].reset_index(drop=True)
+
+
+def resample_1m_to_5m(df_1m: pd.DataFrame) -> pd.DataFrame:
+    """Deterministically resample complete 5x 1m open-aligned buckets into closed 5m OHLCV bars."""
+    return resample_1m_to_tf(df_1m, 5)
 
 
 def _call_with_bingx_backoff(limiter, fn, *args, max_retries: int = 4, sleep_fn=time.sleep, **kwargs):
@@ -338,6 +347,12 @@ def build_parser():
         default=None,
         help="Resample 5m bars from complete 5x 1m buckets (auto-enabled when days > 25)",
     )
+    p.add_argument(
+        "--resample-15m-from-1m",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Resample 15m bars from complete 15x 1m buckets (auto-enabled when days > 80)",
+    )
     p.add_argument("--no-bybit-oi", action="store_true", help="Disable Bybit V5 60d historical OI proxy")
     p.add_argument("--index-track2", action="store_true", help="Run isolated Track2MicrostructureIndexer mode")
     p.add_argument("--track2-src", type=Path, default=Path("data/track2_live_archive"))
@@ -393,6 +408,7 @@ def main(argv=None):
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     use_resample_5m = bool(args.resample_5m_from_1m) if args.resample_5m_from_1m is not None else (args.days > 25)
+    use_resample_15m = bool(args.resample_15m_from_1m) if args.resample_15m_from_1m is not None else (args.days > 80)
     split_bounds = compute_split_bounds(
         start_ms,
         end_ms,
@@ -425,6 +441,7 @@ def main(argv=None):
         oi_source="BYBIT_V5_HIST_PROXY" if not args.no_bybit_oi else "BINGX_SNAPSHOT_ONLY",
         oi_sources={},
         resample_5m_from_1m=use_resample_5m,
+        resample_15m_from_1m=use_resample_15m,
         exchange_contracts_snapshot=contracts_snap,
         exchange_contracts_discrepancies=contracts_diff,
         files={},
@@ -443,20 +460,32 @@ def main(argv=None):
         df_1m_cache: pd.DataFrame | None = None
         for tf, (step, warmup) in ARENA_TIMEFRAMES.items():
             if tf == "1m":
-                eff_warmup = max(warmup, 350 * 5 + 5) if use_resample_5m else warmup
+                eff_warmup = warmup
+                if use_resample_5m:
+                    eff_warmup = max(eff_warmup, 350 * 5 + 5)
+                if use_resample_15m:
+                    eff_warmup = max(eff_warmup, 350 * 15 + 15)
                 df_1m_cache = fetch_ohlcv_paginated(
                     client, limiter, symbol, "1m", (start_ms // step) * step - eff_warmup * step, end_ms
                 )
                 save(f"{symbol}_ohlcv_1m.parquet", df_1m_cache, validate_continuity(df_1m_cache, step, start_ms, end_ms))
                 print(symbol, "1m", manifest["files"][f"{symbol}_ohlcv_1m.parquet"], flush=True)
             elif tf == "5m" and use_resample_5m and df_1m_cache is not None:
-                df_5m = resample_1m_to_5m(df_1m_cache)
+                df_5m = resample_1m_to_tf(df_1m_cache, 5)
                 save(
                     f"{symbol}_ohlcv_5m.parquet",
                     df_5m,
                     {"resampled_from_1m": True, **validate_continuity(df_5m, step, start_ms, end_ms)},
                 )
                 print(symbol, "5m(resampled)", manifest["files"][f"{symbol}_ohlcv_5m.parquet"], flush=True)
+            elif tf == "15m" and use_resample_15m and df_1m_cache is not None:
+                df_15m = resample_1m_to_tf(df_1m_cache, 15)
+                save(
+                    f"{symbol}_ohlcv_15m.parquet",
+                    df_15m,
+                    {"resampled_from_1m": True, **validate_continuity(df_15m, step, start_ms, end_ms)},
+                )
+                print(symbol, "15m(resampled)", manifest["files"][f"{symbol}_ohlcv_15m.parquet"], flush=True)
             else:
                 df = fetch_ohlcv_paginated(
                     client, limiter, symbol, tf, (start_ms // step) * step - warmup * step, end_ms

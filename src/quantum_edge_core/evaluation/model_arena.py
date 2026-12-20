@@ -999,6 +999,46 @@ def simulate_queue_2tick_conserv_batch(
     }
 
 
+def apply_non_overlapping_symbol_lock(
+    df_events: Any,
+    mask: Sequence[bool] | np.ndarray,
+    *,
+    t0_col: str = 't0_ms',
+    t1_col: str = 't1_ms',
+    sym_col: str = 'symbol',
+) -> np.ndarray:
+    """Strictly causal 1-active-position-per-symbol lock matching live DeterministicOrchestrator.
+
+    Events are processed in chronological order of ``t0_ms``. An event is accepted iff
+    ``mask[i]`` is True AND ``t0_ms[i] >= symbol_free_at_ms[sym]``, updating
+    ``symbol_free_at_ms[sym] = max(t1_ms[i], t0_ms[i] + 60_000)``.
+    Positions on DIFFERENT symbols may run concurrently.
+    """
+    msk = np.asarray(mask, dtype=np.bool_)
+    n = len(msk)
+    out = np.zeros(n, dtype=np.bool_)
+    if n == 0:
+        return out
+    t0_arr = np.asarray(df_events[t0_col], dtype=np.int64)
+    t1_arr = np.asarray(df_events[t1_col], dtype=np.int64)
+    sym_arr = np.asarray(df_events[sym_col], dtype=object)
+
+    order = np.argsort(t0_arr, kind='mergesort')
+    free_at: dict[str, int] = {}
+    for idx in order:
+        i = int(idx)
+        if not msk[i]:
+            continue
+        sym = str(sym_arr[i])
+        t0 = int(t0_arr[i])
+        if t0 < free_at.get(sym, 0):
+            continue
+        out[i] = True
+        t1 = int(t1_arr[i])
+        free_at[sym] = t1 if t1 >= t0 + 60_000 else (t0 + 60_000)
+    return out
+
+
 def simulate_xrp_dyndca_grid_1m(
     ts_1m: np.ndarray,
     high_1m: np.ndarray,

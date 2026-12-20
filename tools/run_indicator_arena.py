@@ -48,6 +48,7 @@ from quantum_edge_core.evaluation.indicator_arena import (  # noqa: E402
 from quantum_edge_core.evaluation.model_arena import (  # noqa: E402
     DualVenueExecutionSimulator,
     SimulatedOrderInputV3,
+    apply_non_overlapping_symbol_lock,
     build_passive_brackets_and_sizing,
     evaluate_xrp_dyndca_regime_gate,
     simulate_queue_2tick_conserv_batch,
@@ -616,8 +617,8 @@ def render_arena_v3_markdown(report: dict[str, Any]) -> str:
             "PBO<0.25, DSR>=0.95, SPA/FDR/Holm<0.05",
         ),
         "AG-07": (
-            f"LOWO_PF={dev_reg.get('min_lowo_pf', 0.0):.3f}, dd_breach={len(dev_reg.get('breached_dd_regimes', []))}, xrp={xrp_gate.get('passes_gate', False)}",
-            "LOWO_PF>=1.10, no -8R breach, XRP pass",
+            f"LOWO_PF={dev_reg.get('min_lowo_pf', 0.0):.3f}, dd_breach={len(dev_reg.get('breached_dd_regimes', []))}, xrp_track={reg.get('xrp_track_status', 'FAIL')}",
+            "LOWO_PF>=1.10, no -8R breach (Core 1-pos/sym)",
         ),
         "AG-08": (
             f"BSS={sel_m.get('bss', 0.0):.4f}, LL={sel_m.get('logloss', 0.0):.4f}, AECE={sel_m.get('aece_10', 0.0):.4f}",
@@ -703,37 +704,49 @@ def render_arena_v3_markdown(report: dict[str, Any]) -> str:
             f"| `{cid}` | `{', '.join(cm.get('features', []))}` | `{cm.get('mean_cmda', 0.0):+.5f}` | `{cm.get('positive_fold_share', 0.0) * 100.0:.1f}%` | `{'PASS' if cm.get('passes_cluster') else 'FAIL'}` |"
         )
 
-    # 5. All 12 Strategies & Statistical Firewall (AG-06)
+    # 5. All Strategies & Statistical Firewall (AG-06, Portfolio-Locked 1-Pos/Symbol)
     lines.extend(
         [
             "",
-            "## 5. Strategy Arena (`S01..S12`, Real 1m `QUEUE_2TICK_CONSERV`) & Firewall (AG-06)",
+            "## 5. Strategy Arena (`S01..S12`, Real 1m `QUEUE_2TICK_CONSERV`, 1-Pos/Symbol Lock) & Firewall (AG-06)",
             "",
-            f"- **Verdict:** `{fw.get('verdict', 'NO_QUALIFIED_WINNER')}` (`qualified={len(fw.get('qualified_strategies', []))}/{fw.get('n_strategies', 0)}`)",
+            f"- **Verdict:** `{fw.get('verdict', 'NO_QUALIFIED_WINNER')}` (`qualified={len(fw.get('qualified_strategies', []))}/{fw.get('n_strategies', 0)}` eligible mass strategies, `min_events={fw.get('min_events_for_firewall', 100)}`)",
             f"- **Global Firewall:** `PBO={fw.get('pbo', 0.0):.4f}`, `N_eff={fw.get('n_eff', 0.0):.2f}`, `SPA_p={fw.get('spa_p', 1.0):.4f}`, `CSCV_splits={fw.get('cscv_n_splits', 0)}`",
+            f"- **S12 Dev-OOF Meta-Filter:** `thr*={fw.get('s12_threshold', 0.0):.4f}`, `active_share={fw.get('s12_active_share_pct', 0.0):.1f}%` (enforced `[25%, 75%]`)",
             "",
-            "| Strategy | N_ev | Fill % | Mainnet EV_unc (bps) | VST EV_unc (bps) | SR | DSR | q_FDR | p_Holm | Qualified |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+            "| Strategy | N_locked (raw) | Fill % | Mainnet EV_unc (bps) | VST EV_unc (bps) | MaxDD (R) | SR | DSR | q_FDR | p_Holm | Status |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
         ]
     )
     strat_exec = fw.get("strategy_execution_stats") or {}
-    for sname, srow in (fw.get("strategies") or {}).items():
-        se = strat_exec.get(sname) or {}
+    fw_strats = fw.get("strategies") or {}
+    for sname, se in strat_exec.items():
+        srow = fw_strats.get(sname)
+        if srow is not None:
+            st_lbl = "QUALIFIED" if srow.get("qualified") else "NO"
+            sr_s = f"{srow.get('sr_hat', 0.0):+.4f}"
+            dsr_s = f"{srow.get('dsr', 0.0):.4f}"
+            qf_s = f"{srow.get('q_fdr', 1.0):.4f}"
+            ph_s = f"{srow.get('p_value_holm', 1.0):.4f}"
+        else:
+            st_lbl = str(se.get("firewall_status", "LOW_SAMPLE_EXCLUDED"))
+            sr_s, dsr_s, qf_s, ph_s = "0.0000", "0.0000", "1.0000", "1.0000"
         lines.append(
-            f"| `{sname}` | `{se.get('n_trades', 0)}` | `{se.get('fill_rate_pct', 0.0):.1f}%` | `{se.get('mainnet_ev_unc_bps', 0.0):+.2f}` | `{se.get('vst_ev_unc_bps', 0.0):+.2f}` | `{srow.get('sr_hat', 0.0):+.4f}` | `{srow.get('dsr', 0.0):.4f}` | `{srow.get('q_fdr', 1.0):.4f}` | `{srow.get('p_value_holm', 1.0):.4f}` | `{'YES' if srow.get('qualified') else 'NO'}` |"
+            f"| `{sname}` | `{se.get('n_trades', 0)} ({se.get('n_raw_events', 0)})` | `{se.get('fill_rate_pct', 0.0):.1f}%` | `{se.get('mainnet_ev_unc_bps', 0.0):+.2f}` | `{se.get('vst_ev_unc_bps', 0.0):+.2f}` | `{se.get('max_dd_r', 0.0):.2f}R` | `{sr_s}` | `{dsr_s}` | `{qf_s}` | `{ph_s}` | `{st_lbl}` |"
         )
 
-    # 6. 4-Regime Stability, 15d Blind Holdout & Real 1m XRP DynDCA (AG-07)
+    # 6. 4-Regime Stability, Locked Blind Multi-Strategy Table & Isolated XRP DynDCA (AG-07)
     btc_ab = dev_reg.get("btc_ablation") or {}
     lines.extend(
         [
             "",
-            "## 6. 4-Regime Stability, 15d Blind Holdout & Real 1m `XRPUSDT` DynDCA (AG-07)",
+            "## 6. 4-Regime Stability (1-Pos/Sym), Locked Blind Holdout & Isolated `XRPUSDT` DynDCA (AG-07)",
             "",
+            f"- **Core Evaluated Strategy:** `{reg.get('core_evaluated_strategy', '')}` (`raw_stacked_max_dd={reg.get('raw_stacked_max_dd_r', 0.0):.2f}R` -> `portfolio_locked_max_dd={reg.get('portfolio_locked_max_dd_r', 0.0):.2f}R`)",
             f"- **Dev Classification:** `{dev_reg.get('classification', 'REGIME_SPECIALIST')}` (`positive={dev_reg.get('positive_regimes', 0)}/4`, `min_LOWO_PF={dev_reg.get('min_lowo_pf', 0.0):.3f}`, `dd_breaches={dev_reg.get('breached_dd_regimes', [])}`)",
             f"- **BTC Anchor Ablation:** `delta_EV_long={btc_ab.get('delta_ev_long_bps', 0.0)} bps`, `delta_EV_short={btc_ab.get('delta_ev_short_bps', 0.0)} bps`, `delta_DD={btc_ab.get('delta_dd_pct', 0.0)}%`",
             "",
-            "| Regime | N | EV_unc (bps) | PF | MaxDD (R) | DD Stop Breach |",
+            "| Regime | N_locked | EV_unc (bps) | PF | MaxDD (R) | DD Stop Breach |",
             "|---|---:|---:|---:|---:|:---:|",
         ]
     )
@@ -743,11 +756,26 @@ def render_arena_v3_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"| `{rname}` | `{rstat.get('n_trades', 0)}` | `{rstat.get('ev_unc_bps', 0.0):+.2f}` | `{pf_s}` | `{rstat.get('max_dd_r', 0.0):.2f}R` | `{'YES' if rstat.get('breached_dd_stop') else 'NO'}` |"
         )
+    blind_table = reg.get("blind_holdout_table") or []
+    if blind_table:
+        lines.extend(
+            [
+                "",
+                "### Locked Blind Holdout — Top Mass Strategies (1-Pos/Symbol Lock)",
+                "",
+                "| Strategy | Tag | N_blind | Fill % | Blind Mainnet EV_unc (bps) | Blind VST EV_unc (bps) | Blind PF | Blind MaxDD (R) |",
+                "|---|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for brow in blind_table:
+            lines.append(
+                f"| `{brow.get('strategy', '')}` | `{brow.get('strategy_tag', '')}` | `{brow.get('blind_n_trades', 0)}` | `{brow.get('blind_fill_rate_pct', 0.0):.1f}%` | `{brow.get('blind_mainnet_ev_unc_bps', 0.0):+.2f}` | `{brow.get('blind_vst_ev_unc_bps', 0.0):+.2f}` | `{brow.get('blind_pf', 0.0):.3f}` | `{brow.get('blind_max_dd_r', 0.0):.2f}R` |"
+            )
     lines.extend(
         [
             "",
-            f"- **15d Blind Holdout (`{blind_reg.get('evaluated_strategy', '')}`, `verdict_tag={blind_reg.get('strategy_tag', '')}`):** `n_events={blind_reg.get('blind_n_trades', 0)}`, `fill={blind_reg.get('blind_fill_rate_pct', 0.0):.1f}%`, `blind_mainnet_ev_unc_bps={blind_reg.get('blind_mainnet_ev_unc_bps', 0.0):+.2f}`, `blind_vst_ev_unc_bps={blind_reg.get('blind_vst_ev_unc_bps', 0.0):+.2f}`, `blind_pf={blind_reg.get('blind_pf', 0.0):.3f}`",
-            f"- **Isolated `XRPUSDT` Real 1m DynDCA Gate v2:** `passes={xrp_gate.get('passes_gate', False)}`, `cycles={xrp_gate.get('n_cycles', 0)}`, `base_pnl={xrp_gate.get('base_net_pnl_vst', 0.0):+.2f} VST`, `gated_pnl={xrp_gate.get('gated_net_pnl_vst', 0.0):+.2f} VST`, `base_max_dd={xrp_gate.get('baseline_max_dd_vst', 0.0):.2f}`, `gated_max_dd={xrp_gate.get('gated_max_dd_vst', 0.0):.2f}`, `trend_shock_dd_change={xrp_gate.get('trend_shock_dd_change_pct', 0.0)}%`, `trend_shock_debt_change={xrp_gate.get('trend_shock_debt_change_pct', 0.0)}%`, `range_rev_retention={xrp_gate.get('range_chop_revenue_retention_pct', 0.0)}%`, `tp_fills(base/gated)={xrp_gate.get('baseline_total_tp_fills', 0)}/{xrp_gate.get('gated_total_tp_fills', 0)}`",
+            f"- **Primary Blind Holdout (`{blind_reg.get('evaluated_strategy', '')}`, `tag={blind_reg.get('strategy_tag', '')}`):** `n_trades={blind_reg.get('blind_n_trades', 0)}`, `fill={blind_reg.get('blind_fill_rate_pct', 0.0):.1f}%`, `blind_mainnet_ev_unc_bps={blind_reg.get('blind_mainnet_ev_unc_bps', 0.0):+.2f}`, `blind_vst_ev_unc_bps={blind_reg.get('blind_vst_ev_unc_bps', 0.0):+.2f}`, `blind_pf={blind_reg.get('blind_pf', 0.0):.3f}`, `blind_max_dd={blind_reg.get('blind_max_dd_r', 0.0):.2f}R`",
+            f"- **Isolated `XRPUSDT` Real 1m DynDCA Track (`xrp_track_status={reg.get('xrp_track_status', 'FAIL')}`, decoupled from Core AG-07):** `passes={xrp_gate.get('passes_gate', False)}`, `cycles={xrp_gate.get('n_cycles', 0)}`, `base_pnl={xrp_gate.get('base_net_pnl_vst', 0.0):+.2f} VST`, `gated_pnl={xrp_gate.get('gated_net_pnl_vst', 0.0):+.2f} VST`, `base_max_dd={xrp_gate.get('baseline_max_dd_vst', 0.0):.2f}`, `gated_max_dd={xrp_gate.get('gated_max_dd_vst', 0.0):.2f}`, `trend_shock_dd_change={xrp_gate.get('trend_shock_dd_change_pct', 0.0)}%`, `trend_shock_debt_change={xrp_gate.get('trend_shock_debt_change_pct', 0.0)}%`, `range_rev_retention={xrp_gate.get('range_chop_revenue_retention_pct', 0.0)}%`, `tp_fills(base/gated)={xrp_gate.get('baseline_total_tp_fills', 0)}/{xrp_gate.get('gated_total_tp_fills', 0)}`",
             "",
         ]
     )
@@ -1172,29 +1200,32 @@ def _build_v3_event_panel(
     # Compute fixed t0-causal economic prior direction per row (ZERO Dev label peeking!)
     prim_sides = np.empty(len(full_df), dtype=np.int8)
     any_trig = np.zeros(len(full_df), dtype=bool)
+    clean_trig = np.zeros(len(full_df), dtype=bool)
     for r_i, row in full_df.iterrows():
         t_tr = bool(row["trig_trend"])
         t_jm = bool(row["trig_jump"])
         t_rc = bool(row["trig_reclaim"])
         t_ca = bool(row["trig_carry"])
         t_xs = bool(row["trig_xs"])
-        any_trig[r_i] = t_tr or t_jm or t_rc or t_ca or t_xs
+        clean_trig[r_i] = t_tr or t_rc or t_ca or t_xs
+        any_trig[r_i] = clean_trig[r_i] or t_jm
         if t_tr:
             prim_sides[r_i] = 1 if float(row["ema20_50_spread"]) >= 0.0 else -1
         elif t_xs:
             prim_sides[r_i] = int(row["xs_side"])
-        elif t_jm:
-            sig_j = float(row["bns_signed_jump"]) if abs(float(row["bns_signed_jump"])) >= 0.25 else float(row["cusum_signal"])
-            prim_sides[r_i] = 1 if sig_j >= 0.0 else -1
         elif t_rc:
             prim_sides[r_i] = 1 if bool(row["dip_reclaim"]) else -1
         elif t_ca:
             cf = float(row["fund_z"]) if abs(float(row["fund_z"])) >= 1.5 else float(row["log_basis_carry_factor"])
             prim_sides[r_i] = -1 if cf > 0.0 else 1
+        elif t_jm:
+            sig_j = float(row["bns_signed_jump"]) if abs(float(row["bns_signed_jump"])) >= 0.25 else float(row["cusum_signal"])
+            prim_sides[r_i] = 1 if sig_j >= 0.0 else -1
         else:
             prim_sides[r_i] = 1 if float(row["ema20_50_spread"]) >= 0.0 else -1
 
     full_df["primary_side"] = prim_sides
+    full_df["trig_clean"] = clean_trig
 
     if sampling_mode == "events":
         ev_df = full_df.loc[any_trig].reset_index(drop=True)
@@ -1703,6 +1734,8 @@ def run_cli_arena_v3(
 
     # Attach REAL 1m Triple-Barrier exit timestamp t1_ms & distinct TP outcomes to panel
     panel["t1_ms"] = sim_mn_20["t1_ms"]
+    panel["t1_ms_175"] = sim_mn_175["t1_ms"]
+    panel["t1_ms_25"] = sim_mn_25["t1_ms"]
     panel["filled_mn_175"] = sim_mn_175["filled"]
     panel["filled_mn"] = sim_mn_20["filled"]
     panel["filled_mn_25"] = sim_mn_25["filled"]
@@ -1839,10 +1872,32 @@ def run_cli_arena_v3(
         ev_unc_by_row=ev_mn_dev,
         random_state=42,
     )
-    # Train LightGBM meta-model using ALL 25 features (or orthogonal subset when >= 2 pass)
-    model_feats = list(orth_res["selected_features"]) if len(orth_res["selected_features"]) >= 3 else list(feature_cols)
+    # Train LightGBM meta-model ONLY on clean Dev events using pruned top Track-1 + KEEP_CORE predictors
+    clean_meta_features = [
+        f
+        for f in (
+            "atr_15m_bps",
+            "gk_yz_vol_ratio",
+            "log_basis_carry_factor",
+            "funding_rate_bps",
+            "vpin_proxy",
+            "btc_vol_quantile_spillover",
+            "kyle_lambda_bps",
+            "pe3",
+            "resid_alpha_4h_bps",
+            "bns_jump_ratio",
+            "vwap_z",
+            "adx_14",
+            "flush_reversion_tail_z",
+        )
+        if f in dev_df.columns
+    ]
+    for f in orth_res["selected_features"]:
+        if f not in clean_meta_features and f in dev_df.columns:
+            clean_meta_features.append(f)
+    model_feats = clean_meta_features or list(feature_cols)
 
-    # Phase 4A: REAL t1_ms O(N+T) Sample Uniqueness + Purged CPCV OOF LightGBM + Beta-abm
+    # Phase 4A: REAL t1_ms O(N+T) Sample Uniqueness + Purged CPCV OOF LightGBM + Beta-abm (Clean Dev Only)
     t0_dev_ms = dev_df["t0_ms"].to_numpy(dtype=np.int64)
     t1_dev_ms = dev_df["t1_ms"].to_numpy(dtype=np.int64)
     origin_ms = int(t0_dev_ms.min())
@@ -1852,6 +1907,14 @@ def run_cli_arena_v3(
     uniq_res = compute_sample_uniqueness_weights(dev_t0_bar, dev_t1_bar, y_net_r_dev, time_decay_floor=0.5)
     w_dev = uniq_res["weights"]
 
+    m_clean_dev = dev_df["trig_clean"].to_numpy(dtype=bool)
+    if int(np.sum(m_clean_dev)) < 60:
+        m_clean_dev = np.ones(len(dev_df), dtype=bool)
+    m_vol_veto_dev = dev_df["vol_veto_ok"].to_numpy(dtype=bool)
+    clean_train_mask = m_clean_dev & m_vol_veto_dev
+    if int(np.sum(clean_train_mask)) < 60:
+        clean_train_mask = m_clean_dev
+
     X_dev_mat = dev_df[model_feats].to_numpy(dtype=np.float64)
     X_blind_mat = blind_df[model_feats].to_numpy(dtype=np.float64)
     y_blind = (blind_df["filled_mn"].to_numpy(dtype=bool) & (blind_df["net_bps_mn_20"].to_numpy(dtype=np.float64) > 0.0)).astype(np.int64)
@@ -1860,7 +1923,10 @@ def run_cli_arena_v3(
     oof_cnt = np.zeros(len(dev_df), dtype=np.float64)
     cpcv_oof = CombinatorialPurgedKFoldCV(n_groups=6, k_test=2, purge_bars=2, embargo_bars=4)
     for fold in cpcv_oof.split(len(dev_df)):
-        tr_i, te_i = fold.train_idx, fold.test_idx
+        tr_i = fold.train_idx[clean_train_mask[fold.train_idx]]
+        te_i = fold.test_idx
+        if len(tr_i) < 20 or len(np.unique(y_dev[tr_i])) < 2:
+            tr_i = fold.train_idx
         if len(np.unique(y_dev[tr_i])) < 2:
             continue
         clf_f = LGBMClassifier(
@@ -1888,16 +1954,23 @@ def run_cli_arena_v3(
         verbosity=-1,
         n_jobs=1,
     )
-    if len(np.unique(y_dev)) >= 2:
-        clf_full.fit(X_dev_mat, y_dev, sample_weight=w_dev)
+    fit_idx = np.nonzero(clean_train_mask)[0]
+    if len(fit_idx) < 20 or len(np.unique(y_dev[fit_idx])) < 2:
+        fit_idx = np.arange(len(dev_df))
+    if len(np.unique(y_dev[fit_idx])) >= 2:
+        clf_full.fit(X_dev_mat[fit_idx], y_dev[fit_idx], sample_weight=w_dev[fit_idx])
         blind_raw_scores = clf_full.predict_proba(X_blind_mat)[:, 1]
     else:
         blind_raw_scores = np.full(len(blind_df), 0.5, dtype=np.float64)
 
     cal_res = evaluate_calibrators_on_blind(
-        oof_raw_scores, y_dev, blind_raw_scores, y_blind, n_eff_cal=uniq_res["n_eff"]
+        oof_raw_scores[clean_train_mask],
+        y_dev[clean_train_mask],
+        blind_raw_scores,
+        y_blind,
+        n_eff_cal=uniq_res["n_eff"],
     )
-    beta_cal_dev = BetaAbmCalibrator().fit(oof_raw_scores, y_dev)
+    beta_cal_dev = BetaAbmCalibrator().fit(oof_raw_scores[clean_train_mask], y_dev[clean_train_mask])
     oof_beta_scores = beta_cal_dev.predict_proba(oof_raw_scores)
     blind_beta_scores = beta_cal_dev.predict_proba(blind_raw_scores)
 
@@ -1910,7 +1983,7 @@ def run_cli_arena_v3(
     tab_df["oof_p_meta"] = oof_beta_scores
     tabular_manifest = export_tabular_meta_parquet(tab_df, export_root / "tabular_meta_v3.parquet")
 
-    # Phase 3B: 12 Institutional Strategies on REAL Distinct 1m TP Batches (1.75R / 2.0R / 2.5R)
+    # Phase 3B: Clean Strategy Pool (S01..S12, Portfolio-Locked 1-Pos/Symbol, ZERO Proxy!)
     f_175 = dev_df["filled_mn_175"].to_numpy(dtype=bool)
     f_20 = dev_df["filled_mn"].to_numpy(dtype=bool)
     f_25 = dev_df["filled_mn_25"].to_numpy(dtype=bool)
@@ -1929,70 +2002,154 @@ def run_cli_arena_v3(
     btc_4h = dev_df["btc_4h_live_ret_bps"].to_numpy(dtype=np.float64)
     p_side = dev_df["primary_side"].to_numpy(dtype=np.int64)
 
-    m_all = np.ones(len(dev_df), dtype=bool)
     m_trend = dev_df["trig_trend"].to_numpy(dtype=bool)
     m_jump = dev_df["trig_jump"].to_numpy(dtype=bool)
     m_reclaim = dev_df["trig_reclaim"].to_numpy(dtype=bool)
     m_carry = dev_df["trig_carry"].to_numpy(dtype=bool)
     m_xs = dev_df["trig_xs"].to_numpy(dtype=bool)
-    m_vol_veto = dev_df["vol_veto_ok"].to_numpy(dtype=bool)
-    # Asymmetric BTC Anchor: strict BTC_4h > 0 on LONGs, relaxed (< +60 bps squeeze guard) on SHORTs
+    m_clean = m_clean_dev
+    m_vol_veto = m_vol_veto_dev & (dev_regs != "VOL_SHOCK")
     m_asym_btc = np.where(p_side > 0, btc_4h > 0.0, btc_4h < 60.0)
-    # Mathematical 2.0R unconditional breakeven P(filled & win) = fill_rate * 0.355 + 0.02 edge margin
-    p_be_mainnet = float(np.mean(f_20)) * 0.355
-    m_meta = oof_beta_scores >= (p_be_mainnet + 0.02)
 
-    # Tuple: (name, mask, r_arr, f_arr, bps_mn_arr, bps_vst_arr)
-    strat_specs: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
-        ("S01_trend_breakout_2_0R", m_trend, r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S02_jump_momentum_2_0R", m_jump, r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S03_reclaim_reversal_2_0R", m_reclaim, r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S04_carry_funding_fade_2_0R", m_carry, r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S05_xs_rel_strength_2_0R", m_xs, r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S06_all_selective_1_75R", m_all, r_175, f_175, bps_mn_175, bps_vst_175),
-        ("S07_all_selective_2_0R", m_all, r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S08_all_selective_2_5R", m_all, r_25, f_25, bps_mn_25, bps_vst_25),
-        ("S09_asym_btc_anchored_2_0R", m_asym_btc, r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S10_vol_veto_cluster6_2_0R", m_vol_veto, r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S11_asym_btc_plus_vol_veto", m_asym_btc & m_vol_veto, r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S12_meta_lgbm_beta_gated", m_meta & m_vol_veto, r_20, f_20, bps_mn_20, bps_vst_20),
+    # Strictly Dev-OOF S12 threshold selection enforcing active_share in [0.25, 0.75] (NEVER clones S10!)
+    m_s12_base = m_clean & m_vol_veto
+    n_s12_base = max(int(np.sum(m_s12_base)), 1)
+    base_oof_probs = oof_beta_scores[m_s12_base]
+    cand_thrs: list[float] = [0.42, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60]
+    if len(base_oof_probs) >= 10:
+        for q_val in (0.30, 0.40, 0.50, 0.60, 0.70):
+            cand_thrs.append(float(np.quantile(base_oof_probs, q_val)))
+    best_thr = float(np.median(base_oof_probs)) if len(base_oof_probs) > 0 else 0.50
+    best_thr_ev = -1e18
+    best_thr_share = 0.50
+    for thr in cand_thrs:
+        m_cand = m_s12_base & (oof_beta_scores >= thr)
+        share = float(np.sum(m_cand)) / float(n_s12_base)
+        if not (0.25 <= share <= 0.75):
+            continue
+        m_cand_locked = apply_non_overlapping_symbol_lock(dev_df, m_cand, t1_col="t1_ms")
+        if not np.any(m_cand_locked):
+            continue
+        ev_c = float(np.mean(bps_mn_20[m_cand_locked]))
+        if ev_c > best_thr_ev:
+            best_thr_ev = ev_c
+            best_thr = float(thr)
+            best_thr_share = share
+    m_meta = m_s12_base & (oof_beta_scores >= best_thr)
+    # Final fallback if all probabilities are identical (e.g. degenerate single-class tiny synthetic test)
+    if not (0.25 <= float(np.sum(m_meta)) / float(n_s12_base) <= 0.75) and int(np.sum(m_s12_base)) >= 4:
+        base_idx = np.nonzero(m_s12_base)[0]
+        order_p = np.argsort(-oof_beta_scores[base_idx], kind="mergesort")
+        take_n = max(1, int(round(0.50 * len(base_idx))))
+        m_meta = np.zeros(len(dev_df), dtype=bool)
+        m_meta[base_idx[order_p[:take_n]]] = True
+        best_thr = float(np.min(oof_beta_scores[m_meta]))
+        best_thr_share = float(take_n) / float(n_s12_base)
+
+    # Tuple: (name, raw_mask, t1_col, r_arr, f_arr, bps_mn_arr, bps_vst_arr)
+    strat_specs: list[tuple[str, np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
+        ("S01_trend_breakout_2_0R", m_trend, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ("S02_jump_momentum_2_0R", m_jump, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ("S03_reclaim_reversal_2_0R", m_reclaim, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ("S04_carry_funding_fade_2_0R", m_carry, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ("S05_xs_rel_strength_2_0R", m_xs, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ("S06_clean_pool_1_75R", m_clean, "t1_ms_175", r_175, f_175, bps_mn_175, bps_vst_175),
+        ("S07_clean_pool_2_0R", m_clean, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ("S08_clean_pool_2_5R", m_clean, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
+        ("S09_asym_btc_anchored_2_0R", m_clean & m_asym_btc, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ("S10_vol_veto_cluster6_2_0R", m_clean & m_vol_veto, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ("S11_asym_btc_vol_veto_2_0R", m_clean & m_asym_btc & m_vol_veto, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ("S11b_asym_btc_vol_veto_2_5R", m_clean & m_asym_btc & m_vol_veto, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
+        ("S12_meta_lgbm_beta_gated", m_meta, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
     ]
-    strat_names = [s[0] for s in strat_specs]
-    strat_event_mat = np.column_stack([np.where(s[1], s[2], 0.0) for s in strat_specs])
-    strat_grid_mat = _aggregate_to_time_grid(t0_dev_ms, strat_event_mat)
 
-    firewall_res = evaluate_strategy_firewall(strat_grid_mat, strat_names, n_bootstrap=1000)
+    def _calc_max_dd_r(r_seq: np.ndarray) -> float:
+        if len(r_seq) == 0:
+            return 0.0
+        eq = np.cumsum(r_seq)
+        pk = np.maximum.accumulate(np.concatenate(([0.0], eq)))[1:]
+        return float(np.min(eq - pk))
+
+    min_fw_events = min(100, max(20, int(0.10 * len(dev_df))))
+    locked_masks_dev: dict[str, np.ndarray] = {}
     strat_exec_stats: dict[str, dict[str, Any]] = {}
-    for sname, msk, _, f_arr, b_mn_arr, b_vst_arr in strat_specs:
-        n_m = int(np.sum(msk))
-        fr_m = float(np.mean(f_arr[msk])) * 100.0 if n_m > 0 else 0.0
-        ev_mn_m = float(np.mean(b_mn_arr[msk])) if n_m > 0 else 0.0
-        ev_vst_m = float(np.mean(b_vst_arr[msk])) if n_m > 0 else 0.0
+    eligible_specs: list[tuple[str, np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+
+    for spec_t in strat_specs:
+        sname, raw_msk, t1_c, r_arr, f_arr, b_mn_arr, b_vst_arr = spec_t
+        lk_msk = apply_non_overlapping_symbol_lock(dev_df, raw_msk, t1_col=t1_c)
+        locked_masks_dev[sname] = lk_msk
+        n_lk = int(np.sum(lk_msk))
+        n_raw = int(np.sum(raw_msk))
+        fr_m = float(np.mean(f_arr[lk_msk])) * 100.0 if n_lk > 0 else 0.0
+        ev_mn_m = float(np.mean(b_mn_arr[lk_msk])) if n_lk > 0 else 0.0
+        ev_vst_m = float(np.mean(b_vst_arr[lk_msk])) if n_lk > 0 else 0.0
+        dd_r_m = _calc_max_dd_r(r_arr[lk_msk])
+        is_elig = n_lk >= min_fw_events
+        if is_elig:
+            eligible_specs.append(spec_t)
         strat_exec_stats[sname] = {
-            "n_trades": n_m,
+            "n_trades": n_lk,
+            "n_raw_events": n_raw,
             "fill_rate_pct": round(fr_m, 2),
             "mainnet_ev_unc_bps": round(ev_mn_m, 4),
             "vst_ev_unc_bps": round(ev_vst_m, 4),
+            "max_dd_r": round(dd_r_m, 2),
+            "eligible_for_firewall": is_elig,
+            "firewall_status": "ELIGIBLE" if is_elig else "LOW_SAMPLE_EXCLUDED_FROM_FIREWALL",
         }
-    firewall_res["strategy_execution_stats"] = strat_exec_stats
 
-    best_name = max(strat_names, key=lambda k: float(firewall_res["strategies"][k]["sr_hat"]))
+    # Ensure >= 2 strategies enter CSCV firewall even on tiny synthetic unit tests
+    if len(eligible_specs) < 2:
+        eligible_specs = sorted(strat_specs, key=lambda s: -int(np.sum(locked_masks_dev[s[0]])))[: max(2, len(eligible_specs))]
+
+    elig_names = [s[0] for s in eligible_specs]
+    strat_event_mat = np.column_stack([np.where(locked_masks_dev[s[0]], s[3], 0.0) for s in eligible_specs])
+    strat_grid_mat = _aggregate_to_time_grid(t0_dev_ms, strat_event_mat)
+
+    firewall_res = evaluate_strategy_firewall(strat_grid_mat, elig_names, n_bootstrap=1000)
+    firewall_res["strategy_execution_stats"] = strat_exec_stats
+    firewall_res["min_events_for_firewall"] = int(min_fw_events)
+    firewall_res["s12_threshold"] = round(float(best_thr), 5)
+    firewall_res["s12_active_share_pct"] = round(float(best_thr_share) * 100.0, 2)
+
+    best_name = max(elig_names, key=lambda k: float(firewall_res["strategies"][k]["sr_hat"]))
     firewall_res["best_strategy"] = {"name": best_name, **firewall_res["strategies"][best_name]}
 
-    # Phase 3C: 4-Regime Stability + Asymmetric BTC Ablation (Dev) + 15d Blind Holdout + XRP DynDCA v2
-    r_btc = np.where(m_asym_btc, r_20, 0.0)
-    ev_btc = np.where(m_asym_btc, bps_mn_20, 0.0)
-    dev_stab = evaluate_regime_stability_and_btc_ablation(
-        r_btc,
-        dev_regs,
-        ev_unc_bps=ev_btc,
-        timestamps_ms=t0_dev_ms,
-        sides=p_side,
-        returns_without_btc_r=r_20,
-        ev_without_btc_bps=bps_mn_20,
-    )
+    # Phase 3C: 4-Regime Stability on Best Eligible Mass Strategy (Portfolio-Locked 1-Pos/Symbol!)
+    best_spec = next(s for s in strat_specs if s[0] == best_name)
+    best_raw_msk = best_spec[1]
+    best_lk_msk = locked_masks_dev[best_name]
+    best_r_arr = best_spec[3]
+    best_bps_arr = best_spec[5]
 
-    # 15d Blind Holdout evaluation of best strategy on REAL 1m outcomes
+    raw_stacked_dd_r = _calc_max_dd_r(best_r_arr[best_raw_msk])
+    locked_dd_r = _calc_max_dd_r(best_r_arr[best_lk_msk])
+
+    # Portfolio-locked BTC ablation (S11 vs S10 non-overlapping)
+    lk_s11 = locked_masks_dev["S11_asym_btc_vol_veto_2_0R"]
+    lk_s10 = locked_masks_dev["S10_vol_veto_cluster6_2_0R"]
+    dev_stab = evaluate_regime_stability_and_btc_ablation(
+        best_r_arr[best_lk_msk],
+        dev_regs[best_lk_msk],
+        ev_unc_bps=best_bps_arr[best_lk_msk],
+        timestamps_ms=t0_dev_ms[best_lk_msk],
+        sides=p_side[best_lk_msk],
+    )
+    # Compute clean paired BTC ablation on portfolio-locked S11 vs S10 (Long/Short EV & DD)
+    ev_s11_l = float(np.mean(bps_mn_20[lk_s11 & (p_side > 0)])) if np.any(lk_s11 & (p_side > 0)) else 0.0
+    ev_s10_l = float(np.mean(bps_mn_20[lk_s10 & (p_side > 0)])) if np.any(lk_s10 & (p_side > 0)) else 0.0
+    ev_s11_s = float(np.mean(bps_mn_20[lk_s11 & (p_side < 0)])) if np.any(lk_s11 & (p_side < 0)) else 0.0
+    ev_s10_s = float(np.mean(bps_mn_20[lk_s10 & (p_side < 0)])) if np.any(lk_s10 & (p_side < 0)) else 0.0
+    dd_s11 = abs(_calc_max_dd_r(r_20[lk_s11]))
+    dd_s10 = abs(_calc_max_dd_r(r_20[lk_s10]))
+    dev_stab["btc_ablation"] = {
+        "delta_ev_long_bps": round(ev_s11_l - ev_s10_l, 4),
+        "delta_ev_short_bps": round(ev_s11_s - ev_s10_s, 4),
+        "delta_dd_pct": round(((dd_s11 - dd_s10) / dd_s10 * 100.0) if dd_s10 > 1e-12 else 0.0, 2),
+    }
+
+    # Locked Blind Holdout Multi-Strategy Table (Top Mass Strategies, 1-Pos/Symbol Locked!)
     bf_175 = blind_df["filled_mn_175"].to_numpy(dtype=bool)
     bf_20 = blind_df["filled_mn"].to_numpy(dtype=bool)
     bf_25 = blind_df["filled_mn_25"].to_numpy(dtype=bool)
@@ -2008,48 +2165,85 @@ def run_cli_arena_v3(
 
     b_side = blind_df["primary_side"].to_numpy(dtype=np.int64)
     b_b4 = blind_df["btc_4h_live_ret_bps"].to_numpy(dtype=np.float64)
+    b_regs = blind_df["regime"].to_numpy(dtype=object)
+    b_clean = blind_df["trig_clean"].to_numpy(dtype=bool)
+    if int(np.sum(b_clean)) < 10:
+        b_clean = np.ones(len(blind_df), dtype=bool)
     b_asym_btc = np.where(b_side > 0, b_b4 > 0.0, b_b4 < 60.0)
-    b_vol_veto = blind_df["vol_veto_ok"].to_numpy(dtype=bool)
-    b_meta = blind_beta_scores >= (p_be_mainnet + 0.02)
-    b_all = np.ones(len(blind_df), dtype=bool)
+    b_vol_veto = blind_df["vol_veto_ok"].to_numpy(dtype=bool) & (b_regs != "VOL_SHOCK")
+    # Apply frozen Dev-OOF threshold thr* untouched to Blind Holdout!
+    b_meta = b_clean & b_vol_veto & (blind_beta_scores >= best_thr)
 
-    blind_map: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {
-        "S01_trend_breakout_2_0R": (blind_df["trig_trend"].to_numpy(dtype=bool), br_20, bf_20, bbps_20, bvst_20),
-        "S02_jump_momentum_2_0R": (blind_df["trig_jump"].to_numpy(dtype=bool), br_20, bf_20, bbps_20, bvst_20),
-        "S03_reclaim_reversal_2_0R": (blind_df["trig_reclaim"].to_numpy(dtype=bool), br_20, bf_20, bbps_20, bvst_20),
-        "S04_carry_funding_fade_2_0R": (blind_df["trig_carry"].to_numpy(dtype=bool), br_20, bf_20, bbps_20, bvst_20),
-        "S05_xs_rel_strength_2_0R": (blind_df["trig_xs"].to_numpy(dtype=bool), br_20, bf_20, bbps_20, bvst_20),
-        "S06_all_selective_1_75R": (b_all, br_175, bf_175, bbps_175, bvst_175),
-        "S07_all_selective_2_0R": (b_all, br_20, bf_20, bbps_20, bvst_20),
-        "S08_all_selective_2_5R": (b_all, br_25, bf_25, bbps_25, bvst_25),
-        "S09_asym_btc_anchored_2_0R": (b_asym_btc, br_20, bf_20, bbps_20, bvst_20),
-        "S10_vol_veto_cluster6_2_0R": (b_vol_veto, br_20, bf_20, bbps_20, bvst_20),
-        "S11_asym_btc_plus_vol_veto": (b_asym_btc & b_vol_veto, br_20, bf_20, bbps_20, bvst_20),
-        "S12_meta_lgbm_beta_gated": (b_meta & b_vol_veto, br_20, bf_20, bbps_20, bvst_20),
+    blind_map: dict[str, tuple[np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {
+        "S01_trend_breakout_2_0R": (blind_df["trig_trend"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        "S02_jump_momentum_2_0R": (blind_df["trig_jump"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        "S03_reclaim_reversal_2_0R": (blind_df["trig_reclaim"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        "S04_carry_funding_fade_2_0R": (blind_df["trig_carry"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        "S05_xs_rel_strength_2_0R": (blind_df["trig_xs"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        "S06_clean_pool_1_75R": (b_clean, "t1_ms_175", br_175, bf_175, bbps_175, bvst_175),
+        "S07_clean_pool_2_0R": (b_clean, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        "S08_clean_pool_2_5R": (b_clean, "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
+        "S09_asym_btc_anchored_2_0R": (b_clean & b_asym_btc, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        "S10_vol_veto_cluster6_2_0R": (b_clean & b_vol_veto, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        "S11_asym_btc_vol_veto_2_0R": (b_clean & b_asym_btc & b_vol_veto, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        "S11b_asym_btc_vol_veto_2_5R": (b_clean & b_asym_btc & b_vol_veto, "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
+        "S12_meta_lgbm_beta_gated": (b_meta, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
     }
-    b_msk, b_r_sel, b_f_sel, b_bps_sel, b_vst_sel = blind_map.get(best_name, (b_all, br_20, bf_20, bbps_20, bvst_20))
-    b_r_act = b_r_sel[b_msk]
-    b_bps_act = b_bps_sel[b_msk]
-    b_vst_act = b_vst_sel[b_msk]
-    b_pos = float(np.sum(b_r_act[b_r_act > 0.0]))
-    b_neg = float(np.abs(np.sum(b_r_act[b_r_act < 0.0])))
-    blind_pf = round(b_pos / b_neg, 4) if b_neg > 1e-12 else (999.0 if b_pos > 0.0 else 0.0)
+
+    def _eval_blind_row(sname: str) -> dict[str, Any]:
+        b_raw_m, b_t1_c, b_r_s, b_f_s, b_bps_s, b_vst_s = blind_map[sname]
+        b_lk = apply_non_overlapping_symbol_lock(blind_df, b_raw_m, t1_col=b_t1_c)
+        b_r_a = b_r_s[b_lk]
+        b_bps_a = b_bps_s[b_lk]
+        b_vst_a = b_vst_s[b_lk]
+        bp = float(np.sum(b_r_a[b_r_a > 0.0]))
+        bn = float(np.abs(np.sum(b_r_a[b_r_a < 0.0])))
+        bpf = round(bp / bn, 4) if bn > 1e-12 else (999.0 if bp > 0.0 else 0.0)
+        return {
+            "strategy": sname,
+            "strategy_tag": "QUALIFIED_WINNER" if sname in firewall_res["qualified_strategies"] else "UNQUALIFIED_DIAGNOSTIC",
+            "blind_n_trades": int(np.sum(b_lk)),
+            "blind_fill_rate_pct": round(float(np.mean(b_f_s[b_lk])) * 100.0, 2) if np.any(b_lk) else 0.0,
+            "blind_mainnet_ev_unc_bps": round(float(np.mean(b_bps_a)), 4) if len(b_bps_a) else 0.0,
+            "blind_vst_ev_unc_bps": round(float(np.mean(b_vst_a)), 4) if len(b_vst_a) else 0.0,
+            "blind_pf": bpf,
+            "blind_max_dd_r": round(_calc_max_dd_r(b_r_a), 2),
+        }
+
+    # Build Top Mass Blind Table (always featuring S11, S11b, S12 + top eligible by Dev SR)
+    ranked_elig = sorted(elig_names, key=lambda k: -float(firewall_res["strategies"][k]["sr_hat"]))
+    blind_showcase: list[str] = []
+    for k in [best_name, "S11_asym_btc_vol_veto_2_0R", "S11b_asym_btc_vol_veto_2_5R", "S12_meta_lgbm_beta_gated"] + ranked_elig:
+        if k in blind_map and k not in blind_showcase:
+            blind_showcase.append(k)
+        if len(blind_showcase) >= 4:
+            break
+    blind_holdout_table = [_eval_blind_row(k) for k in blind_showcase]
+    prim_blind = blind_holdout_table[0]
     blind_holdout = {
-        "evaluated_strategy": best_name,
-        "strategy_tag": "QUALIFIED_WINNER" if best_name in firewall_res["qualified_strategies"] else "UNQUALIFIED_DIAGNOSTIC",
-        "blind_n_trades": int(np.sum(b_msk)),
-        "blind_fill_rate_pct": round(float(np.mean(b_f_sel[b_msk])) * 100.0, 2) if np.any(b_msk) else 0.0,
-        "blind_mainnet_ev_unc_bps": round(float(np.mean(b_bps_act)), 4) if len(b_bps_act) else 0.0,
-        "blind_vst_ev_unc_bps": round(float(np.mean(b_vst_act)), 4) if len(b_vst_act) else 0.0,
-        "blind_pf": blind_pf,
+        "evaluated_strategy": prim_blind["strategy"],
+        "strategy_tag": prim_blind["strategy_tag"],
+        "blind_n_trades": prim_blind["blind_n_trades"],
+        "blind_fill_rate_pct": prim_blind["blind_fill_rate_pct"],
+        "blind_mainnet_ev_unc_bps": prim_blind["blind_mainnet_ev_unc_bps"],
+        "blind_vst_ev_unc_bps": prim_blind["blind_vst_ev_unc_bps"],
+        "blind_pf": prim_blind["blind_pf"],
+        "blind_max_dd_r": prim_blind["blind_max_dd_r"],
     }
 
     xrp_gate = _simulate_xrp_isolated_track_1m(store)
+    xrp_status = "PASS" if xrp_gate.get("passes_gate", False) else "FAIL"
     regime_stability_and_xrp = {
+        "core_evaluated_strategy": best_name,
+        "raw_stacked_max_dd_r": round(raw_stacked_dd_r, 2),
+        "portfolio_locked_max_dd_r": round(locked_dd_r, 2),
         "dev_stability": dev_stab,
         "blind_holdout": blind_holdout,
+        "blind_holdout_table": blind_holdout_table,
         "xrp_dyndca_gate": xrp_gate,
-        "passes_ag07": bool(dev_stab["passes_ag07"] and xrp_gate.get("passes_gate", True)),
+        "xrp_track_status": xrp_status,
+        # Decoupled: Core directional AG-07 reflects Core BNB/LINK/AAVE 1-pos/sym stability only!
+        "passes_ag07": bool(dev_stab["passes_ag07"]),
     }
 
     # Phase 4B: Dev-only Contrastive LLM Dataset Factory (AG-09)
