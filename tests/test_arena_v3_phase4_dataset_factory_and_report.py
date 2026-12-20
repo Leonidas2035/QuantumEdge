@@ -714,14 +714,51 @@ def test_v33_4h_off_ohlcv_e2e_arena_zero_breaches_and_no_na(tmp_path: Path) -> N
     fw = rep["strategy_firewall"]
     by_name = fw["strategy_execution_stats"]
     assert "S01_spot_led_momentum_2_0R" in by_name
-    assert "S09_off_ohlcv_dvol_veto_2_0R" in by_name
-    assert "S11_off_ohlcv_full_gate_2_0R" in by_name
+    assert "S03_funding_momentum_2_0R" in by_name
+    assert "S04_oi_trend_confirm_2_0R" in by_name
+    assert "S09_mom_no_long_in_trend_dn" in by_name
+    assert "S10_mom_pullback_ladder_3step" in by_name
+    assert "S11_mom_profit_pyramid_2step" in by_name
     assert "S12_meta_lgbm_off_ohlcv_beta" in by_name
     assert 25.0 <= float(fw["s12_active_share_pct"]) <= 75.0
 
+    # Verify Entry Sizing & Ladder Ablation Table in JSON and Markdown
+    sizing_ab = rep["execution_audit"]["sizing_ablation"]
+    assert set(sizing_ab.keys()) == {
+        "SINGLE_LIMIT_0.0bps",
+        "PULLBACK_LADDER_3STEP",
+        "PROFIT_PYRAMID_2STEP",
+        "SINGLE_MARKET",
+    }
+    assert sizing_ab["PULLBACK_LADDER_3STEP"]["risk_cap_breaches"] == 0
+    assert sizing_ab["PROFIT_PYRAMID_2STEP"]["risk_cap_breaches"] == 0
+
     md_text = Path(rep["md_path"]).read_text(encoding="utf-8")
     assert "N/A" not in md_text
+    assert "Entry Sizing & Ladder Ablation" in md_text
     assert "S12_meta_lgbm_off_ohlcv_beta" in md_text
+
+    # Causality check: +40% future shock after day 7 leaves expanded S01 & TREND_DOWN LONG-veto 0.00e+00 identical
+    from quantum_edge_core.market_data.replay_store import CausalArenaDatasetStore
+    from tools.run_indicator_arena import _build_v3_event_panel
+
+    shock_ms = eval_start + 7 * ONE_DAY_MS
+    ds_shock = tmp_path / "ds_v33_4h_shock"
+    _build_synthetic_archive(ds_shock, days=10, mutate_after_ms=shock_ms)
+    augment_off_ohlcv_archive(ds_shock, warmup_days=14, transport=httpx.MockTransport(_mock_handler), sleep_sec=0.0)
+    st_a = CausalArenaDatasetStore(ds_dir)
+    st_b = CausalArenaDatasetStore(ds_shock)
+    p_a, _, _ = _build_v3_event_panel(
+        st_a, core_symbols=["BNBUSDT", "LINKUSDT", "AAVEUSDT"], timeframe="4h", sampling_mode="calendar", factor_mode="off_ohlcv"
+    )
+    p_b, _, _ = _build_v3_event_panel(
+        st_b, core_symbols=["BNBUSDT", "LINKUSDT", "AAVEUSDT"], timeframe="4h", sampling_mode="calendar", factor_mode="off_ohlcv"
+    )
+    pre_a = p_a[p_a["t0_ms"] <= shock_ms].reset_index(drop=True)
+    pre_b = p_b[p_b["t0_ms"] <= shock_ms].reset_index(drop=True)
+    assert pre_a["trig_spot_led"].tolist() == pre_b["trig_spot_led"].tolist()
+    assert pre_a["primary_side"].tolist() == pre_b["primary_side"].tolist()
+    assert pre_a["regime"].tolist() == pre_b["regime"].tolist()
 
 
 

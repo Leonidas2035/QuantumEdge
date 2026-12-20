@@ -51,6 +51,8 @@ from quantum_edge_core.evaluation.model_arena import (  # noqa: E402
     apply_non_overlapping_symbol_lock,
     build_passive_brackets_and_sizing,
     evaluate_xrp_dyndca_regime_gate,
+    simulate_ladder_pullback_3step_batch,
+    simulate_profit_pyramid_2step_batch,
     simulate_queue_2tick_conserv_batch,
     simulate_xrp_dyndca_grid_1m,
 )
@@ -670,6 +672,22 @@ def render_arena_v3_markdown(report: dict[str, Any]) -> str:
                 f"| `{mode_k}` | `{sm.get('fill_rate_pct', 0.0):.2f}%` | `{sm.get('ev_filled_bps', 0.0):+.2f}` | `{sm.get('as_gap_15m_bps', 0.0):+.2f}` | `{sm.get('ev_unc_bps', 0.0):+.2f}` | `{sm.get('risk_cap_breaches', 0)}` |"
             )
 
+    sizing_ab = ex.get("sizing_ablation") or {}
+    if sizing_ab:
+        lines.extend(
+            [
+                "",
+                "### Entry Sizing & Ladder Ablation (`Dev`, `TP=2.0R`, Fixed `1R=$32.5` Cap `$42.0`)",
+                "",
+                "| Sizing Mechanic | Fill % | Notional Mult | Mainnet EV_unc (bps) | VST EV_unc (bps) | Locked MaxDD (R) | Breaches |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for sk, sm in sizing_ab.items():
+            lines.append(
+                f"| `{sk}` | `{sm.get('fill_rate_pct', 0.0):.2f}%` | `{sm.get('avg_notional_mult', 1.0):.2f}x` | `{sm.get('mainnet_ev_unc_bps', 0.0):+.2f}` | `{sm.get('vst_ev_unc_bps', 0.0):+.2f}` | `{sm.get('max_dd_r', 0.0):.2f}R` | `{sm.get('risk_cap_breaches', 0)}` |"
+            )
+
     # 3. Feature 5-Role Scorecard (Track-1 + Track-2 Overlay)
     lines.extend(["", "## 3. Feature 5-Role Scorecard (Track-1 & Native Track-2 Overlay)", ""])
     lines.extend(["| Feature | N | Verdict | Mainnet EV_unc (bps) | VST EV_unc (bps) | Fill % | Peak IC |", "|---|---:|---|---:|---:|---:|---:|"])
@@ -1216,22 +1234,41 @@ def _build_v3_event_panel(
             if off_panel is not None:
                 for ok_name, ok_arr in off_panel.items():
                     row_dict[ok_name] = float(ok_arr[pos_k])
-                # Sparse Off-OHLCV Triggers (Arena v3.3 — eliminates 1-pos/sym slot jamming)
+                # Arena v3.4 Expanded Spot-Led & Momentum Off-OHLCV Triggers (strictly t0-causal!)
                 b_z7 = row_dict["perp_spot_basis_z_7d"]
                 div4 = row_dict["perp_spot_div_4h_bps"]
                 s_lead = row_dict["spot_lead_momentum_4h_bps"]
                 oi4 = row_dict["oi_delta_4h_pct"]
-                oiz = row_dict["oi_z_14d"]
+                oi_q4 = row_dict["oi_price_quadrant_4h"]
                 fz30 = row_dict["funding_30d_mad_z"]
                 fxs = row_dict["funding_xs_rank"]
                 dv_chg = row_dict["deribit_dvol_chg_24h_pct"]
                 dv_z = row_dict["deribit_dvol_z_14d"]
-                vrp = row_dict["dvol_vrp_spread"]
-                row_dict["trig_spot_led"] = bool(abs(div4) >= 12.0 and s_lead != 0.0)
-                row_dict["trig_basis_mr"] = bool(abs(b_z7) >= 1.5)
-                row_dict["trig_oi_cap"] = bool(oi4 <= -2.0 or abs(oiz) >= 1.8)
-                row_dict["trig_fund_xs"] = bool(abs(fz30) >= 1.6 or abs(fxs) >= 0.5)
-                row_dict["trig_dvol_vrp"] = bool((dv_chg <= -4.0 or vrp >= 5.0) and s_lead != 0.0)
+
+                # Reconstruct causal spot_ret_4h_bps from perp_ret_4h - div4 (or spot_lead when aligned)
+                spot_ret4 = s_lead if s_lead != 0.0 else (float(ret4h_a[i]) - div4)
+                row_dict["spot_ret_4h_bps"] = float(spot_ret4)
+
+                # 1. Expanded Spot-Led Momentum Funnel (S01 / S02)
+                spot_org_long = (spot_ret4 >= 35.0 and div4 <= -3.0)
+                spot_org_short = (spot_ret4 <= -35.0 and div4 >= 3.0)
+                spot_basis_align = (abs(b_z7) >= 1.2 and s_lead != 0.0)
+                spot_oi_confirm = (
+                    (oi_q4 >= 1.0 and spot_ret4 > 20.0)
+                    or (oi_q4 <= -1.0 and spot_ret4 < -20.0)
+                )
+                row_dict["trig_spot_led"] = bool(spot_org_long or spot_org_short or spot_basis_align or spot_oi_confirm)
+                # 2. Funding / Carry Trend-Momentum (S03 — follows Cluster 5 86.7% cMDA direction!)
+                row_dict["trig_fund_mom"] = bool(
+                    (fz30 >= 1.0 and fxs > 0.0) or (fz30 <= -1.0 and fxs < 0.0)
+                )
+                # 3. OI Trend-Continuation (S04 — LONG_BUILD or SHORT_BUILD with real OI expansion)
+                row_dict["trig_oi_trend"] = bool(
+                    (oi_q4 == 1.0 and oi4 >= 0.4) or (oi_q4 == -1.0 and oi4 >= 0.4)
+                )
+                # 4. Basis discount/premium aligned with spot lead (S06)
+                row_dict["trig_spot_basis"] = bool(abs(b_z7) >= 1.0 and s_lead != 0.0)
+                # DVOL panic veto + TREND_DOWN LONG-veto helpers
                 row_dict["dvol_veto_ok"] = bool(dv_chg < 8.0 and dv_z < 2.0 and reg_i != "VOL_SHOCK")
             all_rows.append(row_dict)
 
@@ -1303,6 +1340,27 @@ def _build_v3_event_panel(
     full_df["trig_xs"] = trig_xs
     full_df["xs_side"] = xs_side
 
+    # Cross-Sectional Spot-Led Rank (S05 in v3.4 off_ohlcv/hybrid — strictly causal across Core alts at t0_ms)
+    if "spot_lead_momentum_4h_bps" in full_df.columns:
+        trig_xs_spot = np.zeros(len(full_df), dtype=bool)
+        xs_spot_side = np.zeros(len(full_df), dtype=np.int8)
+        for _, grp in full_df.groupby("t0_ms", sort=False):
+            if len(grp) < 2:
+                continue
+            sl = grp["spot_lead_momentum_4h_bps"].to_numpy(dtype=np.float64)
+            b4 = float(grp["btc_4h_live_ret_bps"].iloc[0])
+            g_idx = grp.index.to_numpy(dtype=np.int64)
+            best_i = int(np.argmax(sl))
+            worst_i = int(np.argmin(sl))
+            if sl[best_i] > 15.0 and b4 > -60.0:
+                trig_xs_spot[g_idx[best_i]] = True
+                xs_spot_side[g_idx[best_i]] = 1
+            if sl[worst_i] < -15.0:
+                trig_xs_spot[g_idx[worst_i]] = True
+                xs_spot_side[g_idx[worst_i]] = -1
+        full_df["trig_xs_spot"] = trig_xs_spot
+        full_df["xs_spot_side"] = xs_spot_side
+
     # Compute fixed t0-causal economic prior direction per row (ZERO Dev label peeking!)
     prim_sides = np.empty(len(full_df), dtype=np.int8)
     any_trig = np.zeros(len(full_df), dtype=bool)
@@ -1310,33 +1368,30 @@ def _build_v3_event_panel(
     if fmode in ("off_ohlcv", "hybrid") and "trig_spot_led" in full_df.columns:
         for r_i, row in full_df.iterrows():
             t_sl = bool(row["trig_spot_led"])
-            t_bm = bool(row["trig_basis_mr"])
-            t_oi = bool(row["trig_oi_cap"])
-            t_fx = bool(row["trig_fund_xs"])
-            t_dv = bool(row["trig_dvol_vrp"])
-            pool_hit = t_sl or t_bm or t_oi or t_fx or t_dv
+            t_fm = bool(row["trig_fund_mom"])
+            t_oi = bool(row["trig_oi_trend"])
+            t_xs_s = bool(row["trig_xs_spot"])
+            t_sb = bool(row["trig_spot_basis"])
+            # Clean Off-OHLCV Momentum Pool (S01 + S03 + S04 + S05 — ZERO broken contrarian fades!)
+            pool_hit = t_sl or t_fm or t_oi or t_xs_s
             clean_trig[r_i] = pool_hit
-            any_trig[r_i] = pool_hit
-            if t_sl or t_dv:
-                prim_sides[r_i] = 1 if float(row["spot_lead_momentum_4h_bps"]) > 0.0 else -1
-            elif t_bm:
-                prim_sides[r_i] = -1 if float(row["perp_spot_basis_z_7d"]) > 0.0 else 1
-            elif t_fx:
-                f_sig = float(row["funding_30d_mad_z"]) if abs(float(row["funding_30d_mad_z"])) >= 1.6 else float(row["funding_xs_rank"])
-                prim_sides[r_i] = -1 if f_sig > 0.0 else 1
+            any_trig[r_i] = pool_hit or t_sb
+            if t_sl:
+                s_v = float(row["spot_lead_momentum_4h_bps"])
+                if s_v == 0.0:
+                    s_v = float(row["spot_ret_4h_bps"])
+                prim_sides[r_i] = 1 if s_v >= 0.0 else -1
+            elif t_xs_s:
+                prim_sides[r_i] = int(row["xs_spot_side"])
             elif t_oi:
-                cap_s = float(row["oi_capitulation_score"])
-                if cap_s != 0.0:
-                    prim_sides[r_i] = 1 if cap_s > 0.0 else -1
-                else:
-                    prim_sides[r_i] = 1 if float(row["oi_price_quadrant_4h"]) <= -1.0 else -1
+                prim_sides[r_i] = 1 if float(row["oi_price_quadrant_4h"]) > 0.0 else -1
+            elif t_fm:
+                prim_sides[r_i] = 1 if float(row["funding_30d_mad_z"]) >= 0.0 else -1
+            elif t_sb:
+                prim_sides[r_i] = 1 if float(row["spot_lead_momentum_4h_bps"]) >= 0.0 else -1
             else:
-                if float(row["spot_lead_momentum_4h_bps"]) != 0.0:
-                    prim_sides[r_i] = 1 if float(row["spot_lead_momentum_4h_bps"]) > 0.0 else -1
-                elif float(row["perp_spot_basis_z_7d"]) != 0.0:
-                    prim_sides[r_i] = -1 if float(row["perp_spot_basis_z_7d"]) > 0.0 else 1
-                else:
-                    prim_sides[r_i] = 1 if float(row["ema20_50_spread"]) >= 0.0 else -1
+                s_v = float(row["spot_ret_4h_bps"])
+                prim_sides[r_i] = 1 if (s_v > 0.0 or (s_v == 0.0 and float(row["ema20_50_spread"]) >= 0.0)) else -1
     else:
         for r_i, row in full_df.iterrows():
             t_tr = bool(row["trig_trend"])
@@ -1516,6 +1571,292 @@ def _run_batch_1m_for_panel(
             "ev_filled_15m_bps": round(ev_filled_15m, 4),
             "ev_unfilled_15m_bps": round(ev_unfilled_15m, 4),
             "as_gap_15m_bps": round(ev_filled_15m - ev_unfilled_15m, 4),
+            "ev_unc_bps": round(fill_rate * ev_filled, 4),
+            "sl_tp_ties": int(np.sum(sl_tp_tie_all)),
+            "risk_cap_breaches": int(np.sum(risk_breach_all)),
+        },
+    }
+
+
+def _run_batch_1m_ladder_for_panel(
+    panel: pd.DataFrame,
+    cache_1m: dict[str, dict[str, np.ndarray]],
+    *,
+    venue_mode: str,
+    tp_mult: float = 2.0,
+    k_atr: float = 1.5,
+    risk_budget_vst: float = 32.5,
+    ttl_minutes: int = 20,
+    ladder_ttl_minutes: int = 120,
+    t_max_minutes: int = 1440,
+) -> dict[str, Any]:
+    """Run real batch 1m PULLBACK_LADDER_3STEP (40%/35%/25% inside fixed 1R) grouped by symbol."""
+    n = len(panel)
+    filled_all = np.zeros(n, dtype=np.bool_)
+    t1_ms_all = np.zeros(n, dtype=np.int64)
+    net_pnl_bps_all = np.zeros(n, dtype=np.float64)
+    net_r_all = np.zeros(n, dtype=np.float64)
+    avg_entry_all = np.zeros(n, dtype=np.float64)
+    rungs_all = np.zeros(n, dtype=np.int8)
+    nmult_all = np.zeros(n, dtype=np.float64)
+    sl_tp_tie_all = np.zeros(n, dtype=np.int64)
+    risk_breach_all = np.zeros(n, dtype=np.bool_)
+
+    is_stress = venue_mode == "BINGX_MAINNET_STRESS"
+    base_vid = "BINGX_VST" if venue_mode == "BINGX_VST" else "BINGX_MAINNET"
+    venue = build_venue_profile(base_vid)
+
+    for sym, grp in panel.groupby("symbol", sort=False):
+        sym_s = str(sym)
+        if sym_s not in cache_1m or grp.empty:
+            continue
+        c1 = cache_1m[sym_s]
+        ts_1m = c1["ts_1m"]
+        spec = venue.get_spec(sym_s)
+        if is_stress:
+            spread = max(1.0, min(6.5, float(spec.typical_spread_bps) * 3.0))
+            k_vol = 0.20
+        elif venue.is_sandbox:
+            spread = max(22.0, min(28.0, float(spec.typical_spread_bps)))
+            k_vol = 0.18
+        else:
+            spread = float(spec.typical_spread_bps)
+            k_vol = 0.10
+
+        pos_idx = grp.index.to_numpy(dtype=np.int64)
+        t0_arr = grp["t0_ms"].to_numpy(dtype=np.int64)
+        px_arr = grp["mark_price"].to_numpy(dtype=np.float64)
+        atr_arr = grp["atr_15m_bps"].to_numpy(dtype=np.float64)
+        sides_arr = grp["primary_side"].to_numpy(dtype=np.int8)
+        m_sym = len(pos_idx)
+        starts = np.searchsorted(ts_1m, t0_arr, side="left").astype(np.int64)
+
+        ent_p = np.empty(m_sym, dtype=np.float64)
+        sl_p = np.empty(m_sym, dtype=np.float64)
+        tp_p = np.empty(m_sym, dtype=np.float64)
+        qtys = np.empty(m_sym, dtype=np.float64)
+        rbs = np.full(m_sym, risk_budget_vst, dtype=np.float64)
+
+        for j in range(m_sym):
+            side_s = "LONG" if int(sides_arr[j]) > 0 else "SHORT"
+            br = build_passive_brackets_and_sizing(
+                venue,
+                sym_s,
+                float(px_arr[j]),
+                float(atr_arr[j]),
+                side_s,
+                passive_offset_bps=0.0,
+                tp_mult=tp_mult,
+                k_atr=k_atr,
+                risk_budget_vst=risk_budget_vst,
+                max_risk_ceiling_vst=42.0,
+                k_vol_est=0.20,
+                spread_override_bps=spread,
+            )
+            ent_p[j] = float(br["limit_price"])
+            sl_p[j] = float(br["sl_price"])
+            tp_p[j] = float(br["tp_price"])
+            qtys[j] = float(br["qty"])
+
+        res = simulate_ladder_pullback_3step_batch(
+            ts_1m=ts_1m,
+            high_1m=c1["high_1m"],
+            low_1m=c1["low_1m"],
+            close_1m=c1["close_1m"],
+            vol_1m=c1["vol_1m"],
+            funding_ts=c1["funding_ts"],
+            funding_rate=c1["funding_rate"],
+            median_60m_vol_1m=c1["median_60m_vol_1m"],
+            start_idx_1m=starts,
+            t0_ms=t0_arr,
+            sides=sides_arr,
+            entry_prices=ent_p,
+            sl_prices=sl_p,
+            tp_prices=tp_p,
+            base_qtys=qtys,
+            atr_bps_arr=atr_arr,
+            risk_budgets_vst=rbs,
+            tick_size=float(spec.tick_size),
+            spread_bps=spread,
+            k_vol=k_vol,
+            ttl_minutes=ttl_minutes,
+            ladder_ttl_minutes=ladder_ttl_minutes,
+            t_max_minutes=t_max_minutes,
+            max_risk_ceiling_vst=42.0,
+        )
+        filled_all[pos_idx] = res["filled"]
+        t1_ms_all[pos_idx] = res["t1_ms"]
+        net_pnl_bps_all[pos_idx] = res["net_pnl_bps"]
+        net_r_all[pos_idx] = res["net_r"]
+        avg_entry_all[pos_idx] = res["avg_entry_price"]
+        rungs_all[pos_idx] = res["rungs_filled"]
+        nmult_all[pos_idx] = res["notional_mult"]
+        sl_tp_tie_all[pos_idx] = res["sl_tp_tie"]
+        risk_breach_all[pos_idx] = res["risk_cap_breached"]
+
+    n_filled = int(np.sum(filled_all))
+    fill_rate = float(n_filled) / float(max(n, 1))
+    ev_filled = float(np.mean(net_pnl_bps_all[filled_all])) if n_filled > 0 else 0.0
+    return {
+        "filled": filled_all,
+        "t1_ms": t1_ms_all,
+        "net_pnl_bps": net_pnl_bps_all,
+        "net_r": net_r_all,
+        "avg_entry_price": avg_entry_all,
+        "rungs_filled": rungs_all,
+        "notional_mult": nmult_all,
+        "sl_tp_tie": sl_tp_tie_all,
+        "risk_cap_breached": risk_breach_all,
+        "summary": {
+            "n_orders": int(n),
+            "n_filled": n_filled,
+            "fill_rate_pct": round(fill_rate * 100.0, 2),
+            "avg_rungs_filled": round(float(np.mean(rungs_all[filled_all])) if n_filled > 0 else 0.0, 2),
+            "avg_notional_mult": round(float(np.mean(nmult_all[filled_all])) if n_filled > 0 else 0.0, 3),
+            "ev_filled_bps": round(ev_filled, 4),
+            "ev_unc_bps": round(fill_rate * ev_filled, 4),
+            "sl_tp_ties": int(np.sum(sl_tp_tie_all)),
+            "risk_cap_breaches": int(np.sum(risk_breach_all)),
+        },
+    }
+
+
+def _run_batch_1m_pyramid_for_panel(
+    panel: pd.DataFrame,
+    cache_1m: dict[str, dict[str, np.ndarray]],
+    *,
+    venue_mode: str,
+    tp_mult: float = 2.0,
+    k_atr: float = 1.5,
+    risk_budget_vst: float = 32.5,
+    ttl_minutes: int = 20,
+    pyramid_ttl_minutes: int = 60,
+    t_max_minutes: int = 1440,
+) -> dict[str, Any]:
+    """Run real batch 1m PROFIT_PYRAMID_2STEP (60% core -> BE +0.25R at +0.80R -> +60% add-on)."""
+    n = len(panel)
+    filled_all = np.zeros(n, dtype=np.bool_)
+    t1_ms_all = np.zeros(n, dtype=np.int64)
+    net_pnl_bps_all = np.zeros(n, dtype=np.float64)
+    net_r_all = np.zeros(n, dtype=np.float64)
+    pyr_trig_all = np.zeros(n, dtype=np.bool_)
+    leg2_all = np.zeros(n, dtype=np.bool_)
+    nmult_all = np.zeros(n, dtype=np.float64)
+    sl_tp_tie_all = np.zeros(n, dtype=np.int64)
+    risk_breach_all = np.zeros(n, dtype=np.bool_)
+
+    is_stress = venue_mode == "BINGX_MAINNET_STRESS"
+    base_vid = "BINGX_VST" if venue_mode == "BINGX_VST" else "BINGX_MAINNET"
+    venue = build_venue_profile(base_vid)
+
+    for sym, grp in panel.groupby("symbol", sort=False):
+        sym_s = str(sym)
+        if sym_s not in cache_1m or grp.empty:
+            continue
+        c1 = cache_1m[sym_s]
+        ts_1m = c1["ts_1m"]
+        spec = venue.get_spec(sym_s)
+        if is_stress:
+            spread = max(1.0, min(6.5, float(spec.typical_spread_bps) * 3.0))
+            k_vol = 0.20
+        elif venue.is_sandbox:
+            spread = max(22.0, min(28.0, float(spec.typical_spread_bps)))
+            k_vol = 0.18
+        else:
+            spread = float(spec.typical_spread_bps)
+            k_vol = 0.10
+
+        pos_idx = grp.index.to_numpy(dtype=np.int64)
+        t0_arr = grp["t0_ms"].to_numpy(dtype=np.int64)
+        px_arr = grp["mark_price"].to_numpy(dtype=np.float64)
+        atr_arr = grp["atr_15m_bps"].to_numpy(dtype=np.float64)
+        sides_arr = grp["primary_side"].to_numpy(dtype=np.int8)
+        m_sym = len(pos_idx)
+        starts = np.searchsorted(ts_1m, t0_arr, side="left").astype(np.int64)
+
+        ent_p = np.empty(m_sym, dtype=np.float64)
+        sl_p = np.empty(m_sym, dtype=np.float64)
+        tp_p = np.empty(m_sym, dtype=np.float64)
+        qtys = np.empty(m_sym, dtype=np.float64)
+        rbs = np.full(m_sym, risk_budget_vst, dtype=np.float64)
+
+        for j in range(m_sym):
+            side_s = "LONG" if int(sides_arr[j]) > 0 else "SHORT"
+            br = build_passive_brackets_and_sizing(
+                venue,
+                sym_s,
+                float(px_arr[j]),
+                float(atr_arr[j]),
+                side_s,
+                passive_offset_bps=0.0,
+                tp_mult=tp_mult,
+                k_atr=k_atr,
+                risk_budget_vst=risk_budget_vst,
+                max_risk_ceiling_vst=42.0,
+                k_vol_est=0.20,
+                spread_override_bps=spread,
+            )
+            ent_p[j] = float(br["limit_price"])
+            sl_p[j] = float(br["sl_price"])
+            tp_p[j] = float(br["tp_price"])
+            qtys[j] = float(br["qty"])
+
+        res = simulate_profit_pyramid_2step_batch(
+            ts_1m=ts_1m,
+            high_1m=c1["high_1m"],
+            low_1m=c1["low_1m"],
+            close_1m=c1["close_1m"],
+            vol_1m=c1["vol_1m"],
+            funding_ts=c1["funding_ts"],
+            funding_rate=c1["funding_rate"],
+            median_60m_vol_1m=c1["median_60m_vol_1m"],
+            start_idx_1m=starts,
+            t0_ms=t0_arr,
+            sides=sides_arr,
+            entry_prices=ent_p,
+            sl_prices=sl_p,
+            tp_prices=tp_p,
+            base_qtys=qtys,
+            risk_budgets_vst=rbs,
+            tick_size=float(spec.tick_size),
+            spread_bps=spread,
+            k_vol=k_vol,
+            ttl_minutes=ttl_minutes,
+            pyramid_ttl_minutes=pyramid_ttl_minutes,
+            t_max_minutes=t_max_minutes,
+            max_risk_ceiling_vst=42.0,
+        )
+        filled_all[pos_idx] = res["filled"]
+        t1_ms_all[pos_idx] = res["t1_ms"]
+        net_pnl_bps_all[pos_idx] = res["net_pnl_bps"]
+        net_r_all[pos_idx] = res["net_r"]
+        pyr_trig_all[pos_idx] = res["pyramid_triggered"]
+        leg2_all[pos_idx] = res["leg2_filled"]
+        nmult_all[pos_idx] = res["notional_mult"]
+        sl_tp_tie_all[pos_idx] = res["sl_tp_tie"]
+        risk_breach_all[pos_idx] = res["risk_cap_breached"]
+
+    n_filled = int(np.sum(filled_all))
+    fill_rate = float(n_filled) / float(max(n, 1))
+    ev_filled = float(np.mean(net_pnl_bps_all[filled_all])) if n_filled > 0 else 0.0
+    return {
+        "filled": filled_all,
+        "t1_ms": t1_ms_all,
+        "net_pnl_bps": net_pnl_bps_all,
+        "net_r": net_r_all,
+        "pyramid_triggered": pyr_trig_all,
+        "leg2_filled": leg2_all,
+        "notional_mult": nmult_all,
+        "sl_tp_tie": sl_tp_tie_all,
+        "risk_cap_breached": risk_breach_all,
+        "summary": {
+            "n_orders": int(n),
+            "n_filled": n_filled,
+            "fill_rate_pct": round(fill_rate * 100.0, 2),
+            "pyramid_triggered_pct": round(float(np.sum(pyr_trig_all)) / float(max(n_filled, 1)) * 100.0, 2),
+            "leg2_filled_pct": round(float(np.sum(leg2_all)) / float(max(n_filled, 1)) * 100.0, 2),
+            "avg_notional_mult": round(float(np.mean(nmult_all[filled_all])) if n_filled > 0 else 0.0, 3),
+            "ev_filled_bps": round(ev_filled, 4),
             "ev_unc_bps": round(fill_rate * ev_filled, 4),
             "sl_tp_ties": int(np.sum(sl_tp_tie_all)),
             "risk_cap_breaches": int(np.sum(risk_breach_all)),
@@ -1801,6 +2142,7 @@ def run_cli_arena_v3(
     t_max_minutes: int | None = None,
     sampling_mode: str = "events",
     factor_mode: str | None = None,
+    entry_mechanics: str = "single",
 ) -> dict[str, Any]:
     """Real End-to-End RAM-First Arena v3.3 Pipeline (Phases 1-4, zero proxies/stubs/leaks)."""
     import time
@@ -1880,26 +2222,51 @@ def run_cli_arena_v3(
         panel, cache_1m, venue_mode="BINGX_VST", tp_mult=2.5, k_atr=eff_k_atr,
         passive_offset_bps=passive_offset_bps, t_max_minutes=eff_t_max,
     )
+    # Real 1m Ladder (PULLBACK_LADDER_3STEP) & Profit-Pyramid (PROFIT_PYRAMID_2STEP) batches on BOTH Mainnet & VST
+    sim_mn_lad = _run_batch_1m_ladder_for_panel(
+        panel, cache_1m, venue_mode="BINGX_MAINNET", tp_mult=2.0, k_atr=eff_k_atr, t_max_minutes=eff_t_max,
+    )
+    sim_vst_lad = _run_batch_1m_ladder_for_panel(
+        panel, cache_1m, venue_mode="BINGX_VST", tp_mult=2.0, k_atr=eff_k_atr, t_max_minutes=eff_t_max,
+    )
+    sim_mn_pyr = _run_batch_1m_pyramid_for_panel(
+        panel, cache_1m, venue_mode="BINGX_MAINNET", tp_mult=2.0, k_atr=eff_k_atr, t_max_minutes=eff_t_max,
+    )
+    sim_vst_pyr = _run_batch_1m_pyramid_for_panel(
+        panel, cache_1m, venue_mode="BINGX_VST", tp_mult=2.0, k_atr=eff_k_atr, t_max_minutes=eff_t_max,
+    )
 
-    # Attach REAL 1m Triple-Barrier exit timestamp t1_ms & distinct TP outcomes to panel
+    # Attach REAL 1m Triple-Barrier exit timestamp t1_ms & distinct TP / Ladder / Pyramid outcomes to panel
     panel["t1_ms"] = sim_mn_20["t1_ms"]
     panel["t1_ms_175"] = sim_mn_175["t1_ms"]
     panel["t1_ms_25"] = sim_mn_25["t1_ms"]
+    panel["t1_ms_lad"] = sim_mn_lad["t1_ms"]
+    panel["t1_ms_pyr"] = sim_mn_pyr["t1_ms"]
     panel["filled_mn_175"] = sim_mn_175["filled"]
     panel["filled_mn"] = sim_mn_20["filled"]
     panel["filled_mn_25"] = sim_mn_25["filled"]
+    panel["filled_mn_lad"] = sim_mn_lad["filled"]
+    panel["filled_mn_pyr"] = sim_mn_pyr["filled"]
     panel["net_bps_mn_175"] = sim_mn_175["net_pnl_bps"]
     panel["net_bps_mn_20"] = sim_mn_20["net_pnl_bps"]
     panel["net_bps_mn_25"] = sim_mn_25["net_pnl_bps"]
+    panel["net_bps_mn_lad"] = sim_mn_lad["net_pnl_bps"]
+    panel["net_bps_mn_pyr"] = sim_mn_pyr["net_pnl_bps"]
     panel["net_r_mn_175"] = sim_mn_175["net_r"]
     panel["net_r_mn_20"] = sim_mn_20["net_r"]
     panel["net_r_mn_25"] = sim_mn_25["net_r"]
+    panel["net_r_mn_lad"] = sim_mn_lad["net_r"]
+    panel["net_r_mn_pyr"] = sim_mn_pyr["net_r"]
     panel["filled_vst_175"] = sim_vst_175["filled"]
     panel["filled_vst"] = sim_vst_20["filled"]
     panel["filled_vst_25"] = sim_vst_25["filled"]
+    panel["filled_vst_lad"] = sim_vst_lad["filled"]
+    panel["filled_vst_pyr"] = sim_vst_pyr["filled"]
     panel["net_bps_vst_175"] = sim_vst_175["net_pnl_bps"]
     panel["net_bps_vst_20"] = sim_vst_20["net_pnl_bps"]
     panel["net_bps_vst_25"] = sim_vst_25["net_pnl_bps"]
+    panel["net_bps_vst_lad"] = sim_vst_lad["net_pnl_bps"]
+    panel["net_bps_vst_pyr"] = sim_vst_pyr["net_pnl_bps"]
 
     dev_df = store.filter_dev_events_before_blind_seam(panel, t0_col="t0_ms", t1_col="t1_ms")
     blind_df = panel.loc[panel["t0_ms"].astype("int64") >= store.blind_start_ms].reset_index(drop=True)
@@ -1960,20 +2327,103 @@ def run_cli_arena_v3(
         dev_df, cache_1m, venue_mode="BINGX_MAINNET", tp_mult=2.0, k_atr=eff_k_atr,
         passive_offset_bps=0.0, t_max_minutes=eff_t_max, is_market=True,
     )
+    s_mkt_vst = _run_batch_1m_for_panel(
+        dev_df, cache_1m, venue_mode="BINGX_VST", tp_mult=2.0, k_atr=eff_k_atr,
+        passive_offset_bps=0.0, t_max_minutes=eff_t_max, is_market=True,
+    )
     offset_sweep["MARKET"] = s_mkt["summary"]
 
+    def _dd_r_locked(df_sub: pd.DataFrame, t1_col_n: str, r_vec: np.ndarray) -> float:
+        lk = apply_non_overlapping_symbol_lock(df_sub, np.ones(len(df_sub), dtype=bool), t1_col=t1_col_n)
+        seq = r_vec[lk]
+        if len(seq) == 0:
+            return 0.0
+        eq = np.cumsum(seq)
+        pk = np.maximum.accumulate(np.concatenate(([0.0], eq)))[1:]
+        return round(float(np.min(eq - pk)), 2)
+
+    s0_mn = _run_batch_1m_for_panel(
+        dev_df, cache_1m, venue_mode="BINGX_MAINNET", tp_mult=2.0, k_atr=eff_k_atr,
+        passive_offset_bps=0.0, t_max_minutes=eff_t_max, is_market=False,
+    )
+    s0_vst = _run_batch_1m_for_panel(
+        dev_df, cache_1m, venue_mode="BINGX_VST", tp_mult=2.0, k_atr=eff_k_atr,
+        passive_offset_bps=0.0, t_max_minutes=eff_t_max, is_market=False,
+    )
+    s_lad_mn_f = sim_mn_lad["filled"][dev_panel_idx]
+    s_lad_mn_b = sim_mn_lad["net_pnl_bps"][dev_panel_idx]
+    s_lad_mn_r = sim_mn_lad["net_r"][dev_panel_idx]
+    s_lad_mn_nm = sim_mn_lad["notional_mult"][dev_panel_idx]
+    s_lad_vst_f = sim_vst_lad["filled"][dev_panel_idx]
+    s_lad_vst_b = sim_vst_lad["net_pnl_bps"][dev_panel_idx]
+
+    s_pyr_mn_f = sim_mn_pyr["filled"][dev_panel_idx]
+    s_pyr_mn_b = sim_mn_pyr["net_pnl_bps"][dev_panel_idx]
+    s_pyr_mn_r = sim_mn_pyr["net_r"][dev_panel_idx]
+    s_pyr_mn_nm = sim_mn_pyr["notional_mult"][dev_panel_idx]
+    s_pyr_vst_f = sim_vst_pyr["filled"][dev_panel_idx]
+    s_pyr_vst_b = sim_vst_pyr["net_pnl_bps"][dev_panel_idx]
+
+    def _ev_unc(f_a: np.ndarray, b_a: np.ndarray) -> float:
+        return round(float(np.mean(np.where(f_a, b_a, 0.0))), 4) if len(f_a) else 0.0
+
+    sizing_ablation = {
+        "SINGLE_LIMIT_0.0bps": {
+            "fill_rate_pct": s0_mn["summary"]["fill_rate_pct"],
+            "avg_notional_mult": 1.0,
+            "mainnet_ev_unc_bps": s0_mn["summary"]["ev_unc_bps"],
+            "vst_ev_unc_bps": s0_vst["summary"]["ev_unc_bps"],
+            "max_dd_r": _dd_r_locked(dev_df, "t1_ms", np.where(s0_mn["filled"], s0_mn["net_r"], 0.0)),
+            "risk_cap_breaches": int(s0_mn["summary"]["risk_cap_breaches"] + s0_vst["summary"]["risk_cap_breaches"]),
+        },
+        "PULLBACK_LADDER_3STEP": {
+            "fill_rate_pct": round(float(np.mean(s_lad_mn_f)) * 100.0, 2) if len(s_lad_mn_f) else 0.0,
+            "avg_notional_mult": round(float(np.mean(s_lad_mn_nm[s_lad_mn_f])) if np.any(s_lad_mn_f) else 0.0, 3),
+            "mainnet_ev_unc_bps": _ev_unc(s_lad_mn_f, s_lad_mn_b),
+            "vst_ev_unc_bps": _ev_unc(s_lad_vst_f, s_lad_vst_b),
+            "max_dd_r": _dd_r_locked(dev_df, "t1_ms_lad", np.where(s_lad_mn_f, s_lad_mn_r, 0.0)),
+            "risk_cap_breaches": int(
+                np.sum(sim_mn_lad["risk_cap_breached"][dev_panel_idx])
+                + np.sum(sim_vst_lad["risk_cap_breached"][dev_panel_idx])
+            ),
+        },
+        "PROFIT_PYRAMID_2STEP": {
+            "fill_rate_pct": round(float(np.mean(s_pyr_mn_f)) * 100.0, 2) if len(s_pyr_mn_f) else 0.0,
+            "avg_notional_mult": round(float(np.mean(s_pyr_mn_nm[s_pyr_mn_f])) if np.any(s_pyr_mn_f) else 0.0, 3),
+            "mainnet_ev_unc_bps": _ev_unc(s_pyr_mn_f, s_pyr_mn_b),
+            "vst_ev_unc_bps": _ev_unc(s_pyr_vst_f, s_pyr_vst_b),
+            "max_dd_r": _dd_r_locked(dev_df, "t1_ms_pyr", np.where(s_pyr_mn_f, s_pyr_mn_r, 0.0)),
+            "risk_cap_breaches": int(
+                np.sum(sim_mn_pyr["risk_cap_breached"][dev_panel_idx])
+                + np.sum(sim_vst_pyr["risk_cap_breached"][dev_panel_idx])
+            ),
+        },
+        "SINGLE_MARKET": {
+            "fill_rate_pct": s_mkt["summary"]["fill_rate_pct"],
+            "avg_notional_mult": 1.0,
+            "mainnet_ev_unc_bps": s_mkt["summary"]["ev_unc_bps"],
+            "vst_ev_unc_bps": s_mkt_vst["summary"]["ev_unc_bps"],
+            "max_dd_r": _dd_r_locked(dev_df, "t1_ms", np.where(s_mkt["filled"], s_mkt["net_r"], 0.0)),
+            "risk_cap_breaches": int(s_mkt["summary"]["risk_cap_breaches"]),
+        },
+    }
+
+    all_passive_breaches = (
+        sum(int(v["risk_cap_breaches"]) for v in by_venue.values())
+        + int(sizing_ablation["PULLBACK_LADDER_3STEP"]["risk_cap_breaches"])
+        + int(sizing_ablation["PROFIT_PYRAMID_2STEP"]["risk_cap_breaches"])
+    )
     execution_audit = {
         "venue_simulator": "QUEUE_2TICK_CONSERV",
         "timeframe": eff_tf,
+        "entry_mechanics": str(entry_mechanics),
         "passive_offset_bps": float(passive_offset_bps),
         "risk_budget_vst": 32.5,
         "t_max_minutes": eff_t_max,
         "by_venue": by_venue,
         "offset_sweep": offset_sweep,
-        "passes_ag04": bool(
-            all(v["risk_cap_breaches"] == 0 for v in by_venue.values())
-            and by_venue["BINGX_MAINNET"]["n_orders"] > 0
-        ),
+        "sizing_ablation": sizing_ablation,
+        "passes_ag04": bool(all_passive_breaches == 0 and by_venue["BINGX_MAINNET"]["n_orders"] > 0),
     }
 
     # Phase 2B: 5-Role Feature Scorecard + Native Track-2 Overlay
@@ -2177,20 +2627,27 @@ def run_cli_arena_v3(
     m_asym_btc = np.where(p_side > 0, btc_4h > 0.0, btc_4h < 60.0)
 
     # Strictly Dev-OOF S12 threshold selection enforcing active_share in [0.25, 0.75] (NEVER clones base pool!)
+    f_lad = dev_df["filled_mn_lad"].to_numpy(dtype=bool)
+    f_pyr = dev_df["filled_mn_pyr"].to_numpy(dtype=bool)
+    r_lad = np.where(f_lad, dev_df["net_r_mn_lad"].to_numpy(dtype=np.float64), 0.0)
+    r_pyr = np.where(f_pyr, dev_df["net_r_mn_pyr"].to_numpy(dtype=np.float64), 0.0)
+    bps_mn_lad = np.where(f_lad, dev_df["net_bps_mn_lad"].to_numpy(dtype=np.float64), 0.0)
+    bps_mn_pyr = np.where(f_pyr, dev_df["net_bps_mn_pyr"].to_numpy(dtype=np.float64), 0.0)
+    bps_vst_lad = np.where(dev_df["filled_vst_lad"].to_numpy(dtype=bool), dev_df["net_bps_vst_lad"].to_numpy(dtype=np.float64), 0.0)
+    bps_vst_pyr = np.where(dev_df["filled_vst_pyr"].to_numpy(dtype=bool), dev_df["net_bps_vst_pyr"].to_numpy(dtype=np.float64), 0.0)
+
     if use_off_strats:
         m_dvol_veto = dev_df["dvol_veto_ok"].to_numpy(dtype=bool) & (dev_regs != "VOL_SHOCK")
-        btc_sp24 = dev_df["btc_spot_ret_24h_bps"].to_numpy(dtype=np.float64)
-        btc_sp_div4 = dev_df["btc_perp_spot_div_4h_bps"].to_numpy(dtype=np.float64)
-        # Causal BTC Spot-led macro anchor: LONG when BTC spot 24h >= -50 bps or spot leading perp; SHORT when <= +100 bps
-        m_btc_spot_anchor = np.where(
-            p_side > 0,
-            (btc_sp24 > -50.0) | (btc_sp_div4 < -5.0),
-            (btc_sp24 < 100.0) | (btc_sp_div4 > 5.0),
-        )
-        m_s12_base = m_clean & m_dvol_veto
+        # Hard TREND_DOWN LONG-Veto + DVOL Panic Veto (eliminates -62.54 bps TREND_DOWN LONG bleed!)
+        m_no_long_td = ~((dev_regs == "TREND_DOWN") & (p_side > 0))
+        m_v34_gate = m_dvol_veto & m_no_long_td
+        m_s12_base = m_clean & m_v34_gate
+        if int(np.sum(m_s12_base)) < 20:
+            m_s12_base = m_clean & m_dvol_veto
     else:
         m_dvol_veto = m_vol_veto
-        m_btc_spot_anchor = m_asym_btc
+        m_no_long_td = np.ones(len(dev_df), dtype=bool)
+        m_v34_gate = m_vol_veto
         m_s12_base = m_clean & m_vol_veto
     n_s12_base = max(int(np.sum(m_s12_base)), 1)
     base_oof_probs = oof_beta_scores[m_s12_base]
@@ -2228,22 +2685,22 @@ def run_cli_arena_v3(
     # Tuple: (name, raw_mask, t1_col, r_arr, f_arr, bps_mn_arr, bps_vst_arr)
     if use_off_strats:
         m_sl = dev_df["trig_spot_led"].to_numpy(dtype=bool)
-        m_bm = dev_df["trig_basis_mr"].to_numpy(dtype=bool)
-        m_oi_c = dev_df["trig_oi_cap"].to_numpy(dtype=bool)
-        m_fx = dev_df["trig_fund_xs"].to_numpy(dtype=bool)
-        m_dv_vrp = dev_df["trig_dvol_vrp"].to_numpy(dtype=bool)
+        m_fm = dev_df["trig_fund_mom"].to_numpy(dtype=bool)
+        m_oi_t = dev_df["trig_oi_trend"].to_numpy(dtype=bool)
+        m_xs_s = dev_df["trig_xs_spot"].to_numpy(dtype=bool)
+        m_sb = dev_df["trig_spot_basis"].to_numpy(dtype=bool)
         strat_specs: list[tuple[str, np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
             ("S01_spot_led_momentum_2_0R", m_sl, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-            ("S02_basis_mean_reversion_2_0R", m_bm, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-            ("S03_oi_capitulation_2_0R", m_oi_c, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-            ("S04_funding_xs_carry_2_0R", m_fx, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-            ("S05_dvol_vrp_spot_2_0R", m_dv_vrp, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-            ("S06_off_ohlcv_pool_1_75R", m_clean, "t1_ms_175", r_175, f_175, bps_mn_175, bps_vst_175),
-            ("S07_off_ohlcv_pool_2_0R", m_clean, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-            ("S08_off_ohlcv_pool_2_5R", m_clean, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
-            ("S09_off_ohlcv_dvol_veto_2_0R", m_clean & m_dvol_veto, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-            ("S10_off_ohlcv_btc_spot_anchor", m_clean & m_btc_spot_anchor, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-            ("S11_off_ohlcv_full_gate_2_0R", m_clean & m_dvol_veto & m_btc_spot_anchor, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S02_spot_led_momentum_2_5R", m_sl, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
+            ("S03_funding_momentum_2_0R", m_fm, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S04_oi_trend_confirm_2_0R", m_oi_t, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S05_xs_spot_led_rank_2_0R", m_xs_s, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S06_spot_basis_2_0R", m_sb, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S07_spot_oi_funding_mom_2_0R", m_clean, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S08_spot_oi_funding_mom_2_5R", m_clean, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
+            ("S09_mom_no_long_in_trend_dn", m_clean & m_v34_gate, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S10_mom_pullback_ladder_3step", m_clean & m_v34_gate, "t1_ms_lad", r_lad, f_lad, bps_mn_lad, bps_vst_lad),
+            ("S11_mom_profit_pyramid_2step", m_clean & m_v34_gate, "t1_ms_pyr", r_pyr, f_pyr, bps_mn_pyr, bps_vst_pyr),
             ("S12_meta_lgbm_off_ohlcv_beta", m_meta, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
         ]
     else:
@@ -2326,10 +2783,10 @@ def run_cli_arena_v3(
     raw_stacked_dd_r = _calc_max_dd_r(best_r_arr[best_raw_msk])
     locked_dd_r = _calc_max_dd_r(best_r_arr[best_lk_msk])
 
-    # Portfolio-locked BTC ablation (S11 vs S09 in off_ohlcv mode, or S11 vs S10 in ohlcv mode)
+    # Portfolio-locked BTC/Regime ablation (S09 vs S07 in off_ohlcv v3.4, or S11 vs S10 in ohlcv mode)
     if use_off_strats:
-        lk_s11 = locked_masks_dev["S11_off_ohlcv_full_gate_2_0R"]
-        lk_s10 = locked_masks_dev["S09_off_ohlcv_dvol_veto_2_0R"]
+        lk_s11 = locked_masks_dev["S09_mom_no_long_in_trend_dn"]
+        lk_s10 = locked_masks_dev["S07_spot_oi_funding_mom_2_0R"]
     else:
         lk_s11 = locked_masks_dev["S11_asym_btc_vol_veto_2_0R"]
         lk_s10 = locked_masks_dev["S10_vol_veto_cluster6_2_0R"]
@@ -2376,31 +2833,42 @@ def run_cli_arena_v3(
     b_asym_btc = np.where(b_side > 0, b_b4 > 0.0, b_b4 < 60.0)
     b_vol_veto = blind_df["vol_veto_ok"].to_numpy(dtype=bool) & (b_regs != "VOL_SHOCK")
     # Apply frozen Dev-OOF threshold thr* untouched to Blind Holdout!
+    bf_lad = blind_df["filled_mn_lad"].to_numpy(dtype=bool)
+    bf_pyr = blind_df["filled_mn_pyr"].to_numpy(dtype=bool)
+    br_lad = np.where(bf_lad, blind_df["net_r_mn_lad"].to_numpy(dtype=np.float64), 0.0)
+    br_pyr = np.where(bf_pyr, blind_df["net_r_mn_pyr"].to_numpy(dtype=np.float64), 0.0)
+    bbps_lad = np.where(bf_lad, blind_df["net_bps_mn_lad"].to_numpy(dtype=np.float64), 0.0)
+    bbps_pyr = np.where(bf_pyr, blind_df["net_bps_mn_pyr"].to_numpy(dtype=np.float64), 0.0)
+    bvst_lad = np.where(blind_df["filled_vst_lad"].to_numpy(dtype=bool), blind_df["net_bps_vst_lad"].to_numpy(dtype=np.float64), 0.0)
+    bvst_pyr = np.where(blind_df["filled_vst_pyr"].to_numpy(dtype=bool), blind_df["net_bps_vst_pyr"].to_numpy(dtype=np.float64), 0.0)
+
     if use_off_strats:
         b_dvol_veto = blind_df["dvol_veto_ok"].to_numpy(dtype=bool) & (b_regs != "VOL_SHOCK")
-        b_btc_sp24 = blind_df["btc_spot_ret_24h_bps"].to_numpy(dtype=np.float64)
-        b_btc_div4 = blind_df["btc_perp_spot_div_4h_bps"].to_numpy(dtype=np.float64)
-        b_btc_spot_anchor = np.where(
-            b_side > 0,
-            (b_btc_sp24 > -50.0) | (b_btc_div4 < -5.0),
-            (b_btc_sp24 < 100.0) | (b_btc_div4 > 5.0),
-        )
-        b_meta = b_clean & b_dvol_veto & (blind_beta_scores >= best_thr)
+        b_no_long_td = ~((b_regs == "TREND_DOWN") & (b_side > 0))
+        b_v34_gate = b_dvol_veto & b_no_long_td
+        b_meta = b_clean & b_v34_gate & (blind_beta_scores >= best_thr)
         blind_map: dict[str, tuple[np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {
             "S01_spot_led_momentum_2_0R": (blind_df["trig_spot_led"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-            "S02_basis_mean_reversion_2_0R": (blind_df["trig_basis_mr"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-            "S03_oi_capitulation_2_0R": (blind_df["trig_oi_cap"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-            "S04_funding_xs_carry_2_0R": (blind_df["trig_fund_xs"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-            "S05_dvol_vrp_spot_2_0R": (blind_df["trig_dvol_vrp"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-            "S06_off_ohlcv_pool_1_75R": (b_clean, "t1_ms_175", br_175, bf_175, bbps_175, bvst_175),
-            "S07_off_ohlcv_pool_2_0R": (b_clean, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-            "S08_off_ohlcv_pool_2_5R": (b_clean, "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
-            "S09_off_ohlcv_dvol_veto_2_0R": (b_clean & b_dvol_veto, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-            "S10_off_ohlcv_btc_spot_anchor": (b_clean & b_btc_spot_anchor, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-            "S11_off_ohlcv_full_gate_2_0R": (b_clean & b_dvol_veto & b_btc_spot_anchor, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S02_spot_led_momentum_2_5R": (blind_df["trig_spot_led"].to_numpy(dtype=bool), "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
+            "S03_funding_momentum_2_0R": (blind_df["trig_fund_mom"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S04_oi_trend_confirm_2_0R": (blind_df["trig_oi_trend"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S05_xs_spot_led_rank_2_0R": (blind_df["trig_xs_spot"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S06_spot_basis_2_0R": (blind_df["trig_spot_basis"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S07_spot_oi_funding_mom_2_0R": (b_clean, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S08_spot_oi_funding_mom_2_5R": (b_clean, "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
+            "S09_mom_no_long_in_trend_dn": (b_clean & b_v34_gate, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S10_mom_pullback_ladder_3step": (b_clean & b_v34_gate, "t1_ms_lad", br_lad, bf_lad, bbps_lad, bvst_lad),
+            "S11_mom_profit_pyramid_2step": (b_clean & b_v34_gate, "t1_ms_pyr", br_pyr, bf_pyr, bbps_pyr, bvst_pyr),
             "S12_meta_lgbm_off_ohlcv_beta": (b_meta, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
         }
-        showcase_priority = [best_name, "S11_off_ohlcv_full_gate_2_0R", "S09_off_ohlcv_dvol_veto_2_0R", "S12_meta_lgbm_off_ohlcv_beta"]
+        showcase_priority = [
+            best_name,
+            "S01_spot_led_momentum_2_0R",
+            "S09_mom_no_long_in_trend_dn",
+            "S10_mom_pullback_ladder_3step",
+            "S11_mom_profit_pyramid_2step",
+            "S12_meta_lgbm_off_ohlcv_beta",
+        ]
     else:
         b_meta = b_clean & b_vol_veto & (blind_beta_scores >= best_thr)
         blind_map = {
@@ -2446,7 +2914,7 @@ def run_cli_arena_v3(
     for k in showcase_priority + ranked_elig:
         if k in blind_map and k not in blind_showcase:
             blind_showcase.append(k)
-        if len(blind_showcase) >= 4:
+        if len(blind_showcase) >= (6 if use_off_strats else 4):
             break
     blind_holdout_table = [_eval_blind_row(k) for k in blind_showcase]
     prim_blind = blind_holdout_table[0]
@@ -2593,6 +3061,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--t-max-minutes", type=int, default=None, help="Vertical time-stop minutes (default: 2880 for 4h, 1440 for 1h, 240 for 15m)")
     p.add_argument("--sampling-mode", choices=("events", "calendar"), default="events", help="Event-driven or calendar sampling")
     p.add_argument("--factor-mode", choices=("ohlcv", "off_ohlcv", "hybrid"), default=None, help="Factor mode (default: hybrid if manifest_off_ohlcv.json present else ohlcv)")
+    p.add_argument("--entry-mechanics", choices=("single", "ladder_pullback", "profit_pyramid"), default="single", help="Primary entry sizing mechanic (full ablation always printed in Section 2)")
     return p
 
 
@@ -2614,6 +3083,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             t_max_minutes=args.t_max_minutes,
             sampling_mode=args.sampling_mode,
             factor_mode=args.factor_mode,
+            entry_mechanics=args.entry_mechanics,
         )
     else:
         rep = run_cli_arena(

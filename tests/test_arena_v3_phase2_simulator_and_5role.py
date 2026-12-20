@@ -177,3 +177,134 @@ def test_xrp_dyndca_isolated_track_and_5role_scorecard() -> None:
     assert sc_rsi.exit_caution_only is True
     assert sc_rsi.entry_trigger["passed"] is False
     assert sc_rsi.verdict != "KEEP_CORE"
+
+
+def test_v34_ladder_pullback_3step_and_profit_pyramid_2step_risk_bounded() -> None:
+    """Arena v3.4: 3-step ladder & 2-step profit pyramid have 0 risk breaches & strict k > k_trig causality."""
+    from quantum_edge_core.evaluation.model_arena import (
+        build_passive_brackets_and_sizing,
+        simulate_ladder_pullback_3step_batch,
+        simulate_profit_pyramid_2step_batch,
+    )
+    from quantum_edge_core.execution.venue_profile import build_venue_profile
+
+    venue = build_venue_profile("BINGX_MAINNET")
+    spec = venue.get_spec("BNBUSDT")
+    br = build_passive_brackets_and_sizing(
+        venue, "BNBUSDT", 600.0, atr_bps=40.0, side="LONG",
+        passive_offset_bps=0.0, tp_mult=2.0, k_atr=1.5,
+        risk_budget_vst=32.5, max_risk_ceiling_vst=42.0, k_vol_est=0.20,
+    )
+    px = float(br["limit_price"])
+    sl = float(br["sl_price"])
+    tp = float(br["tp_price"])
+    qty = float(br["qty"])
+    sl_dist = px - sl
+
+    # --- 1. PULLBACK_LADDER_3STEP: 3 events: (0) Rung 1 only -> TP; (1) All 3 rungs -> TP; (2) All 3 rungs -> 3x SL flash spike ---
+    n_bars = 120
+    t0_base = 1_760_000_000_000
+    ts = t0_base + np.arange(n_bars, dtype=np.int64) * 60_000
+    close = np.full(n_bars, px, dtype=np.float64)
+    high = np.full(n_bars, px + 0.2, dtype=np.float64)
+    low = np.full(n_bars, px - 0.1, dtype=np.float64)
+    vol = np.full(n_bars, 200.0, dtype=np.float64)
+
+    # Event 0 (start=0): fills Rung 1 only at bar 1, rallies to TP at bar 5
+    low[1] = px - 0.05
+    high[5] = tp + 1.0
+    close[5] = tp
+
+    # Event 1 (start=30): pulls back through Rung 1, 2, 3 (without hitting SL) at bars 31-33, then hits TP at bar 38
+    low[31] = px - 0.05
+    low[32] = px - 0.40 * sl_dist
+    low[33] = px - 0.70 * sl_dist
+    high[38] = tp + 1.0
+    close[38] = tp
+
+    # Event 2 (start=60): fills all 3 rungs at bars 61-63, then massive 3x ATR flash spike hits SL at bar 65
+    low[61] = px - 0.05
+    low[62] = px - 0.40 * sl_dist
+    low[63] = px - 0.70 * sl_dist
+    low[65] = sl - 15.0  # massive 3x spike through SL
+    high[65] = px + 2.0
+    close[65] = sl - 5.0
+
+    lad = simulate_ladder_pullback_3step_batch(
+        ts_1m=ts, high_1m=high, low_1m=low, close_1m=close, vol_1m=vol,
+        funding_ts=np.empty(0, dtype=np.int64), funding_rate=np.empty(0, dtype=np.float64),
+        median_60m_vol_1m=vol,
+        start_idx_1m=np.array([0, 30, 60], dtype=np.int64),
+        t0_ms=np.array([ts[0], ts[30], ts[60]], dtype=np.int64),
+        sides=np.array([1, 1, 1], dtype=np.int8),
+        entry_prices=np.array([px, px, px], dtype=np.float64),
+        sl_prices=np.array([sl, sl, sl], dtype=np.float64),
+        tp_prices=np.array([tp, tp, tp], dtype=np.float64),
+        base_qtys=np.array([qty, qty, qty], dtype=np.float64),
+        atr_bps_arr=np.array([40.0, 40.0, 40.0], dtype=np.float64),
+        risk_budgets_vst=np.array([32.5, 32.5, 32.5], dtype=np.float64),
+        tick_size=float(spec.tick_size), spread_bps=6.0, k_vol=0.20,
+    )
+    assert lad["filled"].tolist() == [True, True, True]
+    assert int(lad["rungs_filled"][0]) == 1
+    assert int(lad["rungs_filled"][1]) == 3
+    # Full 3-rung pullback fill must strictly improve average entry price & expand notional vs Rung 1 only
+    assert float(lad["avg_entry_price"][1]) < float(lad["avg_entry_price"][0])
+    assert float(lad["notional_mult"][1]) > float(lad["notional_mult"][0])
+    assert float(lad["net_r"][1]) > float(lad["net_r"][0])
+    # Hard AG-04 risk ceiling invariant: 0 breaches even under 3x flash spike across all 3 rungs!
+    assert lad["summary"]["risk_cap_breaches"] == 0
+
+    # --- 2. PROFIT_PYRAMID_2STEP: triggers BE +0.25R at +0.80R strictly on bars > k_trig, locks profit on reversal ---
+    ts_p = t0_base + np.arange(60, dtype=np.int64) * 60_000
+    c_p = np.full(60, px, dtype=np.float64)
+    h_p = np.full(60, px + 0.1, dtype=np.float64)
+    l_p = np.full(60, px - 0.05, dtype=np.float64)
+    v_p = np.full(60, 200.0, dtype=np.float64)
+
+    # Event 0 (start=0): fills Leg 1 at bar 1, hits +0.85R at bar 3 (triggers pyramid), reverses to BE +0.25R at bar 5 (without Leg 2 fill)
+    l_p[1] = px - 0.10
+    h_p[3] = px + 0.85 * sl_dist
+    c_p[3] = px + 0.80 * sl_dist
+    h_p[4] = px + 0.82 * sl_dist
+    l_p[4] = px + 0.70 * sl_dist  # above Leg 2 limit (+0.55R)
+    l_p[5] = px + 0.20 * sl_dist  # hits BE +0.25R stop cleanly on bar 5 > trig_i=3!
+    h_p[5] = px + 0.40 * sl_dist
+    c_p[5] = px + 0.25 * sl_dist
+
+    # Event 1 (start=20): fills Leg 1 at bar 21, hits +0.85R at bar 23, stays > BE on bar 24, fills Leg 2 (+0.55R) at bar 25, hits TP at bar 28
+    l_p[21] = px - 0.10
+    h_p[23] = px + 0.85 * sl_dist
+    c_p[23] = px + 0.80 * sl_dist
+    l_p[24] = px + 0.65 * sl_dist
+    h_p[24] = px + 0.85 * sl_dist
+    l_p[25] = px + 0.50 * sl_dist  # fills Leg 2 at +0.55R without hitting BE +0.25R
+    h_p[25] = px + 0.75 * sl_dist
+    l_p[26:29] = px + 0.60 * sl_dist
+    h_p[28] = tp + 1.0
+    c_p[28] = tp
+
+    pyr = simulate_profit_pyramid_2step_batch(
+        ts_1m=ts_p, high_1m=h_p, low_1m=l_p, close_1m=c_p, vol_1m=v_p,
+        funding_ts=np.empty(0, dtype=np.int64), funding_rate=np.empty(0, dtype=np.float64),
+        median_60m_vol_1m=v_p,
+        start_idx_1m=np.array([0, 20], dtype=np.int64),
+        t0_ms=np.array([ts_p[0], ts_p[20]], dtype=np.int64),
+        sides=np.array([1, 1], dtype=np.int8),
+        entry_prices=np.array([px, px], dtype=np.float64),
+        sl_prices=np.array([sl, sl], dtype=np.float64),
+        tp_prices=np.array([tp, tp], dtype=np.float64),
+        base_qtys=np.array([qty, qty], dtype=np.float64),
+        risk_budgets_vst=np.array([32.5, 32.5], dtype=np.float64),
+        tick_size=float(spec.tick_size), spread_bps=6.0, k_vol=0.10,
+    )
+    assert pyr["filled"].tolist() == [True, True]
+    assert pyr["pyramid_triggered"].tolist() == [True, True]
+    assert bool(pyr["leg2_filled"][1]) is True
+    assert float(pyr["notional_mult"][1]) == pytest.approx(1.20, abs=0.02)
+    # Event 0: sharp reversal after +0.85R caps worst-case combined loss strictly <= 0.15R
+    assert float(pyr["net_r"][0]) >= -0.15
+    # Event 1: pyramids Leg 2 to TP and strictly beats Event 0 with positive net R
+    assert float(pyr["net_r"][1]) > 0.70
+    assert pyr["summary"]["risk_cap_breaches"] == 0
+

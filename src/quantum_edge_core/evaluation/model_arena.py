@@ -999,6 +999,671 @@ def simulate_queue_2tick_conserv_batch(
     }
 
 
+@_numba_njit(nogil=True)
+def _ladder_pullback_3step_kernel(
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    entry_prices: np.ndarray,
+    sl_prices: np.ndarray,
+    tp_prices: np.ndarray,
+    base_qtys: np.ndarray,
+    atr_bps_arr: np.ndarray,
+    risk_budgets_vst: np.ndarray,
+    tick_size: float,
+    spread_bps: float,
+    k_vol: float,
+    ttl_minutes: int,
+    ladder_ttl_minutes: int,
+    t_max_minutes: int,
+    max_risk_ceiling_vst: float,
+) -> tuple:
+    """Strictly causal 3-step passive pullback ladder (40% / 35% / 25% of fixed 1R risk budget)."""
+    n_ev = len(start_idx_1m)
+    n_bars = len(ts_1m)
+    n_fund = len(funding_ts)
+
+    filled_out = np.zeros(n_ev, dtype=np.bool_)
+    t1_ms_out = np.zeros(n_ev, dtype=np.int64)
+    net_pnl_bps_out = np.zeros(n_ev, dtype=np.float64)
+    net_r_out = np.zeros(n_ev, dtype=np.float64)
+    avg_entry_out = np.zeros(n_ev, dtype=np.float64)
+    rungs_filled_out = np.zeros(n_ev, dtype=np.int8)
+    notional_mult_out = np.zeros(n_ev, dtype=np.float64)
+    sl_tp_tie_out = np.zeros(n_ev, dtype=np.int64)
+    risk_breach_out = np.zeros(n_ev, dtype=np.bool_)
+
+    two_ticks = 2.0 * tick_size
+    w0 = 0.40
+    w1 = 0.35
+    w2 = 0.25
+
+    for e in range(n_ev):
+        s_i = start_idx_1m[e]
+        t0 = t0_ms[e]
+        if s_i < 0 or s_i >= n_bars:
+            t1_ms_out[e] = t0 + ttl_minutes * 60_000
+            continue
+
+        sign = 1.0 if sides[e] > 0 else -1.0
+        px = entry_prices[e]
+        sl_p = sl_prices[e]
+        tp_p = tp_prices[e]
+        rb = risk_budgets_vst[e]
+        base_q = base_qtys[e]
+        atr_b = atr_bps_arr[e]
+        sl_dist = abs(px - sl_p)
+        if sl_dist <= 1e-12 or px <= 1e-12:
+            t1_ms_out[e] = t0 + ttl_minutes * 60_000
+            continue
+
+        # 3 passive rung limit prices strictly inside sl_price
+        p0 = px
+        p1 = px - sign * 0.35 * sl_dist
+        p2 = px - sign * 0.65 * sl_dist
+
+        # Causal tail-slippage cap per rung so ALL 3 rungs hitting SL on extreme 1m flash-wicks <= max_risk_ceiling_vst
+        k_vol_buf = k_vol if k_vol > 0.20 else 0.20
+        tail_slip_bps = k_vol_buf * max(4.0 * atr_b, 950.0) + 25.0
+        normal_vol_slip = k_vol * min(max(atr_b * 0.6, 15.0), 45.0)
+        eff_cap = max(max_risk_ceiling_vst - 2.5, 10.0)
+
+        # Size each rung for its own distance to SL, capped against flash-wick notional explosion on Rung 3
+        q_r = np.zeros(3, dtype=np.float64)
+        p_r = np.array([p0, p1, p2], dtype=np.float64)
+        w_r = np.array([w0, w1, w2], dtype=np.float64)
+        base_not_cap = max(base_q * px, 1e-9)
+        for r in range(3):
+            r_sl_bps = abs(p_r[r] - sl_p) / max(p_r[r], 1e-12) * 10_000.0
+            n_1r = (w_r[r] * rb) / max((r_sl_bps + 7.0 + 0.5 * spread_bps + normal_vol_slip) / 10_000.0, 1e-6)
+            n_cap = (w_r[r] * eff_cap) / max((r_sl_bps + 7.0 + 0.5 * spread_bps + tail_slip_bps) / 10_000.0, 1e-6)
+            n_prop_cap = w_r[r] * base_not_cap * 0.95
+            not_r = n_1r if n_1r < n_cap else n_cap
+            if not_r > n_prop_cap:
+                not_r = n_prop_cap
+            q_r[r] = not_r / max(p_r[r], 1e-12)
+
+        f_r = np.zeros(3, dtype=np.bool_)
+        fill_i_r = np.full(3, -1, dtype=np.int64)
+        touch_r = np.zeros(3, dtype=np.int64)
+        first_fill_i = -1
+
+        ttl_r1_end = s_i + ttl_minutes
+        if ttl_r1_end > n_bars:
+            ttl_r1_end = n_bars
+        lad_end = s_i + ladder_ttl_minutes
+        if lad_end > n_bars:
+            lad_end = n_bars
+        max_end = s_i + t_max_minutes
+        if max_end > n_bars:
+            max_end = n_bars
+
+        ex_i = max_end - 1
+        ex_p = close_1m[ex_i]
+        reason = 0  # 0=unfilled, 3=SL, 4=TP, 5=TIME
+        tie_cnt = 0
+        tp_maker = False
+
+        for k in range(s_i, max_end):
+            hi = high_1m[k]
+            lo = low_1m[k]
+            vol = vol_1m[k]
+            med_v = median_60m_vol_1m[k]
+            if med_v <= 0.0:
+                med_v = 1.0
+
+            # 1) Check resting passive rung fills via QUEUE_2TICK_CONSERV
+            for r in range(3):
+                if f_r[r]:
+                    continue
+                if r == 0 and k >= ttl_r1_end:
+                    continue
+                if r > 0 and k >= lad_end:
+                    continue
+                # Rungs 2 & 3 only rest if Rung 1 already filled OR still within ladder TTL
+                lp = p_r[r]
+                if sign > 0.0:
+                    tt = lo <= lp - two_ticks
+                    sh = (not tt) and (lo <= lp)
+                else:
+                    tt = hi >= lp + two_ticks
+                    sh = (not tt) and (hi >= lp)
+                if tt:
+                    f_r[r] = True
+                    fill_i_r[r] = k
+                    if first_fill_i < 0:
+                        first_fill_i = k
+                elif sh:
+                    touch_r[r] += 1
+                    if vol >= 0.50 * med_v or touch_r[r] >= 2:
+                        f_r[r] = True
+                        fill_i_r[r] = k
+                        if first_fill_i < 0:
+                            first_fill_i = k
+
+            if first_fill_i < 0:
+                if k >= lad_end - 1:
+                    break
+                continue
+
+            # 2) Active position checks: SL > TP intrabar priority; TP blocked on k == first_fill_i
+            sl_hit = (lo <= sl_p) if sign > 0.0 else (hi >= sl_p)
+            tp_hit = (k > first_fill_i) and ((hi >= tp_p) if sign > 0.0 else (lo <= tp_p))
+            if sl_hit and tp_hit:
+                tie_cnt += 1
+            if sl_hit:
+                bar_rng_bps = (hi - lo) / max(close_1m[k], 1e-12) * 10_000.0
+                slip_bps = 0.5 * spread_bps + k_vol * bar_rng_bps
+                ex_p = sl_p * (1.0 - sign * slip_bps / 10_000.0)
+                ex_i = k
+                reason = 3
+                break
+            if tp_hit:
+                ex_p = tp_p
+                ex_i = k
+                reason = 4
+                tp_maker = True
+                break
+
+        if first_fill_i < 0:
+            t1_ms_out[e] = t0 + ladder_ttl_minutes * 60_000
+            continue
+
+        if reason == 0:
+            reason = 5
+            ex_i = max_end - 1
+            ex_p = close_1m[ex_i]
+
+        filled_out[e] = True
+        exit_ts = ts_1m[ex_i]
+        t1_ms_out[e] = exit_ts
+        sl_tp_tie_out[e] = tie_cnt
+
+        tot_q = 0.0
+        tot_not = 0.0
+        n_rungs = 0
+        funding_cost = 0.0
+        for r in range(3):
+            if not f_r[r]:
+                continue
+            n_rungs += 1
+            tot_q += q_r[r]
+            not_r = q_r[r] * p_r[r]
+            tot_not += not_r
+            # Apply signed 8h funding strictly on [fill_ts_r, exit_ts]
+            if n_fund > 0:
+                f_ts_r = ts_1m[fill_i_r[r]]
+                lo_f = 0
+                hi_f = n_fund
+                while lo_f < hi_f:
+                    mid = (lo_f + hi_f) // 2
+                    if funding_ts[mid] < f_ts_r:
+                        lo_f = mid + 1
+                    else:
+                        hi_f = mid
+                k_f = lo_f
+                while k_f < n_fund and funding_ts[k_f] <= exit_ts:
+                    funding_cost += sign * not_r * funding_rate[k_f]
+                    k_f += 1
+
+        avg_en = tot_not / max(tot_q, 1e-12)
+        entry_fee = tot_not * 2.0 / 10_000.0
+        exit_fee_bps = 2.0 if tp_maker else 5.0
+        exit_fee = tot_q * ex_p * exit_fee_bps / 10_000.0
+        gross = sign * tot_q * (ex_p - avg_en)
+        net = gross - entry_fee - exit_fee - funding_cost
+
+        base_not = max(base_q * px, 1e-9)
+        avg_entry_out[e] = avg_en
+        rungs_filled_out[e] = n_rungs
+        notional_mult_out[e] = tot_not / base_not
+        net_pnl_bps_out[e] = net / max(tot_not, 1e-9) * 10_000.0
+        net_r_out[e] = net / max(rb, 1e-6)
+        risk_breach_out[e] = (reason == 3 and -net > max_risk_ceiling_vst)
+
+    return (
+        filled_out,
+        t1_ms_out,
+        net_pnl_bps_out,
+        net_r_out,
+        avg_entry_out,
+        rungs_filled_out,
+        notional_mult_out,
+        sl_tp_tie_out,
+        risk_breach_out,
+    )
+
+
+def simulate_ladder_pullback_3step_batch(
+    *,
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    entry_prices: np.ndarray,
+    sl_prices: np.ndarray,
+    tp_prices: np.ndarray,
+    base_qtys: np.ndarray,
+    atr_bps_arr: np.ndarray,
+    risk_budgets_vst: np.ndarray,
+    tick_size: float,
+    spread_bps: float,
+    k_vol: float,
+    ttl_minutes: int = 20,
+    ladder_ttl_minutes: int = 120,
+    t_max_minutes: int = 1440,
+    max_risk_ceiling_vst: float = 42.0,
+) -> dict[str, Any]:
+    """Batch 1m PULLBACK_LADDER_3STEP (40%/35%/25% inside fixed 1R, 0 risk breaches)."""
+    (
+        filled,
+        t1_ms,
+        net_pnl_bps,
+        net_r,
+        avg_entry,
+        rungs_filled,
+        notional_mult,
+        sl_tp_tie,
+        risk_breach,
+    ) = _ladder_pullback_3step_kernel(
+        np.ascontiguousarray(ts_1m, dtype=np.int64),
+        np.ascontiguousarray(high_1m, dtype=np.float64),
+        np.ascontiguousarray(low_1m, dtype=np.float64),
+        np.ascontiguousarray(close_1m, dtype=np.float64),
+        np.ascontiguousarray(vol_1m, dtype=np.float64),
+        np.ascontiguousarray(funding_ts, dtype=np.int64),
+        np.ascontiguousarray(funding_rate, dtype=np.float64),
+        np.ascontiguousarray(median_60m_vol_1m, dtype=np.float64),
+        np.ascontiguousarray(start_idx_1m, dtype=np.int64),
+        np.ascontiguousarray(t0_ms, dtype=np.int64),
+        np.ascontiguousarray(sides, dtype=np.int8),
+        np.ascontiguousarray(entry_prices, dtype=np.float64),
+        np.ascontiguousarray(sl_prices, dtype=np.float64),
+        np.ascontiguousarray(tp_prices, dtype=np.float64),
+        np.ascontiguousarray(base_qtys, dtype=np.float64),
+        np.ascontiguousarray(atr_bps_arr, dtype=np.float64),
+        np.ascontiguousarray(risk_budgets_vst, dtype=np.float64),
+        float(tick_size),
+        float(spread_bps),
+        float(k_vol),
+        int(ttl_minutes),
+        int(ladder_ttl_minutes),
+        int(t_max_minutes),
+        float(max_risk_ceiling_vst),
+    )
+    n_ev = len(filled)
+    n_filled = int(np.sum(filled))
+    fill_rate = float(n_filled) / float(max(n_ev, 1))
+    ev_filled = float(np.mean(net_pnl_bps[filled])) if n_filled > 0 else 0.0
+    avg_rungs = float(np.mean(rungs_filled[filled])) if n_filled > 0 else 0.0
+    avg_nmult = float(np.mean(notional_mult[filled])) if n_filled > 0 else 0.0
+    return {
+        'filled': filled,
+        't1_ms': t1_ms,
+        'net_pnl_bps': net_pnl_bps,
+        'net_r': net_r,
+        'avg_entry_price': avg_entry,
+        'rungs_filled': rungs_filled,
+        'notional_mult': notional_mult,
+        'sl_tp_tie': sl_tp_tie,
+        'risk_cap_breached': risk_breach,
+        'summary': {
+            'n_orders': int(n_ev),
+            'n_filled': n_filled,
+            'fill_rate_pct': round(fill_rate * 100.0, 2),
+            'avg_rungs_filled': round(avg_rungs, 2),
+            'avg_notional_mult': round(avg_nmult, 3),
+            'ev_filled_bps': round(ev_filled, 4),
+            'ev_unc_bps': round(fill_rate * ev_filled, 4),
+            'sl_tp_ties': int(np.sum(sl_tp_tie)),
+            'risk_cap_breaches': int(np.sum(risk_breach)),
+        },
+    }
+
+
+@_numba_njit(nogil=True)
+def _profit_pyramid_2step_kernel(
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    entry_prices: np.ndarray,
+    sl_prices: np.ndarray,
+    tp_prices: np.ndarray,
+    base_qtys: np.ndarray,
+    risk_budgets_vst: np.ndarray,
+    tick_size: float,
+    spread_bps: float,
+    k_vol: float,
+    ttl_minutes: int,
+    pyramid_ttl_minutes: int,
+    t_max_minutes: int,
+    max_risk_ceiling_vst: float,
+) -> tuple:
+    """Strictly causal 2-step Druckenmiller Profit-Pyramid (60% core -> BE +0.25R at +0.80R -> +60% add-on)."""
+    n_ev = len(start_idx_1m)
+    n_bars = len(ts_1m)
+    n_fund = len(funding_ts)
+
+    filled_out = np.zeros(n_ev, dtype=np.bool_)
+    t1_ms_out = np.zeros(n_ev, dtype=np.int64)
+    net_pnl_bps_out = np.zeros(n_ev, dtype=np.float64)
+    net_r_out = np.zeros(n_ev, dtype=np.float64)
+    pyr_trig_out = np.zeros(n_ev, dtype=np.bool_)
+    leg2_filled_out = np.zeros(n_ev, dtype=np.bool_)
+    notional_mult_out = np.zeros(n_ev, dtype=np.float64)
+    sl_tp_tie_out = np.zeros(n_ev, dtype=np.int64)
+    risk_breach_out = np.zeros(n_ev, dtype=np.bool_)
+
+    two_ticks = 2.0 * tick_size
+
+    for e in range(n_ev):
+        s_i = start_idx_1m[e]
+        t0 = t0_ms[e]
+        if s_i < 0 or s_i >= n_bars:
+            t1_ms_out[e] = t0 + ttl_minutes * 60_000
+            continue
+
+        sign = 1.0 if sides[e] > 0 else -1.0
+        px = entry_prices[e]
+        sl_p = sl_prices[e]
+        tp_p = tp_prices[e]
+        rb = risk_budgets_vst[e]
+        base_q = base_qtys[e]
+        sl_dist = abs(px - sl_p)
+        if sl_dist <= 1e-12 or px <= 1e-12 or base_q <= 0.0:
+            t1_ms_out[e] = t0 + ttl_minutes * 60_000
+            continue
+
+        # Leg 1: 60% core entry via QUEUE_2TICK_CONSERV (ttl_minutes)
+        ttl_end = s_i + ttl_minutes
+        if ttl_end > n_bars:
+            ttl_end = n_bars
+        fill1_i = -1
+        touch1 = 0
+        for k in range(s_i, ttl_end):
+            hi = high_1m[k]
+            lo = low_1m[k]
+            med_v = median_60m_vol_1m[k]
+            if med_v <= 0.0:
+                med_v = 1.0
+            if sign > 0.0:
+                tt = lo <= px - two_ticks
+                sh = (not tt) and (lo <= px)
+            else:
+                tt = hi >= px + two_ticks
+                sh = (not tt) and (hi >= px)
+            if tt:
+                fill1_i = k
+                break
+            if sh:
+                touch1 += 1
+                if vol_1m[k] >= 0.50 * med_v or touch1 >= 2:
+                    fill1_i = k
+                    break
+
+        if fill1_i < 0:
+            t1_ms_out[e] = t0 + ttl_minutes * 60_000
+            continue
+
+        filled_out[e] = True
+        q1 = 0.60 * base_q
+        q2 = 0.60 * base_q
+        trig_px = px + sign * 0.80 * sl_dist
+        be_sl_px = px + sign * 0.25 * sl_dist
+        leg2_lim = px + sign * 0.55 * sl_dist
+
+        max_end = fill1_i + t_max_minutes
+        if max_end > n_bars:
+            max_end = n_bars
+
+        pyr_trig = False
+        trig_i = -1
+        leg2_filled = False
+        fill2_i = -1
+        touch2 = 0
+
+        ex_i = max_end - 1
+        ex_p = close_1m[ex_i]
+        reason = 5  # TIME
+        tie_cnt = 0
+        tp_maker = False
+
+        for k in range(fill1_i, max_end):
+            hi = high_1m[k]
+            lo = low_1m[k]
+
+            # Active stop: tightened BE +0.25R strictly on bars k > trig_i (zero intrabar lookahead!)
+            sl_active = be_sl_px if (pyr_trig and k > trig_i) else sl_p
+
+            # Check passive Leg 2 retest fill strictly on bars k > trig_i within pyramid_ttl_minutes
+            if pyr_trig and (not leg2_filled) and k > trig_i and k <= trig_i + pyramid_ttl_minutes:
+                med_v = median_60m_vol_1m[k]
+                if med_v <= 0.0:
+                    med_v = 1.0
+                if sign > 0.0:
+                    tt2 = lo <= leg2_lim - two_ticks
+                    sh2 = (not tt2) and (lo <= leg2_lim)
+                else:
+                    tt2 = hi >= leg2_lim + two_ticks
+                    sh2 = (not tt2) and (hi >= leg2_lim)
+                if tt2:
+                    leg2_filled = True
+                    fill2_i = k
+                elif sh2:
+                    touch2 += 1
+                    if vol_1m[k] >= 0.50 * med_v or touch2 >= 2:
+                        leg2_filled = True
+                        fill2_i = k
+
+            sl_hit = (lo <= sl_active) if sign > 0.0 else (hi >= sl_active)
+            tp_hit = (k > fill1_i) and ((hi >= tp_p) if sign > 0.0 else (lo <= tp_p))
+            if sl_hit and tp_hit:
+                tie_cnt += 1
+            if sl_hit:
+                bar_rng_bps = (hi - lo) / max(close_1m[k], 1e-12) * 10_000.0
+                slip_bps = 0.5 * spread_bps + k_vol * bar_rng_bps
+                ex_p = sl_active * (1.0 - sign * slip_bps / 10_000.0)
+                ex_i = k
+                reason = 3
+                break
+            if tp_hit:
+                ex_p = tp_p
+                ex_i = k
+                reason = 4
+                tp_maker = True
+                break
+
+            # Trigger pyramid at +0.80R strictly on bars k > fill1_i (takes effect on bars > k!)
+            if (not pyr_trig) and k > fill1_i:
+                reached = (hi >= trig_px) if sign > 0.0 else (lo <= trig_px)
+                if reached:
+                    pyr_trig = True
+                    trig_i = k
+
+        exit_ts = ts_1m[ex_i]
+        t1_ms_out[e] = exit_ts
+        pyr_trig_out[e] = pyr_trig
+        leg2_filled_out[e] = leg2_filled
+        sl_tp_tie_out[e] = tie_cnt
+
+        not1 = q1 * px
+        not2 = (q2 * leg2_lim) if leg2_filled else 0.0
+        tot_not = not1 + not2
+        tot_q = q1 + (q2 if leg2_filled else 0.0)
+        funding_cost = 0.0
+        if n_fund > 0:
+            # Leg 1 funding
+            f_ts1 = ts_1m[fill1_i]
+            lo_f = 0
+            hi_f = n_fund
+            while lo_f < hi_f:
+                mid = (lo_f + hi_f) // 2
+                if funding_ts[mid] < f_ts1:
+                    lo_f = mid + 1
+                else:
+                    hi_f = mid
+            k_f = lo_f
+            while k_f < n_fund and funding_ts[k_f] <= exit_ts:
+                funding_cost += sign * not1 * funding_rate[k_f]
+                k_f += 1
+            # Leg 2 funding
+            if leg2_filled and fill2_i >= 0:
+                f_ts2 = ts_1m[fill2_i]
+                lo_f = 0
+                hi_f = n_fund
+                while lo_f < hi_f:
+                    mid = (lo_f + hi_f) // 2
+                    if funding_ts[mid] < f_ts2:
+                        lo_f = mid + 1
+                    else:
+                        hi_f = mid
+                k_f = lo_f
+                while k_f < n_fund and funding_ts[k_f] <= exit_ts:
+                    funding_cost += sign * not2 * funding_rate[k_f]
+                    k_f += 1
+
+        entry_fee = tot_not * 2.0 / 10_000.0
+        exit_fee_bps = 2.0 if tp_maker else 5.0
+        exit_fee = tot_q * ex_p * exit_fee_bps / 10_000.0
+        gross = sign * q1 * (ex_p - px) + (sign * q2 * (ex_p - leg2_lim) if leg2_filled else 0.0)
+        net = gross - entry_fee - exit_fee - funding_cost
+
+        base_not = max(base_q * px, 1e-9)
+        notional_mult_out[e] = tot_not / base_not
+        net_pnl_bps_out[e] = net / max(tot_not, 1e-9) * 10_000.0
+        net_r_out[e] = net / max(rb, 1e-6)
+        risk_breach_out[e] = (reason == 3 and -net > max_risk_ceiling_vst)
+
+    return (
+        filled_out,
+        t1_ms_out,
+        net_pnl_bps_out,
+        net_r_out,
+        pyr_trig_out,
+        leg2_filled_out,
+        notional_mult_out,
+        sl_tp_tie_out,
+        risk_breach_out,
+    )
+
+
+def simulate_profit_pyramid_2step_batch(
+    *,
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    entry_prices: np.ndarray,
+    sl_prices: np.ndarray,
+    tp_prices: np.ndarray,
+    base_qtys: np.ndarray,
+    risk_budgets_vst: np.ndarray,
+    tick_size: float,
+    spread_bps: float,
+    k_vol: float,
+    ttl_minutes: int = 20,
+    pyramid_ttl_minutes: int = 60,
+    t_max_minutes: int = 1440,
+    max_risk_ceiling_vst: float = 42.0,
+) -> dict[str, Any]:
+    """Batch 1m PROFIT_PYRAMID_2STEP (60% core -> BE +0.25R at +0.80R -> +60% passive add-on)."""
+    (
+        filled,
+        t1_ms,
+        net_pnl_bps,
+        net_r,
+        pyr_trig,
+        leg2_filled,
+        notional_mult,
+        sl_tp_tie,
+        risk_breach,
+    ) = _profit_pyramid_2step_kernel(
+        np.ascontiguousarray(ts_1m, dtype=np.int64),
+        np.ascontiguousarray(high_1m, dtype=np.float64),
+        np.ascontiguousarray(low_1m, dtype=np.float64),
+        np.ascontiguousarray(close_1m, dtype=np.float64),
+        np.ascontiguousarray(vol_1m, dtype=np.float64),
+        np.ascontiguousarray(funding_ts, dtype=np.int64),
+        np.ascontiguousarray(funding_rate, dtype=np.float64),
+        np.ascontiguousarray(median_60m_vol_1m, dtype=np.float64),
+        np.ascontiguousarray(start_idx_1m, dtype=np.int64),
+        np.ascontiguousarray(t0_ms, dtype=np.int64),
+        np.ascontiguousarray(sides, dtype=np.int8),
+        np.ascontiguousarray(entry_prices, dtype=np.float64),
+        np.ascontiguousarray(sl_prices, dtype=np.float64),
+        np.ascontiguousarray(tp_prices, dtype=np.float64),
+        np.ascontiguousarray(base_qtys, dtype=np.float64),
+        np.ascontiguousarray(risk_budgets_vst, dtype=np.float64),
+        float(tick_size),
+        float(spread_bps),
+        float(k_vol),
+        int(ttl_minutes),
+        int(pyramid_ttl_minutes),
+        int(t_max_minutes),
+        float(max_risk_ceiling_vst),
+    )
+    n_ev = len(filled)
+    n_filled = int(np.sum(filled))
+    fill_rate = float(n_filled) / float(max(n_ev, 1))
+    ev_filled = float(np.mean(net_pnl_bps[filled])) if n_filled > 0 else 0.0
+    pyr_pct = float(np.sum(pyr_trig)) / float(max(n_filled, 1)) * 100.0
+    leg2_pct = float(np.sum(leg2_filled)) / float(max(n_filled, 1)) * 100.0
+    avg_nmult = float(np.mean(notional_mult[filled])) if n_filled > 0 else 0.0
+    return {
+        'filled': filled,
+        't1_ms': t1_ms,
+        'net_pnl_bps': net_pnl_bps,
+        'net_r': net_r,
+        'pyramid_triggered': pyr_trig,
+        'leg2_filled': leg2_filled,
+        'notional_mult': notional_mult,
+        'sl_tp_tie': sl_tp_tie,
+        'risk_cap_breached': risk_breach,
+        'summary': {
+            'n_orders': int(n_ev),
+            'n_filled': n_filled,
+            'fill_rate_pct': round(fill_rate * 100.0, 2),
+            'pyramid_triggered_pct': round(pyr_pct, 2),
+            'leg2_filled_pct': round(leg2_pct, 2),
+            'avg_notional_mult': round(avg_nmult, 3),
+            'ev_filled_bps': round(ev_filled, 4),
+            'ev_unc_bps': round(fill_rate * ev_filled, 4),
+            'sl_tp_ties': int(np.sum(sl_tp_tie)),
+            'risk_cap_breaches': int(np.sum(risk_breach)),
+        },
+    }
+
+
 def apply_non_overlapping_symbol_lock(
     df_events: Any,
     mask: Sequence[bool] | np.ndarray,
