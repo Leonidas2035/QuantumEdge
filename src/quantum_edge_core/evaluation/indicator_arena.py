@@ -1269,7 +1269,14 @@ def run_orthogonal_feature_selection(
         "max_abs_spearman": round(max_abs_rho, 4),
         "max_vif": round(max_vif, 4),
         "ev_unc_delta_by_feature": ev_delta_by_feature,
-        "passes_ag05": bool(max_abs_rho < 0.75 and (max_vif < 5.0 if dedup_selected else True)),
+        "failure_reason": (
+            "ZERO_CLUSTERS_PASSED_CMDA_THRESHOLD"
+            if len(dedup_selected) == 0
+            else ("INSUFFICIENT_SELECTED_FEATURES_LT_2" if len(dedup_selected) < 2 else None)
+        ),
+        "passes_ag05": bool(
+            len(dedup_selected) >= 2 and max_abs_rho < 0.75 and max_vif < 5.0
+        ),
     }
 
 
@@ -1798,7 +1805,7 @@ def evaluate_calibrators_on_blind(
     oof_ll_iso = murphy_brier_decomposition(y_oof, p_oof_iso)["logloss"]
 
     isotonic_eligible = bool(n_eff_cal is not None and float(n_eff_cal) >= 1500.0)
-    if isotonic_eligible and oof_ll_iso < oof_ll_beta:
+    if isotonic_eligible and oof_ll_iso < oof_ll_beta - 0.005:
         selected = "isotonic"
         sel_metrics = iso_metrics
     else:

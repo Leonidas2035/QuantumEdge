@@ -568,6 +568,540 @@ def summarize_queue_2tick_batch(outcomes: Sequence[Mapping[str, Any]]) -> dict[s
     )
 
 
+try:
+    from numba import njit as _numba_njit, prange as _numba_prange
+except Exception:  # pragma: no cover - fallback when numba is unavailable
+    def _numba_njit(*_args, **_kwargs):
+        def _wrap(fn):
+            return fn
+        return _wrap
+
+    _numba_prange = range
+
+
+_EXIT_REASON_NAMES: tuple[str, ...] = ('TTL_EXPIRED', 'TIME_STOP', 'LIQUIDATION', 'SL', 'TP')
+
+
+@_numba_njit(parallel=True, nogil=True)
+def _queue_2tick_conserv_kernel(
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    mark_high_1m: np.ndarray,
+    mark_low_1m: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    limit_prices: np.ndarray,
+    sl_prices: np.ndarray,
+    tp_prices: np.ndarray,
+    qtys: np.ndarray,
+    margins_vst: np.ndarray,
+    liq_prices: np.ndarray,
+    risk_budgets_vst: np.ndarray,
+    tick_size: float,
+    spread_bps: float,
+    k_vol: float,
+    ttl_minutes: int,
+    t_max_minutes: int,
+    max_risk_ceiling_vst: float,
+):
+    n_ev = len(start_idx_1m)
+    n_bars = len(ts_1m)
+    n_fund = len(funding_ts)
+
+    filled_out = np.zeros(n_ev, dtype=np.bool_)
+    fill_idx_out = np.full(n_ev, -1, dtype=np.int64)
+    exit_idx_out = np.full(n_ev, -1, dtype=np.int64)
+    t1_ms_out = np.zeros(n_ev, dtype=np.int64)
+    reason_out = np.zeros(n_ev, dtype=np.int8)  # 0=TTL,1=TIME_STOP,2=LIQ,3=SL,4=TP
+    net_pnl_bps_out = np.zeros(n_ev, dtype=np.float64)
+    net_r_out = np.zeros(n_ev, dtype=np.float64)
+    gross_pnl_bps_out = np.zeros(n_ev, dtype=np.float64)
+    mfe_bps_out = np.zeros(n_ev, dtype=np.float64)
+    mae_bps_out = np.zeros(n_ev, dtype=np.float64)
+    ev_15m_bps_out = np.zeros(n_ev, dtype=np.float64)
+    sl_tp_tie_out = np.zeros(n_ev, dtype=np.int64)
+    risk_breach_out = np.zeros(n_ev, dtype=np.bool_)
+
+    ttl_ms = int(ttl_minutes) * 60_000
+    t_max = max(1, int(t_max_minutes))
+
+    for e in _numba_prange(n_ev):
+        s_idx = int(start_idx_1m[e])
+        t0 = int(t0_ms[e])
+        qty = float(qtys[e])
+        lp = float(limit_prices[e])
+        if s_idx < 0 or s_idx >= n_bars or qty <= 0.0 or lp <= 0.0:
+            t1_ms_out[e] = t0 + ttl_ms
+            continue
+
+        sign = 1.0 if sides[e] > 0 else -1.0
+        med_v = float(median_60m_vol_1m[s_idx])
+        if med_v <= 0.0:
+            med_v = 1.0
+        q_ahead = 0.65 * 0.25 * med_v
+
+        fill_i = -1
+        ttl_end = t0 + ttl_ms
+        for i in range(s_idx, n_bars):
+            if ts_1m[i] >= ttl_end:
+                break
+            if sign > 0.0:
+                two_tick = low_1m[i] <= lp - 2.0 * tick_size
+                one_tick = low_1m[i] <= lp - tick_size
+                touched = low_1m[i] <= lp
+            else:
+                two_tick = high_1m[i] >= lp + 2.0 * tick_size
+                one_tick = high_1m[i] >= lp + tick_size
+                touched = high_1m[i] >= lp
+            if two_tick:
+                fill_i = i
+                break
+            if one_tick:
+                v_eff = 0.45 * vol_1m[i]
+                if v_eff >= q_ahead + qty:
+                    fill_i = i
+                    break
+                q_ahead -= v_eff
+            elif touched:
+                v_eff = 0.12 * vol_1m[i]
+                if v_eff >= q_ahead + qty:
+                    fill_i = i
+                    break
+                q_ahead -= v_eff
+
+        if fill_i < 0:
+            idx_15 = s_idx + 15
+            if idx_15 >= n_bars:
+                idx_15 = n_bars - 1
+            ev_15m_bps_out[e] = sign * (close_1m[idx_15] - lp) / lp * 10_000.0
+            t1_ms_out[e] = ttl_end
+            reason_out[e] = 0
+            continue
+
+        filled_out[e] = True
+        fill_idx_out[e] = fill_i
+        fill_ts = ts_1m[fill_i]
+        notional = qty * lp
+        sl_p = float(sl_prices[e])
+        tp_p = float(tp_prices[e])
+        liq_p = float(liq_prices[e])
+        margin_v = float(margins_vst[e])
+        risk_b = float(risk_budgets_vst[e])
+
+        end_i = fill_i + t_max
+        if end_i >= n_bars:
+            end_i = n_bars - 1
+
+        reason = 1  # TIME_STOP
+        ex_i = end_i
+        ex_slip = 0.5 * spread_bps
+        ex_p = close_1m[end_i] * (1.0 - sign * ex_slip / 10_000.0)
+        tp_maker = False
+        tie_cnt = 0
+        mfe = 0.0
+        mae = 0.0
+
+        for idx in range(fill_i, end_i + 1):
+            lo = low_1m[idx]
+            hi = high_1m[idx]
+            m_lo = mark_low_1m[idx]
+            m_hi = mark_high_1m[idx]
+            fav = hi if sign > 0.0 else lo
+            unfav = lo if sign > 0.0 else hi
+            mfe_c = sign * (fav - lp) / lp * 10_000.0
+            mae_c = -sign * (unfav - lp) / lp * 10_000.0
+            if mfe_c > mfe:
+                mfe = mfe_c
+            if mae_c > mae:
+                mae = mae_c
+
+            liquidated = (m_lo <= liq_p) if sign > 0.0 else (m_hi >= liq_p)
+            sl_hit = (m_lo <= sl_p or lo <= sl_p) if sign > 0.0 else (m_hi >= sl_p or hi >= sl_p)
+            tp_hit = (idx > fill_i) and ((hi >= tp_p) if sign > 0.0 else (lo <= tp_p))
+
+            if liquidated:
+                reason = 2
+                ex_p = liq_p
+                ex_i = idx
+                break
+            if sl_hit:
+                if tp_hit:
+                    tie_cnt += 1
+                reason = 3
+                c_b = close_1m[idx]
+                if c_b < 1e-12:
+                    c_b = 1e-12
+                vol_b = (hi - lo) / c_b * 10_000.0
+                ex_slip = 0.5 * spread_bps + k_vol * vol_b
+                ex_p = sl_p * (1.0 - sign * ex_slip / 10_000.0)
+                ex_i = idx
+                break
+            if tp_hit:
+                reason = 4
+                ex_p = tp_p
+                ex_i = idx
+                tp_maker = True
+                break
+
+        exit_idx_out[e] = ex_i
+        exit_ts = ts_1m[ex_i]
+        t1_ms_out[e] = exit_ts
+        reason_out[e] = reason
+        sl_tp_tie_out[e] = tie_cnt
+        mfe_bps_out[e] = mfe
+        mae_bps_out[e] = mae
+
+        # Binary search funding events inside [fill_ts, exit_ts]
+        funding_cost = 0.0
+        if n_fund > 0:
+            lo_f = 0
+            hi_f = n_fund
+            while lo_f < hi_f:
+                mid = (lo_f + hi_f) // 2
+                if funding_ts[mid] < fill_ts:
+                    lo_f = mid + 1
+                else:
+                    hi_f = mid
+            k_f = lo_f
+            while k_f < n_fund and funding_ts[k_f] <= exit_ts:
+                funding_cost += sign * notional * funding_rate[k_f]
+                k_f += 1
+
+        entry_fee = notional * 2.0 / 10_000.0
+        exit_fee_bps = 2.0 if tp_maker else 5.0
+        exit_fee = qty * ex_p * exit_fee_bps / 10_000.0
+        gross = sign * qty * (ex_p - lp)
+        net = -margin_v if reason == 2 else (gross - entry_fee - exit_fee - funding_cost)
+
+        denom_not = notional if notional > 1e-9 else 1e-9
+        denom_rb = risk_b if risk_b > 1e-6 else 1e-6
+        gross_pnl_bps_out[e] = gross / denom_not * 10_000.0
+        net_pnl_bps_out[e] = net / denom_not * 10_000.0
+        net_r_out[e] = net / denom_rb
+        risk_breach_out[e] = (reason == 3 and -net > max_risk_ceiling_vst)
+
+        idx_15 = fill_i + 15
+        if idx_15 >= n_bars:
+            idx_15 = n_bars - 1
+        ev_15m_bps_out[e] = sign * (close_1m[idx_15] - lp) / lp * 10_000.0
+
+    return (
+        filled_out,
+        fill_idx_out,
+        exit_idx_out,
+        t1_ms_out,
+        reason_out,
+        net_pnl_bps_out,
+        net_r_out,
+        gross_pnl_bps_out,
+        mfe_bps_out,
+        mae_bps_out,
+        ev_15m_bps_out,
+        sl_tp_tie_out,
+        risk_breach_out,
+    )
+
+
+def build_passive_brackets_and_sizing(
+    venue: VenueProfile,
+    symbol: str,
+    px: float,
+    atr_bps: float,
+    side: Literal['LONG', 'SHORT'],
+    *,
+    passive_offset_bps: float = 6.0,
+    tp_mult: float = 2.0,
+    k_atr: float = 1.25,
+    risk_budget_vst: float = 32.5,
+    spread_override_bps: float | None = None,
+) -> dict[str, float | int]:
+    """DR v3.0 Section 2.1-2.3 passive LIMIT entry, 1R fixed-risk sizing & safe leverage."""
+    spec = venue.get_spec(symbol)
+    venue_spread = float(spread_override_bps) if spread_override_bps is not None else float(spec.typical_spread_bps)
+    sign = 1.0 if side == 'LONG' else -1.0
+    limit_price = float(px) * (1.0 - sign * float(passive_offset_bps) / 10_000.0)
+    min_sl_bps = max(25.0, 1.8 * venue_spread)
+    sl_bps = max(min_sl_bps, float(k_atr) * max(float(atr_bps), 1.0))
+    tp_bps = sl_bps * float(tp_mult)
+    sl_price = limit_price * (1.0 - sign * sl_bps / 10_000.0)
+    tp_price = limit_price * (1.0 + sign * tp_bps / 10_000.0)
+
+    leverage = int(
+        venue.max_safe_leverage_for_sl(
+            symbol, side, sl_bps / 10_000.0, safety_factor=0.75, max_leverage_cap=50
+        )
+    )
+    lose_cost_bps = 2.0 + 5.0 + 0.5 * venue_spread
+    notional = float(risk_budget_vst) / max((sl_bps + lose_cost_bps) / 10_000.0, 1e-6)
+    qty = float(venue.quantize_qty(symbol, notional / max(limit_price, 1e-12)))
+    eff_notional = qty * limit_price
+    margin_vst = max(eff_notional / float(max(leverage, 1)), 1.0)
+    liq_price, _, _ = venue.calc_isolated_liquidation(
+        symbol, side, limit_price, leverage, isolated_margin_vst=margin_vst, qty=qty
+    )
+    return {
+        'limit_price': limit_price,
+        'sl_price': sl_price,
+        'tp_price': tp_price,
+        'sl_bps': sl_bps,
+        'tp_bps': tp_bps,
+        'leverage': leverage,
+        'qty': qty,
+        'margin_vst': margin_vst,
+        'liq_price': float(liq_price),
+        'risk_budget_vst': float(risk_budget_vst),
+    }
+
+
+def simulate_queue_2tick_conserv_batch(
+    *,
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    mark_high_1m: np.ndarray,
+    mark_low_1m: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    limit_prices: np.ndarray,
+    sl_prices: np.ndarray,
+    tp_prices: np.ndarray,
+    qtys: np.ndarray,
+    margins_vst: np.ndarray,
+    liq_prices: np.ndarray,
+    risk_budgets_vst: np.ndarray,
+    tick_size: float,
+    spread_bps: float,
+    k_vol: float,
+    ttl_minutes: int = 20,
+    t_max_minutes: int = 240,
+    max_risk_ceiling_vst: float = 42.0,
+) -> dict[str, Any]:
+    """Vectorized/Numba batch 1m QUEUE_2TICK_CONSERV Triple-Barrier engine."""
+    (
+        filled,
+        fill_idx,
+        exit_idx,
+        t1_ms,
+        reason_code,
+        net_pnl_bps,
+        net_r,
+        gross_pnl_bps,
+        mfe_bps,
+        mae_bps,
+        ev_15m_bps,
+        sl_tp_tie,
+        risk_breach,
+    ) = _queue_2tick_conserv_kernel(
+        np.ascontiguousarray(ts_1m, dtype=np.int64),
+        np.ascontiguousarray(high_1m, dtype=np.float64),
+        np.ascontiguousarray(low_1m, dtype=np.float64),
+        np.ascontiguousarray(close_1m, dtype=np.float64),
+        np.ascontiguousarray(vol_1m, dtype=np.float64),
+        np.ascontiguousarray(mark_high_1m, dtype=np.float64),
+        np.ascontiguousarray(mark_low_1m, dtype=np.float64),
+        np.ascontiguousarray(funding_ts, dtype=np.int64),
+        np.ascontiguousarray(funding_rate, dtype=np.float64),
+        np.ascontiguousarray(median_60m_vol_1m, dtype=np.float64),
+        np.ascontiguousarray(start_idx_1m, dtype=np.int64),
+        np.ascontiguousarray(t0_ms, dtype=np.int64),
+        np.ascontiguousarray(sides, dtype=np.int8),
+        np.ascontiguousarray(limit_prices, dtype=np.float64),
+        np.ascontiguousarray(sl_prices, dtype=np.float64),
+        np.ascontiguousarray(tp_prices, dtype=np.float64),
+        np.ascontiguousarray(qtys, dtype=np.float64),
+        np.ascontiguousarray(margins_vst, dtype=np.float64),
+        np.ascontiguousarray(liq_prices, dtype=np.float64),
+        np.ascontiguousarray(risk_budgets_vst, dtype=np.float64),
+        float(tick_size),
+        float(spread_bps),
+        float(k_vol),
+        int(ttl_minutes),
+        int(t_max_minutes),
+        float(max_risk_ceiling_vst),
+    )
+
+    n_ev = len(filled)
+    n_filled = int(np.sum(filled))
+    n_unfilled = n_ev - n_filled
+    fill_rate = float(n_filled) / float(max(n_ev, 1))
+    ev_filled = float(np.mean(net_pnl_bps[filled])) if n_filled > 0 else 0.0
+    ev_filled_15m = float(np.mean(ev_15m_bps[filled])) if n_filled > 0 else 0.0
+    ev_unfilled_15m = float(np.mean(ev_15m_bps[~filled])) if n_unfilled > 0 else 0.0
+    summary = {
+        'n_orders': int(n_ev),
+        'n_filled': n_filled,
+        'n_unfilled': n_unfilled,
+        'fill_rate_pct': round(fill_rate * 100.0, 2),
+        'ev_filled_bps': round(ev_filled, 4),
+        'ev_filled_15m_bps': round(ev_filled_15m, 4),
+        'ev_unfilled_15m_bps': round(ev_unfilled_15m, 4),
+        'as_gap_15m_bps': round(ev_filled_15m - ev_unfilled_15m, 4),
+        'ev_unc_bps': round(fill_rate * ev_filled, 4),
+        'sl_tp_ties': int(np.sum(sl_tp_tie)),
+        'risk_cap_breaches': int(np.sum(risk_breach)),
+    }
+    return {
+        'filled': filled,
+        'fill_idx_1m': fill_idx,
+        'exit_idx_1m': exit_idx,
+        't1_ms': t1_ms,
+        'exit_reason_code': reason_code,
+        'exit_reason_names': _EXIT_REASON_NAMES,
+        'net_pnl_bps': net_pnl_bps,
+        'net_r': net_r,
+        'gross_pnl_bps': gross_pnl_bps,
+        'mfe_bps': mfe_bps,
+        'mae_bps': mae_bps,
+        'ev_15m_bps': ev_15m_bps,
+        'sl_tp_tie': sl_tp_tie,
+        'risk_cap_breached': risk_breach,
+        'summary': summary,
+    }
+
+
+def simulate_xrp_dyndca_grid_1m(
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    regimes_1m: Sequence[str] | np.ndarray,
+    *,
+    cycle_bars: int = 1440,
+    base_margin_vst: float = 120.0,
+    leverage: float = 20.0,
+    capital_cap_vst: float = 2500.0,
+    grid_step_bps: float = 45.0,
+    tp_target_vst: float = 12.0,
+    adverse_stop_dd_vst: float = 220.0,
+    maker_fee_bps: float = 2.0,
+) -> dict[str, Any]:
+    """Real causal 1m Variant-A 4-level maker grid simulator for isolated XRPUSDT DynDCA.
+
+    Runs two genuine backtests on identical XRPUSDT 1m bars:
+      1. Baseline (Unfiltered): opens L1..L4 across all 4 regimes.
+      2. Regime-Gated: caps/pauses counter-trend averaging to L1 during causal TREND_DOWN/VOL_SHOCK
+         while keeping full L1..L4 active in RANGE_CHOP and TREND_UP.
+    """
+    h = np.asarray(high_1m, dtype=np.float64)
+    l = np.asarray(low_1m, dtype=np.float64)
+    c = np.asarray(close_1m, dtype=np.float64)
+    regs = np.asarray(regimes_1m, dtype=object)
+    n = len(c)
+    if n < 60:
+        return evaluate_xrp_dyndca_regime_gate([], [])
+
+    step_bars = max(60, min(int(cycle_bars), n))
+
+    def _run_mode(gated: bool) -> list[dict[str, Any]]:
+        cycles: list[dict[str, Any]] = []
+        for start in range(0, n - 30, step_bars):
+            end = min(n, start + step_bars)
+            # Majority causal regime at cycle start/span
+            reg_slice = regs[start:end]
+            vals, cnts = np.unique(reg_slice, return_counts=True)
+            dom_regime = str(vals[int(np.argmax(cnts))])
+
+            qty = 0.0
+            avg_px = 0.0
+            used_margin = 0.0
+            next_level = 0
+            anchor_px = float(c[start])
+            grid_rev = 0.0
+            max_dd = 0.0
+            max_lock_debt = 0.0
+            n_tp = 0
+
+            for i in range(start, end):
+                cur_reg = str(regs[i])
+                max_levels = 0 if (gated and cur_reg in ('TREND_DOWN', 'VOL_SHOCK')) else 4
+
+                # Check entry levels L1..L4 (passive maker buys on dips from anchor)
+                while next_level < max_levels and used_margin + base_margin_vst <= capital_cap_vst:
+                    lvl_px = anchor_px * (1.0 - (next_level * float(grid_step_bps)) / 10_000.0)
+                    if l[i] <= lvl_px:
+                        add_notional = base_margin_vst * leverage
+                        add_qty = add_notional / max(lvl_px, 1e-12)
+                        fee = add_notional * maker_fee_bps / 10_000.0
+                        total_cost = qty * avg_px + add_qty * lvl_px
+                        qty += add_qty
+                        avg_px = total_cost / max(qty, 1e-12)
+                        used_margin += base_margin_vst
+                        grid_rev -= fee
+                        next_level += 1
+                    else:
+                        break
+
+                if qty > 0.0:
+                    # Mark-to-market adverse drawdown on bar low
+                    unrl_low = qty * (l[i] - avg_px)
+                    if unrl_low < 0.0:
+                        dd_now = -unrl_low
+                        if dd_now > max_dd:
+                            max_dd = dd_now
+                        if next_level >= 2 and dd_now > max_lock_debt:
+                            max_lock_debt = dd_now
+
+                    # Check maker TP target on bar high
+                    notional_now = qty * avg_px
+                    tp_px = avg_px + (tp_target_vst + notional_now * maker_fee_bps / 10_000.0) / max(qty, 1e-12)
+                    if h[i] >= tp_px:
+                        gross = qty * (tp_px - avg_px)
+                        fee_out = qty * tp_px * maker_fee_bps / 10_000.0
+                        grid_rev += gross - fee_out
+                        n_tp += 1
+                        # Reset cycle grid at current close
+                        qty = 0.0
+                        avg_px = 0.0
+                        used_margin = 0.0
+                        next_level = 0
+                        anchor_px = float(c[i])
+                    elif -unrl_low >= adverse_stop_dd_vst:
+                        # Adverse hedge / protection cut
+                        loss = -unrl_low + notional_now * 5.0 / 10_000.0
+                        if loss > max_dd:
+                            max_dd = loss
+                        qty = 0.0
+                        avg_px = 0.0
+                        used_margin = 0.0
+                        next_level = 0
+                        anchor_px = float(c[i])
+
+            cycles.append(
+                {
+                    'regime': dom_regime,
+                    'dd_vst': round(max_dd, 4),
+                    'lock_debt_vst': round(max_lock_debt, 4),
+                    'grid_revenue_vst': round(max(0.0, grid_rev), 4),
+                    'n_tp_fills': int(n_tp),
+                }
+            )
+        return cycles
+
+    base_cycles = _run_mode(gated=False)
+    gated_cycles = _run_mode(gated=True)
+    res = evaluate_xrp_dyndca_regime_gate(base_cycles, gated_cycles)
+    res['available'] = True
+    res['n_cycles'] = len(base_cycles)
+    res['baseline_total_tp_fills'] = int(sum(c['n_tp_fills'] for c in base_cycles))
+    res['gated_total_tp_fills'] = int(sum(c['n_tp_fills'] for c in gated_cycles))
+    res['baseline_max_dd_vst'] = round(max((c['dd_vst'] for c in base_cycles), default=0.0), 2)
+    res['gated_max_dd_vst'] = round(max((c['dd_vst'] for c in gated_cycles), default=0.0), 2)
+    return res
+
+
 def evaluate_xrp_dyndca_regime_gate(
     baseline_cycles: Sequence[Mapping[str, Any]],
     gated_cycles: Sequence[Mapping[str, Any]],

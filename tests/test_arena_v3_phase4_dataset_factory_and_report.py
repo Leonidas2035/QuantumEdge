@@ -309,6 +309,9 @@ def test_e2e_cli_arena_v3_no_na_and_real_metrics(tmp_path: Path) -> None:
     assert ds["numerical_faithfulness_errors"] == 0
     assert ds["blind_rows_exported"] == 0
     assert ds["local_llm_blind_gate"] == "PENDING_ORPO_TRAINING"
+    assert rep["acceptance_gates"]["gates"]["AG-09"] is False
+    assert ds["tabular_manifest"]["mean_concurrency"] != 3.0
+    assert isinstance(rep["execution_audit"]["by_venue"]["BINGX_MAINNET"]["as_gap_15m_bps"], float)
     assert (export_dir / "tabular_meta_v3.parquet").is_file()
     assert (export_dir / "sft_chatml_v3.jsonl").is_file()
     assert (export_dir / "orpo_pairs_v3.jsonl").is_file()
@@ -317,4 +320,156 @@ def test_e2e_cli_arena_v3_no_na_and_real_metrics(tmp_path: Path) -> None:
     md_text = Path(rep["md_path"]).read_text(encoding="utf-8")
     assert "N/A" not in md_text
     assert Path(rep["json_path"]).is_file()
+
+
+def test_batch_queue_2tick_matches_single_order_exact() -> None:
+    from quantum_edge_core.evaluation.model_arena import (
+        DualVenueExecutionSimulator,
+        SimulatedOrderInputV3,
+        simulate_queue_2tick_conserv_batch,
+        summarize_queue_2tick_batch,
+    )
+    from quantum_edge_core.execution.venue_profile import build_venue_profile
+
+    sim = DualVenueExecutionSimulator()
+    venue = build_venue_profile("BINGX_MAINNET")
+    spec = venue.get_spec("BNBUSDT")
+    tick = float(spec.tick_size)
+    spread = float(spec.typical_spread_bps)
+
+    # 300 1m bars with clear dip (fill), funding boundary, and rally/drop scenarios
+    n_bars = 300
+    t_base = 1_760_000_000_000
+    ts = t_base + np.arange(n_bars, dtype=np.int64) * 60_000
+    close = np.full(n_bars, 600.0, dtype=np.float64)
+    high = np.full(n_bars, 600.5, dtype=np.float64)
+    low = np.full(n_bars, 599.5, dtype=np.float64)
+    vol = np.full(n_bars, 100.0, dtype=np.float64)
+    # Event 0 (start=0, LONG limit=599.0): dips to 598.8 at bar 2 (2-tick fill), hits TP=605.0 at bar 10
+    low[2] = 598.8
+    close[10:85] = 605.0
+    high[10:85] = 605.5
+    low[10:85] = 604.5
+    # Event 1 (start=40, LONG limit=590.0): never fills (stays ~605) -> unfilled!
+    # Event 2 (start=80, LONG limit=604.0): dips to 603.8 at bar 82 (fill), SL=600.0 & TP=608.0 TIE at bar 85 -> SL wins!
+    low[82] = 603.8
+    close[85:] = 601.0
+    high[85:] = 601.5
+    low[85:] = 600.5
+    low[85] = 599.5
+    high[85] = 609.0
+
+    m_high = high.copy()
+    m_low = low.copy()
+    med_vol = np.full(n_bars, 100.0, dtype=np.float64)
+    f_ts = np.array([ts[5]], dtype=np.int64)
+    f_rt = np.array([0.0001], dtype=np.float64)
+
+    orders = [
+        SimulatedOrderInputV3(
+            order_id="o0", window_id="w0", symbol="BNBUSDT", side="LONG", order_type="LIMIT",
+            limit_price=599.0, sl_price=595.0, tp_price=605.0, margin_vst=200.0, leverage=10,
+            risk_budget_vst=32.5, t0_ms=int(ts[0]), ttl_minutes=20,
+        ),
+        SimulatedOrderInputV3(
+            order_id="o1", window_id="w1", symbol="BNBUSDT", side="LONG", order_type="LIMIT",
+            limit_price=590.0, sl_price=585.0, tp_price=600.0, margin_vst=200.0, leverage=10,
+            risk_budget_vst=32.5, t0_ms=int(ts[40]), ttl_minutes=20,
+        ),
+        SimulatedOrderInputV3(
+            order_id="o2", window_id="w2", symbol="BNBUSDT", side="LONG", order_type="LIMIT",
+            limit_price=604.0, sl_price=600.0, tp_price=608.0, margin_vst=200.0, leverage=10,
+            risk_budget_vst=32.5, t0_ms=int(ts[80]), ttl_minutes=20,
+        ),
+    ]
+    starts = np.array([0, 40, 80], dtype=np.int64)
+
+    single_outs = []
+    for o, s_i in zip(orders, starts):
+        bars = [
+            {"ts": int(ts[k]), "open": float(close[k]), "high": float(high[k]), "low": float(low[k]),
+             "close": float(close[k]), "volume": float(vol[k]), "mark_high": float(m_high[k]), "mark_low": float(m_low[k])}
+            for k in range(int(s_i), n_bars)
+        ]
+        single_outs.append(
+            sim.simulate_queue_2tick_conserv(
+                o, bars, [(int(f_ts[0]), float(f_rt[0]))],
+                venue_mode="BINGX_MAINNET", median_60m_vol_1m=100.0, t_max_minutes=240,
+            )
+        )
+    single_sum = summarize_queue_2tick_batch(single_outs)
+
+    qtys = np.array([venue.quantize_qty("BNBUSDT", o.margin_vst * o.leverage / o.limit_price) for o in orders], dtype=np.float64)
+    liqs = np.array([
+        venue.calc_isolated_liquidation("BNBUSDT", o.side, o.limit_price, o.leverage, isolated_margin_vst=o.margin_vst, qty=q)[0]
+        for o, q in zip(orders, qtys)
+    ], dtype=np.float64)
+
+    batch = simulate_queue_2tick_conserv_batch(
+        ts_1m=ts, high_1m=high, low_1m=low, close_1m=close, vol_1m=vol,
+        mark_high_1m=m_high, mark_low_1m=m_low, funding_ts=f_ts, funding_rate=f_rt,
+        median_60m_vol_1m=med_vol, start_idx_1m=starts,
+        t0_ms=np.array([o.t0_ms for o in orders], dtype=np.int64),
+        sides=np.array([1, 1, 1], dtype=np.int8),
+        limit_prices=np.array([o.limit_price for o in orders], dtype=np.float64),
+        sl_prices=np.array([o.sl_price for o in orders], dtype=np.float64),
+        tp_prices=np.array([o.tp_price for o in orders], dtype=np.float64),
+        qtys=qtys, margins_vst=np.array([o.margin_vst for o in orders], dtype=np.float64),
+        liq_prices=liqs, risk_budgets_vst=np.array([o.risk_budget_vst for o in orders], dtype=np.float64),
+        tick_size=tick, spread_bps=spread, k_vol=0.10, ttl_minutes=20, t_max_minutes=240,
+    )
+
+    for idx, so in enumerate(single_outs):
+        assert bool(batch["filled"][idx]) is bool(so["filled"])
+        assert abs(float(batch["net_pnl_bps"][idx]) - float(so["net_pnl_bps"])) < 1e-3
+        assert abs(float(batch["ev_15m_bps"][idx]) - float(so["ev_15m_bps"])) < 1e-3
+        assert int(batch["sl_tp_tie"][idx]) == int(so["sl_tp_ties"])
+    assert batch["summary"]["as_gap_15m_bps"] == single_sum["as_gap_15m_bps"]
+    assert batch["summary"]["ev_unc_bps"] == single_sum["ev_unc_bps"]
+    assert batch["summary"]["sl_tp_ties"] == 1
+    assert batch["t1_ms"][1] == int(ts[40]) + 20 * 60_000
+
+
+def test_real_xrp_dyndca_grid_1m_no_hardcoded_stub() -> None:
+    from quantum_edge_core.evaluation.model_arena import simulate_xrp_dyndca_grid_1m
+
+    n = 3000
+    ts = 1_760_000_000_000 + np.arange(n, dtype=np.int64) * 60_000
+    # First half: oscillating RANGE_CHOP; second half: sharp TREND_DOWN dump
+    t = np.arange(n, dtype=np.float64)
+    c = np.where(t < 1500, 0.80 + 0.006 * np.sin(t * 0.15), 0.80 - 0.00012 * (t - 1500))
+    h = c + 0.003
+    l = c - 0.003
+    regs = np.where(t < 1500, "RANGE_CHOP", "TREND_DOWN")
+
+    res = simulate_xrp_dyndca_grid_1m(ts, h, l, c, regs, cycle_bars=750)
+    assert res["available"] is True
+    assert res["n_cycles"] >= 3
+    # Gated grid must strictly retain RANGE_CHOP turnover and reduce TREND_DOWN drawdown
+    assert res["range_chop_revenue_retention_pct"] >= 99.0
+    assert res["trend_shock_dd_change_pct"] < 0.0
+    # Must NOT be the deleted hardcoded -45.0% / 92.0% stub values
+    assert res["range_chop_revenue_retention_pct"] != 92.0
+    assert res["trend_shock_dd_change_pct"] != -45.0
+
+
+def test_strict_ag05_empty_and_no_proxy_or_ic_sign_leak() -> None:
+    from quantum_edge_core.evaluation.indicator_arena import run_orthogonal_feature_selection
+
+    rng = np.random.default_rng(7)
+    n = 240
+    df_noise = pd.DataFrame({f"n{i}": rng.normal(size=n) for i in range(6)})
+    y_noise = rng.integers(0, 2, size=n)
+    t0 = np.arange(n, dtype=np.int64) * 900_000
+    t1 = t0 + 900_000
+    res = run_orthogonal_feature_selection(df_noise, y_noise, t0, t1, random_state=42)
+    if len(res["selected_features"]) < 2:
+        assert res["passes_ag05"] is False
+        assert res["failure_reason"] is not None
+
+    # Verify zero _strat_ret proxy and zero full-Dev ic_sign leak in run_indicator_arena.py
+    src = Path("tools/run_indicator_arena.py").read_text(encoding="utf-8")
+    assert "def _strat_ret(" not in src
+    assert "ic_sign =" not in src
+
 
