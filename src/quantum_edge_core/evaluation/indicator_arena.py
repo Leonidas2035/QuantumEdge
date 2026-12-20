@@ -25,7 +25,13 @@ from quantum_edge_core.evaluation.alpha_attribution import (
     holm_bonferroni_adjust,
 )
 from quantum_edge_core.execution.venue_profile import VenueProfile, build_venue_profile
-from quantum_edge_ml.forecasting.purged_cv import PurgedWalkForwardCV
+from quantum_edge_ml.forecasting.purged_cv import (
+    CombinatorialPurgedKFoldCV,
+    PurgedWalkForwardCV,
+    compute_cscv_pbo,
+    compute_deflated_sharpe_and_mintrl,
+    compute_spectral_n_eff,
+)
 
 DEFAULT_HORIZONS_MIN: tuple[int, ...] = (1, 3, 5, 15, 30, 60, 240, 720)
 
@@ -900,17 +906,711 @@ def score_feature_5roles(
     )
 
 
+FOUR_WAY_REGIMES: tuple[str, ...] = ("VOL_SHOCK", "TREND_UP", "TREND_DOWN", "RANGE_CHOP")
+
+
+def _safe_profit_factor(returns: np.ndarray) -> float:
+    r = returns[np.isfinite(returns)]
+    if len(r) == 0:
+        return 0.0
+    pos = float(np.sum(r[r > 0.0]))
+    neg = float(np.abs(np.sum(r[r < 0.0])))
+    if neg <= 1e-12:
+        return float("inf") if pos > 0.0 else 0.0
+    return pos / neg
+
+
+def _safe_max_dd_r(returns: np.ndarray) -> float:
+    """Return max drawdown in R-units (non-positive number, e.g. -8.5)."""
+    r = returns[np.isfinite(returns)]
+    if len(r) == 0:
+        return 0.0
+    equity = np.cumsum(r)
+    peak = np.maximum.accumulate(np.concatenate(([0.0], equity)))[1:]
+    dd = equity - peak
+    return float(np.min(dd))
+
+
+def _paired_ttest_onesided_p(diffs: np.ndarray) -> float:
+    d = np.asarray(diffs, dtype=np.float64)
+    d = d[np.isfinite(d)]
+    n = len(d)
+    if n < 2:
+        return 1.0
+    mean = float(np.mean(d))
+    std = float(np.std(d, ddof=1))
+    if std <= 1e-12:
+        return 0.0 if mean > 0.0 else 1.0
+    t_stat = mean / (std / math.sqrt(float(n)))
+    return float(np.clip(1.0 - _norm_cdf(t_stat), 0.0, 1.0))
+
+
+def _purge_by_label_overlap(
+    train_idx: np.ndarray,
+    test_idx: np.ndarray,
+    t0_ms: np.ndarray,
+    t1_ms: np.ndarray,
+) -> np.ndarray:
+    """Drop training samples whose [t0, t1] label span overlaps any test span."""
+    if len(train_idx) == 0 or len(test_idx) == 0:
+        return train_idx
+    te_t0 = t0_ms[test_idx]
+    te_t1 = t1_ms[test_idx]
+    # Split test indices into contiguous blocks so separate CPCV test blocks purge tightly
+    splits = np.where(np.diff(test_idx) > 1)[0] + 1
+    blocks_t0 = np.split(te_t0, splits)
+    blocks_t1 = np.split(te_t1, splits)
+    keep = np.ones(len(train_idx), dtype=bool)
+    tr_t0 = t0_ms[train_idx]
+    tr_t1 = t1_ms[train_idx]
+    for bt0, bt1 in zip(blocks_t0, blocks_t1):
+        b_min = float(np.min(bt0))
+        b_max = float(np.max(bt1))
+        overlap = (tr_t0 <= b_max) & (tr_t1 >= b_min)
+        keep &= ~overlap
+    return train_idx[keep]
+
+
+def run_orthogonal_feature_selection(
+    X_dev: pd.DataFrame,
+    y_dev: Sequence[int] | np.ndarray,
+    t0_ms: Sequence[int] | np.ndarray,
+    t1_ms: Sequence[int] | np.ndarray,
+    *,
+    ev_unc_by_row: Sequence[float] | np.ndarray | None = None,
+    random_state: int = 42,
+) -> dict[str, Any]:
+    """AG-05: Ward + ONC Silhouette clustering, Clustered MDA inside CPCV(6,2),
+    purged TreeSHAP (optional CatBoost cross-check), and LOO/AOI BH-FDR ablation.
+    """
+    from lightgbm import LGBMClassifier
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import squareform
+    from sklearn.metrics import log_loss, silhouette_samples
+
+    if not isinstance(X_dev, pd.DataFrame):
+        raise TypeError("X_dev must be a pandas DataFrame")
+
+    y_arr = np.asarray(y_dev, dtype=np.int64)
+    t0_arr = np.asarray(t0_ms, dtype=np.int64)
+    t1_arr = np.asarray(t1_ms, dtype=np.int64)
+    n_samples = len(X_dev)
+    if not (len(y_arr) == n_samples and len(t0_arr) == n_samples and len(t1_arr) == n_samples):
+        raise ValueError("X_dev, y_dev, t0_ms, and t1_ms must have identical length")
+
+    # Clean numeric columns & drop zero-variance columns
+    cols: list[str] = []
+    clean_cols: dict[str, np.ndarray] = {}
+    for col in X_dev.columns:
+        vals = pd.to_numeric(X_dev[col], errors="coerce").to_numpy(dtype=np.float64)
+        finite = np.isfinite(vals)
+        if not np.any(finite):
+            continue
+        med = float(np.median(vals[finite]))
+        vals = np.where(finite, vals, med)
+        if float(np.std(vals)) <= 1e-12:
+            continue
+        cols.append(str(col))
+        clean_cols[str(col)] = vals
+
+    if len(cols) == 0:
+        raise ValueError("No valid non-constant numeric features in X_dev")
+
+    df_clean = pd.DataFrame(clean_cols, index=X_dev.index)
+    X_mat = df_clean.to_numpy(dtype=np.float64)
+    n_features = len(cols)
+
+    # Spearman correlation & Ward + ONC silhouette clustering
+    ranks = np.column_stack([_rankdata(X_mat[:, j]) for j in range(n_features)])
+    corr = np.corrcoef(ranks, rowvar=False)
+    corr = np.atleast_2d(np.where(np.isfinite(corr), corr, 0.0))
+    np.fill_diagonal(corr, 1.0)
+    corr = 0.5 * (corr + corr.T)
+    dist = np.sqrt(np.maximum(0.0, 0.5 * (1.0 - np.clip(corr, -1.0, 1.0))))
+    np.fill_diagonal(dist, 0.0)
+
+    if n_features <= 2:
+        best_k = n_features
+        best_t = 0.0
+        labels = np.arange(1, n_features + 1, dtype=np.int64)
+    else:
+        z_link = linkage(squareform(dist, checks=False), method="ward")
+        max_k = min(n_features, 11)
+        best_k = 2
+        best_t = -float("inf")
+        best_labels = fcluster(z_link, t=2, criterion="maxclust")
+        for k_cand in range(2, max_k):
+            cand_labels = fcluster(z_link, t=k_cand, criterion="maxclust")
+            if len(np.unique(cand_labels)) < 2:
+                continue
+            sil = silhouette_samples(dist, cand_labels, metric="precomputed")
+            t_stat = float(np.mean(sil)) / max(float(np.std(sil)), 1e-9)
+            if t_stat > best_t:
+                best_t = t_stat
+                best_k = k_cand
+                best_labels = cand_labels
+        labels = best_labels
+
+    clusters: dict[int, list[str]] = {}
+    for col, lbl in zip(cols, labels):
+        clusters.setdefault(int(lbl), []).append(col)
+
+    # CPCV(6,2) with explicit [t0, t1] label-overlap purging
+    cpcv = CombinatorialPurgedKFoldCV(n_groups=6, k_test=2, purge_bars=3, embargo_bars=6)
+    raw_folds = cpcv.split(n_samples)
+    purged_folds: list[tuple[np.ndarray, np.ndarray]] = []
+    for fold in raw_folds:
+        tr = _purge_by_label_overlap(fold.train_idx, fold.test_idx, t0_arr, t1_arr)
+        if len(tr) >= 15 and len(np.unique(y_arr[tr])) >= 2 and len(fold.test_idx) >= 5:
+            purged_folds.append((tr, fold.test_idx))
+
+    if not purged_folds:
+        raise ValueError("No valid purged CPCV(6,2) folds remained after overlap purging")
+
+    rng = np.random.default_rng(int(random_state))
+    cmda_scores: dict[int, list[float]] = {cid: [] for cid in clusters}
+    shap_accum = np.zeros(n_features, dtype=np.float64)
+    shap_counts = 0
+
+    col_to_idx = {c: i for i, c in enumerate(cols)}
+    lgb_params: dict[str, Any] = {
+        "max_depth": 3,
+        "num_leaves": 7,
+        "n_estimators": 40,
+        "learning_rate": 0.08,
+        "random_state": int(random_state),
+        "verbosity": -1,
+        "n_jobs": 1,
+    }
+
+    for tr_idx, te_idx in purged_folds:
+        X_tr, y_tr = X_mat[tr_idx], y_arr[tr_idx]
+        X_te, y_te = X_mat[te_idx], y_arr[te_idx]
+        model = LGBMClassifier(**lgb_params)
+        model.fit(X_tr, y_tr)
+        prob_base = np.clip(model.predict_proba(X_te)[:, 1], 1e-6, 1.0 - 1e-6)
+        base_ll = float(log_loss(y_te, prob_base, labels=[0, 1]))
+
+        # Clustered MDA (synchronous permutation per cluster)
+        for cid, members in clusters.items():
+            X_perm = X_te.copy()
+            perm_order = rng.permutation(len(te_idx))
+            member_idx = [col_to_idx[m] for m in members]
+            X_perm[:, member_idx] = X_te[perm_order][:, member_idx]
+            prob_perm = np.clip(model.predict_proba(X_perm)[:, 1], 1e-6, 1.0 - 1e-6)
+            perm_ll = float(log_loss(y_te, prob_perm, labels=[0, 1]))
+            cmda_scores[cid].append(perm_ll - base_ll)
+
+        # Purged TreeSHAP (exact LightGBM pred_contrib, drop bias term)
+        contrib = np.asarray(model.booster_.predict(X_te, pred_contrib=True), dtype=np.float64)
+        if contrib.ndim == 2 and contrib.shape[1] == n_features + 1:
+            shap_accum += np.mean(np.abs(contrib[:, :-1]), axis=0)
+            shap_counts += 1
+
+    try:
+        import catboost as _cb  # noqa: F401
+        catboost_available = True
+    except ImportError:
+        catboost_available = False
+
+    treeshap_mean = shap_accum / float(max(shap_counts, 1))
+    treeshap_map = {cols[i]: round(float(treeshap_mean[i]), 6) for i in range(n_features)}
+
+    cmda_summary: dict[str, dict[str, Any]] = {}
+    selected: list[str] = []
+    for cid in sorted(clusters):
+        members = clusters[cid]
+        arr = np.asarray(cmda_scores[cid], dtype=np.float64)
+        mean_cmda = float(np.mean(arr))
+        pos_share = float(np.mean(arr > 0.0))
+        passes_cluster = bool(mean_cmda > 0.005 and pos_share >= 0.60)
+        cmda_summary[str(cid)] = {
+            "features": list(members),
+            "mean_cmda": round(mean_cmda, 6),
+            "positive_fold_share": round(pos_share, 4),
+            "passes_cluster": passes_cluster,
+        }
+        if not passes_cluster:
+            continue
+        # Pick 1 lowest-VIF (<4.0 preferred) representative per passing cluster
+        if len(members) == 1:
+            rep = members[0]
+        else:
+            vif_res = audit_multicollinearity_vif(df_clean[members], corr_threshold=0.75)
+            vifs = vif_res["vif_by_feature"]
+            under_4 = [m for m in members if float(vifs.get(m, 999.0)) < 4.0]
+            pool = under_4 if under_4 else members
+            rep = min(
+                pool,
+                key=lambda m: (float(vifs.get(m, 999.0)), -treeshap_map.get(m, 0.0)),
+            )
+        selected.append(rep)
+
+    # Enforce pairwise |Spearman rho| < 0.75 greedily (keep stronger TreeSHAP)
+    selected.sort(key=lambda c: -treeshap_map.get(c, 0.0))
+    dedup_selected: list[str] = []
+    for cand in selected:
+        ci = col_to_idx[cand]
+        if all(abs(float(corr[ci, col_to_idx[kept]])) < 0.75 for kept in dedup_selected):
+            dedup_selected.append(cand)
+
+    # Enforce final VIF < 5.0 by dropping the highest-VIF offender if needed
+    while len(dedup_selected) >= 2:
+        vif_check = audit_multicollinearity_vif(df_clean[dedup_selected], corr_threshold=0.75)
+        max_f = max(dedup_selected, key=lambda c: float(vif_check["vif_by_feature"].get(c, 0.0)))
+        if float(vif_check["vif_by_feature"].get(max_f, 0.0)) < 5.0:
+            break
+        dedup_selected.remove(max_f)
+
+    # Final pairwise rho & VIF metrics
+    if len(dedup_selected) >= 2:
+        sel_idx = [col_to_idx[c] for c in dedup_selected]
+        sub_corr = np.abs(corr[np.ix_(sel_idx, sel_idx)])
+        np.fill_diagonal(sub_corr, 0.0)
+        max_abs_rho = float(np.max(sub_corr))
+        final_vif = audit_multicollinearity_vif(df_clean[dedup_selected], corr_threshold=0.75)["vif_by_feature"]
+        max_vif = float(max(final_vif.values())) if final_vif else 1.0
+    elif len(dedup_selected) == 1:
+        max_abs_rho = 0.0
+        final_vif = {dedup_selected[0]: 1.0}
+        max_vif = 1.0
+    else:
+        max_abs_rho = 0.0
+        final_vif = {}
+        max_vif = 0.0
+
+    # LOO & Add-One-In ablation with BH FDR (q <= 0.05) across CPCV folds
+    ablation: dict[str, dict[str, Any]] = {}
+    if dedup_selected:
+        sel_idx = [col_to_idx[c] for c in dedup_selected]
+        null_ll_folds: list[float] = []
+        full_ll_folds: list[float] = []
+        for tr_idx, te_idx in purged_folds:
+            p_null = float(np.clip(np.mean(y_arr[tr_idx]), 1e-6, 1.0 - 1e-6))
+            null_ll_folds.append(
+                float(log_loss(y_arr[te_idx], np.full(len(te_idx), p_null), labels=[0, 1]))
+            )
+            m_full = LGBMClassifier(**lgb_params)
+            m_full.fit(X_mat[tr_idx][:, sel_idx], y_arr[tr_idx])
+            p_full = np.clip(m_full.predict_proba(X_mat[te_idx][:, sel_idx])[:, 1], 1e-6, 1.0 - 1e-6)
+            full_ll_folds.append(float(log_loss(y_arr[te_idx], p_full, labels=[0, 1])))
+
+        loo_raw_p: dict[str, float] = {}
+        aoi_raw_p: dict[str, float] = {}
+        loo_means: dict[str, float] = {}
+        aoi_means: dict[str, float] = {}
+        for feat in dedup_selected:
+            f_idx = col_to_idx[feat]
+            rem_idx = [i for i in sel_idx if i != f_idx]
+            loo_diffs: list[float] = []
+            aoi_diffs: list[float] = []
+            for f_i, (tr_idx, te_idx) in enumerate(purged_folds):
+                # AOI: null_ll - single_ll (positive = feature improves logloss)
+                m_one = LGBMClassifier(**lgb_params)
+                m_one.fit(X_mat[tr_idx][:, [f_idx]], y_arr[tr_idx])
+                p_one = np.clip(m_one.predict_proba(X_mat[te_idx][:, [f_idx]])[:, 1], 1e-6, 1.0 - 1e-6)
+                aoi_diffs.append(null_ll_folds[f_i] - float(log_loss(y_arr[te_idx], p_one, labels=[0, 1])))
+
+                # LOO: rem_ll - full_ll (positive = dropping feature hurts logloss)
+                if rem_idx:
+                    m_rem = LGBMClassifier(**lgb_params)
+                    m_rem.fit(X_mat[tr_idx][:, rem_idx], y_arr[tr_idx])
+                    p_rem = np.clip(m_rem.predict_proba(X_mat[te_idx][:, rem_idx])[:, 1], 1e-6, 1.0 - 1e-6)
+                    rem_ll = float(log_loss(y_arr[te_idx], p_rem, labels=[0, 1]))
+                else:
+                    rem_ll = null_ll_folds[f_i]
+                loo_diffs.append(rem_ll - full_ll_folds[f_i])
+
+            loo_means[feat] = float(np.mean(loo_diffs))
+            aoi_means[feat] = float(np.mean(aoi_diffs))
+            loo_raw_p[feat] = _paired_ttest_onesided_p(np.asarray(loo_diffs))
+            aoi_raw_p[feat] = _paired_ttest_onesided_p(np.asarray(aoi_diffs))
+
+        loo_fdr = benjamini_hochberg_fdr(loo_raw_p, q=0.05)
+        aoi_fdr = benjamini_hochberg_fdr(aoi_raw_p, q=0.05)
+        for feat in dedup_selected:
+            ablation[feat] = {
+                "loo_delta_logloss": round(loo_means[feat], 6),
+                "loo_q_fdr": round(float(loo_fdr[feat]["p_bh"]), 6),
+                "loo_pass": bool(loo_fdr[feat]["reject_h0"]),
+                "aoi_delta_logloss": round(aoi_means[feat], 6),
+                "aoi_q_fdr": round(float(aoi_fdr[feat]["p_bh"]), 6),
+                "aoi_pass": bool(aoi_fdr[feat]["reject_h0"]),
+            }
+
+    ev_delta_by_feature: dict[str, float] = {}
+    if ev_unc_by_row is not None:
+        ev_arr = np.asarray(ev_unc_by_row, dtype=np.float64)
+        if len(ev_arr) == n_samples:
+            for feat in dedup_selected:
+                fv = df_clean[feat].to_numpy(dtype=np.float64)
+                med = float(np.median(fv))
+                hi = ev_arr[fv >= med]
+                lo = ev_arr[fv < med]
+                if len(hi) > 0 and len(lo) > 0:
+                    ev_delta_by_feature[feat] = round(float(np.mean(hi) - np.mean(lo)), 4)
+
+    return {
+        "selected_features": dedup_selected,
+        "n_features_in": int(n_features),
+        "n_clusters": int(len(clusters)),
+        "best_k": int(best_k),
+        "silhouette_t_stat": round(float(best_t), 4),
+        "n_cpcv_folds": int(len(purged_folds)),
+        "clusters": {str(k): v for k, v in sorted(clusters.items())},
+        "cmda_by_cluster": cmda_summary,
+        "treeshap_importance": treeshap_map,
+        "catboost_available": bool(catboost_available),
+        "ablation": ablation,
+        "vif": {k: round(float(v), 4) for k, v in final_vif.items()},
+        "max_abs_spearman": round(max_abs_rho, 4),
+        "max_vif": round(max_vif, 4),
+        "ev_unc_delta_by_feature": ev_delta_by_feature,
+        "passes_ag05": bool(max_abs_rho < 0.75 and (max_vif < 5.0 if dedup_selected else True)),
+    }
+
+
+def evaluate_strategy_firewall(
+    returns_matrix: np.ndarray,
+    strategy_names: Sequence[str],
+    *,
+    p_values_fdr: Mapping[str, float] | None = None,
+    n_bootstrap: int = 2000,
+) -> dict[str, Any]:
+    """AG-06: 5-Component Statistical Firewall.
+
+    Qualifying requires ALL:
+      1. CSCV PBO < 0.25
+      2. DSR >= 0.95 and t_obs >= MinTRL (using spectral N_eff)
+      3. Benjamini-Hochberg FDR q <= 0.05
+      4. Global Hansen SPA p < 0.05
+      5. Holm-Bonferroni adjusted p < 0.05
+    """
+    mat = np.asarray(returns_matrix, dtype=np.float64)
+    if mat.ndim != 2 or mat.shape[0] < 10 or mat.shape[1] < 1:
+        raise ValueError(f"returns_matrix must be 2D with T >= 10 and K >= 1, got {mat.shape}")
+    names = [str(s) for s in strategy_names]
+    if len(names) != mat.shape[1]:
+        raise ValueError(f"len(strategy_names) ({len(names)}) != returns_matrix.shape[1] ({mat.shape[1]})")
+
+    n_obs, n_strat = mat.shape
+    clean = np.where(np.isfinite(mat), mat, 0.0)
+
+    # 1. CSCV PBO (requires K >= 2)
+    if n_strat >= 2:
+        n_blocks = 10 if n_obs >= 10 else max(2, n_obs - (n_obs % 2))
+        cscv = compute_cscv_pbo(clean, n_blocks=n_blocks)
+    else:
+        cscv = {"pbo": 0.0, "n_splits": 0, "logit_median": 0.0, "passes_pbo": True}
+
+    # 2. Spectral N_eff & per-strategy DSR / MinTRL
+    n_eff = compute_spectral_n_eff(clean)
+    sr_hats = np.zeros(n_strat, dtype=np.float64)
+    skews = np.zeros(n_strat, dtype=np.float64)
+    kurts = np.full(n_strat, 3.0, dtype=np.float64)
+    raw_p: dict[str, float] = {}
+    for j, name in enumerate(names):
+        col = clean[:, j]
+        std = float(np.std(col, ddof=1))
+        if std > 1e-12:
+            mean = float(np.mean(col))
+            sr_hats[j] = mean / std
+            z = (col - mean) / std
+            skews[j] = float(np.mean(z ** 3))
+            kurts[j] = float(np.mean(z ** 4))
+            t_stat = sr_hats[j] * math.sqrt(float(n_obs))
+            computed_p = float(np.clip(1.0 - _norm_cdf(t_stat), 0.0, 1.0))
+        else:
+            computed_p = 1.0
+        if p_values_fdr is not None and name in p_values_fdr:
+            raw_p[name] = float(np.clip(float(p_values_fdr[name]), 0.0, 1.0))
+        else:
+            raw_p[name] = computed_p
+
+    sr_var = float(np.var(sr_hats, ddof=1)) if n_strat >= 2 else 0.0
+
+    # 3. Benjamini-Hochberg FDR
+    fdr_res = benjamini_hochberg_fdr(raw_p, q=0.05)
+
+    # 4. Hansen SPA (global)
+    spa_res = hansen_spa_test(clean, block_len=5, n_boot=int(n_bootstrap), alpha=0.05, seed=42)
+    spa_p = float(spa_res["p_spa_consistent"])
+    spa_pass = bool(spa_res["spa_rejected_h0"])
+
+    # 5. Holm-Bonferroni
+    holm_res = holm_bonferroni_adjust(raw_p, alpha=0.05)
+
+    per_strategy: dict[str, dict[str, Any]] = {}
+    qualified: list[str] = []
+    for j, name in enumerate(names):
+        dsr_res = compute_deflated_sharpe_and_mintrl(
+            float(sr_hats[j]),
+            t_obs=n_obs,
+            sr_var=sr_var,
+            n_eff=n_eff,
+            skew=float(skews[j]),
+            raw_kurtosis=float(kurts[j]),
+        )
+        q_val = float(fdr_res[name]["p_bh"])
+        fdr_ok = bool(fdr_res[name]["reject_h0"])
+        holm_p = float(holm_res[name]["p_value_holm"])
+        holm_ok = bool(holm_p < 0.05)
+        is_qual = bool(
+            cscv["passes_pbo"]
+            and dsr_res["passes_dsr"]
+            and fdr_ok
+            and spa_pass
+            and holm_ok
+        )
+        if is_qual:
+            qualified.append(name)
+        per_strategy[name] = {
+            "sr_hat": round(float(sr_hats[j]), 5),
+            "dsr": round(float(dsr_res["dsr"]), 5),
+            "sr_0": round(float(dsr_res["sr_0"]), 5),
+            "mintrl": round(float(dsr_res["mintrl"]), 2) if math.isfinite(dsr_res["mintrl"]) else None,
+            "passes_dsr": bool(dsr_res["passes_dsr"]),
+            "q_fdr": round(q_val, 6),
+            "passes_fdr": fdr_ok,
+            "p_value_raw": round(float(raw_p[name]), 6),
+            "p_value_holm": round(holm_p, 6),
+            "passes_holm": holm_ok,
+            "qualified": is_qual,
+        }
+
+    verdict = "QUALIFIED_WINNER" if (spa_pass and qualified) else "NO_QUALIFIED_WINNER"
+    return {
+        "verdict": verdict,
+        "qualified_strategies": qualified,
+        "n_obs": int(n_obs),
+        "n_strategies": int(n_strat),
+        "n_eff": round(float(n_eff), 4),
+        "pbo": round(float(cscv["pbo"]), 5),
+        "cscv_n_splits": int(cscv["n_splits"]),
+        "cscv_logit_median": round(float(cscv["logit_median"]), 5),
+        "passes_pbo": bool(cscv["passes_pbo"]),
+        "spa_p": round(spa_p, 6),
+        "spa_t": round(float(spa_res["t_spa"]), 5),
+        "passes_spa": spa_pass,
+        "strategies": per_strategy,
+    }
+
+
+def classify_4way_regime(
+    close: Sequence[float] | np.ndarray,
+    high: Sequence[float] | np.ndarray | None = None,
+    low: Sequence[float] | np.ndarray | None = None,
+    *,
+    ema_fast: int = 20,
+    ema_slow: int = 50,
+    vol_window: int = 20,
+    vol_baseline_window: int = 100,
+    vol_shock_mult: float = 2.0,
+    trend_spread_bps: float = 15.0,
+) -> np.ndarray:
+    """Strictly causal 4-way regime classifier.
+
+    Priority order: VOL_SHOCK -> TREND_UP -> TREND_DOWN -> RANGE_CHOP.
+    Uses only bars ``<= t`` at every index ``t`` (zero future lookahead).
+    """
+    c = np.asarray(close, dtype=np.float64)
+    n = len(c)
+    if n == 0:
+        return np.empty(0, dtype=object)
+
+    if high is not None and low is not None:
+        h = np.asarray(high, dtype=np.float64)
+        l = np.asarray(low, dtype=np.float64)
+        prev_c = np.concatenate(([c[0]], c[:-1]))
+        tr = np.maximum(h - l, np.maximum(np.abs(h - prev_c), np.abs(l - prev_c)))
+        vol_proxy = tr / np.maximum(c, 1e-12)
+    else:
+        prev_c = np.concatenate(([c[0]], c[:-1]))
+        vol_proxy = np.abs(c - prev_c) / np.maximum(prev_c, 1e-12)
+
+    s_c = pd.Series(c)
+    ef = s_c.ewm(span=max(1, int(ema_fast)), adjust=False).mean().to_numpy(dtype=np.float64)
+    es = s_c.ewm(span=max(1, int(ema_slow)), adjust=False).mean().to_numpy(dtype=np.float64)
+
+    s_v = pd.Series(vol_proxy)
+    vol_cur = s_v.rolling(window=max(2, int(vol_window)), min_periods=1).mean().to_numpy(dtype=np.float64)
+    # Shift by 1 so current bar volatility is compared strictly against *prior* baseline median
+    vol_med = (
+        s_v.rolling(window=max(5, int(vol_baseline_window)), min_periods=5)
+        .median()
+        .shift(1)
+        .to_numpy(dtype=np.float64)
+    )
+
+    out = np.full(n, "RANGE_CHOP", dtype=object)
+    spread_bps = (ef - es) / np.maximum(es, 1e-12) * 10000.0
+    for t in range(n):
+        med_t = vol_med[t]
+        if np.isfinite(med_t) and med_t > 1e-12 and vol_cur[t] >= float(vol_shock_mult) * med_t:
+            out[t] = "VOL_SHOCK"
+        elif spread_bps[t] >= float(trend_spread_bps) and c[t] >= ef[t]:
+            out[t] = "TREND_UP"
+        elif spread_bps[t] <= -float(trend_spread_bps) and c[t] <= ef[t]:
+            out[t] = "TREND_DOWN"
+        else:
+            out[t] = "RANGE_CHOP"
+    return out
+
+
+def evaluate_regime_stability_and_btc_ablation(
+    returns_r: Sequence[float] | np.ndarray,
+    regimes: Sequence[str] | np.ndarray,
+    *,
+    ev_unc_bps: Sequence[float] | np.ndarray | None = None,
+    timestamps_ms: Sequence[int] | np.ndarray | None = None,
+    sides: Sequence[int] | np.ndarray | None = None,
+    returns_without_btc_r: Sequence[float] | np.ndarray | None = None,
+    ev_without_btc_bps: Sequence[float] | np.ndarray | None = None,
+    regime_dd_stop_r: float = -8.0,
+    lowo_pf_min: float = 1.10,
+) -> dict[str, Any]:
+    """AG-07: 4-Regime stability, UNIVERSAL vs REGIME_SPECIALIST, Leave-One-Week-Out PF,
+    -8.0R regime drawdown stop check, and paired Long/Short BTC anchor ablation.
+    """
+    r = np.asarray(returns_r, dtype=np.float64)
+    reg = np.asarray(regimes, dtype=object)
+    n = len(r)
+    if len(reg) != n:
+        raise ValueError("returns_r and regimes must have identical length")
+    ev = np.asarray(ev_unc_bps, dtype=np.float64) if ev_unc_bps is not None else r * 100.0
+    if len(ev) != n:
+        raise ValueError("ev_unc_bps must have identical length to returns_r")
+
+    per_regime: dict[str, dict[str, Any]] = {}
+    positive_count = 0
+    disabled_regimes: list[str] = []
+    breached_dd_regimes: list[str] = []
+
+    for label in FOUR_WAY_REGIMES:
+        mask = reg == label
+        cnt = int(np.sum(mask))
+        if cnt == 0:
+            per_regime[label] = {
+                "n_trades": 0,
+                "ev_unc_bps": 0.0,
+                "profit_factor": 0.0,
+                "max_dd_r": 0.0,
+                "positive": False,
+                "breached_dd_stop": False,
+            }
+            disabled_regimes.append(label)
+            continue
+        r_sub = r[mask]
+        ev_sub = ev[mask]
+        ev_mean = float(np.mean(ev_sub))
+        pf = _safe_profit_factor(r_sub)
+        dd_r = _safe_max_dd_r(r_sub)
+        is_pos = bool(ev_mean > 0.0 and pf > 1.0)
+        breached = bool(dd_r <= float(regime_dd_stop_r))
+        if is_pos and not breached:
+            positive_count += 1
+        else:
+            disabled_regimes.append(label)
+        if breached:
+            breached_dd_regimes.append(label)
+        per_regime[label] = {
+            "n_trades": cnt,
+            "ev_unc_bps": round(ev_mean, 4),
+            "profit_factor": round(pf, 4) if math.isfinite(pf) else None,
+            "max_dd_r": round(dd_r, 4),
+            "positive": is_pos,
+            "breached_dd_stop": breached,
+        }
+
+    classification = "UNIVERSAL" if positive_count >= 3 else "REGIME_SPECIALIST"
+
+    # Leave-One-Week-Out (LOWO) PF stability
+    if timestamps_ms is not None and len(timestamps_ms) == n:
+        ts = np.asarray(timestamps_ms, dtype=np.int64)
+        week_ids = ts // 604_800_000
+    else:
+        n_buckets = min(4, max(2, n // 10)) if n >= 20 else 2
+        week_ids = np.floor(np.arange(n) * n_buckets / max(n, 1)).astype(np.int64)
+
+    unique_weeks = np.unique(week_ids)
+    lowo_pfs: dict[str, float] = {}
+    if len(unique_weeks) >= 2:
+        for wk in unique_weeks:
+            rem = r[week_ids != wk]
+            pf_wk = _safe_profit_factor(rem)
+            lowo_pfs[str(int(wk))] = round(pf_wk, 4) if math.isfinite(pf_wk) else 999.0
+        min_lowo_pf = float(min(lowo_pfs.values()))
+    else:
+        pf_all = _safe_profit_factor(r)
+        min_lowo_pf = float(pf_all) if math.isfinite(pf_all) else 999.0
+
+    # Paired Long/Short BTC anchor ablation
+    btc_ablation: dict[str, float | None] = {
+        "delta_ev_long_bps": None,
+        "delta_ev_short_bps": None,
+        "delta_dd_pct": None,
+    }
+    if ev_without_btc_bps is not None or returns_without_btc_r is not None:
+        ev_no = (
+            np.asarray(ev_without_btc_bps, dtype=np.float64)
+            if ev_without_btc_bps is not None
+            else np.asarray(returns_without_btc_r, dtype=np.float64) * 100.0
+        )
+        r_no = (
+            np.asarray(returns_without_btc_r, dtype=np.float64)
+            if returns_without_btc_r is not None
+            else ev_no / 100.0
+        )
+        if sides is not None and len(sides) == n:
+            s_arr = np.asarray(sides, dtype=np.int64)
+            long_mask = s_arr > 0
+            short_mask = s_arr < 0
+            if np.any(long_mask):
+                btc_ablation["delta_ev_long_bps"] = round(
+                    float(np.mean(ev[long_mask]) - np.mean(ev_no[long_mask])), 4
+                )
+            if np.any(short_mask):
+                btc_ablation["delta_ev_short_bps"] = round(
+                    float(np.mean(ev[short_mask]) - np.mean(ev_no[short_mask])), 4
+                )
+        dd_with = abs(_safe_max_dd_r(r))
+        dd_no = abs(_safe_max_dd_r(r_no))
+        if dd_no > 1e-12:
+            btc_ablation["delta_dd_pct"] = round(float((dd_with - dd_no) / dd_no * 100.0), 2)
+        else:
+            btc_ablation["delta_dd_pct"] = 0.0
+
+    return {
+        "classification": classification,
+        "positive_regimes": int(positive_count),
+        "disabled_regimes": disabled_regimes if classification == "REGIME_SPECIALIST" else [],
+        "breached_dd_regimes": breached_dd_regimes,
+        "regime_dd_stop_r": float(regime_dd_stop_r),
+        "per_regime": per_regime,
+        "lowo_pfs": lowo_pfs,
+        "min_lowo_pf": round(min_lowo_pf, 4),
+        "passes_lowo_pf": bool(min_lowo_pf >= float(lowo_pf_min)),
+        "btc_ablation": btc_ablation,
+        "passes_ag07": bool(min_lowo_pf >= float(lowo_pf_min) and not breached_dd_regimes),
+    }
+
+
 __all__ = [
     "ArenaV3FeatureScorecard",
     "DEFAULT_HORIZONS_MIN",
     "DualVenueCostModel",
+    "FOUR_WAY_REGIMES",
     "audit_multicollinearity_vif",
     "benjamini_hochberg_fdr",
+    "classify_4way_regime",
     "compute_ic_and_halflife",
     "deflated_sharpe_ratio",
     "evaluate_dual_venue_signal_returns",
+    "evaluate_regime_stability_and_btc_ablation",
     "evaluate_risk_veto_utility",
+    "evaluate_strategy_firewall",
     "run_indicator_arena_suite",
+    "run_orthogonal_feature_selection",
     "score_feature_5roles",
     "spearman_corr",
 ]

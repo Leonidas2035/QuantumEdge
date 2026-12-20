@@ -692,6 +692,157 @@ def compute_deflated_sharpe_ratio(
     return float(np.clip(norm.cdf(z_stat), 0.0, 1.0))
 
 
+def compute_cscv_pbo(
+    returns_matrix: np.ndarray,
+    *,
+    n_blocks: int = 10,
+) -> dict[str, Any]:
+    """Vectorized Combinatorially Symmetric Cross-Validation (CSCV) PBO (Bailey et al., 2017).
+
+    Evaluates all C(n_blocks, n_blocks // 2) symmetric IS/OOS splits (252 for S=10)
+    using exact block sufficient statistics (count, sum, sum of squares) in pure NumPy.
+    """
+    from itertools import combinations
+
+    mat = np.asarray(returns_matrix, dtype=np.float64)
+    if mat.ndim != 2 or mat.shape[0] < max(2, int(n_blocks)) or mat.shape[1] < 2:
+        raise ValueError(
+            f"returns_matrix must be 2D with T >= n_blocks ({n_blocks}) and K >= 2, got {mat.shape}"
+        )
+    s_blocks = int(n_blocks)
+    if s_blocks < 2 or s_blocks % 2 != 0:
+        raise ValueError(f"n_blocks must be an even integer >= 2, got {s_blocks}")
+
+    n_obs, n_strat = mat.shape
+    blocks = np.array_split(mat, s_blocks, axis=0)
+
+    b_count = np.empty((s_blocks, n_strat), dtype=np.float64)
+    b_sum = np.empty((s_blocks, n_strat), dtype=np.float64)
+    b_sq = np.empty((s_blocks, n_strat), dtype=np.float64)
+    for b_idx, blk in enumerate(blocks):
+        finite = np.isfinite(blk)
+        clean = np.where(finite, blk, 0.0)
+        b_count[b_idx] = finite.sum(axis=0)
+        b_sum[b_idx] = clean.sum(axis=0)
+        b_sq[b_idx] = (clean * clean).sum(axis=0)
+
+    half = s_blocks // 2
+    combos = list(combinations(range(s_blocks), half))
+    n_splits = len(combos)
+    mask_is = np.zeros((n_splits, s_blocks), dtype=np.float64)
+    for i, c in enumerate(combos):
+        mask_is[i, list(c)] = 1.0
+    mask_oos = 1.0 - mask_is
+
+    def _split_sharpe(mask: np.ndarray) -> np.ndarray:
+        cnt = mask @ b_count
+        sm = mask @ b_sum
+        sq = mask @ b_sq
+        mean = np.where(cnt > 0.0, sm / np.maximum(cnt, 1.0), 0.0)
+        var = np.where(
+            cnt > 1.0,
+            np.maximum((sq - sm * mean) / np.maximum(cnt - 1.0, 1.0), 0.0),
+            0.0,
+        )
+        std = np.sqrt(var)
+        return np.where((cnt > 1.0) & (std > 1e-12), mean / np.maximum(std, 1e-12), 0.0)
+
+    is_sr = _split_sharpe(mask_is)
+    oos_sr = _split_sharpe(mask_oos)
+
+    best_is_idx = np.argmax(is_sr, axis=1)
+    row_idx = np.arange(n_splits)
+    best_oos_sr = oos_sr[row_idx, best_is_idx]
+
+    less = np.sum(oos_sr < best_oos_sr[:, None], axis=1)
+    equal = np.sum(oos_sr == best_oos_sr[:, None], axis=1)
+    omega = np.clip((less + 0.5 * equal) / float(n_strat), 1e-6, 1.0 - 1e-6)
+    logits = np.log(omega / (1.0 - omega))
+
+    pbo = float(np.mean(logits <= 0.0))
+    return {
+        "pbo": pbo,
+        "n_splits": int(n_splits),
+        "logit_median": float(np.median(logits)),
+        "passes_pbo": bool(pbo < 0.25),
+    }
+
+
+def compute_spectral_n_eff(returns_matrix: np.ndarray) -> float:
+    """Spectral effective number of independent trials via correlation-matrix entropy."""
+    mat = np.asarray(returns_matrix, dtype=np.float64)
+    if mat.ndim != 2 or mat.shape[1] <= 1 or mat.shape[0] < 3:
+        return 1.0
+    n_strat = mat.shape[1]
+    clean = np.where(np.isfinite(mat), mat, 0.0)
+    stds = np.std(clean, axis=0, ddof=1)
+    valid = stds > 1e-12
+    n_valid = int(np.sum(valid))
+    if n_valid <= 1:
+        return 1.0
+    corr = np.corrcoef(clean[:, valid], rowvar=False)
+    corr = np.where(np.isfinite(corr), corr, 0.0)
+    np.fill_diagonal(corr, 1.0)
+    eigvals = np.linalg.eigvalsh(corr)
+    pos = eigvals[eigvals > 1e-12]
+    if len(pos) == 0:
+        return 1.0
+    p = pos / float(np.sum(pos))
+    entropy = -float(np.sum(p * np.log(p)))
+    return float(np.clip(math.exp(entropy), 1.0, float(n_strat)))
+
+
+def compute_deflated_sharpe_and_mintrl(
+    sr_hat: float,
+    *,
+    t_obs: int,
+    sr_var: float,
+    n_eff: float,
+    skew: float = 0.0,
+    raw_kurtosis: float = 3.0,
+    sr_star: float = 0.0,
+    z_alpha: float = 1.6448536,
+) -> dict[str, Any]:
+    """Deflated Sharpe Ratio (DSR) & Minimum Track Record Length (MinTRL) (Bailey & López de Prado, 2014)."""
+    from scipy.stats import norm
+
+    sr = float(sr_hat)
+    t = float(max(int(t_obs), 0))
+    m = max(1.0, float(n_eff))
+    var_sr = max(0.0, float(sr_var))
+    skew_f = float(skew)
+    kurt_f = float(raw_kurtosis)
+    bench = float(sr_star)
+    z_a = float(z_alpha)
+
+    if m > 1.0 and var_sr > 0.0:
+        euler_gamma = 0.5772156649015329
+        sr_0 = bench + math.sqrt(var_sr) * (
+            (1.0 - euler_gamma) * float(norm.ppf(1.0 - 1.0 / m))
+            + euler_gamma * float(norm.ppf(1.0 - 1.0 / (m * math.e)))
+        )
+    else:
+        sr_0 = bench
+
+    denom_sq = 1.0 - skew_f * sr + ((kurt_f - 1.0) / 4.0) * (sr ** 2)
+    denom = math.sqrt(max(denom_sq, 1e-6))
+    z_stat = (sr - sr_0) * math.sqrt(max(t - 1.0, 0.0)) / denom
+    dsr = float(np.clip(norm.cdf(z_stat), 0.0, 1.0))
+
+    if sr > bench:
+        mintrl = 1.0 + max(denom_sq, 1e-6) * ((z_a / (sr - bench)) ** 2)
+    else:
+        mintrl = float("inf")
+
+    return {
+        "dsr": dsr,
+        "sr_0": float(sr_0),
+        "n_eff": float(m),
+        "mintrl": float(mintrl),
+        "passes_dsr": bool(dsr >= 0.95 and t >= mintrl),
+    }
+
+
 __all__ = [
     "AdaptiveConformalCalibrator",
     "CalibrationMetrics",
@@ -700,8 +851,11 @@ __all__ = [
     "WalkForwardFold",
     "brier_score",
     "compute_calibration_metrics",
+    "compute_cscv_pbo",
+    "compute_deflated_sharpe_and_mintrl",
     "compute_deflated_sharpe_ratio",
     "compute_pbo",
+    "compute_spectral_n_eff",
     "crps_from_quantiles",
     "expected_calibration_error",
     "interval_coverage",
