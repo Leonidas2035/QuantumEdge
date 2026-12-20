@@ -427,3 +427,178 @@ def test_v32_resample_1m_to_15m_exact_and_causal() -> None:
     )
     assert float(diff) == 0.0
 
+
+def test_v33_off_ohlcv_augmenter_preserves_manifest_and_zero_lookahead(tmp_path: Path) -> None:
+    """Arena v3.3: mocked off-OHLCV augmenter leaves manifest.json untouched; future mutation -> 0.00e+00 diff."""
+    from quantum_edge_core.market_data.external_signal_feeds import (
+        fetch_bybit_v5_account_ratio_history,
+        fetch_bybit_v5_spot_klines_history,
+        fetch_deribit_dvol_history,
+    )
+    from quantum_edge_core.market_data.institutional_features import (
+        OFF_OHLCV_FACTOR_NAMES,
+        compute_off_ohlcv_factor_panel,
+    )
+    from tools.download_arena_dataset import augment_off_ohlcv_archive
+
+    arch = tmp_path / "arch_v33"
+    base_man = _build_synthetic_archive(arch, days=5)
+    orig_manifest_bytes = (arch / "manifest.json").read_bytes()
+    orig_blind_sha = base_man["blind_holdout_sha256"]
+    eval_start = int(base_man["eval_start_ms"])
+    eval_end = int(base_man["eval_end_ms"])
+    start_1h = eval_start - 14 * ONE_DAY_MS
+    n_hrs = int((eval_end - start_1h) // 3_600_000)
+
+    def _mock_off_ohlcv(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.bybit.com/v5/market/kline" in url:
+            sym = request.url.params.get("symbol", "BTCUSDT")
+            # Force OKX fallback on AAVEUSDT to test automatic failover!
+            if sym == "AAVEUSDT":
+                return httpx.Response(200, json={"result": {"list": []}})
+            base_px = 50_000.0 if sym == "BTCUSDT" else 120.0
+            rows = [
+                [
+                    str(eval_end - (k + 1) * 3_600_000),
+                    str(base_px),
+                    str(base_px * 1.005),
+                    str(base_px * 0.995),
+                    str(base_px * (1.0 + 0.0005 * ((k % 7) - 3))),
+                    "100.0",
+                ]
+                for k in range(min(n_hrs, 480))
+            ]
+            return httpx.Response(200, json={"result": {"list": rows}})
+        if "okx.com/api/v5/market/history-candles" in url:
+            rows = [
+                [
+                    str(eval_end - (k + 1) * 3_600_000),
+                    "150.0",
+                    "151.0",
+                    "149.0",
+                    str(150.0 + 0.2 * ((k % 5) - 2)),
+                    "80.0",
+                ]
+                for k in range(min(n_hrs, 90))
+            ]
+            return httpx.Response(200, json={"data": rows})
+        if "deribit.com/api/v2/public/get_volatility_index_data" in url:
+            s_t = int(request.url.params["start_timestamp"])
+            e_t = int(request.url.params["end_timestamp"])
+            ts_list = list(range((s_t // 3_600_000) * 3_600_000, e_t, 3_600_000))
+            data = [[t, 52.0, 54.0, 50.0, 51.0 + (idx % 6) * 0.5] for idx, t in enumerate(ts_list)]
+            return httpx.Response(200, json={"result": {"data": data}})
+        if "api.bybit.com/v5/market/account-ratio" in url:
+            rows = [
+                {
+                    "timestamp": str(eval_end - (k + 1) * 3_600_000),
+                    "buyRatio": str(0.55 + 0.02 * ((k % 5) - 2)),
+                    "sellRatio": str(0.45 - 0.02 * ((k % 5) - 2)),
+                }
+                for k in range(min(n_hrs, 480))
+            ]
+            return httpx.Response(200, json={"result": {"list": rows}})
+        return httpx.Response(404, json={})
+
+    transport = httpx.MockTransport(_mock_off_ohlcv)
+    # 1. Direct fetcher unit checks (Bybit primary + OKX fallback + Deribit DVOL + Account ratio)
+    df_sp_bnb = fetch_bybit_v5_spot_klines_history("BNBUSDT", start_ms=start_1h, end_ms=eval_end, transport=transport)
+    assert not df_sp_bnb.empty and df_sp_bnb.attrs["source"] == "BYBIT_V5_SPOT"
+    df_sp_aave = fetch_bybit_v5_spot_klines_history("AAVEUSDT", start_ms=start_1h, end_ms=eval_end, transport=transport)
+    assert not df_sp_aave.empty and df_sp_aave.attrs["source"] == "OKX_V5_SPOT"
+    df_dv = fetch_deribit_dvol_history("BTC", start_ms=start_1h, end_ms=eval_end, transport=transport)
+    assert not df_dv.empty and list(df_dv.columns) == ["ts", "dvol_open", "dvol_high", "dvol_low", "dvol_close"]
+    df_ls = fetch_bybit_v5_account_ratio_history("BNBUSDT", start_ms=start_1h, end_ms=eval_end, transport=transport)
+    assert not df_ls.empty and list(df_ls.columns) == ["ts", "buy_ratio", "sell_ratio"]
+
+    # 2. Append-only --augment-off-ohlcv preserves manifest.json byte-for-byte
+    off_man = augment_off_ohlcv_archive(arch, warmup_days=14, transport=transport, sleep_sec=0.0)
+    assert (arch / "manifest.json").read_bytes() == orig_manifest_bytes
+    assert off_man["parent_blind_holdout_sha256"] == orig_blind_sha
+    assert off_man["spot_sources"]["AAVEUSDT"] == "OKX_V5_SPOT"
+    assert off_man["spot_sources"]["BNBUSDT"] == "BYBIT_V5_SPOT"
+    assert (arch / "manifest_off_ohlcv.json").is_file()
+    assert (arch / "DERIBIT_BTC_dvol_1h.parquet").is_file()
+    assert (arch / "DERIBIT_ETH_dvol_1h.parquet").is_file()
+
+    # 3. Causal slicers & 0.00e+00 Future-Bar Perturbation across ALL 12 Off-OHLCV factors
+    store = CausalArenaDatasetStore(arch)
+    assert store.has_off_ohlcv is True
+    store.assert_domain_isolation()
+
+    t_cut = eval_start + 3 * ONE_DAY_MS
+    t0_arr = np.arange(eval_start + ONE_DAY_MS, t_cut + 1, 3_600_000, dtype=np.int64)
+
+    def _run_factors(st: CausalArenaDatasetStore) -> dict[str, np.ndarray]:
+        p1h = st._ohlcv["BNBUSDT", "1h"]
+        s1h = st._spot_1h["BNBUSDT"]
+        m1m = st._mark_1m["BNBUSDT"]
+        bp1h = st._ohlcv["BTCUSDT", "1h"]
+        bs1h = st._spot_1h["BTCUSDT"]
+        dv1h = st._dvol_1h["BTC"]
+        oi15 = st._oi_15m["BNBUSDT"]
+        f_bnb = st._funding["BNBUSDT"]
+        ls1h = st._ls_ratio_1h["BNBUSDT"]
+        peer_f = {
+            s: (st._funding[s]["ts"].to_numpy(dtype=np.int64), st._funding[s]["funding_rate"].to_numpy(dtype=np.float64))
+            for s in ("BTCUSDT", "BNBUSDT", "LINKUSDT", "AAVEUSDT")
+        }
+        return compute_off_ohlcv_factor_panel(
+            t0_arr,
+            perp_1h_ts=p1h["ts"].to_numpy(dtype=np.int64),
+            perp_1h_close=p1h["close"].to_numpy(dtype=np.float64),
+            spot_1h_ts=s1h["ts"].to_numpy(dtype=np.int64),
+            spot_1h_close=s1h["close"].to_numpy(dtype=np.float64),
+            mark_1m_ts=m1m["ts"].to_numpy(dtype=np.int64),
+            mark_1m_close=m1m["close"].to_numpy(dtype=np.float64),
+            btc_perp_1h_ts=bp1h["ts"].to_numpy(dtype=np.int64),
+            btc_perp_1h_close=bp1h["close"].to_numpy(dtype=np.float64),
+            btc_spot_1h_ts=bs1h["ts"].to_numpy(dtype=np.int64),
+            btc_spot_1h_close=bs1h["close"].to_numpy(dtype=np.float64),
+            dvol_1h_ts=dv1h["ts"].to_numpy(dtype=np.int64),
+            dvol_1h_close=dv1h["dvol_close"].to_numpy(dtype=np.float64),
+            oi_15m_ts=oi15["ts"].to_numpy(dtype=np.int64),
+            oi_15m_val=oi15["oi"].to_numpy(dtype=np.float64),
+            funding_ts=f_bnb["ts"].to_numpy(dtype=np.int64),
+            funding_rate=f_bnb["funding_rate"].to_numpy(dtype=np.float64),
+            peer_funding_map=peer_f,
+            ls_1h_ts=ls1h["ts"].to_numpy(dtype=np.int64),
+            ls_1h_buy_ratio=ls1h["buy_ratio"].to_numpy(dtype=np.float64),
+            ls_coverage_pct=100.0,
+        )
+
+    base_f = _run_factors(store)
+    # Mutate strictly future rows (+40% price/dvol, 10x OI/funding, flipped L/S) after t_cut
+    for sym in ("BNBUSDT", "BTCUSDT", "LINKUSDT", "AAVEUSDT"):
+        df_s = store._spot_1h[sym].copy()
+        df_s.loc[(df_s["ts"] + 3_600_000) > t_cut, ["open", "high", "low", "close"]] *= 1.40
+        store._spot_1h[sym] = df_s
+        df_p = store._ohlcv[sym, "1h"].copy()
+        df_p.loc[(df_p["ts"] + 3_600_000) > t_cut, ["open", "high", "low", "close"]] *= 1.40
+        store._ohlcv[sym, "1h"] = df_p
+        df_o = store._oi_15m[sym].copy()
+        df_o.loc[df_o["ts"] > t_cut, "oi"] *= 10.0
+        store._oi_15m[sym] = df_o
+        df_f = store._funding[sym].copy()
+        df_f.loc[df_f["ts"] > t_cut, "funding_rate"] *= 10.0
+        store._funding[sym] = df_f
+        df_l = store._ls_ratio_1h[sym].copy()
+        df_l.loc[df_l["ts"] > t_cut, "buy_ratio"] = 0.95
+        store._ls_ratio_1h[sym] = df_l
+    df_dv_m = store._dvol_1h["BTC"].copy()
+    df_dv_m.loc[(df_dv_m["ts"] + 3_600_000) > t_cut, ["dvol_open", "dvol_high", "dvol_low", "dvol_close"]] *= 1.40
+    store._dvol_1h["BTC"] = df_dv_m
+
+    mut_f = _run_factors(store)
+    max_diff = 0.0
+    for k in OFF_OHLCV_FACTOR_NAMES:
+        d_k = float(np.max(np.abs(base_f[k] - mut_f[k])))
+        max_diff = max(max_diff, d_k)
+    assert max_diff == 0.0, f"Off-OHLCV lookahead leak detected: max_abs_diff={max_diff:.3e}"
+    # Verify causal slicers obey strict boundary
+    assert (store.slice_causal_spot_1h("BNBUSDT", t_cut)["ts"] + 3_600_000 <= t_cut).all()
+    assert (store.slice_causal_dvol_1h("BTC", t_cut)["ts"] + 3_600_000 <= t_cut).all()
+    assert (store.slice_causal_ls_ratio_1h("BNBUSDT", t_cut)["ts"] <= t_cut).all()
+
+

@@ -203,6 +203,31 @@ class CausalArenaDatasetStore:
             self._oi_15m[symbol] = self._read(f'{symbol}_oi_15m.parquet')
         self._selection_symbols = self.core_symbols or tuple(s for s in self.manifest['symbols'] if s != 'BTCUSDT')
 
+        # Optional append-only Arena v3.3 Off-OHLCV archive (Spot 1h, Deribit DVOL 1h, Bybit L/S ratio 1h)
+        off_man_path = self.dataset_dir / 'manifest_off_ohlcv.json'
+        self.off_ohlcv_manifest: dict[str, Any] | None = (
+            json.loads(off_man_path.read_text(encoding='utf-8')) if off_man_path.is_file() else None
+        )
+        self.has_off_ohlcv: bool = self.off_ohlcv_manifest is not None
+        self._spot_1h: dict[str, pd.DataFrame] = {}
+        self._dvol_1h: dict[str, pd.DataFrame] = {}
+        self._ls_ratio_1h: dict[str, pd.DataFrame] = {}
+        if self.off_ohlcv_manifest is not None:
+            for symbol in self.manifest['symbols']:
+                self._spot_1h[symbol] = self._read_off_ohlcv(
+                    f'{symbol}_spot_1h.parquet',
+                    ['ts', 'open', 'high', 'low', 'close', 'volume'],
+                )
+                self._ls_ratio_1h[symbol] = self._read_off_ohlcv(
+                    f'{symbol}_ls_ratio_1h.parquet',
+                    ['ts', 'buy_ratio', 'sell_ratio'],
+                )
+            for cur in ('BTC', 'ETH'):
+                self._dvol_1h[cur] = self._read_off_ohlcv(
+                    f'DERIBIT_{cur}_dvol_1h.parquet',
+                    ['ts', 'dvol_open', 'dvol_high', 'dvol_low', 'dvol_close'],
+                )
+
     def assert_domain_isolation(self) -> None:
         """Verify AG-03 domain isolation invariants on loaded archive."""
         if 'XRPUSDT' in self.core_symbols or 'BTCUSDT' in self.core_symbols:
@@ -224,6 +249,54 @@ class CausalArenaDatasetStore:
             computed = hashlib.sha256(_canonical_bytes(payload)).hexdigest()
             if computed != self.blind_holdout_sha256:
                 raise ValueError('blind_holdout_sha256 integrity check failed')
+
+    def _read_off_ohlcv(self, name: str, columns: list[str]) -> pd.DataFrame:
+        path = self.dataset_dir / name
+        if not path.is_file():
+            return pd.DataFrame({c: pd.Series(dtype='int64' if c == 'ts' else 'float64') for c in columns})
+        meta = ((self.off_ohlcv_manifest or {}).get('files') or {}).get(name, {})
+        if meta.get('sha256') and hashlib.sha256(path.read_bytes()).hexdigest() != meta['sha256']:
+            raise ValueError(f'Off-OHLCV archive checksum mismatch: {name}')
+        df = pd.read_parquet(path)
+        if df.empty:
+            return pd.DataFrame({c: pd.Series(dtype='int64' if c == 'ts' else 'float64') for c in columns})
+        if 'ts' not in df or df['ts'].duplicated().any() or not df['ts'].is_monotonic_increasing:
+            raise ValueError(f'Unsorted or duplicate timestamps: {name}')
+        return df
+
+    def slice_causal_spot_1h(self, symbol: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
+        """Strictly causal closed 1h Spot bars (ts + 3_600_000 <= t0_ms)."""
+        df = self._spot_1h.get(symbol)
+        if df is None or df.empty:
+            return pd.DataFrame(columns=['ts', 'open', 'high', 'low', 'close', 'volume'])
+        stop = int(np.searchsorted(df.ts.to_numpy(dtype=np.int64), int(t0_ms) - 3_600_000, side='right'))
+        start = max(0, stop - int(limit)) if limit is not None else 0
+        return df.iloc[start:stop].copy()
+
+    def slice_causal_dvol_1h(self, currency: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
+        """Strictly causal closed 1h Deribit DVOL bars (ts + 3_600_000 <= t0_ms)."""
+        df = self._dvol_1h.get(str(currency or 'BTC').upper())
+        if df is None or df.empty:
+            return pd.DataFrame(columns=['ts', 'dvol_open', 'dvol_high', 'dvol_low', 'dvol_close'])
+        stop = int(np.searchsorted(df.ts.to_numpy(dtype=np.int64), int(t0_ms) - 3_600_000, side='right'))
+        start = max(0, stop - int(limit)) if limit is not None else 0
+        return df.iloc[start:stop].copy()
+
+    def slice_causal_ls_ratio_1h(self, symbol: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
+        """Strictly causal asof 1h Bybit L/S account ratio slice (ts <= t0_ms)."""
+        df = self._ls_ratio_1h.get(symbol)
+        if df is None or df.empty:
+            return pd.DataFrame(columns=['ts', 'buy_ratio', 'sell_ratio'])
+        stop = int(np.searchsorted(df.ts.to_numpy(dtype=np.int64), int(t0_ms), side='right'))
+        start = max(0, stop - int(limit)) if limit is not None else 0
+        return df.iloc[start:stop].copy()
+
+    def off_ohlcv_ls_coverage_pct(self, symbol: str) -> float:
+        """Return recorded L/S ratio coverage % for symbol (0.0 if absent)."""
+        if self.off_ohlcv_manifest is None:
+            return 0.0
+        cov = ((self.off_ohlcv_manifest.get('coverage_summary') or {}).get('ls_ratio_1h_pct') or {})
+        return float(cov.get(symbol, 0.0) or 0.0)
 
     def slice_causal_oi(self, symbol: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
         """Strict causal asof OI slice (ts <= t0_ms)."""

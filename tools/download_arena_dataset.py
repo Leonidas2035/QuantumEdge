@@ -33,7 +33,10 @@ from quantum_edge_core.execution.venue_profile import (
     reconcile_specs_with_exchange_contracts,
 )
 from quantum_edge_core.market_data.external_signal_feeds import (
+    fetch_bybit_v5_account_ratio_history,
     fetch_bybit_v5_open_interest_history,
+    fetch_bybit_v5_spot_klines_history,
+    fetch_deribit_dvol_history,
 )
 from quantum_edge_core.market_data.replay_store import ARENA_TIMEFRAMES, CausalArenaDatasetStore
 from quantum_edge_core.market_data.track2_indexer import (
@@ -357,7 +360,130 @@ def build_parser():
     p.add_argument("--index-track2", action="store_true", help="Run isolated Track2MicrostructureIndexer mode")
     p.add_argument("--track2-src", type=Path, default=Path("data/track2_live_archive"))
     p.add_argument("--track2-max-chunks", type=int, default=None)
+    p.add_argument(
+        "--augment-off-ohlcv",
+        action="store_true",
+        help="Append-only off-OHLCV historical augmenter (Spot 1h, Deribit DVOL 1h, Bybit L/S ratio 1h) without modifying manifest.json",
+    )
+    p.add_argument("--off-ohlcv-warmup-days", type=int, default=14)
     return p
+
+
+def augment_off_ohlcv_archive(
+    out_dir: Path | str,
+    *,
+    warmup_days: int = 14,
+    transport: httpx.BaseTransport | None = None,
+    sleep_sec: float = 0.05,
+) -> dict[str, Any]:
+    """Append-only off-OHLCV augmenter for an existing immutable Arena archive.
+
+    NEVER modifies existing ``manifest.json`` or any existing Parquet files.
+    Writes strictly additive files + ``manifest_off_ohlcv.json``.
+    """
+    root = Path(out_dir)
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Existing immutable archive manifest not found: {manifest_path}")
+    base_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    symbols = [str(s).upper() for s in base_manifest["symbols"]]
+    eval_start_ms = int(base_manifest["eval_start_ms"])
+    eval_end_ms = int(base_manifest["eval_end_ms"])
+    fetch_start_ms = eval_start_ms - max(1, int(warmup_days)) * ONE_DAY_MS
+    fetch_end_ms = eval_end_ms
+
+    expected_1h = max(1, int((eval_end_ms - eval_start_ms) // 3_600_000))
+    files_meta: dict[str, dict[str, Any]] = {}
+    spot_sources: dict[str, str] = {}
+    ls_coverages: dict[str, float] = {}
+    spot_coverages: dict[str, float] = {}
+    dvol_coverages: dict[str, float] = {}
+
+    def _save_additive(name: str, df: pd.DataFrame, *, source: str) -> dict[str, Any]:
+        path = root / name
+        df.to_parquet(path, index=False)
+        if not df.empty and "ts" in df.columns:
+            ts_arr = df["ts"].to_numpy(dtype=np.int64)
+            n_eval = int(np.sum((ts_arr >= eval_start_ms) & (ts_arr <= eval_end_ms)))
+        else:
+            n_eval = 0
+        cov_pct = round(min(100.0, 100.0 * n_eval / float(expected_1h)), 2)
+        meta = {
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "rows_total": int(len(df)),
+            "rows_eval": n_eval,
+            "coverage_pct": cov_pct,
+            "source": source,
+        }
+        files_meta[name] = meta
+        return meta
+
+    for sym in symbols:
+        df_spot = fetch_bybit_v5_spot_klines_history(
+            sym,
+            start_ms=fetch_start_ms,
+            end_ms=fetch_end_ms,
+            interval="60",
+            transport=transport,
+            sleep_sec=sleep_sec,
+        )
+        sp_src = str(df_spot.attrs.get("source") or "BYBIT_V5_SPOT")
+        spot_sources[sym] = sp_src
+        m_sp = _save_additive(f"{sym}_spot_1h.parquet", df_spot, source=sp_src)
+        spot_coverages[sym] = float(m_sp["coverage_pct"])
+
+        df_ls = fetch_bybit_v5_account_ratio_history(
+            sym,
+            start_ms=fetch_start_ms,
+            end_ms=fetch_end_ms,
+            period="1h",
+            transport=transport,
+            sleep_sec=sleep_sec,
+        )
+        m_ls = _save_additive(f"{sym}_ls_ratio_1h.parquet", df_ls, source="BYBIT_V5_ACCOUNT_RATIO")
+        ls_coverages[sym] = float(m_ls["coverage_pct"])
+
+    for cur in ("BTC", "ETH"):
+        df_dvol = fetch_deribit_dvol_history(
+            cur,
+            start_ms=fetch_start_ms,
+            end_ms=fetch_end_ms,
+            resolution=3600,
+            transport=transport,
+            sleep_sec=sleep_sec,
+        )
+        m_dv = _save_additive(f"DERIBIT_{cur}_dvol_1h.parquet", df_dvol, source="DERIBIT_PUBLIC_V2")
+        dvol_coverages[cur] = float(m_dv["coverage_pct"])
+
+    unique_spot_sources = sorted(set(spot_sources.values()))
+    top_spot_source = unique_spot_sources[0] if len(unique_spot_sources) == 1 else "MIXED_BYBIT_OKX_SPOT"
+    off_manifest: dict[str, Any] = {
+        "schema": "QE_ARENA_OFF_OHLCV_V33",
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "parent_dataset_sha256": base_manifest.get("dataset_sha256"),
+        "parent_blind_holdout_sha256": base_manifest.get("blind_holdout_sha256"),
+        "symbols": symbols,
+        "eval_start_ms": eval_start_ms,
+        "eval_end_ms": eval_end_ms,
+        "warmup_days": int(warmup_days),
+        "spot_source": top_spot_source,
+        "spot_sources": spot_sources,
+        "dvol_source": "DERIBIT_PUBLIC_V2",
+        "ls_ratio_source": "BYBIT_V5_ACCOUNT_RATIO",
+        "coverage_summary": {
+            "spot_1h_pct": spot_coverages,
+            "dvol_1h_pct": dvol_coverages,
+            "ls_ratio_1h_pct": ls_coverages,
+        },
+        "files": files_meta,
+    }
+    off_manifest["off_ohlcv_sha256"] = hashlib.sha256(
+        json.dumps(off_manifest, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    (root / "manifest_off_ohlcv.json").write_text(
+        json.dumps(off_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return off_manifest
 
 
 def _build_blind_holdout_sha256(manifest: dict[str, Any]) -> str:
@@ -389,6 +515,15 @@ def main(argv=None):
             max_chunks=args.track2_max_chunks,
         )
         print("TRACK2_SHA256", t2_manifest["track2_sha256"], flush=True)
+        return 0
+
+    if args.augment_off_ohlcv:
+        off_man = augment_off_ohlcv_archive(
+            args.out_dir,
+            warmup_days=args.off_ohlcv_warmup_days,
+        )
+        print("OFF_OHLCV_SHA256", off_man["off_ohlcv_sha256"], flush=True)
+        print("COVERAGE_SUMMARY", json.dumps(off_man["coverage_summary"], sort_keys=True), flush=True)
         return 0
 
     if args.days < 1:

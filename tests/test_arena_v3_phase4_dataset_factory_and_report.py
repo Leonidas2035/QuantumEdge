@@ -647,5 +647,83 @@ def test_v32_non_overlapping_lock_s12_filter_and_blind_table(tmp_path: Path) -> 
     assert "Locked Blind Holdout — Top Mass Strategies (1-Pos/Symbol Lock)" in md_text
 
 
+def test_v33_4h_off_ohlcv_e2e_arena_zero_breaches_and_no_na(tmp_path: Path) -> None:
+    import httpx
+    from tests.test_arena_v3_zero_lookahead import ONE_DAY_MS, _build_synthetic_archive
+    from tools.download_arena_dataset import augment_off_ohlcv_archive
+
+    ds_dir = tmp_path / "ds_v33_4h"
+    base_man = _build_synthetic_archive(ds_dir, days=10)
+    eval_start = int(base_man["eval_start_ms"])
+    eval_end = int(base_man["eval_end_ms"])
+    start_1h = eval_start - 14 * ONE_DAY_MS
+    n_hrs = int((eval_end - start_1h) // 3_600_000)
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.bybit.com/v5/market/kline" in url:
+            sym = request.url.params.get("symbol", "BTCUSDT")
+            base_px = 50_000.0 if sym == "BTCUSDT" else 140.0
+            rows = [
+                [
+                    str(eval_end - (k + 1) * 3_600_000),
+                    str(base_px),
+                    str(base_px * 1.005),
+                    str(base_px * 0.995),
+                    str(base_px * (1.0 + 0.002 * np.sin(k * 0.25))),
+                    "120.0",
+                ]
+                for k in range(min(n_hrs, 600))
+            ]
+            return httpx.Response(200, json={"result": {"list": rows}})
+        if "deribit.com/api/v2/public/get_volatility_index_data" in url:
+            s_t = int(request.url.params["start_timestamp"])
+            e_t = int(request.url.params["end_timestamp"])
+            ts_list = list(range((s_t // 3_600_000) * 3_600_000, e_t, 3_600_000))
+            data = [[t, 52.0, 54.0, 50.0, 52.0 + 3.0 * np.sin(i * 0.15)] for i, t in enumerate(ts_list)]
+            return httpx.Response(200, json={"result": {"data": data}})
+        if "api.bybit.com/v5/market/account-ratio" in url:
+            rows = [
+                {
+                    "timestamp": str(eval_end - (k + 1) * 3_600_000),
+                    "buyRatio": str(0.50 + 0.08 * np.sin(k * 0.2)),
+                    "sellRatio": str(0.50 - 0.08 * np.sin(k * 0.2)),
+                }
+                for k in range(min(n_hrs, 600))
+            ]
+            return httpx.Response(200, json={"result": {"list": rows}})
+        return httpx.Response(404, json={})
+
+    augment_off_ohlcv_archive(ds_dir, warmup_days=14, transport=httpx.MockTransport(_mock_handler), sleep_sec=0.0)
+
+    rep = run_cli_arena_v3(
+        source_dataset_dir=ds_dir,
+        out_dir=tmp_path / "out_v33_4h",
+        scratch_dir=tmp_path / "scratch_v33_4h",
+        export_datasets_dir=tmp_path / "exp_v33_4h",
+        timeframe="4h",
+        passive_offset_bps=0.0,
+        sampling_mode="calendar",
+        factor_mode="off_ohlcv",
+    )
+    assert rep["meta_and_provenance"]["timeframe"] == "4h"
+    assert rep["meta_and_provenance"]["factor_mode"] == "off_ohlcv"
+    assert rep["meta_and_provenance"]["has_off_ohlcv"] is True
+    assert rep["execution_audit"]["passes_ag04"] is True
+
+    fw = rep["strategy_firewall"]
+    by_name = fw["strategy_execution_stats"]
+    assert "S01_spot_led_momentum_2_0R" in by_name
+    assert "S09_off_ohlcv_dvol_veto_2_0R" in by_name
+    assert "S11_off_ohlcv_full_gate_2_0R" in by_name
+    assert "S12_meta_lgbm_off_ohlcv_beta" in by_name
+    assert 25.0 <= float(fw["s12_active_share_pct"]) <= 75.0
+
+    md_text = Path(rep["md_path"]).read_text(encoding="utf-8")
+    assert "N/A" not in md_text
+    assert "S12_meta_lgbm_off_ohlcv_beta" in md_text
+
+
+
 
 

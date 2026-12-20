@@ -1074,9 +1074,295 @@ def compute_flush_reversion_tail_z(
     return out
 
 
+# ==============================================================================
+# ARENA v3.3 — 12 STRICTLY CAUSAL OFF-OHLCV INSTITUTIONAL FACTORS
+# ==============================================================================
+
+OFF_OHLCV_FACTOR_NAMES: tuple[str, ...] = (
+    "perp_spot_basis_bps",
+    "perp_spot_basis_z_7d",
+    "perp_spot_div_4h_bps",
+    "spot_lead_momentum_4h_bps",
+    "btc_perp_spot_div_4h_bps",
+    "perp_mark_premium_bps",
+    "deribit_dvol_z_14d",
+    "deribit_dvol_chg_24h_pct",
+    "dvol_vrp_spread",
+    "oi_delta_4h_pct",
+    "oi_delta_24h_pct",
+    "oi_z_14d",
+    "oi_price_quadrant_4h",
+    "oi_capitulation_score",
+    "funding_30d_mad_z",
+    "funding_cum_72h_bps",
+    "funding_xs_rank",
+    "ls_crowd_imbalance_z_14d",
+)
+
+
+def _causal_mad_z_series(values: np.ndarray, window: int, floor_std: float = 1e-6, clip: float = 12.0) -> np.ndarray:
+    """Strictly causal rolling MAD z-score: out[i] depends ONLY on values[max(0, i-window+1) : i+1]."""
+    arr = np.asarray(values, dtype=np.float64)
+    n = len(arr)
+    out = np.zeros(n, dtype=np.float64)
+    w = max(5, int(window))
+    for i in range(n):
+        v = arr[i]
+        if not math.isfinite(v):
+            continue
+        s = max(0, i - w + 1)
+        hist = arr[s : i + 1]
+        hist = hist[np.isfinite(hist)]
+        if len(hist) < 5:
+            continue
+        med = float(np.median(hist))
+        mad = float(np.median(np.abs(hist - med)))
+        scale = max(1.4826 * mad, float(floor_std))
+        if scale > 0.0 and math.isfinite(scale):
+            out[i] = float(np.clip((v - med) / scale, -clip, clip))
+    return out
+
+
+def _asof_idx(ts_arr: np.ndarray, t0_arr: np.ndarray, step_ms: int = 0) -> np.ndarray:
+    """Strictly causal asof index: latest k with ts_arr[k] + step_ms <= t0_arr[i], or -1."""
+    if len(ts_arr) == 0:
+        return np.full(len(t0_arr), -1, dtype=np.int64)
+    return np.searchsorted(ts_arr, t0_arr - int(step_ms), side="right") - 1
+
+
+def compute_off_ohlcv_factor_panel(
+    t0_ms_arr: np.ndarray,
+    *,
+    perp_1h_ts: np.ndarray,
+    perp_1h_close: np.ndarray,
+    spot_1h_ts: np.ndarray,
+    spot_1h_close: np.ndarray,
+    mark_1m_ts: np.ndarray,
+    mark_1m_close: np.ndarray,
+    btc_perp_1h_ts: np.ndarray,
+    btc_perp_1h_close: np.ndarray,
+    btc_spot_1h_ts: np.ndarray,
+    btc_spot_1h_close: np.ndarray,
+    dvol_1h_ts: np.ndarray,
+    dvol_1h_close: np.ndarray,
+    oi_15m_ts: np.ndarray,
+    oi_15m_val: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    peer_funding_map: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    ls_1h_ts: np.ndarray | None = None,
+    ls_1h_buy_ratio: np.ndarray | None = None,
+    ls_coverage_pct: float = 0.0,
+) -> dict[str, np.ndarray]:
+    """Compute all 12 strictly causal Off-OHLCV Institutional Factors at timestamps ``t0_ms_arr``.
+
+    Every bar series (1h perp/spot/dvol, 1m mark) uses ``ts + step_ms <= t0_ms``;
+    point-in-time series (OI 15m, funding, L/S ratio) use ``ts <= t0_ms``.
+    Zero lookahead: mutating any future observation produces exact ``0.00e+00`` diff.
+    """
+    t0 = np.asarray(t0_ms_arr, dtype=np.int64)
+    n = len(t0)
+    HOUR_MS = 3_600_000
+    MIN_MS = 60_000
+
+    p_ts = np.asarray(perp_1h_ts, dtype=np.int64)
+    p_c = np.asarray(perp_1h_close, dtype=np.float64)
+    s_ts = np.asarray(spot_1h_ts, dtype=np.int64)
+    s_c = np.asarray(spot_1h_close, dtype=np.float64)
+    m_ts = np.asarray(mark_1m_ts, dtype=np.int64)
+    m_c = np.asarray(mark_1m_close, dtype=np.float64)
+    bp_ts = np.asarray(btc_perp_1h_ts, dtype=np.int64)
+    bp_c = np.asarray(btc_perp_1h_close, dtype=np.float64)
+    bs_ts = np.asarray(btc_spot_1h_ts, dtype=np.int64)
+    bs_c = np.asarray(btc_spot_1h_close, dtype=np.float64)
+    dv_ts = np.asarray(dvol_1h_ts, dtype=np.int64)
+    dv_c = np.asarray(dvol_1h_close, dtype=np.float64)
+    oi_ts = np.asarray(oi_15m_ts, dtype=np.int64)
+    oi_v = np.asarray(oi_15m_val, dtype=np.float64)
+    f_ts = np.asarray(funding_ts, dtype=np.int64)
+    f_r = np.asarray(funding_rate, dtype=np.float64)
+
+    # 1-4. Spot-Perp Basis, 7d MAD z-score, 4h Divergence & Spot-Lead Momentum (causal on 1h grid)
+    basis_1h = np.zeros(len(p_ts), dtype=np.float64)
+    if len(p_ts) > 0 and len(s_ts) > 0:
+        s_idx_on_p = np.searchsorted(s_ts, p_ts, side="right") - 1
+        valid_s = s_idx_on_p >= 0
+        sp_aligned = np.where(valid_s, s_c[np.maximum(s_idx_on_p, 0)], np.nan)
+        ok = valid_s & np.isfinite(sp_aligned) & (sp_aligned > 0.0) & np.isfinite(p_c) & (p_c > 0.0)
+        basis_1h[ok] = ((p_c[ok] - sp_aligned[ok]) / sp_aligned[ok]) * 10_000.0
+    basis_z_1h = _causal_mad_z_series(basis_1h, window=168, floor_std=1.0)
+
+    ip = _asof_idx(p_ts, t0, HOUR_MS)
+    is_ = _asof_idx(s_ts, t0, HOUR_MS)
+    im = _asof_idx(m_ts, t0, MIN_MS)
+
+    perp_spot_basis_bps = np.zeros(n, dtype=np.float64)
+    perp_spot_basis_z_7d = np.zeros(n, dtype=np.float64)
+    perp_spot_div_4h_bps = np.zeros(n, dtype=np.float64)
+    spot_lead_momentum_4h_bps = np.zeros(n, dtype=np.float64)
+    perp_mark_premium_bps = np.zeros(n, dtype=np.float64)
+
+    for i in range(n):
+        kp = int(ip[i])
+        ks = int(is_[i])
+        km = int(im[i])
+        if kp >= 0 and ks >= 0 and s_c[ks] > 0.0 and p_c[kp] > 0.0:
+            perp_spot_basis_bps[i] = float((p_c[kp] - s_c[ks]) / s_c[ks] * 10_000.0)
+            perp_spot_basis_z_7d[i] = float(basis_z_1h[kp])
+        if kp >= 4 and ks >= 4 and p_c[kp - 4] > 0.0 and s_c[ks - 4] > 0.0:
+            p_ret4 = float((p_c[kp] / p_c[kp - 4] - 1.0) * 10_000.0)
+            s_ret4 = float((s_c[ks] / s_c[ks - 4] - 1.0) * 10_000.0)
+            div4 = p_ret4 - s_ret4
+            perp_spot_div_4h_bps[i] = div4
+            # Spot led perp: s_ret4 and -div4 have aligned sign
+            if (s_ret4 > 0.0 and div4 < 0.0) or (s_ret4 < 0.0 and div4 > 0.0):
+                spot_lead_momentum_4h_bps[i] = s_ret4
+        if kp >= 0 and km >= 0 and m_c[km] > 0.0 and p_c[kp] > 0.0:
+            perp_mark_premium_bps[i] = float((p_c[kp] - m_c[km]) / m_c[km] * 10_000.0)
+
+    # 5. Cross-asset BTC Perp-Spot 4h Divergence + BTC 24h Spot Return (macro anchor)
+    ibp = _asof_idx(bp_ts, t0, HOUR_MS)
+    ibs = _asof_idx(bs_ts, t0, HOUR_MS)
+    btc_perp_spot_div_4h_bps = np.zeros(n, dtype=np.float64)
+    btc_spot_ret_24h_bps = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        kbp = int(ibp[i])
+        kbs = int(ibs[i])
+        if kbp >= 4 and kbs >= 4 and bp_c[kbp - 4] > 0.0 and bs_c[kbs - 4] > 0.0:
+            bp_r4 = float((bp_c[kbp] / bp_c[kbp - 4] - 1.0) * 10_000.0)
+            bs_r4 = float((bs_c[kbs] / bs_c[kbs - 4] - 1.0) * 10_000.0)
+            btc_perp_spot_div_4h_bps[i] = bp_r4 - bs_r4
+        if kbs >= 24 and bs_c[kbs - 24] > 0.0:
+            btc_spot_ret_24h_bps[i] = float((bs_c[kbs] / bs_c[kbs - 24] - 1.0) * 10_000.0)
+
+    # 7-9. Deribit BTC DVOL 14d MAD z-score, 24h % change, and Volatility Risk Premium (DVOL - RV_7d)
+    dvol_z_1h = _causal_mad_z_series(dv_c, window=336, floor_std=1.0) if len(dv_c) else np.zeros(0, dtype=np.float64)
+    btc_log_ret_1h = np.zeros(len(bp_c), dtype=np.float64)
+    if len(bp_c) > 1:
+        btc_log_ret_1h[1:] = np.diff(np.log(np.maximum(bp_c, 1e-12)))
+    btc_rv_7d_1h = np.zeros(len(bp_c), dtype=np.float64)
+    ann_scale = math.sqrt(24.0 * 365.0) * 100.0
+    for k in range(24, len(bp_c)):
+        s = max(1, k - 168 + 1)
+        seg = btc_log_ret_1h[s : k + 1]
+        if len(seg) >= 12:
+            btc_rv_7d_1h[k] = float(np.std(seg, ddof=1) * ann_scale)
+
+    idv = _asof_idx(dv_ts, t0, HOUR_MS)
+    deribit_dvol_z_14d = np.zeros(n, dtype=np.float64)
+    deribit_dvol_chg_24h_pct = np.zeros(n, dtype=np.float64)
+    dvol_vrp_spread = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        kd = int(idv[i])
+        kbp = int(ibp[i])
+        if kd >= 0:
+            deribit_dvol_z_14d[i] = float(dvol_z_1h[kd])
+            if kd >= 24 and dv_c[kd - 24] > 0.0:
+                deribit_dvol_chg_24h_pct[i] = float((dv_c[kd] / dv_c[kd - 24] - 1.0) * 100.0)
+            if kbp >= 24 and btc_rv_7d_1h[kbp] > 0.0:
+                dvol_vrp_spread[i] = float(dv_c[kd] - btc_rv_7d_1h[kbp])
+
+    # 10-11. Multi-horizon Bybit V5 OI positioning + 4-quadrant + capitulation score
+    oi_z_series = _causal_mad_z_series(oi_v, window=1344, floor_std=1e-3) if len(oi_v) else np.zeros(0, dtype=np.float64)
+    ioi = _asof_idx(oi_ts, t0, 0)
+    oi_delta_4h_pct = np.zeros(n, dtype=np.float64)
+    oi_delta_24h_pct = np.zeros(n, dtype=np.float64)
+    oi_z_14d = np.zeros(n, dtype=np.float64)
+    oi_price_quadrant_4h = np.zeros(n, dtype=np.float64)
+    oi_capitulation_score = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        ko = int(ioi[i])
+        kp = int(ip[i])
+        if ko >= 0:
+            oi_z_14d[i] = float(oi_z_series[ko])
+            if ko >= 16 and oi_v[ko - 16] > 0.0:
+                oi_delta_4h_pct[i] = float((oi_v[ko] / oi_v[ko - 16] - 1.0) * 100.0)
+            if ko >= 96 and oi_v[ko - 96] > 0.0:
+                oi_delta_24h_pct[i] = float((oi_v[ko] / oi_v[ko - 96] - 1.0) * 100.0)
+            if kp >= 4 and p_c[kp - 4] > 0.0:
+                dp4_pct = float((p_c[kp] / p_c[kp - 4] - 1.0) * 100.0)
+                doi4 = oi_delta_4h_pct[i]
+                if dp4_pct > 0.0 and doi4 < 0.0:
+                    oi_price_quadrant_4h[i] = 2.0   # SHORT_COVER
+                elif dp4_pct > 0.0 and doi4 > 0.0:
+                    oi_price_quadrant_4h[i] = 1.0   # LONG_BUILD
+                elif dp4_pct < 0.0 and doi4 > 0.0:
+                    oi_price_quadrant_4h[i] = -1.0  # SHORT_BUILD
+                elif dp4_pct < 0.0 and doi4 < 0.0:
+                    oi_price_quadrant_4h[i] = -2.0  # LONG_CAP
+                if doi4 <= -2.5:
+                    # Positive = flushed longs (potential bounce); negative = flushed shorts (exhaustion)
+                    mag = min(10.0, abs(doi4) * (1.0 + abs(dp4_pct) / 2.0))
+                    oi_capitulation_score[i] = mag if dp4_pct < 0.0 else -mag
+
+    # 12. Funding 30d MAD z-score (90x 8h bars), 72h cumulative carry (9x 8h bars), and cross-sectional rank
+    f_bps = f_r * 10_000.0
+    f_z_series = _causal_mad_z_series(f_bps, window=90, floor_std=0.25) if len(f_bps) else np.zeros(0, dtype=np.float64)
+    if_ = _asof_idx(f_ts, t0, 0)
+    funding_30d_mad_z = np.zeros(n, dtype=np.float64)
+    funding_cum_72h_bps = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        kf = int(if_[i])
+        if kf >= 0:
+            funding_30d_mad_z[i] = float(f_z_series[kf])
+            s72 = max(0, kf - 8)
+            funding_cum_72h_bps[i] = float(np.sum(f_bps[s72 : kf + 1]))
+
+    funding_xs_rank = np.zeros(n, dtype=np.float64)
+    if peer_funding_map:
+        peer_z_cols: list[np.ndarray] = []
+        for _, (pts, pr) in peer_funding_map.items():
+            pts_a = np.asarray(pts, dtype=np.int64)
+            pr_b = np.asarray(pr, dtype=np.float64) * 10_000.0
+            pz_s = _causal_mad_z_series(pr_b, window=90, floor_std=0.25) if len(pr_b) else np.zeros(0, dtype=np.float64)
+            ipf = _asof_idx(pts_a, t0, 0)
+            col = np.where(ipf >= 0, pz_s[np.maximum(ipf, 0)], 0.0) if len(pz_s) else np.zeros(n, dtype=np.float64)
+            peer_z_cols.append(col)
+        if peer_z_cols:
+            med_xs = np.median(np.column_stack(peer_z_cols), axis=1)
+            funding_xs_rank = funding_30d_mad_z - med_xs
+
+    # Optional L/S Crowd Imbalance 14d MAD z-score (active only when coverage >= 50%)
+    ls_crowd_imbalance_z_14d = np.zeros(n, dtype=np.float64)
+    if ls_1h_ts is not None and ls_1h_buy_ratio is not None and float(ls_coverage_pct) >= 50.0:
+        lts = np.asarray(ls_1h_ts, dtype=np.int64)
+        lbr = np.asarray(ls_1h_buy_ratio, dtype=np.float64)
+        if len(lts) >= 5:
+            imb = (2.0 * lbr) - 1.0  # [-1, +1]
+            lz = _causal_mad_z_series(imb, window=336, floor_std=0.02)
+            ils = _asof_idx(lts, t0, 0)
+            ls_crowd_imbalance_z_14d = np.where(ils >= 0, lz[np.maximum(ils, 0)], 0.0)
+
+    out = {
+        "perp_spot_basis_bps": perp_spot_basis_bps,
+        "perp_spot_basis_z_7d": perp_spot_basis_z_7d,
+        "perp_spot_div_4h_bps": perp_spot_div_4h_bps,
+        "spot_lead_momentum_4h_bps": spot_lead_momentum_4h_bps,
+        "btc_perp_spot_div_4h_bps": btc_perp_spot_div_4h_bps,
+        "btc_spot_ret_24h_bps": btc_spot_ret_24h_bps,
+        "perp_mark_premium_bps": perp_mark_premium_bps,
+        "deribit_dvol_z_14d": deribit_dvol_z_14d,
+        "deribit_dvol_chg_24h_pct": deribit_dvol_chg_24h_pct,
+        "dvol_vrp_spread": dvol_vrp_spread,
+        "oi_delta_4h_pct": oi_delta_4h_pct,
+        "oi_delta_24h_pct": oi_delta_24h_pct,
+        "oi_z_14d": oi_z_14d,
+        "oi_price_quadrant_4h": oi_price_quadrant_4h,
+        "oi_capitulation_score": oi_capitulation_score,
+        "funding_30d_mad_z": funding_30d_mad_z,
+        "funding_cum_72h_bps": funding_cum_72h_bps,
+        "funding_xs_rank": funding_xs_rank,
+        "ls_crowd_imbalance_z_14d": ls_crowd_imbalance_z_14d,
+    }
+    for k, arr in out.items():
+        out[k] = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    return out
+
+
 __all__ = [
     "EXIT_CAUTION_ONLY_FEATURES",
     "HAS_NUMBA",
+    "OFF_OHLCV_FACTOR_NAMES",
     "classify_anti_retail_interaction",
     "compute_bb_kc_squeeze",
     "compute_bns_semivariance_and_jump",
@@ -1091,6 +1377,7 @@ __all__ = [
     "compute_kyle_lambda_and_vpin_proxy",
     "compute_log_basis_carry_factor",
     "compute_mlofi_step",
+    "compute_off_ohlcv_factor_panel",
     "compute_oi_price_quadrant",
     "compute_oi_to_depth2_fragility",
     "compute_orderbook_slope_and_depletion",

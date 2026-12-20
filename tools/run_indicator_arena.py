@@ -58,6 +58,7 @@ from quantum_edge_core.execution.analytics_enricher import compute_btc_beta  # n
 from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir  # noqa: E402
 from quantum_edge_core.execution.venue_profile import build_venue_profile  # noqa: E402
 from quantum_edge_core.market_data.institutional_features import (  # noqa: E402
+    OFF_OHLCV_FACTOR_NAMES,
     compute_bb_kc_squeeze,
     compute_bns_semivariance_and_jump,
     compute_btc_vol_quantile_spillover,
@@ -68,6 +69,7 @@ from quantum_edge_core.market_data.institutional_features import (  # noqa: E402
     compute_gk_yz_vol_ratio,
     compute_kyle_lambda_and_vpin_proxy,
     compute_log_basis_carry_factor,
+    compute_off_ohlcv_factor_panel,
     compute_regime_physics,
 )
 from quantum_edge_core.market_data.replay_store import CausalArenaDatasetStore  # noqa: E402
@@ -889,25 +891,64 @@ def _build_v3_event_panel(
     timeframe: str = "1h",
     sampling_mode: str = "events",
     step_bars: int = 1,
+    factor_mode: str = "ohlcv",
 ) -> tuple[pd.DataFrame, list[str], str]:
-    """Build strictly causal 25-feature 1h/15m panel with high-selectivity institutional triggers."""
+    """Build strictly causal 15m/1h/4h panel with OHLCV and/or Off-OHLCV institutional triggers."""
     tf = str(timeframe).strip().lower()
-    if tf not in ("15m", "1h"):
+    if tf not in ("15m", "1h", "4h"):
         tf = "1h"
-    # Fall back to 15m automatically on tiny 3-4 day synthetic test stores where 1h has < 100 bars
+    fmode = str(factor_mode or "ohlcv").strip().lower()
+    if fmode not in ("ohlcv", "off_ohlcv", "hybrid"):
+        fmode = "ohlcv"
+    use_off = fmode in ("off_ohlcv", "hybrid") or bool(getattr(store, "has_off_ohlcv", False))
+
+    sample_sym = core_symbols[0] if core_symbols else "BNBUSDT"
+    if tf == "4h":
+        if (sample_sym, "4h") not in store._ohlcv or len(store._ohlcv[sample_sym, "4h"]) < 30:
+            tf = "1h"
+    # Fall back to 15m automatically on tiny 3-4 day synthetic test stores where 1h has < 120 bars
     if tf == "1h":
-        sample_sym = core_symbols[0] if core_symbols else "BNBUSDT"
         if (sample_sym, "1h") not in store._ohlcv or len(store._ohlcv[sample_sym, "1h"]) < 120:
             tf = "15m"
 
-    bar_ms = 3_600_000 if tf == "1h" else 900_000
-    bars_4h = 4 if tf == "1h" else 16
-    bars_14d = 336 if tf == "1h" else 1344
-    warmup = 48 if tf == "1h" else 60
+    if tf == "4h":
+        bar_ms = 14_400_000
+        bars_4h = 1
+        bars_14d = 84
+        warmup = 18
+    elif tf == "1h":
+        bar_ms = 3_600_000
+        bars_4h = 4
+        bars_14d = 336
+        warmup = 48
+    else:
+        bar_ms = 900_000
+        bars_4h = 16
+        bars_14d = 1344
+        warmup = 60
 
     btc_df = store._ohlcv["BTCUSDT", tf].sort_values("ts").reset_index(drop=True)
     btc_ts = btc_df["ts"].to_numpy(dtype=np.int64)
     btc_c = btc_df["close"].to_numpy(dtype=np.float64)
+
+    # Pre-extract 1h BTC perp/spot & Deribit DVOL + peer funding for causal Off-OHLCV factor panel
+    btc_1h_df = store._ohlcv.get(("BTCUSDT", "1h"))
+    btc_1h_ts = btc_1h_df["ts"].to_numpy(dtype=np.int64) if (btc_1h_df is not None and not btc_1h_df.empty) else np.empty(0, dtype=np.int64)
+    btc_1h_c = btc_1h_df["close"].to_numpy(dtype=np.float64) if (btc_1h_df is not None and not btc_1h_df.empty) else np.empty(0, dtype=np.float64)
+    btc_sp_df = getattr(store, "_spot_1h", {}).get("BTCUSDT")
+    btc_sp_ts = btc_sp_df["ts"].to_numpy(dtype=np.int64) if (btc_sp_df is not None and not btc_sp_df.empty) else np.empty(0, dtype=np.int64)
+    btc_sp_c = btc_sp_df["close"].to_numpy(dtype=np.float64) if (btc_sp_df is not None and not btc_sp_df.empty) else np.empty(0, dtype=np.float64)
+    dvol_df = getattr(store, "_dvol_1h", {}).get("BTC")
+    dvol_ts = dvol_df["ts"].to_numpy(dtype=np.int64) if (dvol_df is not None and not dvol_df.empty) else np.empty(0, dtype=np.int64)
+    dvol_c = dvol_df["dvol_close"].to_numpy(dtype=np.float64) if (dvol_df is not None and not dvol_df.empty) else np.empty(0, dtype=np.float64)
+    peer_funding_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for psym in ("BTCUSDT", *core_symbols):
+        pdf = store._funding.get(psym)
+        if pdf is not None and not pdf.empty:
+            peer_funding_map[psym] = (
+                pdf["ts"].to_numpy(dtype=np.int64),
+                pdf["funding_rate"].to_numpy(dtype=np.float64),
+            )
 
     all_rows: list[dict[str, Any]] = []
     step = max(1, int(step_bars))
@@ -1056,7 +1097,40 @@ def _build_v3_event_panel(
         spill_q75 = pd.Series(btc_vol_spill).rolling(bars_14d, min_periods=24).quantile(0.75).bfill().to_numpy(dtype=np.float64)
         kyle_q75 = pd.Series(kyle_lambda).rolling(bars_14d, min_periods=24).quantile(0.75).bfill().to_numpy(dtype=np.float64)
 
-        for i in range(warmup, len(dft) - 1, step):
+        eval_indices = list(range(warmup, len(dft) - 1, step))
+        off_panel: dict[str, np.ndarray] | None = None
+        if use_off and eval_indices:
+            t0_sym_arr = np.array([int(tst[idx]) + bar_ms for idx in eval_indices], dtype=np.int64)
+            p1h = store._ohlcv.get((sym, "1h"))
+            s1h = getattr(store, "_spot_1h", {}).get(sym)
+            m1m = store._mark_1m.get(sym)
+            oi15 = store._oi_15m.get(sym)
+            ls1h = getattr(store, "_ls_ratio_1h", {}).get(sym)
+            off_panel = compute_off_ohlcv_factor_panel(
+                t0_sym_arr,
+                perp_1h_ts=p1h["ts"].to_numpy(dtype=np.int64) if (p1h is not None and not p1h.empty) else np.empty(0, dtype=np.int64),
+                perp_1h_close=p1h["close"].to_numpy(dtype=np.float64) if (p1h is not None and not p1h.empty) else np.empty(0, dtype=np.float64),
+                spot_1h_ts=s1h["ts"].to_numpy(dtype=np.int64) if (s1h is not None and not s1h.empty) else np.empty(0, dtype=np.int64),
+                spot_1h_close=s1h["close"].to_numpy(dtype=np.float64) if (s1h is not None and not s1h.empty) else np.empty(0, dtype=np.float64),
+                mark_1m_ts=m1m["ts"].to_numpy(dtype=np.int64) if (m1m is not None and not m1m.empty) else np.empty(0, dtype=np.int64),
+                mark_1m_close=m1m["close"].to_numpy(dtype=np.float64) if (m1m is not None and not m1m.empty) else np.empty(0, dtype=np.float64),
+                btc_perp_1h_ts=btc_1h_ts,
+                btc_perp_1h_close=btc_1h_c,
+                btc_spot_1h_ts=btc_sp_ts,
+                btc_spot_1h_close=btc_sp_c,
+                dvol_1h_ts=dvol_ts,
+                dvol_1h_close=dvol_c,
+                oi_15m_ts=oi15["ts"].to_numpy(dtype=np.int64) if (oi15 is not None and not oi15.empty) else np.empty(0, dtype=np.int64),
+                oi_15m_val=oi15["oi"].to_numpy(dtype=np.float64) if (oi15 is not None and not oi15.empty) else np.empty(0, dtype=np.float64),
+                funding_ts=f_ts,
+                funding_rate=f_val,
+                peer_funding_map=peer_funding_map,
+                ls_1h_ts=ls1h["ts"].to_numpy(dtype=np.int64) if (ls1h is not None and not ls1h.empty) else None,
+                ls_1h_buy_ratio=ls1h["buy_ratio"].to_numpy(dtype=np.float64) if (ls1h is not None and not ls1h.empty) else None,
+                ls_coverage_pct=store.off_ohlcv_ls_coverage_pct(sym) if hasattr(store, "off_ohlcv_ls_coverage_pct") else 0.0,
+            )
+
+        for pos_k, i in enumerate(eval_indices):
             t0_ms = int(tst[i]) + bar_ms
             reg_i = str(regimes_arr[i])
             mid_px = 0.5 * (float(ht[i]) + float(lt[i]))
@@ -1100,49 +1174,68 @@ def _build_v3_event_panel(
                 or (float(atr_bps[i]) > float(atr_q75[i]) and float(kyle_lambda[i]) > float(kyle_q75[i]))
             )
 
-            all_rows.append(
-                {
-                    "symbol": sym,
-                    "t0_ms": t0_ms,
-                    "mark_price": float(ct[i]),
-                    "regime": reg_i,
-                    "trig_trend": bool(t_trend),
-                    "trig_jump": bool(t_jump),
-                    "trig_reclaim": bool(t_reclaim),
-                    "dip_reclaim": bool(dip_reclaim),
-                    "trig_carry": bool(t_carry),
-                    "fund_z": float(fund_z[i]),
-                    "vol_veto_ok": not bool(toxic_vol),
-                    "btc_4h_live_ret_bps": btc_4h_live,
-                    "rsi_14": float(rsi_14[i]),
-                    "bb_pct_b": float(bb_pct_b[i]),
-                    "macd_hist": float(macd_hist[i]),
-                    "adx_14": float(adx_14[i]),
-                    "di_diff": float(di_diff[i]),
-                    "ema20_50_spread": float(ema_spread[i]),
-                    "atr_15m_bps": float(atr_bps[i]),
-                    "vwap_z": float(vwap_z[i]),
-                    "funding_rate_bps": float(fund_bps[i]),
-                    "btc_beta": float(btc_beta[i]),
-                    "resid_alpha_4h_bps": float(resid_alpha_4h[i]),
-                    "hurst_dfa": float(hurst_proxy[i]),
-                    "vr4": float(vr4[i]),
-                    "pe3": float(pe3_proxy[i]),
-                    "ker20": float(ker20[i]),
-                    "bns_jump_ratio": float(bns_jump_ratio[i]),
-                    "bns_signed_jump": float(bns_signed_jump[i]),
-                    "kyle_lambda_bps": float(kyle_lambda[i]),
-                    "vpin_proxy": float(vpin_proxy[i]),
-                    "bb_kc_squeeze_rv": float(bb_kc_sq[i]),
-                    "cusum_signal": float(cusum_sig[i]),
-                    "log_basis_carry_factor": float(log_basis_carry[i]),
-                    "gk_yz_vol_ratio": float(gk_yz_vol[i]),
-                    "btc_vol_quantile_spillover": float(btc_vol_spill[i]),
-                    "flush_reversion_tail_z": float(flush_rev_z[i]),
-                }
-            )
+            row_dict: dict[str, Any] = {
+                "symbol": sym,
+                "t0_ms": t0_ms,
+                "mark_price": float(ct[i]),
+                "regime": reg_i,
+                "trig_trend": bool(t_trend),
+                "trig_jump": bool(t_jump),
+                "trig_reclaim": bool(t_reclaim),
+                "dip_reclaim": bool(dip_reclaim),
+                "trig_carry": bool(t_carry),
+                "fund_z": float(fund_z[i]),
+                "vol_veto_ok": not bool(toxic_vol),
+                "btc_4h_live_ret_bps": btc_4h_live,
+                "rsi_14": float(rsi_14[i]),
+                "bb_pct_b": float(bb_pct_b[i]),
+                "macd_hist": float(macd_hist[i]),
+                "adx_14": float(adx_14[i]),
+                "di_diff": float(di_diff[i]),
+                "ema20_50_spread": float(ema_spread[i]),
+                "atr_15m_bps": float(atr_bps[i]),
+                "vwap_z": float(vwap_z[i]),
+                "funding_rate_bps": float(fund_bps[i]),
+                "btc_beta": float(btc_beta[i]),
+                "resid_alpha_4h_bps": float(resid_alpha_4h[i]),
+                "hurst_dfa": float(hurst_proxy[i]),
+                "vr4": float(vr4[i]),
+                "pe3": float(pe3_proxy[i]),
+                "ker20": float(ker20[i]),
+                "bns_jump_ratio": float(bns_jump_ratio[i]),
+                "bns_signed_jump": float(bns_signed_jump[i]),
+                "kyle_lambda_bps": float(kyle_lambda[i]),
+                "vpin_proxy": float(vpin_proxy[i]),
+                "bb_kc_squeeze_rv": float(bb_kc_sq[i]),
+                "cusum_signal": float(cusum_sig[i]),
+                "log_basis_carry_factor": float(log_basis_carry[i]),
+                "gk_yz_vol_ratio": float(gk_yz_vol[i]),
+                "btc_vol_quantile_spillover": float(btc_vol_spill[i]),
+                "flush_reversion_tail_z": float(flush_rev_z[i]),
+            }
+            if off_panel is not None:
+                for ok_name, ok_arr in off_panel.items():
+                    row_dict[ok_name] = float(ok_arr[pos_k])
+                # Sparse Off-OHLCV Triggers (Arena v3.3 — eliminates 1-pos/sym slot jamming)
+                b_z7 = row_dict["perp_spot_basis_z_7d"]
+                div4 = row_dict["perp_spot_div_4h_bps"]
+                s_lead = row_dict["spot_lead_momentum_4h_bps"]
+                oi4 = row_dict["oi_delta_4h_pct"]
+                oiz = row_dict["oi_z_14d"]
+                fz30 = row_dict["funding_30d_mad_z"]
+                fxs = row_dict["funding_xs_rank"]
+                dv_chg = row_dict["deribit_dvol_chg_24h_pct"]
+                dv_z = row_dict["deribit_dvol_z_14d"]
+                vrp = row_dict["dvol_vrp_spread"]
+                row_dict["trig_spot_led"] = bool(abs(div4) >= 12.0 and s_lead != 0.0)
+                row_dict["trig_basis_mr"] = bool(abs(b_z7) >= 1.5)
+                row_dict["trig_oi_cap"] = bool(oi4 <= -2.0 or abs(oiz) >= 1.8)
+                row_dict["trig_fund_xs"] = bool(abs(fz30) >= 1.6 or abs(fxs) >= 0.5)
+                row_dict["trig_dvol_vrp"] = bool((dv_chg <= -4.0 or vrp >= 5.0) and s_lead != 0.0)
+                row_dict["dvol_veto_ok"] = bool(dv_chg < 8.0 and dv_z < 2.0 and reg_i != "VOL_SHOCK")
+            all_rows.append(row_dict)
 
-    feature_cols = [
+    ohlcv_feature_cols = [
         "rsi_14",
         "bb_pct_b",
         "macd_hist",
@@ -1169,6 +1262,19 @@ def _build_v3_event_panel(
         "btc_vol_quantile_spillover",
         "flush_reversion_tail_z",
     ]
+    off_risk_regime_cols = [
+        "atr_15m_bps",
+        "gk_yz_vol_ratio",
+        "kyle_lambda_bps",
+        "btc_vol_quantile_spillover",
+        "pe3",
+    ]
+    if fmode == "off_ohlcv":
+        feature_cols = list(OFF_OHLCV_FACTOR_NAMES) + off_risk_regime_cols
+    elif fmode == "hybrid" and use_off:
+        feature_cols = list(OFF_OHLCV_FACTOR_NAMES) + ohlcv_feature_cols
+    else:
+        feature_cols = ohlcv_feature_cols
     if not all_rows:
         return pd.DataFrame(columns=["symbol", "t0_ms"] + feature_cols), feature_cols, tf
 
@@ -1201,35 +1307,67 @@ def _build_v3_event_panel(
     prim_sides = np.empty(len(full_df), dtype=np.int8)
     any_trig = np.zeros(len(full_df), dtype=bool)
     clean_trig = np.zeros(len(full_df), dtype=bool)
-    for r_i, row in full_df.iterrows():
-        t_tr = bool(row["trig_trend"])
-        t_jm = bool(row["trig_jump"])
-        t_rc = bool(row["trig_reclaim"])
-        t_ca = bool(row["trig_carry"])
-        t_xs = bool(row["trig_xs"])
-        clean_trig[r_i] = t_tr or t_rc or t_ca or t_xs
-        any_trig[r_i] = clean_trig[r_i] or t_jm
-        if t_tr:
-            prim_sides[r_i] = 1 if float(row["ema20_50_spread"]) >= 0.0 else -1
-        elif t_xs:
-            prim_sides[r_i] = int(row["xs_side"])
-        elif t_rc:
-            prim_sides[r_i] = 1 if bool(row["dip_reclaim"]) else -1
-        elif t_ca:
-            cf = float(row["fund_z"]) if abs(float(row["fund_z"])) >= 1.5 else float(row["log_basis_carry_factor"])
-            prim_sides[r_i] = -1 if cf > 0.0 else 1
-        elif t_jm:
-            sig_j = float(row["bns_signed_jump"]) if abs(float(row["bns_signed_jump"])) >= 0.25 else float(row["cusum_signal"])
-            prim_sides[r_i] = 1 if sig_j >= 0.0 else -1
-        else:
-            prim_sides[r_i] = 1 if float(row["ema20_50_spread"]) >= 0.0 else -1
+    if fmode in ("off_ohlcv", "hybrid") and "trig_spot_led" in full_df.columns:
+        for r_i, row in full_df.iterrows():
+            t_sl = bool(row["trig_spot_led"])
+            t_bm = bool(row["trig_basis_mr"])
+            t_oi = bool(row["trig_oi_cap"])
+            t_fx = bool(row["trig_fund_xs"])
+            t_dv = bool(row["trig_dvol_vrp"])
+            pool_hit = t_sl or t_bm or t_oi or t_fx or t_dv
+            clean_trig[r_i] = pool_hit
+            any_trig[r_i] = pool_hit
+            if t_sl or t_dv:
+                prim_sides[r_i] = 1 if float(row["spot_lead_momentum_4h_bps"]) > 0.0 else -1
+            elif t_bm:
+                prim_sides[r_i] = -1 if float(row["perp_spot_basis_z_7d"]) > 0.0 else 1
+            elif t_fx:
+                f_sig = float(row["funding_30d_mad_z"]) if abs(float(row["funding_30d_mad_z"])) >= 1.6 else float(row["funding_xs_rank"])
+                prim_sides[r_i] = -1 if f_sig > 0.0 else 1
+            elif t_oi:
+                cap_s = float(row["oi_capitulation_score"])
+                if cap_s != 0.0:
+                    prim_sides[r_i] = 1 if cap_s > 0.0 else -1
+                else:
+                    prim_sides[r_i] = 1 if float(row["oi_price_quadrant_4h"]) <= -1.0 else -1
+            else:
+                if float(row["spot_lead_momentum_4h_bps"]) != 0.0:
+                    prim_sides[r_i] = 1 if float(row["spot_lead_momentum_4h_bps"]) > 0.0 else -1
+                elif float(row["perp_spot_basis_z_7d"]) != 0.0:
+                    prim_sides[r_i] = -1 if float(row["perp_spot_basis_z_7d"]) > 0.0 else 1
+                else:
+                    prim_sides[r_i] = 1 if float(row["ema20_50_spread"]) >= 0.0 else -1
+    else:
+        for r_i, row in full_df.iterrows():
+            t_tr = bool(row["trig_trend"])
+            t_jm = bool(row["trig_jump"])
+            t_rc = bool(row["trig_reclaim"])
+            t_ca = bool(row["trig_carry"])
+            t_xs = bool(row["trig_xs"])
+            clean_trig[r_i] = t_tr or t_rc or t_ca or t_xs
+            any_trig[r_i] = clean_trig[r_i] or t_jm
+            if t_tr:
+                prim_sides[r_i] = 1 if float(row["ema20_50_spread"]) >= 0.0 else -1
+            elif t_xs:
+                prim_sides[r_i] = int(row["xs_side"])
+            elif t_rc:
+                prim_sides[r_i] = 1 if bool(row["dip_reclaim"]) else -1
+            elif t_ca:
+                cf = float(row["fund_z"]) if abs(float(row["fund_z"])) >= 1.5 else float(row["log_basis_carry_factor"])
+                prim_sides[r_i] = -1 if cf > 0.0 else 1
+            elif t_jm:
+                sig_j = float(row["bns_signed_jump"]) if abs(float(row["bns_signed_jump"])) >= 0.25 else float(row["cusum_signal"])
+                prim_sides[r_i] = 1 if sig_j >= 0.0 else -1
+            else:
+                prim_sides[r_i] = 1 if float(row["ema20_50_spread"]) >= 0.0 else -1
 
     full_df["primary_side"] = prim_sides
     full_df["trig_clean"] = clean_trig
 
     if sampling_mode == "events":
         ev_df = full_df.loc[any_trig].reset_index(drop=True)
-        if len(ev_df) >= 80:
+        min_ev_keep = 40 if fmode in ("off_ohlcv", "hybrid") else 80
+        if len(ev_df) >= min_ev_keep:
             return ev_df, feature_cols, tf
     return full_df, feature_cols, tf
 
@@ -1662,13 +1800,14 @@ def run_cli_arena_v3(
     passive_offset_bps: float = 2.0,
     t_max_minutes: int | None = None,
     sampling_mode: str = "events",
+    factor_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Real End-to-End RAM-First Arena v3.1 Pipeline (Phases 1-4, zero proxies/stubs/leaks)."""
+    """Real End-to-End RAM-First Arena v3.3 Pipeline (Phases 1-4, zero proxies/stubs/leaks)."""
     import time
     from lightgbm import LGBMClassifier
 
     if os.environ.get("REAL_TRADING", "false").lower() != "false":
-        raise RuntimeError("REAL_TRADING must be strictly false in Indicator Arena v3.1")
+        raise RuntimeError("REAL_TRADING must be strictly false in Indicator Arena v3.3")
 
     t0_wall = time.perf_counter()
     ram_scratch = Path(scratch_dir) if scratch_dir is not None else get_ram_tmp_dir("arena_v3")
@@ -1676,6 +1815,13 @@ def run_cli_arena_v3(
     export_root = Path(export_datasets_dir) if export_datasets_dir is not None else (Path(out_dir) / "dataset_factory")
 
     store = CausalArenaDatasetStore(source_dataset_dir)
+    if factor_mode is None:
+        eff_factor_mode = "hybrid" if bool(getattr(store, "has_off_ohlcv", False)) else "ohlcv"
+    else:
+        eff_factor_mode = str(factor_mode).strip().lower()
+    if eff_factor_mode not in ("ohlcv", "off_ohlcv", "hybrid"):
+        eff_factor_mode = "ohlcv"
+
     manifest_syms = [str(s).upper() for s in store.manifest.get("symbols", [])]
     if symbols:
         core_syms = [s.strip().upper() for s in symbols if s.strip() and s.strip().upper() not in ("BTCUSDT", "XRPUSDT")]
@@ -1686,8 +1832,9 @@ def run_cli_arena_v3(
 
     cache_1m = {sym: _prepare_symbol_1m_cache(store, sym) for sym in core_syms}
 
-    # Phase 1 + 2: Causal 1h / 15m High-Selectivity Panel
-    base_min = 60 if str(timeframe).strip().lower() == "1h" else 15
+    # Phase 1 + 2: Causal 4h / 1h / 15m High-Selectivity Panel
+    tf_norm = str(timeframe).strip().lower()
+    base_min = 240 if tf_norm == "4h" else (60 if tf_norm == "1h" else 15)
     step_bars = max(1, int(step_minutes) // base_min) if int(step_minutes) >= base_min else 1
     panel, feature_cols, eff_tf = _build_v3_event_panel(
         store,
@@ -1695,12 +1842,14 @@ def run_cli_arena_v3(
         timeframe=timeframe,
         sampling_mode=sampling_mode,
         step_bars=step_bars,
+        factor_mode=eff_factor_mode,
     )
     if panel.empty:
-        raise RuntimeError("Empty causal panel built for Arena v3.1")
+        raise RuntimeError("Empty causal panel built for Arena v3.3")
 
-    eff_t_max = int(t_max_minutes) if t_max_minutes is not None else (1440 if eff_tf == "1h" else 240)
-    eff_k_atr = 1.5 if eff_tf == "1h" else 1.25
+    default_t_max = 2880 if eff_tf == "4h" else (1440 if eff_tf == "1h" else 240)
+    eff_t_max = int(t_max_minutes) if t_max_minutes is not None else default_t_max
+    eff_k_atr = 1.5 if eff_tf in ("4h", "1h") else 1.25
 
     # Run separate REAL 1m QUEUE_2TICK_CONSERV batches for 1.75R, 2.0R, and 2.5R on BOTH Mainnet & VST!
     sim_mn_175 = _run_batch_1m_for_panel(
@@ -1872,29 +2021,45 @@ def run_cli_arena_v3(
         ev_unc_by_row=ev_mn_dev,
         random_state=42,
     )
-    # Train LightGBM meta-model ONLY on clean Dev events using pruned top Track-1 + KEEP_CORE predictors
-    clean_meta_features = [
-        f
-        for f in (
-            "atr_15m_bps",
-            "gk_yz_vol_ratio",
-            "log_basis_carry_factor",
-            "funding_rate_bps",
-            "vpin_proxy",
-            "btc_vol_quantile_spillover",
-            "kyle_lambda_bps",
-            "pe3",
-            "resid_alpha_4h_bps",
-            "bns_jump_ratio",
-            "vwap_z",
-            "adx_14",
-            "flush_reversion_tail_z",
-        )
-        if f in dev_df.columns
-    ]
-    for f in orth_res["selected_features"]:
-        if f not in clean_meta_features and f in dev_df.columns:
-            clean_meta_features.append(f)
+    # Train LightGBM meta-model ONLY on clean Dev events using Off-OHLCV + Risk-Regime (v3.3) or Track-1 KEEP_CORE
+    use_off_strats = eff_factor_mode in ("off_ohlcv", "hybrid") and "trig_spot_led" in dev_df.columns
+    if use_off_strats:
+        # Strictly Off-OHLCV + Risk-Regime feature matrix (ZERO noisy raw oscillators rsi/bb/macd!)
+        clean_meta_features = [
+            f
+            for f in (
+                *OFF_OHLCV_FACTOR_NAMES,
+                "atr_15m_bps",
+                "gk_yz_vol_ratio",
+                "kyle_lambda_bps",
+                "btc_vol_quantile_spillover",
+                "pe3",
+            )
+            if f in dev_df.columns
+        ]
+    else:
+        clean_meta_features = [
+            f
+            for f in (
+                "atr_15m_bps",
+                "gk_yz_vol_ratio",
+                "log_basis_carry_factor",
+                "funding_rate_bps",
+                "vpin_proxy",
+                "btc_vol_quantile_spillover",
+                "kyle_lambda_bps",
+                "pe3",
+                "resid_alpha_4h_bps",
+                "bns_jump_ratio",
+                "vwap_z",
+                "adx_14",
+                "flush_reversion_tail_z",
+            )
+            if f in dev_df.columns
+        ]
+        for f in orth_res["selected_features"]:
+            if f not in clean_meta_features and f in dev_df.columns:
+                clean_meta_features.append(f)
     model_feats = clean_meta_features or list(feature_cols)
 
     # Phase 4A: REAL t1_ms O(N+T) Sample Uniqueness + Purged CPCV OOF LightGBM + Beta-abm (Clean Dev Only)
@@ -2011,8 +2176,22 @@ def run_cli_arena_v3(
     m_vol_veto = m_vol_veto_dev & (dev_regs != "VOL_SHOCK")
     m_asym_btc = np.where(p_side > 0, btc_4h > 0.0, btc_4h < 60.0)
 
-    # Strictly Dev-OOF S12 threshold selection enforcing active_share in [0.25, 0.75] (NEVER clones S10!)
-    m_s12_base = m_clean & m_vol_veto
+    # Strictly Dev-OOF S12 threshold selection enforcing active_share in [0.25, 0.75] (NEVER clones base pool!)
+    if use_off_strats:
+        m_dvol_veto = dev_df["dvol_veto_ok"].to_numpy(dtype=bool) & (dev_regs != "VOL_SHOCK")
+        btc_sp24 = dev_df["btc_spot_ret_24h_bps"].to_numpy(dtype=np.float64)
+        btc_sp_div4 = dev_df["btc_perp_spot_div_4h_bps"].to_numpy(dtype=np.float64)
+        # Causal BTC Spot-led macro anchor: LONG when BTC spot 24h >= -50 bps or spot leading perp; SHORT when <= +100 bps
+        m_btc_spot_anchor = np.where(
+            p_side > 0,
+            (btc_sp24 > -50.0) | (btc_sp_div4 < -5.0),
+            (btc_sp24 < 100.0) | (btc_sp_div4 > 5.0),
+        )
+        m_s12_base = m_clean & m_dvol_veto
+    else:
+        m_dvol_veto = m_vol_veto
+        m_btc_spot_anchor = m_asym_btc
+        m_s12_base = m_clean & m_vol_veto
     n_s12_base = max(int(np.sum(m_s12_base)), 1)
     base_oof_probs = oof_beta_scores[m_s12_base]
     cand_thrs: list[float] = [0.42, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60]
@@ -2047,21 +2226,42 @@ def run_cli_arena_v3(
         best_thr_share = float(take_n) / float(n_s12_base)
 
     # Tuple: (name, raw_mask, t1_col, r_arr, f_arr, bps_mn_arr, bps_vst_arr)
-    strat_specs: list[tuple[str, np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
-        ("S01_trend_breakout_2_0R", m_trend, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S02_jump_momentum_2_0R", m_jump, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S03_reclaim_reversal_2_0R", m_reclaim, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S04_carry_funding_fade_2_0R", m_carry, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S05_xs_rel_strength_2_0R", m_xs, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S06_clean_pool_1_75R", m_clean, "t1_ms_175", r_175, f_175, bps_mn_175, bps_vst_175),
-        ("S07_clean_pool_2_0R", m_clean, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S08_clean_pool_2_5R", m_clean, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
-        ("S09_asym_btc_anchored_2_0R", m_clean & m_asym_btc, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S10_vol_veto_cluster6_2_0R", m_clean & m_vol_veto, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S11_asym_btc_vol_veto_2_0R", m_clean & m_asym_btc & m_vol_veto, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-        ("S11b_asym_btc_vol_veto_2_5R", m_clean & m_asym_btc & m_vol_veto, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
-        ("S12_meta_lgbm_beta_gated", m_meta, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
-    ]
+    if use_off_strats:
+        m_sl = dev_df["trig_spot_led"].to_numpy(dtype=bool)
+        m_bm = dev_df["trig_basis_mr"].to_numpy(dtype=bool)
+        m_oi_c = dev_df["trig_oi_cap"].to_numpy(dtype=bool)
+        m_fx = dev_df["trig_fund_xs"].to_numpy(dtype=bool)
+        m_dv_vrp = dev_df["trig_dvol_vrp"].to_numpy(dtype=bool)
+        strat_specs: list[tuple[str, np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
+            ("S01_spot_led_momentum_2_0R", m_sl, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S02_basis_mean_reversion_2_0R", m_bm, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S03_oi_capitulation_2_0R", m_oi_c, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S04_funding_xs_carry_2_0R", m_fx, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S05_dvol_vrp_spot_2_0R", m_dv_vrp, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S06_off_ohlcv_pool_1_75R", m_clean, "t1_ms_175", r_175, f_175, bps_mn_175, bps_vst_175),
+            ("S07_off_ohlcv_pool_2_0R", m_clean, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S08_off_ohlcv_pool_2_5R", m_clean, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
+            ("S09_off_ohlcv_dvol_veto_2_0R", m_clean & m_dvol_veto, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S10_off_ohlcv_btc_spot_anchor", m_clean & m_btc_spot_anchor, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S11_off_ohlcv_full_gate_2_0R", m_clean & m_dvol_veto & m_btc_spot_anchor, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S12_meta_lgbm_off_ohlcv_beta", m_meta, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ]
+    else:
+        strat_specs = [
+            ("S01_trend_breakout_2_0R", m_trend, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S02_jump_momentum_2_0R", m_jump, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S03_reclaim_reversal_2_0R", m_reclaim, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S04_carry_funding_fade_2_0R", m_carry, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S05_xs_rel_strength_2_0R", m_xs, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S06_clean_pool_1_75R", m_clean, "t1_ms_175", r_175, f_175, bps_mn_175, bps_vst_175),
+            ("S07_clean_pool_2_0R", m_clean, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S08_clean_pool_2_5R", m_clean, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
+            ("S09_asym_btc_anchored_2_0R", m_clean & m_asym_btc, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S10_vol_veto_cluster6_2_0R", m_clean & m_vol_veto, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S11_asym_btc_vol_veto_2_0R", m_clean & m_asym_btc & m_vol_veto, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+            ("S11b_asym_btc_vol_veto_2_5R", m_clean & m_asym_btc & m_vol_veto, "t1_ms_25", r_25, f_25, bps_mn_25, bps_vst_25),
+            ("S12_meta_lgbm_beta_gated", m_meta, "t1_ms", r_20, f_20, bps_mn_20, bps_vst_20),
+        ]
 
     def _calc_max_dd_r(r_seq: np.ndarray) -> float:
         if len(r_seq) == 0:
@@ -2126,9 +2326,13 @@ def run_cli_arena_v3(
     raw_stacked_dd_r = _calc_max_dd_r(best_r_arr[best_raw_msk])
     locked_dd_r = _calc_max_dd_r(best_r_arr[best_lk_msk])
 
-    # Portfolio-locked BTC ablation (S11 vs S10 non-overlapping)
-    lk_s11 = locked_masks_dev["S11_asym_btc_vol_veto_2_0R"]
-    lk_s10 = locked_masks_dev["S10_vol_veto_cluster6_2_0R"]
+    # Portfolio-locked BTC ablation (S11 vs S09 in off_ohlcv mode, or S11 vs S10 in ohlcv mode)
+    if use_off_strats:
+        lk_s11 = locked_masks_dev["S11_off_ohlcv_full_gate_2_0R"]
+        lk_s10 = locked_masks_dev["S09_off_ohlcv_dvol_veto_2_0R"]
+    else:
+        lk_s11 = locked_masks_dev["S11_asym_btc_vol_veto_2_0R"]
+        lk_s10 = locked_masks_dev["S10_vol_veto_cluster6_2_0R"]
     dev_stab = evaluate_regime_stability_and_btc_ablation(
         best_r_arr[best_lk_msk],
         dev_regs[best_lk_msk],
@@ -2172,23 +2376,49 @@ def run_cli_arena_v3(
     b_asym_btc = np.where(b_side > 0, b_b4 > 0.0, b_b4 < 60.0)
     b_vol_veto = blind_df["vol_veto_ok"].to_numpy(dtype=bool) & (b_regs != "VOL_SHOCK")
     # Apply frozen Dev-OOF threshold thr* untouched to Blind Holdout!
-    b_meta = b_clean & b_vol_veto & (blind_beta_scores >= best_thr)
-
-    blind_map: dict[str, tuple[np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {
-        "S01_trend_breakout_2_0R": (blind_df["trig_trend"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-        "S02_jump_momentum_2_0R": (blind_df["trig_jump"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-        "S03_reclaim_reversal_2_0R": (blind_df["trig_reclaim"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-        "S04_carry_funding_fade_2_0R": (blind_df["trig_carry"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-        "S05_xs_rel_strength_2_0R": (blind_df["trig_xs"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-        "S06_clean_pool_1_75R": (b_clean, "t1_ms_175", br_175, bf_175, bbps_175, bvst_175),
-        "S07_clean_pool_2_0R": (b_clean, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-        "S08_clean_pool_2_5R": (b_clean, "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
-        "S09_asym_btc_anchored_2_0R": (b_clean & b_asym_btc, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-        "S10_vol_veto_cluster6_2_0R": (b_clean & b_vol_veto, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-        "S11_asym_btc_vol_veto_2_0R": (b_clean & b_asym_btc & b_vol_veto, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-        "S11b_asym_btc_vol_veto_2_5R": (b_clean & b_asym_btc & b_vol_veto, "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
-        "S12_meta_lgbm_beta_gated": (b_meta, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
-    }
+    if use_off_strats:
+        b_dvol_veto = blind_df["dvol_veto_ok"].to_numpy(dtype=bool) & (b_regs != "VOL_SHOCK")
+        b_btc_sp24 = blind_df["btc_spot_ret_24h_bps"].to_numpy(dtype=np.float64)
+        b_btc_div4 = blind_df["btc_perp_spot_div_4h_bps"].to_numpy(dtype=np.float64)
+        b_btc_spot_anchor = np.where(
+            b_side > 0,
+            (b_btc_sp24 > -50.0) | (b_btc_div4 < -5.0),
+            (b_btc_sp24 < 100.0) | (b_btc_div4 > 5.0),
+        )
+        b_meta = b_clean & b_dvol_veto & (blind_beta_scores >= best_thr)
+        blind_map: dict[str, tuple[np.ndarray, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {
+            "S01_spot_led_momentum_2_0R": (blind_df["trig_spot_led"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S02_basis_mean_reversion_2_0R": (blind_df["trig_basis_mr"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S03_oi_capitulation_2_0R": (blind_df["trig_oi_cap"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S04_funding_xs_carry_2_0R": (blind_df["trig_fund_xs"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S05_dvol_vrp_spot_2_0R": (blind_df["trig_dvol_vrp"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S06_off_ohlcv_pool_1_75R": (b_clean, "t1_ms_175", br_175, bf_175, bbps_175, bvst_175),
+            "S07_off_ohlcv_pool_2_0R": (b_clean, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S08_off_ohlcv_pool_2_5R": (b_clean, "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
+            "S09_off_ohlcv_dvol_veto_2_0R": (b_clean & b_dvol_veto, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S10_off_ohlcv_btc_spot_anchor": (b_clean & b_btc_spot_anchor, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S11_off_ohlcv_full_gate_2_0R": (b_clean & b_dvol_veto & b_btc_spot_anchor, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S12_meta_lgbm_off_ohlcv_beta": (b_meta, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        }
+        showcase_priority = [best_name, "S11_off_ohlcv_full_gate_2_0R", "S09_off_ohlcv_dvol_veto_2_0R", "S12_meta_lgbm_off_ohlcv_beta"]
+    else:
+        b_meta = b_clean & b_vol_veto & (blind_beta_scores >= best_thr)
+        blind_map = {
+            "S01_trend_breakout_2_0R": (blind_df["trig_trend"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S02_jump_momentum_2_0R": (blind_df["trig_jump"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S03_reclaim_reversal_2_0R": (blind_df["trig_reclaim"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S04_carry_funding_fade_2_0R": (blind_df["trig_carry"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S05_xs_rel_strength_2_0R": (blind_df["trig_xs"].to_numpy(dtype=bool), "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S06_clean_pool_1_75R": (b_clean, "t1_ms_175", br_175, bf_175, bbps_175, bvst_175),
+            "S07_clean_pool_2_0R": (b_clean, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S08_clean_pool_2_5R": (b_clean, "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
+            "S09_asym_btc_anchored_2_0R": (b_clean & b_asym_btc, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S10_vol_veto_cluster6_2_0R": (b_clean & b_vol_veto, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S11_asym_btc_vol_veto_2_0R": (b_clean & b_asym_btc & b_vol_veto, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+            "S11b_asym_btc_vol_veto_2_5R": (b_clean & b_asym_btc & b_vol_veto, "t1_ms_25", br_25, bf_25, bbps_25, bvst_25),
+            "S12_meta_lgbm_beta_gated": (b_meta, "t1_ms", br_20, bf_20, bbps_20, bvst_20),
+        }
+        showcase_priority = [best_name, "S11_asym_btc_vol_veto_2_0R", "S11b_asym_btc_vol_veto_2_5R", "S12_meta_lgbm_beta_gated"]
 
     def _eval_blind_row(sname: str) -> dict[str, Any]:
         b_raw_m, b_t1_c, b_r_s, b_f_s, b_bps_s, b_vst_s = blind_map[sname]
@@ -2210,10 +2440,10 @@ def run_cli_arena_v3(
             "blind_max_dd_r": round(_calc_max_dd_r(b_r_a), 2),
         }
 
-    # Build Top Mass Blind Table (always featuring S11, S11b, S12 + top eligible by Dev SR)
+    # Build Top Mass Blind Table (always featuring key strategies + top eligible by Dev SR)
     ranked_elig = sorted(elig_names, key=lambda k: -float(firewall_res["strategies"][k]["sr_hat"]))
     blind_showcase: list[str] = []
-    for k in [best_name, "S11_asym_btc_vol_veto_2_0R", "S11b_asym_btc_vol_veto_2_5R", "S12_meta_lgbm_beta_gated"] + ranked_elig:
+    for k in showcase_priority + ranked_elig:
         if k in blind_map and k not in blind_showcase:
             blind_showcase.append(k)
         if len(blind_showcase) >= 4:
@@ -2317,6 +2547,8 @@ def run_cli_arena_v3(
             "source_dataset_dir": str(source_dataset_dir),
             "dataset_sha256": store.dataset_sha256,
             "timeframe": eff_tf,
+            "factor_mode": eff_factor_mode,
+            "has_off_ohlcv": bool(getattr(store, "has_off_ohlcv", False)),
             "core_symbols": core_syms,
             "anchor_symbol": "BTCUSDT",
             "isolated_symbol": "XRPUSDT",
@@ -2351,15 +2583,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--source-dataset-dir", type=Path, default=Path("data/arena_7d_7pairs"))
     p.add_argument("--out-dir", type=Path, default=Path("reports/indicator_arena_v2"))
     p.add_argument("--symbols", default=None)
-    p.add_argument("--timeframe", choices=("15m", "1h"), default="1h", help="Primary decision timeframe for Arena v3.1 (default: 1h)")
+    p.add_argument("--timeframe", choices=("15m", "1h", "4h"), default="1h", help="Primary decision timeframe for Arena v3.3 (default: 1h)")
     p.add_argument("--step-minutes", type=int, default=15)
-    p.add_argument("--arena-v3", action="store_true", help="Run Arena v3.1 8-block report + AG-01..AG-10 mode")
+    p.add_argument("--arena-v3", action="store_true", help="Run Arena v3.3 8-block report + AG-01..AG-10 mode")
     p.add_argument("--scratch-dir", type=Path, default=None, help="RAM-First scratch dir (default: /dev/shm/quantumedge/arena_v3)")
     p.add_argument("--track2-dir", type=Path, default=None, help="Optional Track-2 capture dir containing track2_manifest.json")
     p.add_argument("--export-datasets-dir", type=Path, default=None, help="Export dir for ML/LLM datasets (default: <out_dir>/dataset_factory)")
     p.add_argument("--passive-offset-bps", type=float, default=2.0, help="Passive LIMIT entry offset in bps (default: 2.0)")
-    p.add_argument("--t-max-minutes", type=int, default=None, help="Vertical time-stop minutes (default: 1440 for 1h, 240 for 15m)")
+    p.add_argument("--t-max-minutes", type=int, default=None, help="Vertical time-stop minutes (default: 2880 for 4h, 1440 for 1h, 240 for 15m)")
     p.add_argument("--sampling-mode", choices=("events", "calendar"), default="events", help="Event-driven or calendar sampling")
+    p.add_argument("--factor-mode", choices=("ohlcv", "off_ohlcv", "hybrid"), default=None, help="Factor mode (default: hybrid if manifest_off_ohlcv.json present else ohlcv)")
     return p
 
 
@@ -2380,6 +2613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             passive_offset_bps=args.passive_offset_bps,
             t_max_minutes=args.t_max_minutes,
             sampling_mode=args.sampling_mode,
+            factor_mode=args.factor_mode,
         )
     else:
         rep = run_cli_arena(

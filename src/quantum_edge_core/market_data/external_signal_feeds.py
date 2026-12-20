@@ -19,6 +19,8 @@ import httpx
 
 BYBIT_OI_URL = "https://api.bybit.com/v5/market/open-interest"
 BYBIT_ACCOUNT_RATIO_URL = "https://api.bybit.com/v5/market/account-ratio"
+BYBIT_SPOT_KLINE_URL = "https://api.bybit.com/v5/market/kline"
+OKX_HISTORY_CANDLES_URL = "https://www.okx.com/api/v5/market/history-candles"
 OKX_LIQUIDATIONS_URL = "https://www.okx.com/api/v5/public/liquidation-orders"
 BINGX_LIQ_STATS_URL = "https://open-api.bingx.com/openApi/swap/v2/quote/liquidationStats"
 BINGX_LS_RATIO_URL = "https://open-api.bingx.com/openApi/swap/v1/longShortRatio/history"
@@ -607,11 +609,350 @@ def fetch_bybit_v5_open_interest_history(
     return [{"ts": t, "oi": by_ts[t]} for t in sorted(by_ts)]
 
 
+def _empty_df(columns: list[str]) -> Any:
+    import pandas as pd
+
+    return pd.DataFrame({c: pd.Series(dtype="int64" if c == "ts" else "float64") for c in columns})
+
+
+def fetch_bybit_v5_spot_klines_history(
+    symbol: str,
+    *,
+    start_ms: int,
+    end_ms: int,
+    interval: str = "60",
+    transport: httpx.BaseTransport | None = None,
+    timeout_sec: float = 10.0,
+    max_pages: int = 30,
+    sleep_sec: float = 0.0,
+) -> Any:
+    """Read-only paginated Spot 1h OHLCV history: Bybit V5 Spot primary -> OKX V5 Spot fallback.
+
+    Returns sorted deduplicated DataFrame ``["ts", "open", "high", "low", "close", "volume"]``
+    with ``df.attrs["source"]`` set to ``BYBIT_V5_SPOT`` or ``OKX_V5_SPOT``.
+    Zero ``api.binance.com`` calls.
+    """
+    import pandas as pd
+
+    cols = ["ts", "open", "high", "low", "close", "volume"]
+    sym = _clean_symbol(symbol)
+    s_ms = int(start_ms)
+    e_ms = int(end_ms)
+    if e_ms <= s_ms:
+        df_e = _empty_df(cols)
+        df_e.attrs["source"] = "BYBIT_V5_SPOT"
+        return df_e
+
+    rows_by_ts: dict[int, tuple[float, float, float, float, float]] = {}
+    source_used = "BYBIT_V5_SPOT"
+
+    with httpx.Client(
+        transport=transport,
+        timeout=httpx.Timeout(timeout_sec, connect=min(3.0, timeout_sec)),
+        headers={"User-Agent": "QuantumEdge-ArenaV33/3.3"},
+    ) as client:
+        # 1) Primary: Bybit V5 Spot klines
+        try:
+            cursor_end = e_ms
+            for _ in range(max(1, int(max_pages))):
+                resp = client.get(
+                    BYBIT_SPOT_KLINE_URL,
+                    params={
+                        "category": "spot",
+                        "symbol": sym,
+                        "interval": str(interval),
+                        "start": str(s_ms),
+                        "end": str(cursor_end),
+                        "limit": "1000",
+                    },
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                items = ((body.get("result") or {}).get("list") or []) if isinstance(body, dict) else []
+                if not items:
+                    break
+                min_ts_seen: int | None = None
+                added = 0
+                for row in items:
+                    if not isinstance(row, (list, tuple)) or len(row) < 6:
+                        continue
+                    t_val = int(row[0])
+                    o_v, h_v, l_v, c_v, vol_v = (
+                        float(row[1]),
+                        float(row[2]),
+                        float(row[3]),
+                        float(row[4]),
+                        float(row[5]),
+                    )
+                    if not (math.isfinite(c_v) and c_v > 0.0):
+                        continue
+                    if min_ts_seen is None or t_val < min_ts_seen:
+                        min_ts_seen = t_val
+                    if s_ms <= t_val <= e_ms and t_val not in rows_by_ts:
+                        rows_by_ts[t_val] = (o_v, h_v, l_v, c_v, vol_v)
+                        added += 1
+                if min_ts_seen is None or min_ts_seen <= s_ms or len(items) < 1000 or added == 0:
+                    if min_ts_seen is None or min_ts_seen <= s_ms or len(items) < 1000 or min_ts_seen >= cursor_end:
+                        break
+                cursor_end = min_ts_seen - 1
+                if sleep_sec > 0.0:
+                    time.sleep(sleep_sec)
+        except Exception:
+            rows_by_ts.clear()
+
+        # 2) Fallback: OKX V5 Spot history-candles
+        if not rows_by_ts:
+            source_used = "OKX_V5_SPOT"
+            base = sym[:-4] if sym.endswith("USDT") else sym
+            inst_id = f"{base}-USDT"
+            bar_map = {"60": "1H", "15": "15m", "240": "4H", "D": "1D"}
+            okx_bar = bar_map.get(str(interval), "1H")
+            try:
+                cursor_after = e_ms + 1
+                for _ in range(max(1, int(max_pages) * 4)):
+                    resp = client.get(
+                        OKX_HISTORY_CANDLES_URL,
+                        params={
+                            "instId": inst_id,
+                            "bar": okx_bar,
+                            "after": str(cursor_after),
+                            "limit": "100",
+                        },
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+                    items = (body.get("data") or []) if isinstance(body, dict) else []
+                    if not items:
+                        break
+                    min_ts_seen = None
+                    added = 0
+                    for row in items:
+                        if not isinstance(row, (list, tuple)) or len(row) < 6:
+                            continue
+                        t_val = int(row[0])
+                        o_v, h_v, l_v, c_v, vol_v = (
+                            float(row[1]),
+                            float(row[2]),
+                            float(row[3]),
+                            float(row[4]),
+                            float(row[5]),
+                        )
+                        if not (math.isfinite(c_v) and c_v > 0.0):
+                            continue
+                        if min_ts_seen is None or t_val < min_ts_seen:
+                            min_ts_seen = t_val
+                        if s_ms <= t_val <= e_ms and t_val not in rows_by_ts:
+                            rows_by_ts[t_val] = (o_v, h_v, l_v, c_v, vol_v)
+                            added += 1
+                    if min_ts_seen is None or min_ts_seen <= s_ms or len(items) < 100 or added == 0:
+                        if min_ts_seen is None or min_ts_seen <= s_ms or len(items) < 100 or min_ts_seen >= cursor_after:
+                            break
+                    cursor_after = min_ts_seen
+                    if sleep_sec > 0.0:
+                        time.sleep(sleep_sec)
+            except Exception:
+                pass
+
+    if not rows_by_ts:
+        df_empty = _empty_df(cols)
+        df_empty.attrs["source"] = source_used
+        return df_empty
+
+    sorted_ts = sorted(rows_by_ts)
+    df = pd.DataFrame(
+        [[t, *rows_by_ts[t]] for t in sorted_ts],
+        columns=cols,
+    )
+    df["ts"] = df["ts"].astype("int64")
+    for c in cols[1:]:
+        df[c] = df[c].astype("float64")
+    df.attrs["source"] = source_used
+    return df.reset_index(drop=True)
+
+
+def fetch_deribit_dvol_history(
+    currency: str = "BTC",
+    *,
+    start_ms: int,
+    end_ms: int,
+    resolution: int = 3600,
+    transport: httpx.BaseTransport | None = None,
+    timeout_sec: float = 10.0,
+    sleep_sec: float = 0.0,
+) -> Any:
+    """Read-only paginated Deribit V2 public DVOL volatility index history (30d chunks).
+
+    Returns sorted deduplicated DataFrame ``["ts", "dvol_open", "dvol_high", "dvol_low", "dvol_close"]``.
+    """
+    import pandas as pd
+
+    cols = ["ts", "dvol_open", "dvol_high", "dvol_low", "dvol_close"]
+    ccy = str(currency or "BTC").strip().upper()
+    s_ms = int(start_ms)
+    e_ms = int(end_ms)
+    if e_ms <= s_ms:
+        df_e = _empty_df(cols)
+        df_e.attrs["source"] = "DERIBIT_PUBLIC_V2"
+        return df_e
+
+    chunk_ms = 30 * 86_400_000
+    rows_by_ts: dict[int, tuple[float, float, float, float]] = {}
+
+    with httpx.Client(
+        transport=transport,
+        timeout=httpx.Timeout(timeout_sec, connect=min(3.0, timeout_sec)),
+        headers={"User-Agent": "QuantumEdge-ArenaV33/3.3"},
+    ) as client:
+        cur_start = s_ms
+        while cur_start < e_ms:
+            cur_end = min(e_ms, cur_start + chunk_ms)
+            try:
+                resp = client.get(
+                    DERIBIT_DVOL_URL,
+                    params={
+                        "currency": ccy,
+                        "resolution": str(int(resolution)),
+                        "start_timestamp": str(cur_start),
+                        "end_timestamp": str(cur_end),
+                    },
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                data = ((body.get("result") or {}).get("data") or []) if isinstance(body, dict) else []
+                for row in data:
+                    if not isinstance(row, (list, tuple)) or len(row) < 5:
+                        continue
+                    t_val = int(row[0])
+                    o_v, h_v, l_v, c_v = float(row[1]), float(row[2]), float(row[3]), float(row[4])
+                    if math.isfinite(c_v) and c_v > 0.0 and s_ms <= t_val <= e_ms:
+                        rows_by_ts[t_val] = (o_v, h_v, l_v, c_v)
+            except Exception:
+                pass
+            cur_start = cur_end
+            if sleep_sec > 0.0:
+                time.sleep(sleep_sec)
+
+    if not rows_by_ts:
+        df_empty = _empty_df(cols)
+        df_empty.attrs["source"] = "DERIBIT_PUBLIC_V2"
+        return df_empty
+
+    sorted_ts = sorted(rows_by_ts)
+    df = pd.DataFrame([[t, *rows_by_ts[t]] for t in sorted_ts], columns=cols)
+    df["ts"] = df["ts"].astype("int64")
+    for c in cols[1:]:
+        df[c] = df[c].astype("float64")
+    df.attrs["source"] = "DERIBIT_PUBLIC_V2"
+    return df.reset_index(drop=True)
+
+
+def fetch_bybit_v5_account_ratio_history(
+    symbol: str,
+    *,
+    start_ms: int,
+    end_ms: int,
+    period: str = "1h",
+    transport: httpx.BaseTransport | None = None,
+    timeout_sec: float = 10.0,
+    max_pages: int = 20,
+    sleep_sec: float = 0.0,
+) -> Any:
+    """Read-only paginated Bybit V5 linear long/short account ratio history (fail-soft).
+
+    Returns sorted deduplicated DataFrame ``["ts", "buy_ratio", "sell_ratio"]``.
+    """
+    import pandas as pd
+
+    cols = ["ts", "buy_ratio", "sell_ratio"]
+    sym = _clean_symbol(symbol)
+    s_ms = int(start_ms)
+    e_ms = int(end_ms)
+    if e_ms <= s_ms:
+        df_e = _empty_df(cols)
+        df_e.attrs["source"] = "BYBIT_V5_ACCOUNT_RATIO"
+        return df_e
+
+    rows_by_ts: dict[int, tuple[float, float]] = {}
+    with httpx.Client(
+        transport=transport,
+        timeout=httpx.Timeout(timeout_sec, connect=min(3.0, timeout_sec)),
+        headers={"User-Agent": "QuantumEdge-ArenaV33/3.3"},
+    ) as client:
+        cursor_end = e_ms
+        next_cursor: str | None = None
+        for _ in range(max(1, int(max_pages))):
+            try:
+                params: dict[str, str] = {
+                    "category": "linear",
+                    "symbol": sym,
+                    "period": str(period),
+                    "limit": "500",
+                }
+                if next_cursor:
+                    params["cursor"] = next_cursor
+                else:
+                    params["endTime"] = str(cursor_end)
+                resp = client.get(BYBIT_ACCOUNT_RATIO_URL, params=params)
+                resp.raise_for_status()
+                body = resp.json()
+                result = (body.get("result") or {}) if isinstance(body, dict) else {}
+                items = (result.get("list") or []) if isinstance(result, dict) else []
+                if not items:
+                    break
+                min_ts_seen: int | None = None
+                added = 0
+                for row in items:
+                    if not isinstance(row, dict):
+                        continue
+                    raw_ts = row.get("timestamp")
+                    raw_buy = row.get("buyRatio")
+                    raw_sell = row.get("sellRatio")
+                    if raw_ts is None or raw_buy is None or raw_sell is None:
+                        continue
+                    t_val = int(raw_ts)
+                    b_v = float(raw_buy)
+                    s_v = float(raw_sell)
+                    if not (math.isfinite(b_v) and math.isfinite(s_v)):
+                        continue
+                    if min_ts_seen is None or t_val < min_ts_seen:
+                        min_ts_seen = t_val
+                    if s_ms <= t_val <= e_ms and t_val not in rows_by_ts:
+                        rows_by_ts[t_val] = (b_v, s_v)
+                        added += 1
+                next_cursor = str(result.get("nextPageCursor") or "").strip() or None
+                if min_ts_seen is None or min_ts_seen <= s_ms or added == 0:
+                    break
+                if not next_cursor:
+                    if len(items) < 500 or min_ts_seen >= cursor_end:
+                        break
+                    cursor_end = min_ts_seen - 1
+                if sleep_sec > 0.0:
+                    time.sleep(sleep_sec)
+            except Exception:
+                break
+
+    if not rows_by_ts:
+        df_empty = _empty_df(cols)
+        df_empty.attrs["source"] = "BYBIT_V5_ACCOUNT_RATIO"
+        return df_empty
+
+    sorted_ts = sorted(rows_by_ts)
+    df = pd.DataFrame([[t, *rows_by_ts[t]] for t in sorted_ts], columns=cols)
+    df["ts"] = df["ts"].astype("int64")
+    df["buy_ratio"] = df["buy_ratio"].astype("float64")
+    df["sell_ratio"] = df["sell_ratio"].astype("float64")
+    df.attrs["source"] = "BYBIT_V5_ACCOUNT_RATIO"
+    return df.reset_index(drop=True)
+
+
 __all__ = [
     "DeribitForwardSnapshot",
     "PublicSignalFeedClient",
     "SpotPriceQuote",
     "classify_oi_price_quadrant",
     "compute_mad_funding_zscores",
+    "fetch_bybit_v5_account_ratio_history",
     "fetch_bybit_v5_open_interest_history",
+    "fetch_bybit_v5_spot_klines_history",
+    "fetch_deribit_dvol_history",
 ]
