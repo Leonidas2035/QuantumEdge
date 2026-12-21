@@ -101,11 +101,11 @@ def test_sync_excludes_secrets_caches_and_datasets_dry_run_and_cleans_stage(tmp_
     # Stage dir MUST be cleaned up by trap
     assert not stage.exists()
 
-    # Verify rclone sync invocations include --dry-run and exact targets
+    # Verify rclone sync invocations include --dry-run and exact targets (bundles first, then repo_mirror)
     calls = capture.read_text(encoding="utf-8").splitlines()
     assert len(calls) == 2
-    assert "sync " in calls[0] and "gdrive:QuantumEdge-Code-Sync/repo_mirror" in calls[0] and "--dry-run" in calls[0]
-    assert "sync " in calls[1] and "gdrive:QuantumEdge-Code-Sync/bundles" in calls[1] and "--dry-run" in calls[1]
+    assert "sync " in calls[0] and "gdrive:QuantumEdge-Code-Sync/bundles" in calls[0] and "--dry-run" in calls[0]
+    assert "sync " in calls[1] and "gdrive:QuantumEdge-Code-Sync/repo_mirror" in calls[1] and "--dry-run" in calls[1]
 
     # Verify forbidden files were strictly excluded
     staged_list = (tmp_path / "rclone_calls.log.files").read_text(encoding="utf-8")

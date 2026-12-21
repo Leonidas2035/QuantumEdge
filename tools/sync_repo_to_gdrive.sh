@@ -17,6 +17,7 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 PUSH_GITHUB=0
 DRY_RUN=0
 NO_BUNDLES=0
+BUNDLES_ONLY=0
 
 usage() {
     cat <<'EOF'
@@ -28,6 +29,7 @@ Options:
   --push-github            Push current committed branch to origin after secret verification
   --dry-run                Pass --dry-run to rclone sync and skip git push
   --no-bundles             Mirror only (skip generating AI Markdown bundles)
+  --bundles-only           Sync AI Markdown bundles only (fast ~5s refresh)
   -h, --help               Show this help
 EOF
 }
@@ -52,6 +54,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-bundles)
             NO_BUNDLES=1
+            shift
+            ;;
+        --bundles-only)
+            BUNDLES_ONLY=1
             shift
             ;;
         -h|--help)
@@ -382,14 +388,16 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     DRY_FLAG=("--dry-run")
 fi
 
-echo "SYNC_START: ${STAGE_DIR}/repo_mirror -> ${REMOTE}/repo_mirror"
-"${RCLONE_BIN}" sync "${STAGE_DIR}/repo_mirror" "${REMOTE}/repo_mirror" \
-    --transfers 8 --checkers 16 --fast-list "${DRY_FLAG[@]}"
-
 if [[ "${NO_BUNDLES}" -eq 0 ]]; then
     echo "SYNC_START: ${STAGE_DIR}/bundles -> ${REMOTE}/bundles"
     "${RCLONE_BIN}" sync "${STAGE_DIR}/bundles" "${REMOTE}/bundles" \
         --transfers 4 --fast-list "${DRY_FLAG[@]}"
+fi
+
+if [[ "${BUNDLES_ONLY}" -eq 0 ]]; then
+    echo "SYNC_START: ${STAGE_DIR}/repo_mirror -> ${REMOTE}/repo_mirror"
+    "${RCLONE_BIN}" sync "${STAGE_DIR}/repo_mirror" "${REMOTE}/repo_mirror" \
+        --transfers 8 --checkers 16 --fast-list "${DRY_FLAG[@]}"
 fi
 
 TOTAL_FILES="$(find "${STAGE_DIR}" -type f | wc -l)"
