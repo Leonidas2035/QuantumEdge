@@ -20,6 +20,8 @@ import httpx
 BYBIT_OI_URL = "https://api.bybit.com/v5/market/open-interest"
 BYBIT_ACCOUNT_RATIO_URL = "https://api.bybit.com/v5/market/account-ratio"
 BYBIT_SPOT_KLINE_URL = "https://api.bybit.com/v5/market/kline"
+BYBIT_KLINE_URL = BYBIT_SPOT_KLINE_URL
+BYBIT_FUNDING_HISTORY_URL = "https://api.bybit.com/v5/market/funding/history"
 OKX_HISTORY_CANDLES_URL = "https://www.okx.com/api/v5/market/history-candles"
 OKX_LIQUIDATIONS_URL = "https://www.okx.com/api/v5/public/liquidation-orders"
 BINGX_LIQ_STATS_URL = "https://open-api.bingx.com/openApi/swap/v2/quote/liquidationStats"
@@ -630,7 +632,7 @@ def fetch_bybit_v5_spot_klines_history(
 
     Returns sorted deduplicated DataFrame ``["ts", "open", "high", "low", "close", "volume"]``
     with ``df.attrs["source"]`` set to ``BYBIT_V5_SPOT`` or ``OKX_V5_SPOT``.
-    Zero ``api.binance.com`` calls.
+    Zero Binance Spot REST calls.
     """
     import pandas as pd
 
@@ -945,6 +947,329 @@ def fetch_bybit_v5_account_ratio_history(
     return df.reset_index(drop=True)
 
 
+def _bybit_get_json_with_retry(
+    client: httpx.Client,
+    url: str,
+    params: dict[str, str],
+    *,
+    max_retries: int = 5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Execute a read-only Bybit V5 GET with retry/jitter on HTTP 429 or retCode 10006."""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, int(max_retries))):
+        try:
+            resp = client.get(url, params=params)
+            if resp.status_code == 429:
+                if attempt >= max_retries - 1:
+                    resp.raise_for_status()
+                wait_s = min(30.0, (0.5 * (2**attempt)) + 0.13 * (attempt + 1))
+                sleep_fn(wait_s)
+                continue
+            resp.raise_for_status()
+            body = resp.json()
+            if isinstance(body, dict):
+                ret_code = body.get("retCode")
+                if ret_code in (10006, "10006"):
+                    if attempt >= max_retries - 1:
+                        raise RuntimeError(f"Bybit V5 rate limit retCode=10006 after {max_retries} attempts")
+                    wait_s = min(30.0, (0.75 * (2**attempt)) + 0.17 * (attempt + 1))
+                    sleep_fn(wait_s)
+                    continue
+                return body
+            return {}
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            if exc.response is not None and exc.response.status_code == 429 and attempt < max_retries - 1:
+                wait_s = min(30.0, (0.5 * (2**attempt)) + 0.13 * (attempt + 1))
+                sleep_fn(wait_s)
+                continue
+            raise
+        except httpx.TransportError as exc:
+            last_exc = exc
+            if attempt >= max_retries - 1:
+                raise
+            wait_s = min(15.0, (0.5 * (2**attempt)) + 0.11 * (attempt + 1))
+            sleep_fn(wait_s)
+    if last_exc is not None:
+        raise last_exc
+    return {}
+
+
+def fetch_bybit_v5_earliest_listing_ts(
+    symbol: str,
+    *,
+    category: str = "linear",
+    transport: httpx.BaseTransport | None = None,
+    timeout_sec: float = 10.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    """Query Bybit V5 daily kline with ``start=9999&limit=1`` to determine exact earliest listing ts (ms).
+
+    Prevents pre-listing forward-fill holes across multi-year (4y) macro archives.
+    Returns ``0`` if the symbol has no data on the requested category.
+    """
+    sym = _clean_symbol(symbol)
+    cat = str(category or "linear").strip().lower()
+    with httpx.Client(
+        transport=transport,
+        timeout=httpx.Timeout(timeout_sec, connect=min(3.0, timeout_sec)),
+        headers={"User-Agent": "QuantumEdge-ArenaV35/3.5"},
+    ) as client:
+        body = _bybit_get_json_with_retry(
+            client,
+            BYBIT_KLINE_URL,
+            params={
+                "category": cat,
+                "symbol": sym,
+                "interval": "D",
+                "start": "9999",
+                "limit": "1",
+            },
+            sleep_fn=sleep_fn,
+        )
+    items = ((body.get("result") or {}).get("list") or []) if isinstance(body, dict) else []
+    if not items:
+        return 0
+    row = items[0]
+    if isinstance(row, (list, tuple)) and len(row) >= 1:
+        try:
+            return max(0, int(row[0]))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def _bybit_interval_to_ms(interval: str) -> int:
+    iv = str(interval).strip()
+    mapping = {
+        "1": 60_000,
+        "3": 180_000,
+        "5": 300_000,
+        "15": 900_000,
+        "30": 1_800_000,
+        "60": 3_600_000,
+        "120": 7_200_000,
+        "240": 14_400_000,
+        "360": 21_600_000,
+        "720": 43_200_000,
+        "D": 86_400_000,
+        "W": 7 * 86_400_000,
+    }
+    if iv in mapping:
+        return mapping[iv]
+    try:
+        return max(1, int(iv)) * 60_000
+    except ValueError:
+        return 3_600_000
+
+
+def fetch_bybit_v5_klines_history(
+    symbol: str,
+    *,
+    category: str = "linear",
+    interval: str = "60",
+    start_ms: int,
+    end_ms: int,
+    rate_limit_rps: float = 12.0,
+    transport: httpx.BaseTransport | None = None,
+    timeout_sec: float = 10.0,
+    max_pages: int | None = None,
+    progress_every: int = 100,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    """Read-only reverse-chronological paginated Bybit V5 kline fetcher (linear or spot).
+
+    Steps ``end`` cursor backward cleanly (``limit=1000``), retries with jitter on HTTP 429 /
+    ``retCode=10006``, deduplicates by ``ts``, and returns a strictly monotonic ascending DataFrame
+    ``["ts", "open", "high", "low", "close", "volume"]``. Zero Binance Spot REST calls.
+    """
+    import pandas as pd
+
+    cols = ["ts", "open", "high", "low", "close", "volume"]
+    sym = _clean_symbol(symbol)
+    cat = str(category or "linear").strip().lower()
+    iv = str(interval).strip()
+    s_ms = int(start_ms)
+    e_ms = int(end_ms)
+    src_tag = f"BYBIT_V5_{cat.upper()}"
+    if e_ms <= s_ms:
+        df_e = _empty_df(cols)
+        df_e.attrs["source"] = src_tag
+        return df_e
+
+    step_ms = _bybit_interval_to_ms(iv)
+    est_pages = int(math.ceil((e_ms - s_ms) / max(1, step_ms * 999))) + 4
+    page_cap = max(1, int(max_pages)) if max_pages is not None else max(10, est_pages)
+    min_interval_sec = (1.0 / float(rate_limit_rps)) if (rate_limit_rps and float(rate_limit_rps) > 0.0) else 0.0
+
+    rows_by_ts: dict[int, tuple[float, float, float, float, float]] = {}
+    cursor_end = e_ms
+
+    with httpx.Client(
+        transport=transport,
+        timeout=httpx.Timeout(timeout_sec, connect=min(3.0, timeout_sec)),
+        headers={"User-Agent": "QuantumEdge-ArenaV35/3.5"},
+    ) as client:
+        for page_idx in range(1, page_cap + 1):
+            t_req = time.monotonic()
+            body = _bybit_get_json_with_retry(
+                client,
+                BYBIT_KLINE_URL,
+                params={
+                    "category": cat,
+                    "symbol": sym,
+                    "interval": iv,
+                    "start": str(s_ms),
+                    "end": str(cursor_end),
+                    "limit": "1000",
+                },
+                sleep_fn=sleep_fn,
+            )
+            items = ((body.get("result") or {}).get("list") or []) if isinstance(body, dict) else []
+            if not items:
+                break
+            min_ts_seen: int | None = None
+            added = 0
+            for row in items:
+                if not isinstance(row, (list, tuple)) or len(row) < 6:
+                    continue
+                t_val = int(row[0])
+                o_v, h_v, l_v, c_v, vol_v = (
+                    float(row[1]),
+                    float(row[2]),
+                    float(row[3]),
+                    float(row[4]),
+                    float(row[5]),
+                )
+                if not (math.isfinite(c_v) and c_v > 0.0):
+                    continue
+                if min_ts_seen is None or t_val < min_ts_seen:
+                    min_ts_seen = t_val
+                if s_ms <= t_val <= e_ms and t_val not in rows_by_ts:
+                    rows_by_ts[t_val] = (o_v, h_v, l_v, c_v, vol_v)
+                    added += 1
+
+            if progress_every > 0 and page_idx % progress_every == 0:
+                print(
+                    f"[bybit_v5_klines] {sym} {cat} iv={iv} page={page_idx}/{page_cap} "
+                    f"rows={len(rows_by_ts)} min_ts={min_ts_seen}",
+                    flush=True,
+                )
+
+            if min_ts_seen is None or min_ts_seen <= s_ms or len(items) < 1000 or min_ts_seen >= cursor_end or added == 0:
+                break
+            cursor_end = min_ts_seen - 1
+            if min_interval_sec > 0.0:
+                elapsed = time.monotonic() - t_req
+                if elapsed < min_interval_sec:
+                    sleep_fn(min_interval_sec - elapsed)
+
+    if not rows_by_ts:
+        df_empty = _empty_df(cols)
+        df_empty.attrs["source"] = src_tag
+        return df_empty
+
+    sorted_ts = sorted(rows_by_ts)
+    df = pd.DataFrame([[t, *rows_by_ts[t]] for t in sorted_ts], columns=cols)
+    df["ts"] = df["ts"].astype("int64")
+    for c in cols[1:]:
+        df[c] = df[c].astype("float64")
+    df.attrs["source"] = src_tag
+    return df.reset_index(drop=True)
+
+
+def fetch_bybit_v5_funding_history(
+    symbol: str,
+    *,
+    start_ms: int,
+    end_ms: int,
+    rate_limit_rps: float = 12.0,
+    transport: httpx.BaseTransport | None = None,
+    timeout_sec: float = 10.0,
+    max_pages: int = 100,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    """Read-only paginated Bybit V5 linear funding rate history (``limit=200``).
+
+    Returns sorted, deduplicated DataFrame ``["ts", "funding_rate"]``.
+    """
+    import pandas as pd
+
+    cols = ["ts", "funding_rate"]
+    sym = _clean_symbol(symbol)
+    s_ms = int(start_ms)
+    e_ms = int(end_ms)
+    if e_ms <= s_ms:
+        df_e = _empty_df(cols)
+        df_e.attrs["source"] = "BYBIT_V5_FUNDING"
+        return df_e
+
+    min_interval_sec = (1.0 / float(rate_limit_rps)) if (rate_limit_rps and float(rate_limit_rps) > 0.0) else 0.0
+    rows_by_ts: dict[int, float] = {}
+    cursor_end = e_ms
+
+    with httpx.Client(
+        transport=transport,
+        timeout=httpx.Timeout(timeout_sec, connect=min(3.0, timeout_sec)),
+        headers={"User-Agent": "QuantumEdge-ArenaV35/3.5"},
+    ) as client:
+        for _ in range(max(1, int(max_pages))):
+            t_req = time.monotonic()
+            body = _bybit_get_json_with_retry(
+                client,
+                BYBIT_FUNDING_HISTORY_URL,
+                params={
+                    "category": "linear",
+                    "symbol": sym,
+                    "startTime": str(s_ms),
+                    "endTime": str(cursor_end),
+                    "limit": "200",
+                },
+                sleep_fn=sleep_fn,
+            )
+            items = ((body.get("result") or {}).get("list") or []) if isinstance(body, dict) else []
+            if not items:
+                break
+            min_ts_seen: int | None = None
+            added = 0
+            for row in items:
+                if not isinstance(row, dict):
+                    continue
+                raw_ts = row.get("fundingRateTimestamp") or row.get("timestamp")
+                raw_fr = row.get("fundingRate")
+                if raw_ts is None or raw_fr is None:
+                    continue
+                t_val = int(raw_ts)
+                fr_val = float(raw_fr)
+                if not math.isfinite(fr_val):
+                    continue
+                if min_ts_seen is None or t_val < min_ts_seen:
+                    min_ts_seen = t_val
+                if s_ms <= t_val <= e_ms and t_val not in rows_by_ts:
+                    rows_by_ts[t_val] = fr_val
+                    added += 1
+            if min_ts_seen is None or min_ts_seen <= s_ms or len(items) < 200 or min_ts_seen >= cursor_end or added == 0:
+                break
+            cursor_end = min_ts_seen - 1
+            if min_interval_sec > 0.0:
+                elapsed = time.monotonic() - t_req
+                if elapsed < min_interval_sec:
+                    sleep_fn(min_interval_sec - elapsed)
+
+    if not rows_by_ts:
+        df_empty = _empty_df(cols)
+        df_empty.attrs["source"] = "BYBIT_V5_FUNDING"
+        return df_empty
+
+    sorted_ts = sorted(rows_by_ts)
+    df = pd.DataFrame([[t, rows_by_ts[t]] for t in sorted_ts], columns=cols)
+    df["ts"] = df["ts"].astype("int64")
+    df["funding_rate"] = df["funding_rate"].astype("float64")
+    df.attrs["source"] = "BYBIT_V5_FUNDING"
+    return df.reset_index(drop=True)
+
+
 __all__ = [
     "DeribitForwardSnapshot",
     "PublicSignalFeedClient",
@@ -952,6 +1277,9 @@ __all__ = [
     "classify_oi_price_quadrant",
     "compute_mad_funding_zscores",
     "fetch_bybit_v5_account_ratio_history",
+    "fetch_bybit_v5_earliest_listing_ts",
+    "fetch_bybit_v5_funding_history",
+    "fetch_bybit_v5_klines_history",
     "fetch_bybit_v5_open_interest_history",
     "fetch_bybit_v5_spot_klines_history",
     "fetch_deribit_dvol_history",

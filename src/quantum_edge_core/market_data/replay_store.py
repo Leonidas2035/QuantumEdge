@@ -156,17 +156,36 @@ class ArenaWindowSpecV3:
 
 
 class CausalArenaDatasetStore:
-    """Immutable-on-disk archive read into RAM; all decision slices end at bar close."""
+    """Immutable-on-disk archive read into RAM; all decision slices end at bar close.
 
-    def __init__(self, dataset_dir: Path | str):
+    Auto-detects both BingX Native archives (``manifest.json``: 7d/60d/180d/360d + optional
+    ``contracts_precision_snapshot.json``) and 4-year multi-cycle archives
+    (``cycle_4y_manifest.json``: ``QE_CYCLE_4Y_DATASET_V35``).
+    """
+
+    def __init__(self, dataset_dir: Path | str, *, compact_1m_float32: bool = True):
         self.dataset_dir = Path(dataset_dir)
-        self.manifest = json.loads((self.dataset_dir / 'manifest.json').read_text())
+        self.compact_1m_float32: bool = bool(compact_1m_float32)
+
+        man_path = self.dataset_dir / 'manifest.json'
+        man_4y_path = self.dataset_dir / 'cycle_4y_manifest.json'
+        if man_path.is_file():
+            self.manifest = json.loads(man_path.read_text(encoding='utf-8'))
+            self.is_cycle_4y: bool = str(self.manifest.get('schema') or '') == 'QE_CYCLE_4Y_DATASET_V35'
+        elif man_4y_path.is_file():
+            self.manifest = json.loads(man_4y_path.read_text(encoding='utf-8'))
+            self.is_cycle_4y = True
+        else:
+            raise FileNotFoundError(
+                f'Neither manifest.json nor cycle_4y_manifest.json found in {self.dataset_dir}'
+            )
+
         self.eval_start_ms = int(self.manifest['eval_start_ms'])
         self.eval_end_ms = int(self.manifest['eval_end_ms'])
         self.dataset_sha256 = self.manifest['dataset_sha256']
         self.l2_source = str(self.manifest.get('l2_source') or 'HISTORICAL_PROXY')
         self.oi_source = str(self.manifest.get('oi_source') or 'BINGX_SNAPSHOT_ONLY')
-        # Chronological 44d Dev / 1d Purge / 15d Blind bounds (backward compatible with legacy 7d manifests)
+        # Chronological Dev / Purge / Blind bounds (backward compatible with legacy 7d & 4y manifests)
         total_ms = self.eval_end_ms - self.eval_start_ms
         self.dev_start_ms = int(self.manifest.get('dev_start_ms', self.eval_start_ms))
         self.dev_end_ms = int(self.manifest.get('dev_end_ms', self.eval_start_ms + int(total_ms * 0.70)))
@@ -194,39 +213,120 @@ class CausalArenaDatasetStore:
         )
         self.blind_holdout_sha256: str | None = self.manifest.get('blind_holdout_sha256')
 
+        # Listing guards & macro-epoch metadata (Arena v3.5 4y support)
+        self.earliest_listing_ts_ms: dict[str, int] = {
+            str(k).upper(): int(v)
+            for k, v in (self.manifest.get('earliest_listing_ts_ms') or {}).items()
+            if v is not None and int(v) > 0
+        }
+        self.macro_epochs: dict[str, dict[str, Any]] = dict(self.manifest.get('macro_epochs') or {})
+
+        # Optional contracts_precision_snapshot.json (360d BingX native)
+        snap_path = self.dataset_dir / 'contracts_precision_snapshot.json'
+        self.contracts_precision_snapshot: dict[str, Any] | None = (
+            json.loads(snap_path.read_text(encoding='utf-8')) if snap_path.is_file() else None
+        )
+
         self._ohlcv, self._mark_1m, self._funding, self._oi_15m = {}, {}, {}, {}
+        ohlcv_cols = ['ts', 'open', 'high', 'low', 'close', 'volume']
         for symbol in self.manifest['symbols']:
             for tf in ARENA_TIMEFRAMES:
-                self._ohlcv[symbol, tf] = self._read(f'{symbol}_ohlcv_{tf}.parquet')
-            self._mark_1m[symbol] = self._read(f'{symbol}_mark_1m.parquet')
-            self._funding[symbol] = self._read(f'{symbol}_funding.parquet')
-            self._oi_15m[symbol] = self._read(f'{symbol}_oi_15m.parquet')
+                fname = f'{symbol}_ohlcv_{tf}.parquet'
+                if self.is_cycle_4y and not (self.dataset_dir / fname).is_file():
+                    self._ohlcv[symbol, tf] = self._empty_typed_df(ohlcv_cols, float32=(tf == '1m' and self.compact_1m_float32))
+                else:
+                    self._ohlcv[symbol, tf] = self._read(fname, float32=(tf == '1m' and self.compact_1m_float32))
+
+            mark_name = f'{symbol}_mark_1m.parquet'
+            if self.is_cycle_4y and not (self.dataset_dir / mark_name).is_file():
+                self._mark_1m[symbol] = self._empty_typed_df(ohlcv_cols, float32=self.compact_1m_float32)
+            else:
+                self._mark_1m[symbol] = self._read(mark_name, float32=self.compact_1m_float32)
+
+            fund_name = f'{symbol}_funding.parquet'
+            if self.is_cycle_4y and not (self.dataset_dir / fund_name).is_file():
+                self._funding[symbol] = self._empty_typed_df(['ts', 'funding_rate'])
+            else:
+                self._funding[symbol] = self._read(fund_name)
+
+            oi15_name = f'{symbol}_oi_15m.parquet'
+            oi1h_name = f'{symbol}_oi_1h.parquet'
+            if (self.dataset_dir / oi15_name).is_file():
+                self._oi_15m[symbol] = self._read(oi15_name)
+            elif (self.dataset_dir / oi1h_name).is_file():
+                self._oi_15m[symbol] = self._read(oi1h_name)
+            else:
+                self._oi_15m[symbol] = self._empty_typed_df(['ts', 'oi'])
+
         self._selection_symbols = self.core_symbols or tuple(s for s in self.manifest['symbols'] if s != 'BTCUSDT')
 
-        # Optional append-only Arena v3.3 Off-OHLCV archive (Spot 1h, Deribit DVOL 1h, Bybit L/S ratio 1h)
+        # Optional append-only Arena v3.3 Off-OHLCV archive (OR integrated 4y Spot/DVOL/L/S files)
         off_man_path = self.dataset_dir / 'manifest_off_ohlcv.json'
         self.off_ohlcv_manifest: dict[str, Any] | None = (
             json.loads(off_man_path.read_text(encoding='utf-8')) if off_man_path.is_file() else None
         )
-        self.has_off_ohlcv: bool = self.off_ohlcv_manifest is not None
+        self.has_off_ohlcv: bool = (self.off_ohlcv_manifest is not None) or self.is_cycle_4y
         self._spot_1h: dict[str, pd.DataFrame] = {}
         self._dvol_1h: dict[str, pd.DataFrame] = {}
         self._ls_ratio_1h: dict[str, pd.DataFrame] = {}
-        if self.off_ohlcv_manifest is not None:
+        if self.has_off_ohlcv:
+            man_for_off = self.off_ohlcv_manifest if self.off_ohlcv_manifest is not None else self.manifest
             for symbol in self.manifest['symbols']:
                 self._spot_1h[symbol] = self._read_off_ohlcv(
                     f'{symbol}_spot_1h.parquet',
                     ['ts', 'open', 'high', 'low', 'close', 'volume'],
+                    manifest_override=man_for_off,
                 )
                 self._ls_ratio_1h[symbol] = self._read_off_ohlcv(
                     f'{symbol}_ls_ratio_1h.parquet',
                     ['ts', 'buy_ratio', 'sell_ratio'],
+                    manifest_override=man_for_off,
                 )
             for cur in ('BTC', 'ETH'):
                 self._dvol_1h[cur] = self._read_off_ohlcv(
                     f'DERIBIT_{cur}_dvol_1h.parquet',
                     ['ts', 'dvol_open', 'dvol_high', 'dvol_low', 'dvol_close'],
+                    manifest_override=man_for_off,
                 )
+
+    @staticmethod
+    def _empty_typed_df(columns: list[str], *, float32: bool = False) -> pd.DataFrame:
+        f_dtype = 'float32' if float32 else 'float64'
+        return pd.DataFrame({c: pd.Series(dtype='int64' if c == 'ts' else f_dtype) for c in columns})
+
+    def _is_before_listing(self, symbol: str, t0_ms: int) -> bool:
+        earliest = self.earliest_listing_ts_ms.get(str(symbol or '').upper(), 0)
+        return earliest > 0 and int(t0_ms) < earliest
+
+    def get_macro_epoch(self, ts_ms: int) -> str:
+        """Causal macro-epoch classifier for multi-cycle 4y evaluation (2022–2026)."""
+        t = int(ts_ms)
+        if self.macro_epochs:
+            for name, bounds in self.macro_epochs.items():
+                try:
+                    if int(bounds['start_ms']) <= t <= int(bounds['end_ms']):
+                        return str(name)
+                except (KeyError, TypeError, ValueError):
+                    continue
+        yr = datetime.fromtimestamp(t / 1000.0, tz=timezone.utc).year
+        if yr < 2022:
+            return 'PRE_2022'
+        if yr == 2022:
+            return 'E1_2022_BEAR'
+        if yr == 2023:
+            return 'E2_2023_RECOVERY'
+        if yr == 2024:
+            return 'E3_2024_ETF_HALVING'
+        return 'E4_2025_2026_INSTITUTIONAL'
+
+    def estimate_ram_bytes(self) -> int:
+        """Return exact in-RAM byte footprint of all loaded DataFrames in this store."""
+        total = 0
+        for mapping in (self._ohlcv, self._mark_1m, self._funding, self._oi_15m, self._spot_1h, self._dvol_1h, self._ls_ratio_1h):
+            for df in mapping.values():
+                if isinstance(df, pd.DataFrame):
+                    total += int(df.memory_usage(deep=True).sum())
+        return total
 
     def assert_domain_isolation(self) -> None:
         """Verify AG-03 domain isolation invariants on loaded archive."""
@@ -250,11 +350,18 @@ class CausalArenaDatasetStore:
             if computed != self.blind_holdout_sha256:
                 raise ValueError('blind_holdout_sha256 integrity check failed')
 
-    def _read_off_ohlcv(self, name: str, columns: list[str]) -> pd.DataFrame:
+    def _read_off_ohlcv(
+        self,
+        name: str,
+        columns: list[str],
+        *,
+        manifest_override: Mapping[str, Any] | None = None,
+    ) -> pd.DataFrame:
         path = self.dataset_dir / name
         if not path.is_file():
             return pd.DataFrame({c: pd.Series(dtype='int64' if c == 'ts' else 'float64') for c in columns})
-        meta = ((self.off_ohlcv_manifest or {}).get('files') or {}).get(name, {})
+        man = manifest_override if manifest_override is not None else (self.off_ohlcv_manifest or {})
+        meta = (man.get('files') or {}).get(name, {})
         if meta.get('sha256') and hashlib.sha256(path.read_bytes()).hexdigest() != meta['sha256']:
             raise ValueError(f'Off-OHLCV archive checksum mismatch: {name}')
         df = pd.read_parquet(path)
@@ -265,10 +372,12 @@ class CausalArenaDatasetStore:
         return df
 
     def slice_causal_spot_1h(self, symbol: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
-        """Strictly causal closed 1h Spot bars (ts + 3_600_000 <= t0_ms)."""
+        """Strictly causal closed 1h Spot bars (ts + 3_600_000 <= t0_ms) with listing guard."""
+        if self._is_before_listing(symbol, t0_ms):
+            return self._empty_typed_df(['ts', 'open', 'high', 'low', 'close', 'volume'])
         df = self._spot_1h.get(symbol)
         if df is None or df.empty:
-            return pd.DataFrame(columns=['ts', 'open', 'high', 'low', 'close', 'volume'])
+            return self._empty_typed_df(['ts', 'open', 'high', 'low', 'close', 'volume'])
         stop = int(np.searchsorted(df.ts.to_numpy(dtype=np.int64), int(t0_ms) - 3_600_000, side='right'))
         start = max(0, stop - int(limit)) if limit is not None else 0
         return df.iloc[start:stop].copy()
@@ -277,35 +386,42 @@ class CausalArenaDatasetStore:
         """Strictly causal closed 1h Deribit DVOL bars (ts + 3_600_000 <= t0_ms)."""
         df = self._dvol_1h.get(str(currency or 'BTC').upper())
         if df is None or df.empty:
-            return pd.DataFrame(columns=['ts', 'dvol_open', 'dvol_high', 'dvol_low', 'dvol_close'])
+            return self._empty_typed_df(['ts', 'dvol_open', 'dvol_high', 'dvol_low', 'dvol_close'])
         stop = int(np.searchsorted(df.ts.to_numpy(dtype=np.int64), int(t0_ms) - 3_600_000, side='right'))
         start = max(0, stop - int(limit)) if limit is not None else 0
         return df.iloc[start:stop].copy()
 
     def slice_causal_ls_ratio_1h(self, symbol: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
-        """Strictly causal asof 1h Bybit L/S account ratio slice (ts <= t0_ms)."""
+        """Strictly causal asof 1h Bybit L/S account ratio slice (ts <= t0_ms) with listing guard."""
+        if self._is_before_listing(symbol, t0_ms):
+            return self._empty_typed_df(['ts', 'buy_ratio', 'sell_ratio'])
         df = self._ls_ratio_1h.get(symbol)
         if df is None or df.empty:
-            return pd.DataFrame(columns=['ts', 'buy_ratio', 'sell_ratio'])
+            return self._empty_typed_df(['ts', 'buy_ratio', 'sell_ratio'])
         stop = int(np.searchsorted(df.ts.to_numpy(dtype=np.int64), int(t0_ms), side='right'))
         start = max(0, stop - int(limit)) if limit is not None else 0
         return df.iloc[start:stop].copy()
 
     def off_ohlcv_ls_coverage_pct(self, symbol: str) -> float:
         """Return recorded L/S ratio coverage % for symbol (0.0 if absent)."""
-        if self.off_ohlcv_manifest is None:
+        man = self.off_ohlcv_manifest if self.off_ohlcv_manifest is not None else (self.manifest if self.is_cycle_4y else None)
+        if man is None:
             return 0.0
-        cov = ((self.off_ohlcv_manifest.get('coverage_summary') or {}).get('ls_ratio_1h_pct') or {})
+        cov = ((man.get('coverage_summary') or {}).get('ls_ratio_1h_pct') or {})
         return float(cov.get(symbol, 0.0) or 0.0)
 
     def slice_causal_oi(self, symbol: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
-        """Strict causal asof OI slice (ts <= t0_ms)."""
+        """Strict causal asof OI slice (ts <= t0_ms) with listing guard."""
+        if self._is_before_listing(symbol, t0_ms):
+            return self._empty_typed_df(['ts', 'oi'])
         df = self._oi_15m[symbol]
         out = df[df.ts <= int(t0_ms)].copy()
         return out.tail(int(limit)).copy() if limit is not None else out
 
     def slice_causal_funding(self, symbol: str, t0_ms: int, limit: int | None = None) -> pd.DataFrame:
-        """Strict causal asof funding slice (ts <= t0_ms)."""
+        """Strict causal asof funding slice (ts <= t0_ms) with listing guard."""
+        if self._is_before_listing(symbol, t0_ms):
+            return self._empty_typed_df(['ts', 'funding_rate'])
         df = self._funding[symbol]
         out = df[df.ts <= int(t0_ms)].copy()
         return out.tail(int(limit)).copy() if limit is not None else out
@@ -338,7 +454,7 @@ class CausalArenaDatasetStore:
             mask = mask & (events_df[t1_col].astype('int64') <= self.blind_start_ms)
         return events_df.loc[mask].reset_index(drop=True)
 
-    def _read(self, name):
+    def _read(self, name, *, float32: bool = False):
         path = self.dataset_dir / name
         meta = self.manifest.get('files', {}).get(name, {})
         if meta.get('sha256') and hashlib.sha256(path.read_bytes()).hexdigest() != meta['sha256']:
@@ -346,14 +462,26 @@ class CausalArenaDatasetStore:
         df = pd.read_parquet(path)
         if 'ts' not in df or df['ts'].duplicated().any() or not df['ts'].is_monotonic_increasing:
             raise ValueError(f'Unsorted or duplicate timestamps: {name}')
+        if float32 and not df.empty:
+            df = df.copy()
+            df['ts'] = df['ts'].astype('int64')
+            for col in df.columns:
+                if col != 'ts' and pd.api.types.is_numeric_dtype(df[col]):
+                    df[col] = df[col].astype('float32')
         return df
 
     def slice_closed_bars(self, symbol, tf, t0_ms, limit=300):
+        if self._is_before_listing(symbol, t0_ms):
+            return self._empty_typed_df(['ts', 'open', 'high', 'low', 'close', 'volume'], float32=(tf == '1m' and self.compact_1m_float32))
         df = self._ohlcv[symbol, tf]
-        stop = np.searchsorted(df.ts.to_numpy(), int(t0_ms) - ARENA_TIMEFRAMES[tf][0], side='right')
+        if df.empty:
+            return df.copy()
+        stop = np.searchsorted(df.ts.to_numpy(dtype=np.int64), int(t0_ms) - ARENA_TIMEFRAMES[tf][0], side='right')
         return df.iloc[max(0, stop-limit):stop].copy()
 
     def slice_future_1m_bars(self, symbol, t0_ms, horizon_minutes=480):
+        if self._is_before_listing(symbol, t0_ms):
+            return self._empty_typed_df(['ts', 'open', 'high', 'low', 'close', 'volume', 'mark_low', 'mark_high'], float32=self.compact_1m_float32)
         df = self._ohlcv[symbol, '1m']
         out = df[(df.ts >= t0_ms) & (df.ts < t0_ms + horizon_minutes*60_000)].copy()
         mark = self._mark_1m[symbol][['ts','low','high']].rename(columns={'low':'mark_low','high':'mark_high'})
