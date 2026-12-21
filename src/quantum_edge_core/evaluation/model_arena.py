@@ -2747,6 +2747,126 @@ def simulate_profit_pyramid_2step_batch_v35(
     }
 
 
+def _run_xrp_v1_baseline_cum(
+    h: np.ndarray,
+    l: np.ndarray,
+    c: np.ndarray,
+    regs: np.ndarray,
+    *,
+    spread_bps: float = 28.0,
+    base_margin_vst: float = 100.0,
+    leverage: float = 10.0,
+    grid_step_bps: float = 45.0,
+    tp_bps: float = 95.0,
+    hard_sl_bps: float = 550.0,
+    maker_fee_bps: float = 2.0,
+    taker_fee_bps: float = 5.0,
+) -> dict[str, Any]:
+    """Apples-to-apples cumulative equity curve baseline for XRPUSDT DynDCA v1 (4-level LONG-only, taker TP)."""
+    n = len(c)
+    base_notional = float(base_margin_vst) * float(leverage)
+    weights = (1.0, 1.5, 2.0, 2.5)
+    total_pnl = 0.0
+    gross_w = 0.0
+    gross_l = 0.0
+    equity = 0.0
+    peak_eq = 0.0
+    cum_max_dd = 0.0
+    cycle_max_dd = 0.0
+    worst_upnl = 0.0
+    n_cycles = 0
+    n_range_tp = 0
+
+    qty = 0.0
+    avg_px = 0.0
+    anchor_px = float(c[0])
+    next_level = 0
+    l1_fill_i = -1
+    cycle_regime = str(regs[0]).upper()
+    cycle_fees = 0.0
+
+    for i in range(n):
+        if next_level == 0:
+            anchor_px = float(c[i])
+            cycle_regime = str(regs[i]).upper()
+            cycle_fees = 0.0
+            l1_fill_i = -1
+
+        while next_level < 4:
+            lvl_px = anchor_px * (1.0 - (next_level * grid_step_bps) / 10_000.0)
+            if l[i] <= lvl_px:
+                add_not = base_notional * weights[next_level]
+                add_qty = add_not / max(lvl_px, 1e-12)
+                avg_px = (qty * avg_px + add_qty * lvl_px) / max(qty + add_qty, 1e-12)
+                qty += add_qty
+                cycle_fees += add_not * (maker_fee_bps / 10_000.0)
+                if next_level == 0:
+                    l1_fill_i = i
+                next_level += 1
+            else:
+                break
+
+        if qty <= 0.0:
+            continue
+
+        upnl_adv = qty * (l[i] - avg_px)
+        if upnl_adv < worst_upnl:
+            worst_upnl = upnl_adv
+        if -upnl_adv > cycle_max_dd:
+            cycle_max_dd = -upnl_adv
+        if peak_eq - (equity + upnl_adv) > cum_max_dd:
+            cum_max_dd = peak_eq - (equity + upnl_adv)
+
+        tp_px = avg_px * (1.0 + tp_bps / 10_000.0)
+        sl_px = avg_px * (1.0 - hard_sl_bps / 10_000.0)
+        sl_hit = l[i] <= sl_px
+        tp_hit = (i > l1_fill_i) and (h[i] >= tp_px)
+        closed = False
+        realized = 0.0
+        if sl_hit:
+            ex_fee = qty * sl_px * ((taker_fee_bps + 0.5 * spread_bps) / 10_000.0)
+            realized = qty * (sl_px - avg_px) - cycle_fees - ex_fee
+            closed = True
+        elif tp_hit:
+            # v1 used taker TP (paying taker fee + half-spread)
+            ex_fee = qty * tp_px * ((taker_fee_bps + 0.5 * spread_bps) / 10_000.0)
+            realized = qty * (tp_px - avg_px) - cycle_fees - ex_fee
+            if cycle_regime == "RANGE_CHOP":
+                n_range_tp += 1
+            closed = True
+        elif i == n - 1:
+            ex_px = float(c[i])
+            ex_fee = qty * ex_px * ((taker_fee_bps + 0.5 * spread_bps) / 10_000.0)
+            realized = qty * (ex_px - avg_px) - cycle_fees - ex_fee
+            closed = True
+
+        if closed:
+            n_cycles += 1
+            total_pnl += realized
+            if realized >= 0.0:
+                gross_w += realized
+            else:
+                gross_l += abs(realized)
+            equity += realized
+            if equity > peak_eq:
+                peak_eq = equity
+            cum_max_dd = max(cum_max_dd, peak_eq - equity)
+            qty = 0.0
+            avg_px = 0.0
+            next_level = 0
+
+    pf = (gross_w / gross_l) if gross_l > 1e-9 else (10.0 if gross_w > 0 else 0.0)
+    return {
+        "n_cycles": int(n_cycles),
+        "total_pnl_vst": round(total_pnl, 2),
+        "pf": round(pf, 3),
+        "cum_max_dd_vst": round(cum_max_dd, 2),
+        "cycle_max_dd_vst": round(cycle_max_dd, 2),
+        "worst_upnl_vst": round(worst_upnl, 2),
+        "range_tp_fills": int(n_range_tp),
+    }
+
+
 def simulate_xrp_dyndca_grid_1m_v3(
     ts_1m: np.ndarray,
     high_1m: np.ndarray,
@@ -2758,19 +2878,25 @@ def simulate_xrp_dyndca_grid_1m_v3(
     spread_bps: float = 28.0,
     base_margin_vst: float = 100.0,
     leverage: float = 10.0,
+    step_atr_mult: float = 1.05,
+    step_spread_mult: float = 2.0,
+    tp_min_bps: float = 95.0,
+    tp_step_mult: float = 1.05,
     hard_sl_bps: float = 380.0,
     cycle_ttl_minutes: int = 2880,
+    allow_short_mirror: bool = True,
+    pause_vol_shock_only: bool = True,
+    max_levels: int = 3,
+    cooldown_after_sl_min: int = 0,
     maker_fee_bps: float = 2.0,
     taker_fee_bps: float = 5.0,
 ) -> dict[str, Any]:
     """Isolated XRPUSDT DynDCA v3 simulator (Regime-Mirrored Short Grid + Adaptive Spread-Protected Step + PostOnly TP).
 
-    Rules (ODT Sec 2.3):
-      - RANGE_CHOP / TREND_UP -> LONG-DCA; TREND_DOWN -> SHORT-DCA; pause new cycles ONLY in VOL_SHOCK.
-      - Adaptive step: ``max(1.05 * atr_15m_bps, 2.0 * spread_bps)`` (>= 56 bps on VST).
-      - Max 3 levels with geometric weights ``1.0 / 1.25 / 1.50`` (total 3.75x).
-      - PostOnly maker TP: ``max(95.0, 1.05 * step_bps)`` (2 bps maker fee).
-      - Hard cycle SL ``380 bps`` + vertical TTL ``48h`` (2880 1m bars).
+    Arena v3.5.1 fixes:
+      - Strictly causal intrabar rule: ``tp_hit`` is blocked on ``i == l1_fill_i`` (TP only triggers on ``i > l1_fill_i``).
+      - Apples-to-apples cumulative equity DD comparison against v1 (``v1_cum_max_dd_vst`` vs ``v3_max_dd_vst``).
+      - Dual-venue support (``spread_bps=28.0`` VST & ``1.4`` Mainnet) + configurable tuning knobs & post-SL cooldown.
     """
     h = np.asarray(high_1m, dtype=np.float64)
     l = np.asarray(low_1m, dtype=np.float64)
@@ -2785,12 +2911,21 @@ def simulate_xrp_dyndca_grid_1m_v3(
         if atr_15m_bps_1m is not None
         else np.full(n, 35.0, dtype=np.float64)
     )
-    level_weights = (1.0, 1.25, 1.50)
+    eff_max_levels = max(1, min(4, int(max_levels)))
+    level_weights = (1.0, 1.25, 1.50, 1.75)[:eff_max_levels]
     base_notional = float(base_margin_vst) * float(leverage)
 
-    # Run v1 baseline for direct apples-to-apples MaxDD & PnL comparison
-    v1_ref = simulate_xrp_dyndca_grid_1m(
-        ts_1m, h, l, c, regs, base_margin_vst=base_margin_vst, leverage=leverage
+    # Apples-to-apples cumulative equity curve baseline for v1 on identical spread_bps
+    v1_cum = _run_xrp_v1_baseline_cum(
+        h,
+        l,
+        c,
+        regs,
+        spread_bps=spread_bps,
+        base_margin_vst=base_margin_vst,
+        leverage=leverage,
+        maker_fee_bps=maker_fee_bps,
+        taker_fee_bps=taker_fee_bps,
     )
 
     total_pnl = 0.0
@@ -2803,36 +2938,49 @@ def simulate_xrp_dyndca_grid_1m_v3(
     max_dd = 0.0
     worst_upnl = 0.0
     n_cycles = 0
+    n_long_cycles = 0
+    n_short_cycles = 0
     n_range_tp = 0
+    n_vol_shock_paused = 0
+    n_sl_exits = 0
 
     side = 0  # +1 LONG, -1 SHORT, 0 FLAT
     qty = 0.0
     avg_px = 0.0
     anchor_px = float(c[0])
-    step_bps = max(1.05 * float(atr_arr[0]), 2.0 * float(spread_bps))
+    step_bps = max(float(step_atr_mult) * float(atr_arr[0]), float(step_spread_mult) * float(spread_bps))
     next_level = 0
     cycle_start_i = 0
+    l1_fill_i = -1
+    sl_cooldown_until_i = -1
     cycle_regime = str(regs[0]).upper()
     cycle_fees = 0.0
 
     for i in range(n):
         cur_reg = str(regs[i]).upper()
-        # Start a new cycle when flat (pause ONLY in VOL_SHOCK)
+        # Start a new cycle when flat
         if side == 0:
-            if cur_reg == "VOL_SHOCK":
+            if i < sl_cooldown_until_i:
                 continue
-            side = -1 if cur_reg == "TREND_DOWN" else 1
+            if cur_reg == "VOL_SHOCK":
+                n_vol_shock_paused += 1
+                continue
+            if (not pause_vol_shock_only) and cur_reg == "TREND_DOWN" and (not allow_short_mirror):
+                n_vol_shock_paused += 1
+                continue
+            side = (-1 if (allow_short_mirror and cur_reg == "TREND_DOWN") else 1)
             anchor_px = float(c[i])
-            step_bps = max(1.05 * float(atr_arr[i]), 2.0 * float(spread_bps))
+            step_bps = max(float(step_atr_mult) * float(atr_arr[i]), float(step_spread_mult) * float(spread_bps))
             next_level = 0
             qty = 0.0
             avg_px = 0.0
             cycle_start_i = i
+            l1_fill_i = -1
             cycle_regime = cur_reg
             cycle_fees = 0.0
 
-        # Fill passive maker grid levels 0..2
-        while next_level < 3:
+        # Fill passive maker grid levels 0..(eff_max_levels-1)
+        while next_level < eff_max_levels:
             lvl_mult = next_level * step_bps / 10_000.0
             lvl_px = anchor_px * (1.0 - lvl_mult) if side == 1 else anchor_px * (1.0 + lvl_mult)
             touched = (l[i] <= lvl_px) if side == 1 else (h[i] >= lvl_px)
@@ -2843,6 +2991,8 @@ def simulate_xrp_dyndca_grid_1m_v3(
                 avg_px = (qty * avg_px + add_qty * lvl_px) / max(qty + add_qty, 1e-12)
                 qty += add_qty
                 cycle_fees += fee
+                if next_level == 0:
+                    l1_fill_i = i
                 next_level += 1
             else:
                 break
@@ -2850,28 +3000,32 @@ def simulate_xrp_dyndca_grid_1m_v3(
         if qty <= 0.0:
             continue
 
-        # Track worst floating uPnL
+        # Track worst floating uPnL & cumulative equity DD
         adv_px = l[i] if side == 1 else h[i]
         upnl_adv = float(side) * qty * (adv_px - avg_px)
         if upnl_adv < worst_upnl:
             worst_upnl = upnl_adv
-        if equity + upnl_adv < peak_eq - max_dd:
-            max_dd = max(max_dd, peak_eq - (equity + upnl_adv))
+        if peak_eq - (equity + upnl_adv) > max_dd:
+            max_dd = peak_eq - (equity + upnl_adv)
 
-        tp_bps = max(95.0, 1.05 * step_bps)
+        tp_bps = max(float(tp_min_bps), float(tp_step_mult) * step_bps)
         tp_px = avg_px * (1.0 + float(side) * tp_bps / 10_000.0)
-        sl_px = avg_px * (1.0 - float(side) * hard_sl_bps / 10_000.0)
+        sl_px = avg_px * (1.0 - float(side) * float(hard_sl_bps) / 10_000.0)
 
+        # Strictly causal intrabar rule: SL checked immediately, TP blocked on i == l1_fill_i!
         sl_hit = (l[i] <= sl_px) if side == 1 else (h[i] >= sl_px)
-        tp_hit = (h[i] >= tp_px) if side == 1 else (l[i] <= tp_px)
+        tp_hit = (i > l1_fill_i) and ((h[i] >= tp_px) if side == 1 else (l[i] <= tp_px))
         ttl_hit = (i - cycle_start_i) >= int(cycle_ttl_minutes)
 
         closed = False
         realized = 0.0
+        was_sl = False
         if sl_hit:
             exit_fee = qty * sl_px * ((taker_fee_bps + 0.5 * spread_bps) / 10_000.0)
             realized = float(side) * qty * (sl_px - avg_px) - cycle_fees - exit_fee
             closed = True
+            was_sl = True
+            n_sl_exits += 1
         elif tp_hit:
             exit_fee = qty * tp_px * (maker_fee_bps / 10_000.0)
             realized = float(side) * qty * (tp_px - avg_px) - cycle_fees - exit_fee
@@ -2886,6 +3040,10 @@ def simulate_xrp_dyndca_grid_1m_v3(
 
         if closed:
             n_cycles += 1
+            if side == 1:
+                n_long_cycles += 1
+            else:
+                n_short_cycles += 1
             total_pnl += realized
             if cycle_regime == "RANGE_CHOP":
                 range_pnl += realized
@@ -2899,28 +3057,42 @@ def simulate_xrp_dyndca_grid_1m_v3(
             if equity > peak_eq:
                 peak_eq = equity
             max_dd = max(max_dd, peak_eq - equity)
+            if was_sl and int(cooldown_after_sl_min) > 0:
+                sl_cooldown_until_i = i + int(cooldown_after_sl_min)
             side = 0
             qty = 0.0
             avg_px = 0.0
             next_level = 0
+            l1_fill_i = -1
 
     pf = (gross_wins / gross_losses) if gross_losses > 1e-9 else (10.0 if gross_wins > 0 else 0.0)
-    v1_max_dd = float(v1_ref.get("baseline_max_dd_vst") or 0.0)
-    dd_red_pct = ((max_dd - v1_max_dd) / max(v1_max_dd, 1e-6) * 100.0) if v1_max_dd > 0.0 else 0.0
-    v1_tp = int(v1_ref.get("baseline_total_tp_fills") or 0)
+    calmar = (total_pnl / max(max_dd, 1e-6)) if total_pnl != 0.0 else 0.0
+    v1_cum_dd = float(v1_cum["cum_max_dd_vst"])
+    dd_red_pct = ((max_dd - v1_cum_dd) / max(v1_cum_dd, 1e-6) * 100.0) if v1_cum_dd > 0.0 else 0.0
+    v1_tp = int(v1_cum["range_tp_fills"])
     range_ret_pct = min(100.0, 100.0 * n_range_tp / max(1, v1_tp)) if v1_tp > 0 else 100.0
     return {
         "available": True,
         "version": "XRP_DYNDCA_V3_MIRROR_POSTONLY",
+        "spread_bps": float(spread_bps),
         "n_cycles": int(n_cycles),
+        "n_long_cycles": int(n_long_cycles),
+        "n_short_cycles": int(n_short_cycles),
+        "n_sl_exits": int(n_sl_exits),
+        "n_vol_shock_paused_bars": int(n_vol_shock_paused),
         "v3_total_pnl_vst": round(total_pnl, 2),
         "v3_range_pnl_vst": round(range_pnl, 2),
         "v3_trend_shock_pnl_vst": round(trend_shock_pnl, 2),
         "v3_pf": round(pf, 3),
+        "v3_calmar": round(calmar, 3),
         "v3_max_dd_vst": round(max_dd, 2),
         "v3_worst_upnl_vst": round(worst_upnl, 2),
-        "v1_base_net_pnl_vst": float(v1_ref.get("base_net_pnl_vst") or 0.0),
-        "v1_base_max_dd_vst": v1_max_dd,
+        "v1_base_net_pnl_vst": float(v1_cum["total_pnl_vst"]),
+        "v1_base_pf": float(v1_cum["pf"]),
+        "v1_cum_max_dd_vst": v1_cum_dd,
+        "v1_cycle_max_dd_vst": float(v1_cum["cycle_max_dd_vst"]),
+        "v1_base_max_dd_vst": v1_cum_dd,
+        "v1_worst_upnl_vst": float(v1_cum["worst_upnl_vst"]),
         "max_dd_change_vs_v1_pct": round(dd_red_pct, 2),
         "range_rev_retention_pct": round(range_ret_pct, 2),
         "passes_ag09_xrp": bool(total_pnl > 0.0 and dd_red_pct <= -50.0 and range_ret_pct >= 80.0),

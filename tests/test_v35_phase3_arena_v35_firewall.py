@@ -300,8 +300,22 @@ def test_v35_p3_xrp_dyndca_v3_outperforms_v1_on_4_regimes() -> None:
     res = simulate_xrp_dyndca_grid_1m_v3(ts, high, low, close, regs, spread_bps=28.0)
     assert res["available"] is True
     assert res["n_cycles"] > 0
+    assert res["n_short_cycles"] > 0  # SHORT-DCA activated in TREND_DOWN
+    assert res["n_vol_shock_paused_bars"] > 0  # VOL_SHOCK paused new cycles
+    assert res["v1_cum_max_dd_vst"] >= res["v1_cycle_max_dd_vst"]
     assert res["v3_total_pnl_vst"] > res["v1_base_net_pnl_vst"]
-    assert res["v3_max_dd_vst"] <= res["v1_base_max_dd_vst"]
+    assert res["v3_max_dd_vst"] <= res["v1_cum_max_dd_vst"]
+
+    # Same-bar L1 fill + TP MUST be blocked (i == l1_fill_i cannot TP!)
+    ts_sb = 1_700_000_000_000 + np.arange(80, dtype=np.int64) * 60_000
+    c_sb = np.full(80, 1.00, dtype=np.float64)
+    h_sb = np.full(80, 1.001, dtype=np.float64)
+    l_sb = np.full(80, 0.999, dtype=np.float64)
+    # Bar 0 spikes high enough to hit TP (+200 bps) on the exact same bar L1 fills -> MUST NOT close on bar 0!
+    h_sb[0] = 1.03
+    l_sb[0] = 0.999
+    r_sb = simulate_xrp_dyndca_grid_1m_v3(ts_sb, h_sb, l_sb, c_sb, np.full(80, "RANGE_CHOP", dtype=object), spread_bps=1.4)
+    assert r_sb["n_cycles"] == 1  # Only closes at end-of-window bar 79, NOT on bar 0!
 
 
 def _write_synthetic_store(root: Path, *, is_4y: bool = False) -> None:
@@ -409,11 +423,21 @@ def test_v35_p3_e2e_arena_v35_s01_to_s17_4y_lorco_and_zero_lookahead(tmp_path: P
         margin_mode="CROSS",
     )
     assert rep["schema"] == "QE_INDICATOR_ARENA_V35_REPORT"
+    # All 10 gates AG-01..AG-10 (including AG-02!) must be present and genuinely computed
+    assert set(rep["acceptance_gates"].keys()) == {f"AG-{i:02d}" for i in range(1, 11)}
+    assert rep["acceptance_gates"]["AG-02"]["passed"] is True
+    assert "verdict=" in rep["acceptance_gates"]["AG-06"]["detail"]
+    assert rep["high_risk_sub_arena"]["weekly_btc_vol_source"] == "REAL_CAUSAL_BTC_1H_RV"
+    assert "ag05_cmda_audit" in rep and "ag08_calibration_audit" in rep
+    assert len(rep["locked_blind_top5"]) == 5
+    assert rep["xrp_dyndca_v3"]["available"] is True
+    assert "tuned_blind_vst" in rep["xrp_dyndca_v3"] and "tuned_blind_mainnet" in rep["xrp_dyndca_v3"]
     assert set(rep["strategy_matrix"].keys()) == set(ARENA_V35_STRATEGIES)
     assert "S17_stat_arb_pair_spread_4h" in rep["strategy_matrix"]
     for sid, sm in rep["strategy_matrix"].items():
-        assert "trade_SR" in sm["BINGX_MAINNET"]
-        assert "calendar_SR" in sm["BINGX_MAINNET"]
+        assert "DEV" in sm and "BLIND" in sm
+        assert "trade_SR" in sm["DEV"]["BINGX_MAINNET"]
+        assert "calendar_SR" in sm["DEV"]["BINGX_MAINNET"]
     assert len(rep["entry_mechanics_ablation"]) == 6
     assert rep["cycle_4y_lorco"] is not None
     assert set(rep["cycle_4y_lorco"]["epochs"].keys()) == {
