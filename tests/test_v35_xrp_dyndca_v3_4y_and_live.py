@@ -106,9 +106,17 @@ class _MockV3Venue:
             self.all_orders[oid] = rec
             return rec
         if t_up == "MARKET":
-            # Immediate close
-            self.positions.pop(pos_side, None)
-            rec = {"id": oid, "status": "closed", "filled": float(amount), "average": float(price or 1.0)}
+            is_close = (side == "sell" and pos_side == "LONG") or (side == "buy" and pos_side == "SHORT")
+            fill_px = float(price or 1.0)
+            coid = str(p.get("clientOrderId") or "")
+            if is_close:
+                self.positions.pop(pos_side, None)
+            else:
+                self.positions[pos_side] = {
+                    "symbol": "XRPUSDT", "positionSide": pos_side, "contracts": float(amount),
+                    "entry_price": fill_px, "mark_price": fill_px, "unrealized_pnl": 0.0, "leverage": 20,
+                }
+            rec = {"id": oid, "status": "closed", "filled": float(amount), "average": fill_px, "clientOrderId": coid}
             self.all_orders[oid] = rec
             return rec
         # LIMIT order: L1 fills immediately if reason starts with V3_MIRROR or OPEN_; L2/L3/TP rest open
@@ -194,10 +202,12 @@ def test_v35_xrp_live_bot_v3_mirror_regimes_grid_sl_resize_ttl_and_cooldown(tmp_
     assert act_shock == "V3_VOL_SHOCK_PAUSE"
     assert service.planner.state.basket_side is None
 
-    # 2) RANGE_CHOP when FLAT -> opens LONG L1 + rests L2/L3 + PostOnly TP (>= 130 bps) + STOP_MARKET SL (NO reduceOnly!)
+    # 2) RANGE_CHOP when FLAT -> opens LONG L1 via MARKET + immediately rests L2/L3 + PostOnly TP (>= 130 bps) + STOP_MARKET SL (NO reduceOnly!)
     t_range = MarketTick(1.0, bid, ask, positions=[], orders=[], bars_15m=_bars_for_regime("RANGE_CHOP", 1.0))
     act_open = asyncio.run(service.step(t_range))
     assert act_open == "OPEN_BASKET"
+    assert str(venue.create_calls[0]["type"]).upper() == "MARKET"
+    assert venue.create_calls[0]["price"] is None
     st = service.planner.state
     assert st.basket_side == "LONG"
     assert len(st.resting_grid_orders) == 2  # L2 (1.25x = 150 VST) & L3 (1.50x = 180 VST)

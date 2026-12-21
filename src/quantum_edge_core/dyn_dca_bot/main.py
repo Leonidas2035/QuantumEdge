@@ -962,10 +962,11 @@ class DynDCAService:
                 self._apply_fill(res.filled_qty, res.avg_price, action="CLOSE_BASKET", side=proposal.side, funding=tick.funding_rate, clear_pending=False)
             return proposal.reason
 
-        # OPEN_BASKET passive PostOnly Maker L1 (bid for LONG / ask for SHORT)
+        # OPEN_BASKET immediate MARKET L1 (matches simulate_xrp_dyndca_grid_1m_v3 parity on wide VST spreads;
+        # L2/L3 & TP remain strictly passive LIMIT PostOnly and SL is atomic STOP_MARKET)
         side = proposal.side
         buy = side == "LONG"
-        price = tick.bid if buy else tick.ask
+        price = tick.ask if buy else tick.bid
         valuation = max(price, tick.ask)
         quantity = math.floor(min(proposal.qty, proposal.margin_vst * self.config.leverage / valuation) / self.amount_step) * self.amount_step
         if quantity <= 0 or (tick.free_margin is not None and tick.free_margin < proposal.margin_vst):
@@ -977,8 +978,8 @@ class DynDCAService:
             decision_id=f"xrp-v3l1-{uuid.uuid4().hex[:14]}",
             symbol=self.config.symbol,
             action=f"OPEN_{side}",
-            order_type="LIMIT",
-            entry_price=price,
+            order_type="MARKET",
+            entry_price=None,
             qty=quantity,
             margin_vst=proposal.margin_vst,
             leverage=self.config.leverage,
@@ -989,8 +990,8 @@ class DynDCAService:
         state.pending = dict(client_id=client_id, action="OPEN_BASKET", side=side, funding=tick.funding_rate, submitted_at=time.time())
         self.planner.save_state()
         result = await asyncio.to_thread(
-            self.router.submit, dec, price=tick.price, positions=tick.positions, orders=tick.orders,
-            immediate_or_cancel=False,
+            self.router.submit, dec, price=price, positions=tick.positions, orders=tick.orders,
+            immediate_or_cancel=True,
         )
         if result.status == "FILLED" and result.filled_qty > 0 and result.avg_price:
             self._apply_fill(result.filled_qty, result.avg_price)
