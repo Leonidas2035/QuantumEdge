@@ -42,6 +42,8 @@ class MarketTick:
     funding_rate: float = 0.0
     btc_15m_bps: float = 0.0
     free_margin: float | None = None
+    bars_15m: list[dict] = field(default_factory=list)
+    btc_4h_bps: float = 0.0
 
     @property
     def spread_bps(self) -> float:
@@ -67,6 +69,9 @@ class DynDCAService:
         self.closed_cycle_pnl = 0.0
         self.last_watch = -math.inf
         self.last_features: dict = {}
+        self.last_v3_regime: str = "RANGE_CHOP"
+        self.last_v3_atr_15m_bps: float = 35.0
+        self.last_v3_step_bps: float = 61.6
 
     def _positions(self, tick: MarketTick) -> dict[str, dict]:
         return {str(pos.get("positionSide") or pos.get("side")).upper(): pos
@@ -118,6 +123,7 @@ class DynDCAService:
         fill_absorption_id = absorption_id if absorption_id is not None else pending.get("absorption_id")
         fee = self._cost(qty, price, fill_funding)
         if action in ("OPEN_BASKET", "ADD_DCA"):
+            is_new_cycle = state.basket_qty <= 0.0
             new_qty = state.basket_qty + qty
             state.basket_avg_entry = (state.basket_qty * state.basket_avg_entry + qty * price) / new_qty
             state.basket_qty = new_qty
@@ -126,6 +132,10 @@ class DynDCAService:
             state.dca_levels_filled += 1
             state.entry_costs_vst += fee
             state.last_entry = price
+            if is_new_cycle:
+                state.cycle_opened_ts = time.time()
+                if self.config.enable_v3_regime_mirror:
+                    state.v3_step_bps = float(self.last_v3_step_bps or 0.0)
             if fill_absorption_id is not None:
                 state.last_absorption_id = fill_absorption_id
             state.trailing_peak_vst = None
@@ -154,7 +164,8 @@ class DynDCAService:
                     state.hedge_active, state.hedge_side = False, None
             elif fraction == 1:
                 self.closed_cycle_pnl += state.realized_cycle_pnl_vst
-                self.planner.state = BasketState()
+                cd_until = state.sl_cooldown_until_ts
+                self.planner.state = BasketState(sl_cooldown_until_ts=cd_until)
             else:
                 state.basket_qty *= 1 - fraction
                 state.basket_margin_used *= 1 - fraction
@@ -341,10 +352,13 @@ class DynDCAService:
         # Basket closed externally (e.g., emergency SL or manual close on exchange)
         if state.basket_side and state.basket_qty > 0 and state.basket_side not in positions:
             closed_side = state.basket_side
+            cd_until = state.sl_cooldown_until_ts
+            if self.config.enable_v3_regime_mirror and self.config.v3_cooldown_after_sl_minutes > 0:
+                cd_until = max(cd_until, time.time() + float(self.config.v3_cooldown_after_sl_minutes) * 60.0)
             await self._cancel_all_resting_grid()
             await self._cancel_resting_tp()
             self.fsm.release_dca_leg(self.config.symbol, closed_side)
-            self.planner.state = BasketState()
+            self.planner.state = BasketState(sl_cooldown_until_ts=cd_until)
             self.planner.save_state()
             self.actions.append("EXCHANGE_POSITION_CLOSED_RESET")
             return "EXCHANGE_POSITION_CLOSED_RESET"
@@ -591,9 +605,410 @@ class DynDCAService:
             self.planner.save_state()
         return True
 
+    def _compute_v3_regime_and_atr(self, tick: MarketTick) -> tuple[str, float]:
+        """Compute strictly causal 4-way regime + 15m ATR (bps) for XRPUSDT DynDCA v3."""
+        from quantum_edge_core.evaluation.indicator_arena import classify_4way_regime
+
+        bars = tick.bars_15m if len(tick.bars_15m) >= 15 else (tick.bars_5m if len(tick.bars_5m) >= 15 else tick.bars_1m)
+        if len(bars) < 5:
+            reg = "TREND_DOWN" if float(tick.btc_4h_bps) <= -60.0 else "RANGE_CHOP"
+            return reg, 35.0
+        closes = [float(b.get("close") or 0.0) for b in bars]
+        highs = [float(b.get("high") or c) for b, c in zip(bars, closes)]
+        lows = [float(b.get("low") or c) for b, c in zip(bars, closes)]
+        trs = [max(highs[0] - lows[0], 0.0)]
+        for k in range(1, len(closes)):
+            trs.append(max(highs[k] - lows[k], abs(highs[k] - closes[k - 1]), abs(lows[k] - closes[k - 1])))
+        win = trs[-14:]
+        atr_abs = sum(win) / max(len(win), 1)
+        last_c = max(closes[-1], 1e-9)
+        atr_bps = (atr_abs / last_c) * 10_000.0
+        if bars is tick.bars_5m:
+            atr_bps *= math.sqrt(3.0)
+        elif bars is tick.bars_1m:
+            atr_bps *= math.sqrt(15.0)
+        reg_arr = classify_4way_regime(closes, highs, lows)
+        reg = str(reg_arr[-1]).upper() if len(reg_arr) else "RANGE_CHOP"
+        # Causal BTC 4h confirmation for TREND_DOWN mirror
+        if reg != "VOL_SHOCK" and float(tick.btc_4h_bps) <= -60.0:
+            slope_bps = ((closes[-1] / max(closes[max(0, len(closes) - 16)], 1e-9)) - 1.0) * 10_000.0
+            if slope_bps <= -20.0:
+                reg = "TREND_DOWN"
+        return reg, round(max(atr_bps, 5.0), 2)
+
+    async def _ensure_v3_protective_sl(self, tick: MarketTick) -> bool:
+        """Atomically resize/attach STOP_MARKET SL (create-first, cancel-second, NO reduceOnly)."""
+        state = self.planner.state
+        if not state.basket_side or state.basket_qty <= 0 or state.basket_avg_entry <= 0:
+            return False
+        side = state.basket_side
+        qty = math.floor(state.basket_qty / self.amount_step) * self.amount_step
+        if qty <= 0:
+            return False
+        tick_size = self.planner.dca.tick_size
+        max_safe_sl = 0.95 * self.executor.risk_guard.config.liquidation_safety_factor / max(self.config.leverage, 1)
+        sl_frac = min(float(self.config.v3_hard_sl_bps) / 10_000.0, max_safe_sl)
+        raw_sl = state.basket_avg_entry * (1.0 - sl_frac) if side == "LONG" else state.basket_avg_entry * (1.0 + sl_frac)
+        sl_px = round(math.floor(raw_sl / tick_size) * tick_size, 8) if side == "LONG" else round(math.ceil(raw_sl / tick_size) * tick_size, 8)
+        if sl_px <= 0:
+            return False
+        qty_same = abs(qty - float(state.v3_sl_qty or 0.0)) < self.amount_step
+        px_same = abs(sl_px - float(state.v3_sl_price or 0.0)) < (self.config.tp_reprice_min_ticks * tick_size)
+        if state.v3_sl_order_id and qty_same and px_same:
+            return False
+        self.watcher.register_planned_sl(self.config.symbol, side, sl_px)
+        res = await asyncio.to_thread(
+            self.watcher.sync_ladder_sl_create_first_cancel_second,
+            symbol=self.config.symbol,
+            side=side,
+            live_qty=qty,
+            mark_price=tick.price,
+            open_orders=tick.orders,
+        )
+        sl_res = res.get("sl_result") or {}
+        new_id = sl_res.get("new_order_id") or sl_res.get("id")
+        if new_id:
+            state.v3_sl_order_id = str(new_id)
+        state.v3_sl_qty = float(qty)
+        state.v3_sl_price = float(sl_px)
+        self.planner.save_state()
+        return True
+
+    async def _ensure_v3_resting_tp_order(self, tick: MarketTick) -> bool:
+        """Place/reprice PostOnly Maker TP at max(130 bps, 1.05 * step_bps) from weighted avg entry."""
+        state = self.planner.state
+        if not state.basket_side or state.basket_qty <= 0 or state.basket_avg_entry <= 0:
+            return False
+        side = state.basket_side
+        qty = math.floor(state.basket_qty / self.amount_step) * self.amount_step
+        if qty <= 0:
+            return False
+        tick_size = self.planner.dca.tick_size
+        eff_step = max(float(state.v3_step_bps or 0.0), float(self.last_v3_step_bps or 0.0), 20.0)
+        tp_bps = max(float(self.config.v3_tp_min_bps), float(self.config.v3_tp_step_mult) * eff_step)
+        raw_tp = state.basket_avg_entry * (1.0 + tp_bps / 10_000.0) if side == "LONG" else state.basket_avg_entry * (1.0 - tp_bps / 10_000.0)
+        new_tp = round(math.ceil(raw_tp / tick_size) * tick_size, 8) if side == "LONG" else round(math.floor(raw_tp / tick_size) * tick_size, 8)
+        # Keep strictly PostOnly maker (never cross top-of-book on placement)
+        if side == "LONG":
+            new_tp = max(new_tp, round(tick.ask + tick_size, 8))
+        else:
+            new_tp = min(new_tp, round(tick.bid - tick_size, 8))
+        old_tp = state.resting_tp_order
+        min_delta = self.config.tp_reprice_min_ticks * tick_size
+        if old_tp is not None:
+            price_same = abs(new_tp - float(old_tp.get("price", 0.0))) < min_delta
+            qty_same = abs(qty - float(old_tp.get("qty", 0.0))) < self.amount_step
+            if price_same and qty_same:
+                return False
+            await self._cancel_resting_tp()
+        dec = TradeDecision(
+            decision_id=f"xrp-v3tp-{uuid.uuid4().hex[:14]}",
+            symbol=self.config.symbol,
+            action=f"CLOSE_{side}",
+            order_type="LIMIT",
+            entry_price=new_tp,
+            qty=qty,
+            margin_vst=0.0,
+            leverage=self.config.leverage,
+            reason="V3_POSTONLY_MAKER_TP",
+        )
+        client_id = self.executor.ledger.make_client_order_id(dec.decision_id, dec.symbol, dec.action)
+        result = await asyncio.to_thread(
+            self.router.submit,
+            dec,
+            price=tick.price,
+            positions=tick.positions,
+            orders=tick.orders,
+            immediate_or_cancel=False,
+            protective_close=True,
+        )
+        if result.status == "FILLED" and result.filled_qty > 0 and result.avg_price:
+            leftover_grid = list(state.resting_grid_orders)
+            self._apply_fill(result.filled_qty, result.avg_price, action="CLOSE_BASKET", side=side, funding=tick.funding_rate, clear_pending=False)
+            for g_item in leftover_grid:
+                await self._cancel_resting_order(g_item, is_dca=True)
+            return True
+        if result.status == "SUBMITTED" and result.exchange_order_id:
+            state.resting_tp_order = {
+                "client_id": result.client_order_id or client_id,
+                "order_id": str(result.exchange_order_id),
+                "price": float(new_tp),
+                "qty": float(qty),
+                "side": side,
+            }
+            self.planner.save_state()
+            return True
+        return False
+
+    async def _ensure_v3_resting_grid_orders(self, tick: MarketTick, step_bps: float) -> int:
+        """Place resting PostOnly L2-L3 orders (1.25x / 1.50x) WITHOUT freezing on Hurst or VOL_SHOCK."""
+        state = self.planner.state
+        if not state.basket_side or state.basket_qty <= 0:
+            return 0
+        planned = self.planner.plan_v3_resting_grid_levels(
+            bid=tick.bid,
+            ask=tick.ask,
+            tick_size=self.planner.dca.tick_size,
+            step_bps=step_bps,
+        )
+        placed = 0
+        working_orders = list(tick.orders)
+        working_positions = list(tick.positions)
+        if not any(
+            str(p.get("symbol") or "").upper() == self.config.symbol
+            and str(p.get("positionSide") or p.get("side") or "").upper() == state.basket_side
+            and float(p.get("contracts") or 0.0) > 0
+            for p in working_positions
+        ):
+            working_positions.append({
+                "symbol": self.config.symbol,
+                "positionSide": state.basket_side,
+                "contracts": float(state.basket_qty),
+                "entry_price": float(state.basket_avg_entry),
+                "mark_price": float(tick.price),
+                "leverage": int(self.config.leverage),
+            })
+        for level_plan in planned:
+            qty = math.floor(level_plan["qty"] / self.amount_step) * self.amount_step
+            if qty <= 0:
+                continue
+            side = level_plan["side"]
+            px = float(level_plan["price"])
+            max_safe_sl = 0.95 * self.executor.risk_guard.config.liquidation_safety_factor / max(self.config.leverage, 1)
+            sl_frac = min(float(self.config.v3_hard_sl_bps) / 10_000.0, max_safe_sl)
+            grid_sl = px * (1.0 - sl_frac if side == "LONG" else 1.0 + sl_frac)
+            dec = TradeDecision(
+                decision_id=f"xrp-v3l{level_plan['level']}-{uuid.uuid4().hex[:14]}",
+                symbol=self.config.symbol,
+                action=f"OPEN_{side}",
+                order_type="LIMIT",
+                entry_price=px,
+                qty=qty,
+                margin_vst=float(level_plan["margin_vst"]),
+                leverage=self.config.leverage,
+                reason=f"V3_RESTING_GRID_L{level_plan['level']}",
+                sl_price=grid_sl,
+            )
+            client_id = self.executor.ledger.make_client_order_id(dec.decision_id, dec.symbol, dec.action)
+            result = await asyncio.to_thread(
+                self.router.submit,
+                dec,
+                price=tick.price,
+                positions=working_positions,
+                orders=working_orders,
+                immediate_or_cancel=False,
+                allow_concurrent_dca_grid=True,
+            )
+            if result.status == "FILLED" and result.filled_qty > 0 and result.avg_price:
+                self._apply_fill(result.filled_qty, result.avg_price, action="ADD_DCA", side=side, funding=tick.funding_rate, clear_pending=False)
+                placed += 1
+            elif result.status == "SUBMITTED" and result.exchange_order_id:
+                rec_cid = result.client_order_id or client_id
+                rec_oid = str(result.exchange_order_id)
+                state.resting_grid_orders.append({
+                    "level": int(level_plan["level"]),
+                    "side": side,
+                    "client_id": rec_cid,
+                    "order_id": rec_oid,
+                    "price": px,
+                    "qty": qty,
+                    "margin_vst": float(level_plan["margin_vst"]),
+                    "funding": tick.funding_rate,
+                })
+                working_orders.append({
+                    "id": rec_oid,
+                    "clientOrderId": rec_cid,
+                    "symbol": self.config.symbol,
+                    "positionSide": side,
+                    "type": "LIMIT",
+                    "rawType": "LIMIT",
+                    "price": px,
+                    "amount": qty,
+                    "reduceOnly": False,
+                })
+                self.planner.save_state()
+                placed += 1
+            else:
+                logger.warning("V3 resting grid L%s rejected: %s", level_plan["level"], result.error)
+                break
+        return placed
+
+    async def close_all_and_flatten(self, tick: MarketTick) -> str:
+        """Clean exit to FLAT: cancel all resting grid/TP/SL orders and market-close open XRP position."""
+        await self._cancel_all_resting_grid()
+        await self._cancel_resting_tp()
+        state = self.planner.state
+        if state.v3_sl_order_id:
+            await self._cancel_resting_order({"order_id": state.v3_sl_order_id}, is_dca=False)
+            state.v3_sl_order_id = None
+            state.v3_sl_qty = 0.0
+            state.v3_sl_price = 0.0
+            self.planner.save_state()
+        positions = self._positions(tick)
+        for p_side, pos in positions.items():
+            qty = math.floor(float(pos.get("contracts") or 0.0) / self.amount_step) * self.amount_step
+            if qty <= 0:
+                continue
+            dec = TradeDecision(
+                decision_id=f"xrp-flat-{uuid.uuid4().hex[:14]}",
+                symbol=self.config.symbol,
+                action=f"CLOSE_{p_side}",
+                order_type="MARKET",
+                entry_price=tick.price,
+                qty=qty,
+                margin_vst=0.0,
+                leverage=self.config.leverage,
+                reason="SESSION_END_FLATTEN",
+            )
+            await asyncio.to_thread(
+                self.router.submit,
+                dec,
+                price=tick.price,
+                positions=tick.positions,
+                orders=tick.orders,
+                immediate_or_cancel=True,
+                protective_close=True,
+            )
+            self.fsm.release_dca_leg(self.config.symbol, p_side)
+        self.planner.state = BasketState(sl_cooldown_until_ts=state.sl_cooldown_until_ts)
+        self.planner.save_state()
+        self.actions.append("SESSION_FLATTENED")
+        return "SESSION_FLATTENED"
+
+    async def _step_v3_mirror(self, tick: MarketTick) -> str:
+        """XRPUSDT DynDCA v3 Regime-Mirrored step loop (P4_sp22_tp130_sl420_cd120)."""
+        regime, atr_15m_bps = self._compute_v3_regime_and_atr(tick)
+        step_bps = self.planner.compute_v3_step_bps(atr_15m_bps=atr_15m_bps, spread_bps=tick.spread_bps)
+        self.last_v3_regime = regime
+        self.last_v3_atr_15m_bps = atr_15m_bps
+        self.last_v3_step_bps = step_bps
+        self.last_features = {"v3_regime": regime, "atr_15m_bps": atr_15m_bps, "v3_step_bps": step_bps, "btc_4h_bps": tick.btc_4h_bps}
+
+        self.watcher.touch_feed_heartbeat()
+        pending_action = (self.planner.state.pending or {}).get("action")
+        if await self._reconcile_pending(freeze_entries=False):
+            if pending_action in ("OPEN_BASKET", "ADD_DCA") and self.planner.state.basket_side:
+                await self._ensure_v3_resting_grid_orders(tick, step_bps)
+                await self._ensure_v3_resting_tp_order(tick)
+                await self._ensure_v3_protective_sl(tick)
+            return "ORDER_RECONCILIATION"
+
+        grid_filled = await self._reconcile_resting_grid(tick)
+        tp_filled = await self._reconcile_resting_tp(tick)
+        if tp_filled and self.planner.state.basket_side is None:
+            await self._cancel_all_resting_grid()
+            if self.planner.state.v3_sl_order_id:
+                await self._cancel_resting_order({"order_id": self.planner.state.v3_sl_order_id}, is_dca=False)
+                self.planner.state.v3_sl_order_id = None
+                self.planner.save_state()
+            return "EXCHANGE_TP_FILLED"
+        if grid_filled and self.planner.state.basket_side:
+            await self._ensure_v3_resting_tp_order(tick)
+            await self._ensure_v3_protective_sl(tick)
+
+        state = self.planner.state
+        positions = self._positions(tick)
+        expected = {state.basket_side: state.basket_qty} if (state.basket_side and state.basket_qty > 0) else {}
+        if positions.keys() != expected.keys() or any(
+            not math.isclose(float(positions[s]["contracts"]), q, rel_tol=1e-8)
+            for s, q in expected.items()
+        ):
+            reconciled = await self._reconcile_exchange_closes(tick)
+            if reconciled is not None:
+                return reconciled
+            return "POSITION_RECONCILIATION_REQUIRED"
+
+        # Active open cycle: NEVER freeze L2-L3 on VOL_SHOCK or Hurst! Maintain L2-L3, PostOnly TP & atomic SL
+        if state.basket_side and state.basket_qty > 0:
+            await self._ensure_v3_resting_grid_orders(tick, step_bps)
+            await self._ensure_v3_resting_tp_order(tick)
+            await self._ensure_v3_protective_sl(tick)
+
+        proposal = self.planner.propose_v3_mirror(
+            price=tick.price,
+            spread_bps=tick.spread_bps,
+            regime=regime,
+            atr_15m_bps=atr_15m_bps,
+            now_ts=time.time(),
+        )
+        if proposal.side is None:
+            self.actions.append(proposal.reason)
+            return proposal.reason
+
+        if proposal.action == "CLOSE_BASKET":
+            await self._cancel_all_resting_grid()
+            await self._cancel_resting_tp()
+            if state.v3_sl_order_id:
+                await self._cancel_resting_order({"order_id": state.v3_sl_order_id}, is_dca=False)
+                state.v3_sl_order_id = None
+                self.planner.save_state()
+            qty = math.floor(state.basket_qty / self.amount_step) * self.amount_step
+            dec = TradeDecision(
+                decision_id=f"xrp-v3ttl-{uuid.uuid4().hex[:14]}",
+                symbol=self.config.symbol,
+                action=f"CLOSE_{proposal.side}",
+                order_type="MARKET",
+                entry_price=tick.price,
+                qty=qty,
+                margin_vst=0.0,
+                leverage=self.config.leverage,
+                reason=proposal.reason,
+            )
+            res = await asyncio.to_thread(
+                self.router.submit, dec, price=tick.price, positions=tick.positions, orders=tick.orders,
+                immediate_or_cancel=True, protective_close=True,
+            )
+            if res.status == "FILLED" and res.filled_qty > 0 and res.avg_price:
+                self._apply_fill(res.filled_qty, res.avg_price, action="CLOSE_BASKET", side=proposal.side, funding=tick.funding_rate, clear_pending=False)
+            return proposal.reason
+
+        # OPEN_BASKET passive PostOnly Maker L1 (bid for LONG / ask for SHORT)
+        side = proposal.side
+        buy = side == "LONG"
+        price = tick.bid if buy else tick.ask
+        valuation = max(price, tick.ask)
+        quantity = math.floor(min(proposal.qty, proposal.margin_vst * self.config.leverage / valuation) / self.amount_step) * self.amount_step
+        if quantity <= 0 or (tick.free_margin is not None and tick.free_margin < proposal.margin_vst):
+            return "INSUFFICIENT_FREE_MARGIN"
+        max_safe_sl = 0.95 * self.executor.risk_guard.config.liquidation_safety_factor / max(self.config.leverage, 1)
+        sl_frac = min(float(self.config.v3_hard_sl_bps) / 10_000.0, max_safe_sl)
+        sl_px = price * (1.0 - sl_frac if buy else 1.0 + sl_frac)
+        dec = TradeDecision(
+            decision_id=f"xrp-v3l1-{uuid.uuid4().hex[:14]}",
+            symbol=self.config.symbol,
+            action=f"OPEN_{side}",
+            order_type="LIMIT",
+            entry_price=price,
+            qty=quantity,
+            margin_vst=proposal.margin_vst,
+            leverage=self.config.leverage,
+            reason=proposal.reason,
+            sl_price=sl_px,
+        )
+        client_id = self.executor.ledger.make_client_order_id(dec.decision_id, dec.symbol, dec.action)
+        state.pending = dict(client_id=client_id, action="OPEN_BASKET", side=side, funding=tick.funding_rate, submitted_at=time.time())
+        self.planner.save_state()
+        result = await asyncio.to_thread(
+            self.router.submit, dec, price=tick.price, positions=tick.positions, orders=tick.orders,
+            immediate_or_cancel=False,
+        )
+        if result.status == "FILLED" and result.filled_qty > 0 and result.avg_price:
+            self._apply_fill(result.filled_qty, result.avg_price)
+            await self._ensure_v3_resting_grid_orders(tick, step_bps)
+            await self._ensure_v3_resting_tp_order(tick)
+            await self._ensure_v3_protective_sl(tick)
+        elif result.status == "REJECTED":
+            state.pending = None
+            self.planner.save_state()
+            self.actions.append(result.error or "REJECTED")
+            return result.error or "REJECTED"
+        return proposal.action
+
     async def step(self, tick: MarketTick) -> str:
         if not math.isfinite(tick.price) or tick.price <= 0 or not math.isfinite(tick.spread_bps):
             return "INVALID_MARKET_DATA"
+        if self.config.enable_v3_regime_mirror:
+            return await self._step_v3_mirror(tick)
         features = self.features(tick)
         self.last_features = features
         context = {"symbol": self.config.symbol, "spread_bps": tick.spread_bps,

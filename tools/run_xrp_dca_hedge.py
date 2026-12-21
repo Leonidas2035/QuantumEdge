@@ -142,6 +142,8 @@ class VstMarketSource:
         self._btc_15m_ttl_sec = float(btc_15m_ttl_sec)
         self._btc_15m_cached_at: float = -math.inf
         self._btc_15m_bps_cached: float = 0.0
+        self._btc_4h_cached_at: float = -math.inf
+        self._btc_4h_bps_cached: float = 0.0
 
     def snapshot(self) -> MarketTick:
         status = fetch_vst_status(self.client, fallback_symbols=(self.config.symbol,),
@@ -150,7 +152,8 @@ class VstMarketSource:
         orders = [_normalize_vst_order(order) for order in
                   self.limiter.call_with_rate_limit(self.client.fetch_open_orders)]
         status["open_orders"] = orders
-        ctx = fetch_full_vst_context(self.client, self.config.symbol, timeframes=("1m", "5m"),
+        tfs = ("1m", "5m", "15m") if self.config.enable_v3_regime_mirror else ("1m", "5m")
+        ctx = fetch_full_vst_context(self.client, self.config.symbol, timeframes=tfs,
             ohlcv_limit=160, include_analytics=False, shared_vst_status=status, rate_limiter=self.limiter,
             ohlcv_cache=self.ohlcv, oi_buffer=self.oi)
         trades = self.limiter.call_with_rate_limit(self.client.fetch_trades, self.symbol, limit=100)
@@ -160,10 +163,15 @@ class VstMarketSource:
                 self.client.fetch_ohlcv, to_ccxt_swap_symbol("BTCUSDT"), timeframe="15m", limit=2)
             self._btc_15m_bps_cached = (btc[-1][4] / btc[-2][4] - 1) * 10000 if len(btc) >= 2 else 0.0
             self._btc_15m_cached_at = now_mono
+        if self.config.enable_v3_regime_mirror and (now_mono - self._btc_4h_cached_at) >= 60.0:
+            btc1h = self.limiter.call_with_rate_limit(
+                self.client.fetch_ohlcv, to_ccxt_swap_symbol("BTCUSDT"), timeframe="1h", limit=5)
+            self._btc_4h_bps_cached = (btc1h[-1][4] / btc1h[0][4] - 1) * 10000 if len(btc1h) >= 5 else 0.0
+            self._btc_4h_cached_at = now_mono
         btc_bps = self._btc_15m_bps_cached
         now_ms = time.time() * 1000
         bars = {tf: [bar for bar in ctx.ohlcv_by_tf.get(tf, []) if bar["ts"] + interval <= now_ms]
-                for tf, interval in (("1m", 60000), ("5m", 300000))}
+                for tf, interval in (("1m", 60000), ("5m", 300000), ("15m", 900000))}
         snap = ctx.market_snapshot
         book = ctx.orderbook
         if not book.get("bids") or not book.get("asks"):
@@ -172,7 +180,8 @@ class VstMarketSource:
         return MarketTick(snap.last_price, book["bids"][0][0], book["asks"][0][0],
             status["open_positions"], orders, book, bars["1m"], bars["5m"], trades, oi,
             float(ctx.derivatives.get("funding_rate") or 0), btc_bps,
-            ctx.account_state.get("free_margin_vst"))
+            ctx.account_state.get("free_margin_vst"),
+            bars_15m=bars["15m"], btc_4h_bps=self._btc_4h_bps_cached)
 
 
 def _normalize_vst_order(raw: dict) -> dict:
@@ -236,7 +245,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tick-interval-sec", type=float, default=2)
     parser.add_argument("--report-out", type=Path)
     parser.add_argument("--sync-gdrive", action="store_true")
-    parser.add_argument("--keep-positions-on-exit", action="store_true", default=True)
+    parser.add_argument("--v3-mirror", action="store_true", help="Enable XRPUSDT DynDCA v3 Regime-Mirrored Grid (P4_sp22_tp130_sl420_cd120)")
+    parser.add_argument("--keep-positions-on-exit", action=argparse.BooleanOptionalAction, default=True)
     return parser
 
 
@@ -260,9 +270,12 @@ def build_service(config, path, venue, director, *, reporter=None, tick_size=.00
 
 async def run(args, path: Path) -> None:
     config = DynDCAConfig.load(args.config)
-    config = replace(config, **{key: getattr(args, key) for key in
+    overrides = {key: getattr(args, key) for key in
         ("symbol", "capital_budget_vst", "leverage", "base_margin_vst", "target_net_tp_vst")
-        if getattr(args, key) is not None})
+        if getattr(args, key) is not None}
+    if getattr(args, "v3_mirror", False):
+        overrides["enable_v3_regime_mirror"] = True
+    config = replace(config, **overrides)
     network = args.live_vst
     transport_name = args.transport or ("codex-direct" if network else "mock")
     if not network and (transport_name != "mock" or args.local_reporter_url):
@@ -344,12 +357,24 @@ async def run(args, path: Path) -> None:
                     for p in tick.positions
                     if p.get("symbol") == config.symbol and float(p.get("contracts") or 0.0) > 0
                 )
-                print(
-                    f"[XRP] action={action} px={tick.price:.4f} spread_bps={tick.spread_bps:.2f} "
-                    f"hurst={hurst_val:.3f} (max={config.hurst_entry_max:.2f}) ofi={ofi_val:+.2f} "
-                    f"pos={pos_tag} grid_ords={len(st.resting_grid_orders)} tp={tp_tag} uPnL={upnl_val:+.2f}",
-                    flush=True,
-                )
+                if config.enable_v3_regime_mirror:
+                    sl_tag = f"{st.v3_sl_price:.4f}" if st.v3_sl_price and st.v3_sl_price > 0 else "NONE"
+                    cd_rem = max(0, int(st.sl_cooldown_until_ts - time.time()))
+                    print(
+                        f"[XRP] mode=V3_MIRROR action={action} px={tick.price:.4f} spread_bps={tick.spread_bps:.2f} "
+                        f"regime={service.last_v3_regime} btc_4h={tick.btc_4h_bps:+.1f}bps "
+                        f"step_bps={service.last_v3_step_bps:.1f} pos={pos_tag} "
+                        f"grid_ords={len(st.resting_grid_orders)} tp={tp_tag} sl={sl_tag} "
+                        f"cooldown_rem={cd_rem}s uPnL={upnl_val:+.2f}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[XRP] action={action} px={tick.price:.4f} spread_bps={tick.spread_bps:.2f} "
+                        f"hurst={hurst_val:.3f} (max={config.hurst_entry_max:.2f}) ofi={ofi_val:+.2f} "
+                        f"pos={pos_tag} grid_ords={len(st.resting_grid_orders)} tp={tp_tag} uPnL={upnl_val:+.2f}",
+                        flush=True,
+                    )
                 last_action = action
                 last_heartbeat_ts = now_mono
             try:
@@ -360,6 +385,12 @@ async def run(args, path: Path) -> None:
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
+        if not getattr(args, "keep_positions_on_exit", True):
+            try:
+                exit_tick = await asyncio.to_thread(snapshot)
+                await service.close_all_and_flatten(exit_tick)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Clean flatten on exit failed: %s", exc)
         await director.close()
         if transport_name == "codex-direct":
             await transport.close()

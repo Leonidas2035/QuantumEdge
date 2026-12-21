@@ -19,3 +19,13 @@ entry_order_ttl_sec: 180.0
 dca_freeze_hurst: 0.58
 hedge_trigger_adverse_pct: 1.20
 tp_reprice_min_ticks: 2
+enable_v3_regime_mirror: false
+v3_max_levels: 3
+v3_level_weights: [1.0, 1.25, 1.50]
+v3_step_atr_mult: 1.05
+v3_step_spread_mult: 2.2
+v3_tp_min_bps: 130.0
+v3_tp_step_mult: 1.05
+v3_hard_sl_bps: 420.0
+v3_cycle_ttl_minutes: 2880
+v3_cooldown_after_sl_minutes: 120

@@ -38,6 +38,12 @@ class BasketState:
     last_absorption_id: str | None = None
     resting_grid_orders: list[dict] = field(default_factory=list)
     resting_tp_order: dict | None = None
+    cycle_opened_ts: float = 0.0
+    sl_cooldown_until_ts: float = 0.0
+    v3_step_bps: float = 0.0
+    v3_sl_order_id: str | None = None
+    v3_sl_qty: float = 0.0
+    v3_sl_price: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,4 +271,114 @@ class XrpDcaHedgePlanner:
             })
             projected_basket_margin += margin
             projected_count += 1
+        return planned
+
+    def compute_v3_step_bps(self, *, atr_15m_bps: float, spread_bps: float) -> float:
+        """Adaptive spread-protected P4 grid step: max(1.05 * atr_15m_bps, 2.2 * spread_bps)."""
+        return max(
+            float(self.config.v3_step_atr_mult) * max(0.0, float(atr_15m_bps)),
+            float(self.config.v3_step_spread_mult) * max(0.0, float(spread_bps)),
+            20.0,
+        )
+
+    def propose_v3_mirror(
+        self,
+        *,
+        price: float,
+        spread_bps: float,
+        regime: str,
+        atr_15m_bps: float,
+        now_ts: float,
+    ) -> TradeProposal:
+        """XRPUSDT DynDCA v3 Regime-Mirrored proposal (P4_sp22_tp130_sl420_cd120).
+
+        - RANGE_CHOP / TREND_UP -> LONG cycle; TREND_DOWN -> SHORT cycle;
+        - VOL_SHOCK -> block ONLY starting a new cycle (never freezes active legs!);
+        - 48h vertical TTL -> CLOSE_BASKET;
+        - 120m post-SL cooldown -> HOLD(V3_SL_COOLDOWN).
+        """
+        if not math.isfinite(price) or price <= 0.0 or not math.isfinite(spread_bps) or spread_bps < 0.0:
+            return TradeProposal('HOLD', 'INVALID_MARKET_DATA')
+        state = self.state
+        if state.pending:
+            return TradeProposal('HOLD', 'ORDER_RECONCILIATION_REQUIRED')
+        step_bps = self.compute_v3_step_bps(atr_15m_bps=atr_15m_bps, spread_bps=spread_bps)
+        reg = str(regime or 'RANGE_CHOP').upper()
+
+        # Open cycle management: check 48h vertical TTL (L2/L3 & TP & SL rest on exchange)
+        if state.basket_side is not None and state.basket_qty > 0.0:
+            ttl_sec = max(60.0, float(self.config.v3_cycle_ttl_minutes) * 60.0)
+            if state.cycle_opened_ts > 0.0 and (float(now_ts) - state.cycle_opened_ts) >= ttl_sec:
+                return TradeProposal(
+                    'CLOSE_BASKET',
+                    'V3_CYCLE_TTL_48H',
+                    state.basket_side,
+                    qty=state.basket_qty,
+                    grid_step_bps=step_bps,
+                )
+            return TradeProposal('HOLD', 'V3_ACTIVE_CYCLE_RESTING', grid_step_bps=step_bps)
+
+        # Flat: enforce post-SL cooldown and VOL_SHOCK new-cycle pause
+        if state.sl_cooldown_until_ts > float(now_ts):
+            return TradeProposal('HOLD', 'V3_SL_COOLDOWN', grid_step_bps=step_bps)
+        if reg == 'VOL_SHOCK':
+            return TradeProposal('HOLD', 'V3_VOL_SHOCK_PAUSE', grid_step_bps=step_bps)
+        if spread_bps > self.max_allowed_spread_bps:
+            return TradeProposal('HOLD', 'SPREAD_TOO_WIDE', grid_step_bps=step_bps)
+
+        side: Side = 'SHORT' if reg == 'TREND_DOWN' else 'LONG'
+        weights = self.config.v3_level_weights or (1.0, 1.25, 1.50)
+        margin = float(self.base_margin_vst) * float(weights[0])
+        if margin > 0.60 * self.config.pair_margin_cap_vst:
+            return TradeProposal('HOLD', 'CAPITAL_BUDGET_EXCEEDED', grid_step_bps=step_bps)
+        return TradeProposal(
+            'OPEN_BASKET',
+            f'V3_MIRROR_{reg}',
+            side,
+            margin_vst=margin,
+            qty=margin * self.leverage / price,
+            grid_step_bps=step_bps,
+        )
+
+    def plan_v3_resting_grid_levels(
+        self,
+        *,
+        bid: float,
+        ask: float,
+        tick_size: float,
+        step_bps: float,
+    ) -> list[dict]:
+        """Compute deterministic passive L2-L3 resting limit levels (1.25x / 1.50x) for an open v3 cycle."""
+        state = self.state
+        if not state.basket_side or state.basket_qty <= 0 or state.basket_avg_entry <= 0:
+            return []
+        max_levels = max(1, min(3, int(self.config.v3_max_levels)))
+        weights = self.config.v3_level_weights or (1.0, 1.25, 1.50)
+        side = state.basket_side
+        buy = side == 'LONG'
+        occupied = {int(o.get('level', 0)) for o in state.resting_grid_orders}
+        anchor = state.last_entry if state.last_entry > 0 else state.basket_avg_entry
+        eff_step = max(float(step_bps), float(state.v3_step_bps or 0.0), 20.0)
+        planned: list[dict] = []
+        for lvl in range(2, max_levels + 1):
+            if lvl <= state.dca_levels_filled or lvl in occupied:
+                continue
+            w = float(weights[lvl - 1]) if (lvl - 1) < len(weights) else 1.50
+            margin = float(self.base_margin_vst) * w
+            offset_frac = ((lvl - 1) * eff_step) / 10_000.0
+            raw_px = anchor * (1.0 - offset_frac) if buy else anchor * (1.0 + offset_frac)
+            if raw_px <= 0:
+                continue
+            q_px = round(math.floor(raw_px / tick_size) * tick_size, 8) if buy else round(math.ceil(raw_px / tick_size) * tick_size, 8)
+            passive_px = min(q_px, round(bid - tick_size, 8)) if buy else max(q_px, round(ask + tick_size, 8))
+            if passive_px <= 0:
+                continue
+            planned.append({
+                'level': lvl,
+                'side': side,
+                'price': passive_px,
+                'margin_vst': margin,
+                'qty': margin * self.leverage / passive_px,
+                'step_bps': eff_step,
+            })
         return planned

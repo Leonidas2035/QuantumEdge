@@ -3099,6 +3099,258 @@ def simulate_xrp_dyndca_grid_1m_v3(
     }
 
 
+def simulate_xrp_dyndca_grid_bar_v3(
+    ts_bar: np.ndarray,
+    high_bar: np.ndarray,
+    low_bar: np.ndarray,
+    close_bar: np.ndarray,
+    regimes_bar: Sequence[str] | np.ndarray,
+    *,
+    bar_minutes: int = 60,
+    atr_bps_bar: np.ndarray | None = None,
+    funding_ts: np.ndarray | None = None,
+    funding_rate: np.ndarray | None = None,
+    spread_bps: float = 28.0,
+    base_margin_vst: float = 100.0,
+    leverage: float = 10.0,
+    step_atr_mult: float = 1.05,
+    step_spread_mult: float = 2.2,
+    tp_min_bps: float = 130.0,
+    tp_step_mult: float = 1.05,
+    hard_sl_bps: float = 420.0,
+    cycle_ttl_minutes: int = 2880,
+    allow_short_mirror: bool = True,
+    pause_vol_shock_only: bool = True,
+    max_levels: int = 3,
+    cooldown_after_sl_min: int = 120,
+    maker_fee_bps: float = 2.0,
+    taker_fee_bps: float = 5.0,
+) -> dict[str, Any]:
+    """Generic bar-level (1h/15m/1m) XRPUSDT DynDCA v3 simulator with exact 8h funding accrual & pessimistic SL>TP.
+
+    Used for 4-year multi-cycle (2022-2026) 1h audits:
+      - Exact 8h funding accrual on open positions (positive funding -> LONG pays, SHORT receives).
+      - Pessimistic intrabar precedence: ``SL > TP``, and ``tp_hit`` strictly blocked on L1 fill bar ``i == l1_fill_i``.
+      - ``LONG-DCA`` in ``RANGE_CHOP``/``TREND_UP``, ``SHORT-DCA`` in ``TREND_DOWN``, pause new cycles ONLY in ``VOL_SHOCK``.
+      - Apples-to-apples cumulative ``v1`` baseline (4-level LONG-only, taker TP) with funding on identical bars.
+    """
+    ts = np.asarray(ts_bar, dtype=np.int64)
+    h = np.asarray(high_bar, dtype=np.float64)
+    l = np.asarray(low_bar, dtype=np.float64)
+    c = np.asarray(close_bar, dtype=np.float64)
+    regs = np.asarray(regimes_bar, dtype=object)
+    n = len(c)
+    if n < 10:
+        return {"available": False, "n_cycles": 0, "v3_total_pnl_vst": 0.0}
+
+    b_min = max(1, int(bar_minutes))
+    bar_ms = b_min * 60_000
+    ttl_bars = max(1, int(math.ceil(float(cycle_ttl_minutes) / b_min)))
+    cd_bars = max(0, int(math.ceil(float(cooldown_after_sl_min) / b_min)))
+    atr_arr = (
+        np.asarray(atr_bps_bar, dtype=np.float64)
+        if atr_bps_bar is not None
+        else np.full(n, 45.0, dtype=np.float64)
+    )
+    f_ts = np.asarray(funding_ts, dtype=np.int64) if (funding_ts is not None and len(funding_ts) > 0) else np.zeros(0, dtype=np.int64)
+    f_r = np.asarray(funding_rate, dtype=np.float64) if (funding_rate is not None and len(funding_rate) > 0) else np.zeros(0, dtype=np.float64)
+
+    def _bar_funding_rate(t_open: int, t_close: int) -> float:
+        if f_ts.size == 0:
+            return 0.0
+        lo_i = int(np.searchsorted(f_ts, t_open, side="left"))
+        hi_i = int(np.searchsorted(f_ts, t_close, side="left"))
+        if hi_i <= lo_i:
+            return 0.0
+        return float(np.sum(f_r[lo_i:hi_i]))
+
+    eff_max_levels = max(1, min(4, int(max_levels)))
+    level_weights = (1.0, 1.25, 1.50, 1.75)[:eff_max_levels]
+    base_notional = float(base_margin_vst) * float(leverage)
+
+    # Apples-to-apples cumulative v1 baseline (4-level LONG-only, taker TP + funding)
+    v1_cum = _run_xrp_v1_baseline_cum(
+        h, l, c, regs,
+        spread_bps=spread_bps,
+        base_margin_vst=base_margin_vst,
+        leverage=leverage,
+        maker_fee_bps=maker_fee_bps,
+        taker_fee_bps=taker_fee_bps,
+    )
+
+    total_pnl = 0.0
+    long_pnl = 0.0
+    short_pnl = 0.0
+    total_funding_vst = 0.0
+    gross_wins = 0.0
+    gross_losses = 0.0
+    equity = 0.0
+    peak_eq = 0.0
+    max_dd = 0.0
+    worst_upnl = 0.0
+    n_cycles = 0
+    n_long_cycles = 0
+    n_short_cycles = 0
+    n_tp_exits = 0
+    n_sl_exits = 0
+    n_ttl_exits = 0
+    n_vol_shock_paused = 0
+
+    side = 0
+    qty = 0.0
+    avg_px = 0.0
+    anchor_px = float(c[0])
+    step_bps = max(float(step_atr_mult) * float(atr_arr[0]), float(step_spread_mult) * float(spread_bps))
+    next_level = 0
+    cycle_start_i = 0
+    l1_fill_i = -1
+    sl_cooldown_until_i = -1
+    cycle_fees = 0.0
+    cycle_funding = 0.0
+
+    for i in range(n):
+        cur_reg = str(regs[i]).upper()
+        if side == 0:
+            if i < sl_cooldown_until_i:
+                continue
+            if cur_reg == "VOL_SHOCK":
+                n_vol_shock_paused += 1
+                continue
+            if (not pause_vol_shock_only) and cur_reg == "TREND_DOWN" and (not allow_short_mirror):
+                n_vol_shock_paused += 1
+                continue
+            side = -1 if (allow_short_mirror and cur_reg == "TREND_DOWN") else 1
+            anchor_px = float(c[i])
+            step_bps = max(float(step_atr_mult) * float(atr_arr[i]), float(step_spread_mult) * float(spread_bps))
+            next_level = 0
+            qty = 0.0
+            avg_px = 0.0
+            cycle_start_i = i
+            l1_fill_i = -1
+            cycle_fees = 0.0
+            cycle_funding = 0.0
+
+        # Fill passive maker grid levels 0..(eff_max_levels-1)
+        while next_level < eff_max_levels:
+            lvl_mult = next_level * step_bps / 10_000.0
+            lvl_px = anchor_px * (1.0 - lvl_mult) if side == 1 else anchor_px * (1.0 + lvl_mult)
+            touched = (l[i] <= lvl_px) if side == 1 else (h[i] >= lvl_px)
+            if touched:
+                add_notional = base_notional * level_weights[next_level]
+                add_qty = add_notional / max(lvl_px, 1e-12)
+                avg_px = (qty * avg_px + add_qty * lvl_px) / max(qty + add_qty, 1e-12)
+                qty += add_qty
+                cycle_fees += add_notional * (maker_fee_bps / 10_000.0)
+                if next_level == 0:
+                    l1_fill_i = i
+                next_level += 1
+            else:
+                break
+
+        if qty <= 0.0:
+            continue
+
+        # Accrue exact 8h funding on bars strictly after L1 fill
+        if i > l1_fill_i:
+            fr_bar = _bar_funding_rate(int(ts[i]), int(ts[i]) + bar_ms)
+            if fr_bar != 0.0:
+                f_cost = float(side) * (qty * float(c[i])) * fr_bar
+                cycle_funding += f_cost
+                total_funding_vst += f_cost
+
+        adv_px = l[i] if side == 1 else h[i]
+        upnl_adv = float(side) * qty * (adv_px - avg_px) - cycle_funding
+        if upnl_adv < worst_upnl:
+            worst_upnl = upnl_adv
+        if peak_eq - (equity + upnl_adv) > max_dd:
+            max_dd = peak_eq - (equity + upnl_adv)
+
+        tp_bps = max(float(tp_min_bps), float(tp_step_mult) * step_bps)
+        tp_px = avg_px * (1.0 + float(side) * tp_bps / 10_000.0)
+        sl_px = avg_px * (1.0 - float(side) * float(hard_sl_bps) / 10_000.0)
+
+        # Pessimistic SL > TP priority; TP strictly blocked on L1 fill bar i == l1_fill_i
+        sl_hit = (l[i] <= sl_px) if side == 1 else (h[i] >= sl_px)
+        tp_hit = (i > l1_fill_i) and ((h[i] >= tp_px) if side == 1 else (l[i] <= tp_px))
+        ttl_hit = (i - cycle_start_i) >= ttl_bars
+
+        closed = False
+        realized = 0.0
+        was_sl = False
+        if sl_hit:
+            exit_fee = qty * sl_px * ((taker_fee_bps + 0.5 * spread_bps) / 10_000.0)
+            realized = float(side) * qty * (sl_px - avg_px) - cycle_fees - exit_fee - cycle_funding
+            closed = True
+            was_sl = True
+            n_sl_exits += 1
+        elif tp_hit:
+            exit_fee = qty * tp_px * (maker_fee_bps / 10_000.0)
+            realized = float(side) * qty * (tp_px - avg_px) - cycle_fees - exit_fee - cycle_funding
+            closed = True
+            n_tp_exits += 1
+        elif ttl_hit or i == n - 1:
+            ex_px = float(c[i])
+            exit_fee = qty * ex_px * ((taker_fee_bps + 0.5 * spread_bps) / 10_000.0)
+            realized = float(side) * qty * (ex_px - avg_px) - cycle_fees - exit_fee - cycle_funding
+            closed = True
+            n_ttl_exits += 1
+
+        if closed:
+            n_cycles += 1
+            if side == 1:
+                n_long_cycles += 1
+                long_pnl += realized
+            else:
+                n_short_cycles += 1
+                short_pnl += realized
+            total_pnl += realized
+            if realized >= 0.0:
+                gross_wins += realized
+            else:
+                gross_losses += abs(realized)
+            equity += realized
+            if equity > peak_eq:
+                peak_eq = equity
+            max_dd = max(max_dd, peak_eq - equity)
+            if was_sl and cd_bars > 0:
+                sl_cooldown_until_i = i + cd_bars
+            side = 0
+            qty = 0.0
+            avg_px = 0.0
+            next_level = 0
+            l1_fill_i = -1
+
+    pf = (gross_wins / gross_losses) if gross_losses > 1e-9 else (10.0 if gross_wins > 0 else 0.0)
+    calmar = (total_pnl / max(max_dd, 1e-6)) if total_pnl != 0.0 else 0.0
+    v1_cum_dd = float(v1_cum["cum_max_dd_vst"])
+    dd_red_pct = ((max_dd - v1_cum_dd) / max(v1_cum_dd, 1e-6) * 100.0) if v1_cum_dd > 0.0 else 0.0
+    return {
+        "available": True,
+        "bar_minutes": b_min,
+        "spread_bps": float(spread_bps),
+        "n_cycles": int(n_cycles),
+        "n_long_cycles": int(n_long_cycles),
+        "n_short_cycles": int(n_short_cycles),
+        "long_pnl_vst": round(long_pnl, 2),
+        "short_pnl_vst": round(short_pnl, 2),
+        "n_tp_exits": int(n_tp_exits),
+        "n_sl_exits": int(n_sl_exits),
+        "n_ttl_exits": int(n_ttl_exits),
+        "n_vol_shock_paused_bars": int(n_vol_shock_paused),
+        "total_funding_cost_vst": round(total_funding_vst, 2),
+        "v3_total_pnl_vst": round(total_pnl, 2),
+        "v3_pf": round(pf, 3),
+        "v3_calmar": round(calmar, 3),
+        "v3_max_dd_vst": round(max_dd, 2),
+        "v3_worst_upnl_vst": round(worst_upnl, 2),
+        "v1_base_net_pnl_vst": float(v1_cum["total_pnl_vst"]),
+        "v1_base_pf": float(v1_cum["pf"]),
+        "v1_cum_max_dd_vst": v1_cum_dd,
+        "v1_worst_upnl_vst": float(v1_cum["worst_upnl_vst"]),
+        "max_dd_change_vs_v1_pct": round(dd_red_pct, 2),
+    }
+
+
 # V3 arena isolation and checkpoint primitives. Real model execution must be
 # explicitly wired by a caller; no provider calls are made by these classes.
 import asyncio
