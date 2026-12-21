@@ -154,12 +154,13 @@ DENY_FILE_PATTERNS = (
     "*.pyc", "*.pyo", "*.parquet", "*.csv", "*.jsonl", "*.sqlite",
     "*.sqlite3", "*.sqlite-*", "*.db", "*.log", "*.gguf", "*.bin",
     "*.pt", "*.onnx", "*.zip", "*.tar", "*.tar.gz", "*.tgz", "*.tar.bz2",
-    "*.tar.xz", ".env", ".env.*", "*.enc", "*.key", "*.pem", "*.crt",
+    "*.tar.xz", ".env", ".env.*", "*.env", "*.enc", "*.key", "*.pem", "*.crt",
     "*.p12", "*secret*", "*credential*", "*token*", "rclone.conf",
 )
 
 DENY_REL_PATHS = {
     "config/firecrawl.key",
+    "tools/verify_antigravity_bridge.py",
 }
 
 CONFIG_ALLOWED_EXTS = {".yaml", ".yml", ".json"}
