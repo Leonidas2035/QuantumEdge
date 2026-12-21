@@ -1359,11 +1359,331 @@ def compute_off_ohlcv_factor_panel(
     return out
 
 
+ARENA_V35_FACTOR_NAMES: tuple[str, ...] = (
+    "log_basis_bps",
+    "spot_lead_4h_bps",
+    "carry_composite_bps",
+    "dvol_vrp_spread",
+    "dvol_chg_24h_pct",
+    "sa_log_har_spillover",
+    "vatsm_signal",
+    "donchian_combo_signal",
+    "keltner_breakout_oi_signal",
+    "confirmed_flush_reclaim_signal",
+    "pair_spread_z_link_aave",
+    "pair_spread_z_bnb_btc",
+)
+
+
+def compute_pair_spread_mad_z(
+    t0_ms_arr: np.ndarray,
+    *,
+    ts_a: np.ndarray,
+    close_a: np.ndarray,
+    ts_b: np.ndarray,
+    close_b: np.ndarray,
+    step_ms: int = 3_600_000,
+    window: int = 720,
+) -> np.ndarray:
+    """Strictly causal rolling 30d/90d MAD z-score of log pair spread ``ln(P_A / P_B)``."""
+    t0 = np.asarray(t0_ms_arr, dtype=np.int64)
+    n = len(t0)
+    ta = np.asarray(ts_a, dtype=np.int64)
+    ca = np.asarray(close_a, dtype=np.float64)
+    tb = np.asarray(ts_b, dtype=np.int64)
+    cb = np.asarray(close_b, dtype=np.float64)
+    if n == 0 or len(ta) < 5 or len(tb) < 5:
+        return np.zeros(n, dtype=np.float64)
+
+    # Align B causally onto A's closed grid (ts_b <= ts_a)
+    ib_on_a = np.searchsorted(tb, ta, side="right") - 1
+    valid = (ib_on_a >= 0) & (ca > 0.0)
+    b_aligned = np.where(valid, cb[np.maximum(ib_on_a, 0)], np.nan)
+    ok = valid & np.isfinite(b_aligned) & (b_aligned > 0.0)
+    log_spread = np.zeros(len(ta), dtype=np.float64)
+    log_spread[ok] = np.log(ca[ok] / b_aligned[ok])
+    z_grid = _causal_mad_z_series(log_spread, window=max(24, int(window)), floor_std=1e-4, clip=5.0)
+    ia = _asof_idx(ta, t0, step_ms)
+    out = np.where(ia >= 0, z_grid[np.maximum(ia, 0)], 0.0)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def compute_arena_v35_factor_panel(
+    t0_ms_arr: np.ndarray,
+    *,
+    perp_1h_ts: np.ndarray,
+    perp_1h_open: np.ndarray,
+    perp_1h_high: np.ndarray,
+    perp_1h_low: np.ndarray,
+    perp_1h_close: np.ndarray,
+    spot_1h_ts: np.ndarray,
+    spot_1h_close: np.ndarray,
+    btc_1h_ts: np.ndarray,
+    btc_1h_close: np.ndarray,
+    dvol_1h_ts: np.ndarray,
+    dvol_1h_close: np.ndarray,
+    oi_ts: np.ndarray,
+    oi_val: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    link_1h: tuple[np.ndarray, np.ndarray] | None = None,
+    aave_1h: tuple[np.ndarray, np.ndarray] | None = None,
+    bnb_1h: tuple[np.ndarray, np.ndarray] | None = None,
+    mad_window_hours: int = 720,
+) -> dict[str, np.ndarray]:
+    """Compute all strictly causal Arena v3.5 factors (365-day crypto annualization, rolling 30d/90d MAD z).
+
+    Every closed 1h bar uses ``ts + 3_600_000 <= t0_ms``; OI & funding use ``ts <= t0_ms``.
+    Zero lookahead: mutating any observation with ``ts >= t0_ms`` produces exact ``0.00e+00`` diff.
+    """
+    t0 = np.asarray(t0_ms_arr, dtype=np.int64)
+    n = len(t0)
+    HOUR_MS = 3_600_000
+    if n == 0:
+        return {k: np.zeros(0, dtype=np.float64) for k in ARENA_V35_FACTOR_NAMES}
+
+    p_ts = np.asarray(perp_1h_ts, dtype=np.int64)
+    p_o = np.asarray(perp_1h_open, dtype=np.float64)
+    p_h = np.asarray(perp_1h_high, dtype=np.float64)
+    p_l = np.asarray(perp_1h_low, dtype=np.float64)
+    p_c = np.asarray(perp_1h_close, dtype=np.float64)
+    s_ts = np.asarray(spot_1h_ts, dtype=np.int64)
+    s_c = np.asarray(spot_1h_close, dtype=np.float64)
+    b_ts = np.asarray(btc_1h_ts, dtype=np.int64)
+    b_c = np.asarray(btc_1h_close, dtype=np.float64)
+    dv_ts = np.asarray(dvol_1h_ts, dtype=np.int64)
+    dv_c = np.asarray(dvol_1h_close, dtype=np.float64)
+    o_ts = np.asarray(oi_ts, dtype=np.int64)
+    o_v = np.asarray(oi_val, dtype=np.float64)
+    f_ts = np.asarray(funding_ts, dtype=np.int64)
+    f_r = np.asarray(funding_rate, dtype=np.float64)
+
+    ip = _asof_idx(p_ts, t0, HOUR_MS)
+    is_ = _asof_idx(s_ts, t0, HOUR_MS)
+    ib = _asof_idx(b_ts, t0, HOUR_MS)
+    idv = _asof_idx(dv_ts, t0, HOUR_MS)
+    ioi = _asof_idx(o_ts, t0, 0)
+    if_ = _asof_idx(f_ts, t0, 0)
+
+    # Precompute 1h log returns & Garman-Klass variance on perp_1h grid (365-day crypto annualization)
+    m_p = len(p_c)
+    log_ret_1h = np.zeros(m_p, dtype=np.float64)
+    if m_p > 1:
+        log_ret_1h[1:] = np.log(np.maximum(p_c[1:], 1e-12) / np.maximum(p_c[:-1], 1e-12))
+    gk_var_1h = _gk_variance_loop(p_o, p_h, p_l, p_c) if m_p > 0 else np.zeros(0, dtype=np.float64)
+
+    # BTC 1h log returns for 365-day realized vol (7d) and SA-Log-HAR spillover
+    m_b = len(b_c)
+    btc_ret_1h = np.zeros(m_b, dtype=np.float64)
+    if m_b > 1:
+        btc_ret_1h[1:] = np.log(np.maximum(b_c[1:], 1e-12) / np.maximum(b_c[:-1], 1e-12))
+
+    # Precompute causal 1h ATR(20) and EMA(20) for Keltner Breakout
+    ema20 = np.zeros(m_p, dtype=np.float64)
+    atr20 = np.zeros(m_p, dtype=np.float64)
+    if m_p > 0:
+        alpha = 2.0 / 21.0
+        ema20[0] = p_c[0]
+        tr = np.zeros(m_p, dtype=np.float64)
+        tr[0] = max(p_h[0] - p_l[0], 0.0)
+        for k in range(1, m_p):
+            ema20[k] = alpha * p_c[k] + (1.0 - alpha) * ema20[k - 1]
+            tr[k] = max(p_h[k] - p_l[k], abs(p_h[k] - p_c[k - 1]), abs(p_l[k] - p_c[k - 1]))
+        cs_tr = np.cumsum(tr)
+        for k in range(m_p):
+            w = min(k + 1, 20)
+            atr20[k] = (cs_tr[k] - (cs_tr[k - w] if k >= w else 0.0)) / float(w)
+
+    # Precompute cumulative sum of squared returns for fast O(1) rolling RV windows (24h, 7d=168h, 30d=720h)
+    cs_r2 = np.cumsum(log_ret_1h * log_ret_1h) if m_p > 0 else np.zeros(0, dtype=np.float64)
+    cs_b2 = np.cumsum(btc_ret_1h * btc_ret_1h) if m_b > 0 else np.zeros(0, dtype=np.float64)
+
+    def _window_sum(cs: np.ndarray, idx: int, win: int) -> float:
+        if idx < 0 or len(cs) == 0:
+            return 0.0
+        lo = idx - win
+        return float(cs[idx] - (cs[lo] if lo >= 0 else 0.0))
+
+    log_basis_bps = np.zeros(n, dtype=np.float64)
+    spot_lead_4h_bps = np.zeros(n, dtype=np.float64)
+    carry_composite_bps = np.zeros(n, dtype=np.float64)
+    dvol_vrp_spread = np.zeros(n, dtype=np.float64)
+    dvol_chg_24h_pct = np.zeros(n, dtype=np.float64)
+    sa_log_har_raw = np.zeros(n, dtype=np.float64)
+    vatsm_signal = np.zeros(n, dtype=np.float64)
+    donchian_combo_signal = np.zeros(n, dtype=np.float64)
+    keltner_breakout_oi_signal = np.zeros(n, dtype=np.float64)
+    confirmed_flush_reclaim_signal = np.zeros(n, dtype=np.float64)
+
+    donchian_windows_h = (5 * 24, 10 * 24, 20 * 24, 30 * 24, 60 * 24, 90 * 24)
+
+    for i in range(n):
+        kp = int(ip[i])
+        ks = int(is_[i])
+        kb = int(ib[i])
+        kd = int(idv[i])
+        ko = int(ioi[i])
+        kf = int(if_[i])
+
+        # 1) Log-Basis, Spot-Lead 4h & Carry Composite (b_t + 3 * f_8h)
+        if kp >= 0 and ks >= 0 and p_c[kp] > 0.0 and s_c[ks] > 0.0:
+            b_bps = math.log(p_c[kp] / s_c[ks]) * 10_000.0
+            log_basis_bps[i] = b_bps
+            f8_bps = (f_r[kf] * 10_000.0) if kf >= 0 else 0.0
+            carry_composite_bps[i] = b_bps + 3.0 * f8_bps
+        if kp >= 4 and ks >= 4 and p_c[kp - 4] > 0.0 and s_c[ks - 4] > 0.0:
+            s_r4 = math.log(s_c[ks] / s_c[ks - 4]) * 10_000.0
+            p_r4 = math.log(p_c[kp] / p_c[kp - 4]) * 10_000.0
+            div4 = p_r4 - s_r4
+            if (s_r4 > 0.0 and div4 < 0.0) or (s_r4 < 0.0 and div4 > 0.0):
+                spot_lead_4h_bps[i] = s_r4
+
+        # 2) Deribit VRP (365-day annualization!) & 24h DVOL change
+        if kd >= 0:
+            if kd >= 24 and dv_c[kd - 24] > 0.0:
+                dvol_chg_24h_pct[i] = (dv_c[kd] / dv_c[kd - 24] - 1.0) * 100.0
+            if kb >= 24:
+                rv7_sum = _window_sum(cs_b2, kb, min(168, kb))
+                eff_days = max(1.0, min(168, kb) / 24.0)
+                rv7_ann = math.sqrt((365.0 / eff_days) * max(rv7_sum, 0.0)) * 100.0
+                dvol_vrp_spread[i] = dv_c[kd] - rv7_ann
+
+        # 3) SA-Log-HAR Quantile Volatility Spillover (365-day annualization)
+        if kp >= 24:
+            rv_d = max(_window_sum(cs_r2, kp, 24) * 365.0, 1e-10)
+            rv_w = max(_window_sum(cs_r2, kp, min(168, kp)) * (365.0 / max(1.0, min(168, kp) / 24.0)), 1e-10)
+            rv_m = max(_window_sum(cs_r2, kp, min(720, kp)) * (365.0 / max(1.0, min(720, kp) / 24.0)), 1e-10)
+            btc_spill = 0.0
+            if kb >= 24:
+                rv_bd = max(_window_sum(cs_b2, kb, 24) * 365.0, 1e-10)
+                rv_bw = max(_window_sum(cs_b2, kb, min(168, kb)) * (365.0 / max(1.0, min(168, kb) / 24.0)), 1e-10)
+                btc_spill = math.log(rv_bd) - math.log(rv_bw)
+            sa_log_har_raw[i] = 0.45 * math.log(rv_d) + 0.30 * math.log(rv_w) + 0.15 * math.log(rv_m) + 0.25 * btc_spill
+
+        # 4) VATSM (Volatility-Adjusted Adaptive Lookback Momentum)
+        if kp >= 24:
+            vol_short = math.sqrt(max(_window_sum(cs_r2, kp, 24) / 24.0, 1e-10))
+            w_long = min(720, kp)
+            vol_long = math.sqrt(max(_window_sum(cs_r2, kp, w_long) / max(1, w_long), 1e-10))
+            v_ratio = min(1.5, vol_short / max(vol_long, 1e-6))
+            l_min, l_max = 12, 168
+            l_adapt = int(round(l_min + (l_max - l_min) * max(0.0, 1.0 - min(1.0, v_ratio / 1.5))))
+            l_adapt = max(l_min, min(l_adapt, kp))
+            ret_l = math.log(p_c[kp] / max(p_c[kp - l_adapt], 1e-12))
+            vatsm_signal[i] = float(np.clip(ret_l / max(vol_short * math.sqrt(l_adapt), 1e-5), -5.0, 5.0))
+
+        # 5) Donchian Close-Channel Ensemble (5/10/20/30/60/90d)
+        if kp >= 24:
+            votes = 0.0
+            n_win = 0
+            for wh in donchian_windows_h:
+                eff_w = min(wh, kp)
+                if eff_w < 24:
+                    continue
+                seg = p_c[kp - eff_w : kp]
+                hi_c = float(np.max(seg))
+                lo_c = float(np.min(seg))
+                span = hi_c - lo_c
+                if span > 1e-12:
+                    pos = 2.0 * ((p_c[kp] - lo_c) / span) - 1.0  # [-1, +1]
+                    votes += float(np.clip(pos, -1.0, 1.0))
+                    n_win += 1
+            if n_win > 0:
+                donchian_combo_signal[i] = votes / float(n_win)
+
+        # 6) Keltner Channel Breakout + OI Confirmation
+        if kp >= 20 and atr20[kp] > 0.0:
+            upper_kc = ema20[kp] + 2.0 * atr20[kp]
+            lower_kc = ema20[kp] - 2.0 * atr20[kp]
+            doi_4h = 0.0
+            if ko >= 4 and o_v[ko - 4] > 0.0:
+                doi_4h = (o_v[ko] / o_v[ko - 4] - 1.0) * 100.0
+            if p_c[kp] > upper_kc and doi_4h >= 0.0:
+                keltner_breakout_oi_signal[i] = min(3.0, (p_c[kp] - upper_kc) / atr20[kp] + 0.5)
+            elif p_c[kp] < lower_kc and doi_4h >= 0.0:
+                keltner_breakout_oi_signal[i] = -min(3.0, (lower_kc - p_c[kp]) / atr20[kp] + 0.5)
+
+        # 7) Confirmed Liquidation Flush Reclaim (Dashyan 2026)
+        if kp >= 24:
+            gk_win = gk_var_1h[max(0, kp - 168) : kp]
+            sig_gk = math.sqrt(max(float(np.mean(gk_win)) if len(gk_win) else 1e-8, 1e-8))
+            flush_z = log_ret_1h[kp] / max(sig_gk, 1e-4)
+            # 1h OI change (works for both 15m and 1h OI series by searching ts <= t_oi - 1h)
+            doi_1h_pct = 0.0
+            if ko >= 1:
+                k_prev = int(np.searchsorted(o_ts, o_ts[ko] - HOUR_MS, side="right")) - 1
+                if k_prev >= 0 and o_v[k_prev] > 0.0:
+                    doi_1h_pct = (o_v[ko] / o_v[k_prev] - 1.0) * 100.0
+            rv_24 = max(_window_sum(cs_r2, kp, 24), 1e-10)
+            jump_ratio = (log_ret_1h[kp] * log_ret_1h[kp]) / rv_24
+            bar_rng = max(p_h[kp] - p_l[kp], 1e-12)
+            close_pos = (p_c[kp] - p_l[kp]) / bar_rng
+            if (
+                flush_z <= -2.5
+                and doi_1h_pct <= -2.0
+                and jump_ratio >= 0.35
+                and close_pos >= 0.40
+                and spot_lead_4h_bps[i] > 0.0
+            ):
+                confirmed_flush_reclaim_signal[i] = min(5.0, abs(flush_z) * close_pos)
+
+    sa_log_har_spillover = _causal_mad_z_series(
+        sa_log_har_raw, window=max(24, int(mad_window_hours)), floor_std=0.05, clip=5.0
+    )
+
+    pair_spread_z_link_aave = (
+        compute_pair_spread_mad_z(
+            t0,
+            ts_a=link_1h[0],
+            close_a=link_1h[1],
+            ts_b=aave_1h[0],
+            close_b=aave_1h[1],
+            step_ms=HOUR_MS,
+            window=mad_window_hours,
+        )
+        if (link_1h is not None and aave_1h is not None)
+        else np.zeros(n, dtype=np.float64)
+    )
+    pair_spread_z_bnb_btc = (
+        compute_pair_spread_mad_z(
+            t0,
+            ts_a=bnb_1h[0],
+            close_a=bnb_1h[1],
+            ts_b=b_ts,
+            close_b=b_c,
+            step_ms=HOUR_MS,
+            window=mad_window_hours,
+        )
+        if (bnb_1h is not None and len(b_ts) > 0)
+        else np.zeros(n, dtype=np.float64)
+    )
+
+    out = {
+        "log_basis_bps": log_basis_bps,
+        "spot_lead_4h_bps": spot_lead_4h_bps,
+        "carry_composite_bps": carry_composite_bps,
+        "dvol_vrp_spread": dvol_vrp_spread,
+        "dvol_chg_24h_pct": dvol_chg_24h_pct,
+        "sa_log_har_spillover": sa_log_har_spillover,
+        "vatsm_signal": vatsm_signal,
+        "donchian_combo_signal": donchian_combo_signal,
+        "keltner_breakout_oi_signal": keltner_breakout_oi_signal,
+        "confirmed_flush_reclaim_signal": confirmed_flush_reclaim_signal,
+        "pair_spread_z_link_aave": pair_spread_z_link_aave,
+        "pair_spread_z_bnb_btc": pair_spread_z_bnb_btc,
+    }
+    for k, arr in out.items():
+        out[k] = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    return out
+
+
 __all__ = [
+    "ARENA_V35_FACTOR_NAMES",
     "EXIT_CAUTION_ONLY_FEATURES",
     "HAS_NUMBA",
     "OFF_OHLCV_FACTOR_NAMES",
     "classify_anti_retail_interaction",
+    "compute_arena_v35_factor_panel",
     "compute_bb_kc_squeeze",
     "compute_bns_semivariance_and_jump",
     "compute_btc_vol_quantile_spillover",
@@ -1381,6 +1701,7 @@ __all__ = [
     "compute_oi_price_quadrant",
     "compute_oi_to_depth2_fragility",
     "compute_orderbook_slope_and_depletion",
+    "compute_pair_spread_mad_z",
     "compute_perp_spot_divergence",
     "compute_regime_physics",
     "compute_stoikov_microprice_drift",

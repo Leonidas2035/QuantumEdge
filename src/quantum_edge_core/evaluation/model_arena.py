@@ -1887,6 +1887,1046 @@ def evaluate_xrp_dyndca_regime_gate(
     )
 
 
+@_numba_njit(nogil=True)
+def _sum_funding_bps_window(
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    t_start_ms: int,
+    t_end_ms: int,
+    side: int,
+) -> float:
+    """Exact causal 8h funding cost in bps over [t_start_ms, t_end_ms]."""
+    n_f = len(funding_ts)
+    if n_f == 0 or t_end_ms <= t_start_ms:
+        return 0.0
+    # Binary search first funding_ts >= t_start_ms
+    lo = 0
+    hi = n_f
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if funding_ts[mid] < t_start_ms:
+            lo = mid + 1
+        else:
+            hi = mid
+    cost_bps = 0.0
+    idx = lo
+    while idx < n_f and funding_ts[idx] <= t_end_ms:
+        # Positive funding rate => LONG pays (+), SHORT receives (-)
+        cost_bps += float(side) * float(funding_rate[idx]) * 10_000.0
+        idx += 1
+    return cost_bps
+
+
+@_numba_njit(nogil=True)
+def _ladder_pullback_3step_v35_kernel(
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    mark_high_1m: np.ndarray,
+    mark_low_1m: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    p1_arr: np.ndarray,
+    p2_arr: np.ndarray,
+    p3_arr: np.ndarray,
+    sl_arr: np.ndarray,
+    tp_arr: np.ndarray,
+    atr_abs_arr: np.ndarray,
+    risk_1r_arr: np.ndarray,
+    full_notional_arr: np.ndarray,
+    liq_dist_rate_arr: np.ndarray,
+    w1: float,
+    w2: float,
+    w3: float,
+    tick_size: float,
+    spread_bps: float,
+    maker_fee_bps: float,
+    taker_fee_bps: float,
+    k_vol: float,
+    ttl_step1_min: int,
+    ttl_ladder_min: int,
+    t_max_min: int,
+    tp_mode: int,
+    margin_mode_cross: int,
+    cross_equity_vst: float,
+    chandelier_atr_mult: float,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Arena v3.5 1m 3-step passive ladder kernel with FULL QUEUE_2TICK_CONSERV, mark_1m, ISOLATED/CROSS & exact 8h funding.
+
+    tp_mode: 0 = FIX, 1 = DYN_S3_RESCUE, 2 = CHANDELIER_2_25ATR
+    margin_mode_cross: 0 = ISOLATED, 1 = CROSS
+    """
+    n_ev = len(start_idx_1m)
+    n_bars = len(ts_1m)
+    filled_out = np.zeros(n_ev, dtype=np.bool_)
+    t1_out = np.zeros(n_ev, dtype=np.int64)
+    net_pnl_bps_out = np.zeros(n_ev, dtype=np.float64)
+    net_r_out = np.zeros(n_ev, dtype=np.float64)
+    avg_entry_out = np.zeros(n_ev, dtype=np.float64)
+    rungs_filled_out = np.zeros(n_ev, dtype=np.int8)
+    notional_mult_out = np.zeros(n_ev, dtype=np.float64)
+    sl_tp_tie_out = np.zeros(n_ev, dtype=np.bool_)
+    liquidated_out = np.zeros(n_ev, dtype=np.bool_)
+    risk_breach_out = np.zeros(n_ev, dtype=np.bool_)
+
+    half_spr_bps = 0.5 * spread_bps
+    taker_exit_bps = taker_fee_bps + half_spr_bps
+    maker_exit_bps = maker_fee_bps
+
+    for i in range(n_ev):
+        k0 = int(start_idx_1m[i])
+        side = int(sides[i])
+        p1 = float(p1_arr[i])
+        p2 = float(p2_arr[i])
+        p3 = float(p3_arr[i])
+        sl_px = float(sl_arr[i])
+        tp_px = float(tp_arr[i])
+        atr_abs = max(float(atr_abs_arr[i]), 1e-9)
+        risk_1r = max(float(risk_1r_arr[i]), 1e-6)
+        full_notional = max(float(full_notional_arr[i]), 1e-6)
+        liq_rate = max(float(liq_dist_rate_arr[i]), 0.005)
+        t1_out[i] = int(t0_ms[i])
+
+        if k0 < 0 or k0 >= n_bars or p1 <= 0.0 or sl_px <= 0.0 or (side != 1 and side != -1):
+            continue
+
+        r_dist_ref = abs(p1 - sl_px)
+        if r_dist_ref <= 1e-12:
+            continue
+
+        max_k = min(n_bars - 1, k0 + t_max_min)
+        end_s1_k = min(max_k, k0 + ttl_step1_min)
+        end_lad_k = min(max_k, k0 + ttl_ladder_min)
+
+        w_arr0 = w1
+        w_arr1 = w2
+        w_arr2 = w3
+        p_arr0 = p1
+        p_arr1 = p2
+        p_arr2 = p3
+
+        filled_s1 = False
+        filled_s2 = False
+        filled_s3 = False
+        ladder_cancelled = False
+
+        filled_weight = 0.0
+        filled_qty = 0.0
+        avg_entry = 0.0
+        first_fill_k = -1
+        first_fill_ts = int(t0_ms[i])
+        rungs = 0
+        cur_sl = sl_px
+        cur_tp = tp_px
+        best_fav_px = p1
+
+        exited = False
+        exit_px = p1
+        exit_ts = int(ts_1m[max_k])
+        exit_is_maker = False
+
+        for k in range(k0, max_k + 1):
+            hi = float(high_1m[k])
+            lo = float(low_1m[k])
+            cl = float(close_1m[k])
+            m_hi = float(mark_high_1m[k])
+            m_lo = float(mark_low_1m[k])
+            vol = float(vol_1m[k])
+            med_v = float(median_60m_vol_1m[k])
+
+            # 1) Check passive QUEUE_2TICK_CONSERV fills for active steps
+            # Step 1
+            if (not filled_s1) and k <= end_s1_k and w_arr0 > 0.0:
+                step_not = full_notional * w_arr0
+                step_qty = step_not / max(p_arr0, 1e-12)
+                req_vol = max(k_vol * step_qty, 0.05 * med_v)
+                crossed = (lo <= p_arr0 - 2.0 * tick_size) if side == 1 else (hi >= p_arr0 + 2.0 * tick_size)
+                if crossed and vol >= req_vol:
+                    filled_s1 = True
+                    filled_weight += w_arr0
+                    filled_qty += step_qty
+                    avg_entry = p_arr0
+                    first_fill_k = k
+                    first_fill_ts = int(ts_1m[k])
+                    rungs += 1
+                    best_fav_px = p_arr0
+
+            # If Step 1 still not filled after ttl_step1_min, abort entire ladder
+            if (not filled_s1) and k >= end_s1_k:
+                break
+
+            # Steps 2 & 3 (only if Step 1 filled, within ttl_ladder_min, and not cancelled by >= +0.60R)
+            if filled_s1 and (not ladder_cancelled) and k <= end_lad_k:
+                # Step 2
+                if (not filled_s2) and w_arr1 > 0.0 and p_arr1 > 0.0:
+                    step_not = full_notional * w_arr1
+                    step_qty = step_not / max(p_arr1, 1e-12)
+                    req_vol = max(k_vol * step_qty, 0.05 * med_v)
+                    crossed2 = (lo <= p_arr1 - 2.0 * tick_size) if side == 1 else (hi >= p_arr1 + 2.0 * tick_size)
+                    if crossed2 and vol >= req_vol:
+                        new_qty = filled_qty + step_qty
+                        avg_entry = (filled_qty * avg_entry + step_qty * p_arr1) / max(new_qty, 1e-12)
+                        filled_qty = new_qty
+                        filled_weight += w_arr1
+                        filled_s2 = True
+                        rungs += 1
+                # Step 3
+                if (not filled_s3) and w_arr2 > 0.0 and p_arr2 > 0.0:
+                    step_not = full_notional * w_arr2
+                    step_qty = step_not / max(p_arr2, 1e-12)
+                    req_vol = max(k_vol * step_qty, 0.05 * med_v)
+                    crossed3 = (lo <= p_arr2 - 2.0 * tick_size) if side == 1 else (hi >= p_arr2 + 2.0 * tick_size)
+                    if crossed3 and vol >= req_vol:
+                        new_qty = filled_qty + step_qty
+                        avg_entry = (filled_qty * avg_entry + step_qty * p_arr2) / max(new_qty, 1e-12)
+                        filled_qty = new_qty
+                        filled_weight += w_arr2
+                        filled_s3 = True
+                        rungs += 1
+                        if tp_mode == 1:
+                            # DYN_S3_RESCUE: pull TP to avg_entry +- 1.0 * R_dist_ref on 3rd rung fill
+                            cur_tp = avg_entry + float(side) * r_dist_ref
+
+            if not filled_s1:
+                continue
+
+            # 2) Causal exit evaluation strictly on bars AFTER first fill (k > first_fill_k)
+            # Note: Liquidation & SL still checked conservatively if k > first_fill_k (and LIQ checked immediately)
+            if k > first_fill_k:
+                # Compute effective liquidation price (ISOLATED vs CROSS)
+                filled_notional = filled_qty * avg_entry
+                if margin_mode_cross == 1:
+                    eff_liq_rate = max(liq_rate, (0.85 * cross_equity_vst) / max(filled_notional, 1e-6))
+                else:
+                    eff_liq_rate = liq_rate
+                liq_px = avg_entry * (1.0 - eff_liq_rate) if side == 1 else avg_entry * (1.0 + eff_liq_rate)
+
+                liq_hit = (m_lo <= liq_px) if side == 1 else (m_hi >= liq_px)
+                if liq_hit:
+                    liquidated_out[i] = True
+                    exit_px = liq_px
+                    exit_ts = int(ts_1m[k])
+                    exit_is_maker = False
+                    exited = True
+                    break
+
+                sl_hit = (lo <= cur_sl) if side == 1 else (hi >= cur_sl)
+                tp_hit = False
+                if tp_mode != 2 and cur_tp > 0.0:
+                    tp_hit = (hi >= cur_tp) if side == 1 else (lo <= cur_tp)
+
+                # Conservative intrabar precedence: LIQ > SL > TP
+                if sl_hit and tp_hit:
+                    sl_tp_tie_out[i] = True
+                    exit_px = cur_sl
+                    exit_ts = int(ts_1m[k])
+                    exit_is_maker = False
+                    exited = True
+                    break
+                if sl_hit:
+                    exit_px = cur_sl
+                    exit_ts = int(ts_1m[k])
+                    exit_is_maker = False
+                    exited = True
+                    break
+                if tp_hit:
+                    exit_px = cur_tp
+                    exit_ts = int(ts_1m[k])
+                    exit_is_maker = True
+                    exited = True
+                    break
+
+                # Cancel remaining unfilled ladder steps on >= +0.60R favorable move
+                if not ladder_cancelled:
+                    fav_now = (hi - p1) if side == 1 else (p1 - lo)
+                    if fav_now >= 0.60 * r_dist_ref:
+                        ladder_cancelled = True
+
+                # Chandelier 2.25*ATR trailing stop update AFTER bar k (applies to bars >= k+1, strictly causal!)
+                if tp_mode == 2:
+                    if side == 1:
+                        if hi > best_fav_px:
+                            best_fav_px = hi
+                        cand_sl = best_fav_px - chandelier_atr_mult * atr_abs
+                        if cand_sl > cur_sl:
+                            cur_sl = cand_sl
+                    else:
+                        if lo < best_fav_px:
+                            best_fav_px = lo
+                        cand_sl = best_fav_px + chandelier_atr_mult * atr_abs
+                        if cand_sl < cur_sl:
+                            cur_sl = cand_sl
+
+        if not filled_s1:
+            continue
+
+        if not exited:
+            exit_px = float(close_1m[max_k])
+            exit_ts = int(ts_1m[max_k])
+            exit_is_maker = False
+
+        gross_bps = float(side) * ((exit_px - avg_entry) / max(avg_entry, 1e-12)) * 10_000.0
+        fund_bps = _sum_funding_bps_window(funding_ts, funding_rate, first_fill_ts, exit_ts, side)
+        exit_cost = maker_exit_bps if exit_is_maker else taker_exit_bps
+        net_bps = gross_bps - maker_fee_bps - exit_cost - fund_bps
+
+        filled_notional = filled_qty * avg_entry
+        net_pnl_vst = filled_notional * (net_bps / 10_000.0)
+        net_r_val = net_pnl_vst / risk_1r
+
+        filled_out[i] = True
+        t1_out[i] = exit_ts
+        net_pnl_bps_out[i] = net_bps
+        net_r_out[i] = net_r_val
+        avg_entry_out[i] = avg_entry
+        rungs_filled_out[i] = rungs
+        notional_mult_out[i] = filled_weight
+        if net_r_val < -1.15 and not liquidated_out[i]:
+            risk_breach_out[i] = True
+
+    return (
+        filled_out,
+        t1_out,
+        net_pnl_bps_out,
+        net_r_out,
+        avg_entry_out,
+        rungs_filled_out,
+        notional_mult_out,
+        sl_tp_tie_out,
+        liquidated_out,
+        risk_breach_out,
+    )
+
+
+def simulate_ladder_pullback_3step_batch_v35(
+    *,
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    mark_high_1m: np.ndarray | None = None,
+    mark_low_1m: np.ndarray | None = None,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    p1_arr: np.ndarray,
+    p2_arr: np.ndarray | None = None,
+    p3_arr: np.ndarray | None = None,
+    sl_arr: np.ndarray,
+    tp_arr: np.ndarray,
+    atr_abs_arr: np.ndarray | None = None,
+    risk_1r_arr: np.ndarray,
+    full_notional_arr: np.ndarray,
+    liq_dist_rate_arr: np.ndarray | None = None,
+    weights: tuple[float, float, float] = (0.60, 0.25, 0.15),
+    tick_size: float = 0.01,
+    spread_bps: float = 2.0,
+    maker_fee_bps: float = 2.0,
+    taker_fee_bps: float = 5.0,
+    k_vol: float = 2.0,
+    ttl_step1_min: int = 20,
+    ttl_ladder_min: int = 120,
+    t_max_min: int = 1440,
+    tp_mode: Literal["FIX", "DYN_S3_RESCUE", "CHANDELIER_2_25ATR"] = "FIX",
+    margin_mode: Literal["ISOLATED", "CROSS"] = "CROSS",
+    cross_equity_vst: float = 10_000.0,
+    chandelier_atr_mult: float = 2.25,
+) -> dict[str, Any]:
+    """Arena v3.5 3-step ladder / single-limit / Chandelier simulator with full QUEUE_2TICK, mark_1m, CROSS/ISOLATED & exact 8h funding."""
+    n_ev = len(start_idx_1m)
+    m_hi = np.ascontiguousarray(high_1m if mark_high_1m is None else mark_high_1m, dtype=np.float64)
+    m_lo = np.ascontiguousarray(low_1m if mark_low_1m is None else mark_low_1m, dtype=np.float64)
+    p1_c = np.ascontiguousarray(p1_arr, dtype=np.float64)
+    sl_c = np.ascontiguousarray(sl_arr, dtype=np.float64)
+    sd_c = np.ascontiguousarray(sides, dtype=np.int8)
+    r_dist = np.abs(p1_c - sl_c)
+    p2_c = (
+        np.ascontiguousarray(p2_arr, dtype=np.float64)
+        if p2_arr is not None
+        else (p1_c - sd_c.astype(np.float64) * 0.35 * r_dist)
+    )
+    p3_c = (
+        np.ascontiguousarray(p3_arr, dtype=np.float64)
+        if p3_arr is not None
+        else (p1_c - sd_c.astype(np.float64) * 0.65 * r_dist)
+    )
+    atr_c = (
+        np.ascontiguousarray(atr_abs_arr, dtype=np.float64)
+        if atr_abs_arr is not None
+        else np.maximum(r_dist * 0.65, 1e-6)
+    )
+    liq_c = (
+        np.ascontiguousarray(liq_dist_rate_arr, dtype=np.float64)
+        if liq_dist_rate_arr is not None
+        else np.full(n_ev, 0.045, dtype=np.float64)
+    )
+    tp_map = {"FIX": 0, "DYN_S3_RESCUE": 1, "CHANDELIER_2_25ATR": 2}
+    tp_code = tp_map.get(str(tp_mode).upper(), 0)
+    cross_flag = 1 if str(margin_mode).upper() == "CROSS" else 0
+    w1, w2, w3 = float(weights[0]), float(weights[1]), float(weights[2])
+    w_sum = max(w1 + w2 + w3, 1e-9)
+    w1, w2, w3 = w1 / w_sum, w2 / w_sum, w3 / w_sum
+
+    (
+        filled,
+        t1_ms,
+        net_pnl_bps,
+        net_r,
+        avg_entry,
+        rungs_filled,
+        notional_mult,
+        sl_tp_tie,
+        liquidated,
+        risk_breach,
+    ) = _ladder_pullback_3step_v35_kernel(
+        np.ascontiguousarray(ts_1m, dtype=np.int64),
+        np.ascontiguousarray(high_1m, dtype=np.float64),
+        np.ascontiguousarray(low_1m, dtype=np.float64),
+        np.ascontiguousarray(close_1m, dtype=np.float64),
+        np.ascontiguousarray(vol_1m, dtype=np.float64),
+        m_hi,
+        m_lo,
+        np.ascontiguousarray(funding_ts, dtype=np.int64),
+        np.ascontiguousarray(funding_rate, dtype=np.float64),
+        np.ascontiguousarray(median_60m_vol_1m, dtype=np.float64),
+        np.ascontiguousarray(start_idx_1m, dtype=np.int64),
+        np.ascontiguousarray(t0_ms, dtype=np.int64),
+        sd_c,
+        p1_c,
+        p2_c,
+        p3_c,
+        sl_c,
+        np.ascontiguousarray(tp_arr, dtype=np.float64),
+        atr_c,
+        np.ascontiguousarray(risk_1r_arr, dtype=np.float64),
+        np.ascontiguousarray(full_notional_arr, dtype=np.float64),
+        liq_c,
+        w1,
+        w2,
+        w3,
+        float(tick_size),
+        float(spread_bps),
+        float(maker_fee_bps),
+        float(taker_fee_bps),
+        float(k_vol),
+        int(ttl_step1_min),
+        int(ttl_ladder_min),
+        int(t_max_min),
+        int(tp_code),
+        int(cross_flag),
+        float(cross_equity_vst),
+        float(chandelier_atr_mult),
+    )
+    n_filled = int(np.sum(filled))
+    f_r = net_r[filled]
+    f_bps = net_pnl_bps[filled]
+    f_w = notional_mult[filled]
+    wins = f_r > 0.0
+    losses = f_r < 0.0
+    omega = (
+        float(np.mean(f_w[wins])) / max(float(np.mean(f_w[losses])), 1e-6)
+        if (np.any(wins) and np.any(losses))
+        else 1.0
+    )
+    gp = float(np.sum(f_r[wins])) if np.any(wins) else 0.0
+    gl = float(abs(np.sum(f_r[losses]))) if np.any(losses) else 0.0
+    pf_r = (gp / gl) if gl > 1e-9 else (10.0 if gp > 0 else 0.0)
+    eq_curve = np.cumsum(f_r) if n_filled > 0 else np.zeros(1)
+    max_dd_r = float(np.min(eq_curve - np.maximum.accumulate(np.maximum(eq_curve, 0.0)))) if n_filled > 0 else 0.0
+    return {
+        "filled": filled,
+        "t1_ms": t1_ms,
+        "net_pnl_bps": net_pnl_bps,
+        "net_r": net_r,
+        "avg_entry_price": avg_entry,
+        "rungs_filled": rungs_filled,
+        "notional_mult": notional_mult,
+        "sl_tp_tie": sl_tp_tie,
+        "liquidated": liquidated,
+        "risk_cap_breached": risk_breach,
+        "summary": {
+            "n_orders": int(n_ev),
+            "n_filled": n_filled,
+            "fill_rate_pct": round(100.0 * n_filled / max(n_ev, 1), 2),
+            "ev_r": round(float(np.mean(f_r)) if n_filled > 0 else 0.0, 4),
+            "ev_filled_bps": round(float(np.mean(f_bps)) if n_filled > 0 else 0.0, 4),
+            "pf_r": round(pf_r, 4),
+            "max_dd_r": round(max_dd_r, 4),
+            "omega_weight_ratio": round(omega, 4),
+            "avg_rungs_filled": round(float(np.mean(rungs_filled[filled])) if n_filled > 0 else 0.0, 2),
+            "avg_notional_mult": round(float(np.mean(f_w)) if n_filled > 0 else 0.0, 3),
+            "n_liquidated": int(np.sum(liquidated)),
+            "sl_tp_ties": int(np.sum(sl_tp_tie)),
+            "risk_cap_breaches": int(np.sum(risk_breach)),
+            "margin_mode": str(margin_mode).upper(),
+            "tp_mode": str(tp_mode).upper(),
+        },
+    }
+
+
+@_numba_njit(nogil=True)
+def _profit_pyramid_2step_v35_kernel(
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    mark_high_1m: np.ndarray,
+    mark_low_1m: np.ndarray,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    entry_prices: np.ndarray,
+    sl_prices: np.ndarray,
+    atr_4h_abs_arr: np.ndarray,
+    risk_1r_arr: np.ndarray,
+    base_notional_arr: np.ndarray,
+    liq_dist_rate_arr: np.ndarray,
+    tick_size: float,
+    spread_bps: float,
+    maker_fee_bps: float,
+    taker_fee_bps: float,
+    k_vol: float,
+    ttl_min: int,
+    t_max_min: int,
+    add_trigger_r: float,
+    add_weight: float,
+    chandelier_atr_mult: float,
+    margin_mode_cross: int,
+    cross_equity_vst: float,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """4h-only 2-step breakout pyramid + 2.25*ATR_4h Chandelier + Net-Zero BE kernel (k > k_trig strictly causal)."""
+    n_ev = len(start_idx_1m)
+    n_bars = len(ts_1m)
+    filled_out = np.zeros(n_ev, dtype=np.bool_)
+    t1_out = np.zeros(n_ev, dtype=np.int64)
+    net_pnl_bps_out = np.zeros(n_ev, dtype=np.float64)
+    net_r_out = np.zeros(n_ev, dtype=np.float64)
+    avg_entry_out = np.zeros(n_ev, dtype=np.float64)
+    pyr_triggered_out = np.zeros(n_ev, dtype=np.bool_)
+    notional_mult_out = np.zeros(n_ev, dtype=np.float64)
+    liquidated_out = np.zeros(n_ev, dtype=np.bool_)
+    sl_tp_tie_out = np.zeros(n_ev, dtype=np.bool_)
+
+    half_spr_bps = 0.5 * spread_bps
+    taker_exit_bps = taker_fee_bps + half_spr_bps
+    exit_cost_frac = (taker_exit_bps + maker_fee_bps) / 10_000.0
+
+    for i in range(n_ev):
+        k0 = int(start_idx_1m[i])
+        side = int(sides[i])
+        entry_px = float(entry_prices[i])
+        sl_px = float(sl_prices[i])
+        atr_4h = max(float(atr_4h_abs_arr[i]), 1e-9)
+        risk_1r = max(float(risk_1r_arr[i]), 1e-6)
+        base_notional = max(float(base_notional_arr[i]), 1e-6)
+        liq_rate = max(float(liq_dist_rate_arr[i]), 0.005)
+        t1_out[i] = int(t0_ms[i])
+
+        if k0 < 0 or k0 >= n_bars or entry_px <= 0.0 or sl_px <= 0.0 or (side != 1 and side != -1):
+            continue
+        r_dist = abs(entry_px - sl_px)
+        if r_dist <= 1e-12:
+            continue
+
+        max_k = min(n_bars - 1, k0 + t_max_min)
+        end_fill_k = min(max_k, k0 + ttl_min)
+
+        filled = False
+        first_fill_k = -1
+        first_fill_ts = int(t0_ms[i])
+        qty = 0.0
+        avg_entry = entry_px
+        n_mult = 1.0
+        cur_sl = sl_px
+        best_fav_px = entry_px
+        pyr_done = False
+        pyr_trig_k = -1
+        pending_be_sl = cur_sl
+        be_pending = False
+
+        exited = False
+        exit_px = entry_px
+        exit_ts = int(ts_1m[max_k])
+
+        for k in range(k0, max_k + 1):
+            hi = float(high_1m[k])
+            lo = float(low_1m[k])
+            m_hi = float(mark_high_1m[k])
+            m_lo = float(mark_low_1m[k])
+            vol = float(vol_1m[k])
+            med_v = float(median_60m_vol_1m[k])
+
+            if not filled:
+                if k > end_fill_k:
+                    break
+                base_qty = base_notional / max(entry_px, 1e-12)
+                req_vol = max(k_vol * base_qty, 0.05 * med_v)
+                crossed = (lo <= entry_px - 2.0 * tick_size) if side == 1 else (hi >= entry_px + 2.0 * tick_size)
+                if crossed and vol >= req_vol:
+                    filled = True
+                    first_fill_k = k
+                    first_fill_ts = int(ts_1m[k])
+                    qty = base_qty
+                    avg_entry = entry_px
+                    best_fav_px = entry_px
+                continue
+
+            # Apply pending causal SL move from previous bar (k > pyr_trig_k)
+            if be_pending and k > pyr_trig_k:
+                if (side == 1 and pending_be_sl > cur_sl) or (side == -1 and pending_be_sl < cur_sl):
+                    cur_sl = pending_be_sl
+                be_pending = False
+
+            # Liquidation & SL checks on bar k > first_fill_k
+            if k > first_fill_k:
+                filled_notional = qty * avg_entry
+                if margin_mode_cross == 1:
+                    eff_liq_rate = max(liq_rate, (0.85 * cross_equity_vst) / max(filled_notional, 1e-6))
+                else:
+                    eff_liq_rate = liq_rate
+                liq_px = avg_entry * (1.0 - eff_liq_rate) if side == 1 else avg_entry * (1.0 + eff_liq_rate)
+                if (side == 1 and m_lo <= liq_px) or (side == -1 and m_hi >= liq_px):
+                    liquidated_out[i] = True
+                    exit_px = liq_px
+                    exit_ts = int(ts_1m[k])
+                    exited = True
+                    break
+
+                if (side == 1 and lo <= cur_sl) or (side == -1 and hi >= cur_sl):
+                    exit_px = cur_sl
+                    exit_ts = int(ts_1m[k])
+                    exited = True
+                    break
+
+                # Check breakout pyramid add-on trigger (+1.5R or +2.0R)
+                if not pyr_done:
+                    trig_px = entry_px + float(side) * add_trigger_r * r_dist
+                    hit_trig = (hi >= trig_px) if side == 1 else (lo <= trig_px)
+                    if hit_trig:
+                        add_notional = base_notional * add_weight
+                        add_fill_px = trig_px * (1.0 + float(side) * (half_spr_bps / 10_000.0))
+                        add_qty = add_notional / max(add_fill_px, 1e-12)
+                        new_qty = qty + add_qty
+                        avg_entry = (qty * avg_entry + add_qty * add_fill_px) / max(new_qty, 1e-12)
+                        qty = new_qty
+                        n_mult = 1.0 + add_weight
+                        pyr_done = True
+                        pyr_trig_k = k
+                        # Schedule combined Net-Zero Breakeven strictly causally for bars k > pyr_trig_k!
+                        pending_be_sl = avg_entry * (1.0 + float(side) * exit_cost_frac)
+                        be_pending = True
+
+                # Chandelier 2.25*ATR_4h trailing stop (strictly causal: updated at end of bar k for k+1)
+                if side == 1:
+                    if hi > best_fav_px:
+                        best_fav_px = hi
+                    cand_sl = best_fav_px - chandelier_atr_mult * atr_4h
+                    if cand_sl > cur_sl:
+                        cur_sl = cand_sl
+                else:
+                    if lo < best_fav_px:
+                        best_fav_px = lo
+                    cand_sl = best_fav_px + chandelier_atr_mult * atr_4h
+                    if cand_sl < cur_sl:
+                        cur_sl = cand_sl
+
+        if not filled:
+            continue
+
+        if not exited:
+            exit_px = float(close_1m[max_k])
+            exit_ts = int(ts_1m[max_k])
+
+        gross_bps = float(side) * ((exit_px - avg_entry) / max(avg_entry, 1e-12)) * 10_000.0
+        fund_bps = _sum_funding_bps_window(funding_ts, funding_rate, first_fill_ts, exit_ts, side)
+        # Base leg entered maker; add-on leg paid half-spread in fill price + taker fee
+        entry_fee_eff = maker_fee_bps if not pyr_done else (maker_fee_bps + add_weight * taker_fee_bps) / (1.0 + add_weight)
+        net_bps = gross_bps - entry_fee_eff - taker_exit_bps - fund_bps
+        filled_notional = qty * avg_entry
+        net_r_val = (filled_notional * (net_bps / 10_000.0)) / risk_1r
+
+        filled_out[i] = True
+        t1_out[i] = exit_ts
+        net_pnl_bps_out[i] = net_bps
+        net_r_out[i] = net_r_val
+        avg_entry_out[i] = avg_entry
+        pyr_triggered_out[i] = pyr_done
+        notional_mult_out[i] = n_mult
+
+    return (
+        filled_out,
+        t1_out,
+        net_pnl_bps_out,
+        net_r_out,
+        avg_entry_out,
+        pyr_triggered_out,
+        notional_mult_out,
+        liquidated_out,
+        sl_tp_tie_out,
+    )
+
+
+def simulate_profit_pyramid_2step_batch_v35(
+    *,
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    vol_1m: np.ndarray,
+    mark_high_1m: np.ndarray | None = None,
+    mark_low_1m: np.ndarray | None = None,
+    funding_ts: np.ndarray,
+    funding_rate: np.ndarray,
+    median_60m_vol_1m: np.ndarray,
+    start_idx_1m: np.ndarray,
+    t0_ms: np.ndarray,
+    sides: np.ndarray,
+    entry_prices: np.ndarray,
+    sl_prices: np.ndarray,
+    atr_4h_abs_arr: np.ndarray,
+    risk_1r_arr: np.ndarray,
+    base_notional_arr: np.ndarray,
+    liq_dist_rate_arr: np.ndarray | None = None,
+    timeframe: str = "4h",
+    tick_size: float = 0.01,
+    spread_bps: float = 2.0,
+    maker_fee_bps: float = 2.0,
+    taker_fee_bps: float = 5.0,
+    k_vol: float = 2.0,
+    ttl_min: int = 30,
+    t_max_min: int = 2880,
+    add_trigger_r: float = 1.5,
+    add_weight: float = 0.5,
+    chandelier_atr_mult: float = 2.25,
+    margin_mode: Literal["ISOLATED", "CROSS"] = "CROSS",
+    cross_equity_vst: float = 10_000.0,
+) -> dict[str, Any]:
+    """4h-only 2-step Breakout Pyramid + 2.25*ATR_4h Chandelier + Net-Zero BE simulator (blocked on 1h)."""
+    n_ev = len(start_idx_1m)
+    if str(timeframe).strip().lower() != "4h":
+        return {
+            "filled": np.zeros(n_ev, dtype=np.bool_),
+            "t1_ms": np.asarray(t0_ms, dtype=np.int64).copy(),
+            "net_pnl_bps": np.zeros(n_ev, dtype=np.float64),
+            "net_r": np.zeros(n_ev, dtype=np.float64),
+            "avg_entry_price": np.zeros(n_ev, dtype=np.float64),
+            "pyramid_triggered": np.zeros(n_ev, dtype=np.bool_),
+            "notional_mult": np.zeros(n_ev, dtype=np.float64),
+            "liquidated": np.zeros(n_ev, dtype=np.bool_),
+            "sl_tp_tie": np.zeros(n_ev, dtype=np.bool_),
+            "summary": {
+                "enabled": False,
+                "blocked_reason": f"PYRAMID_4H_ONLY(got={timeframe})",
+                "n_orders": int(n_ev),
+                "n_filled": 0,
+                "ev_r": 0.0,
+                "pf_r": 0.0,
+                "max_dd_r": 0.0,
+                "n_liquidated": 0,
+            },
+        }
+
+    m_hi = np.ascontiguousarray(high_1m if mark_high_1m is None else mark_high_1m, dtype=np.float64)
+    m_lo = np.ascontiguousarray(low_1m if mark_low_1m is None else mark_low_1m, dtype=np.float64)
+    liq_c = (
+        np.ascontiguousarray(liq_dist_rate_arr, dtype=np.float64)
+        if liq_dist_rate_arr is not None
+        else np.full(n_ev, 0.045, dtype=np.float64)
+    )
+    cross_flag = 1 if str(margin_mode).upper() == "CROSS" else 0
+    (
+        filled,
+        t1_ms,
+        net_pnl_bps,
+        net_r,
+        avg_entry,
+        pyr_trig,
+        n_mult,
+        liquidated,
+        sl_tp_tie,
+    ) = _profit_pyramid_2step_v35_kernel(
+        np.ascontiguousarray(ts_1m, dtype=np.int64),
+        np.ascontiguousarray(high_1m, dtype=np.float64),
+        np.ascontiguousarray(low_1m, dtype=np.float64),
+        np.ascontiguousarray(close_1m, dtype=np.float64),
+        np.ascontiguousarray(vol_1m, dtype=np.float64),
+        m_hi,
+        m_lo,
+        np.ascontiguousarray(funding_ts, dtype=np.int64),
+        np.ascontiguousarray(funding_rate, dtype=np.float64),
+        np.ascontiguousarray(median_60m_vol_1m, dtype=np.float64),
+        np.ascontiguousarray(start_idx_1m, dtype=np.int64),
+        np.ascontiguousarray(t0_ms, dtype=np.int64),
+        np.ascontiguousarray(sides, dtype=np.int8),
+        np.ascontiguousarray(entry_prices, dtype=np.float64),
+        np.ascontiguousarray(sl_prices, dtype=np.float64),
+        np.ascontiguousarray(atr_4h_abs_arr, dtype=np.float64),
+        np.ascontiguousarray(risk_1r_arr, dtype=np.float64),
+        np.ascontiguousarray(base_notional_arr, dtype=np.float64),
+        liq_c,
+        float(tick_size),
+        float(spread_bps),
+        float(maker_fee_bps),
+        float(taker_fee_bps),
+        float(k_vol),
+        int(ttl_min),
+        int(t_max_min),
+        float(add_trigger_r),
+        float(add_weight),
+        float(chandelier_atr_mult),
+        int(cross_flag),
+        float(cross_equity_vst),
+    )
+    n_filled = int(np.sum(filled))
+    f_r = net_r[filled]
+    wins = f_r > 0.0
+    losses = f_r < 0.0
+    gp = float(np.sum(f_r[wins])) if np.any(wins) else 0.0
+    gl = float(abs(np.sum(f_r[losses]))) if np.any(losses) else 0.0
+    pf_r = (gp / gl) if gl > 1e-9 else (10.0 if gp > 0 else 0.0)
+    eq_curve = np.cumsum(f_r) if n_filled > 0 else np.zeros(1)
+    max_dd_r = float(np.min(eq_curve - np.maximum.accumulate(np.maximum(eq_curve, 0.0)))) if n_filled > 0 else 0.0
+    return {
+        "filled": filled,
+        "t1_ms": t1_ms,
+        "net_pnl_bps": net_pnl_bps,
+        "net_r": net_r,
+        "avg_entry_price": avg_entry,
+        "pyramid_triggered": pyr_trig,
+        "notional_mult": n_mult,
+        "liquidated": liquidated,
+        "sl_tp_tie": sl_tp_tie,
+        "summary": {
+            "enabled": True,
+            "n_orders": int(n_ev),
+            "n_filled": n_filled,
+            "fill_rate_pct": round(100.0 * n_filled / max(n_ev, 1), 2),
+            "pyramid_trigger_rate_pct": round(100.0 * int(np.sum(pyr_trig)) / max(n_filled, 1), 2),
+            "ev_r": round(float(np.mean(f_r)) if n_filled > 0 else 0.0, 4),
+            "ev_filled_bps": round(float(np.mean(net_pnl_bps[filled])) if n_filled > 0 else 0.0, 4),
+            "pf_r": round(pf_r, 4),
+            "max_dd_r": round(max_dd_r, 4),
+            "n_liquidated": int(np.sum(liquidated)),
+            "margin_mode": str(margin_mode).upper(),
+        },
+    }
+
+
+def simulate_xrp_dyndca_grid_1m_v3(
+    ts_1m: np.ndarray,
+    high_1m: np.ndarray,
+    low_1m: np.ndarray,
+    close_1m: np.ndarray,
+    regimes_1m: Sequence[str] | np.ndarray,
+    *,
+    atr_15m_bps_1m: np.ndarray | None = None,
+    spread_bps: float = 28.0,
+    base_margin_vst: float = 100.0,
+    leverage: float = 10.0,
+    hard_sl_bps: float = 380.0,
+    cycle_ttl_minutes: int = 2880,
+    maker_fee_bps: float = 2.0,
+    taker_fee_bps: float = 5.0,
+) -> dict[str, Any]:
+    """Isolated XRPUSDT DynDCA v3 simulator (Regime-Mirrored Short Grid + Adaptive Spread-Protected Step + PostOnly TP).
+
+    Rules (ODT Sec 2.3):
+      - RANGE_CHOP / TREND_UP -> LONG-DCA; TREND_DOWN -> SHORT-DCA; pause new cycles ONLY in VOL_SHOCK.
+      - Adaptive step: ``max(1.05 * atr_15m_bps, 2.0 * spread_bps)`` (>= 56 bps on VST).
+      - Max 3 levels with geometric weights ``1.0 / 1.25 / 1.50`` (total 3.75x).
+      - PostOnly maker TP: ``max(95.0, 1.05 * step_bps)`` (2 bps maker fee).
+      - Hard cycle SL ``380 bps`` + vertical TTL ``48h`` (2880 1m bars).
+    """
+    h = np.asarray(high_1m, dtype=np.float64)
+    l = np.asarray(low_1m, dtype=np.float64)
+    c = np.asarray(close_1m, dtype=np.float64)
+    regs = np.asarray(regimes_1m, dtype=object)
+    n = len(c)
+    if n < 60:
+        return {"available": False, "n_cycles": 0, "v3_total_pnl_vst": 0.0}
+
+    atr_arr = (
+        np.asarray(atr_15m_bps_1m, dtype=np.float64)
+        if atr_15m_bps_1m is not None
+        else np.full(n, 35.0, dtype=np.float64)
+    )
+    level_weights = (1.0, 1.25, 1.50)
+    base_notional = float(base_margin_vst) * float(leverage)
+
+    # Run v1 baseline for direct apples-to-apples MaxDD & PnL comparison
+    v1_ref = simulate_xrp_dyndca_grid_1m(
+        ts_1m, h, l, c, regs, base_margin_vst=base_margin_vst, leverage=leverage
+    )
+
+    total_pnl = 0.0
+    range_pnl = 0.0
+    trend_shock_pnl = 0.0
+    gross_wins = 0.0
+    gross_losses = 0.0
+    equity = 0.0
+    peak_eq = 0.0
+    max_dd = 0.0
+    worst_upnl = 0.0
+    n_cycles = 0
+    n_range_tp = 0
+
+    side = 0  # +1 LONG, -1 SHORT, 0 FLAT
+    qty = 0.0
+    avg_px = 0.0
+    anchor_px = float(c[0])
+    step_bps = max(1.05 * float(atr_arr[0]), 2.0 * float(spread_bps))
+    next_level = 0
+    cycle_start_i = 0
+    cycle_regime = str(regs[0]).upper()
+    cycle_fees = 0.0
+
+    for i in range(n):
+        cur_reg = str(regs[i]).upper()
+        # Start a new cycle when flat (pause ONLY in VOL_SHOCK)
+        if side == 0:
+            if cur_reg == "VOL_SHOCK":
+                continue
+            side = -1 if cur_reg == "TREND_DOWN" else 1
+            anchor_px = float(c[i])
+            step_bps = max(1.05 * float(atr_arr[i]), 2.0 * float(spread_bps))
+            next_level = 0
+            qty = 0.0
+            avg_px = 0.0
+            cycle_start_i = i
+            cycle_regime = cur_reg
+            cycle_fees = 0.0
+
+        # Fill passive maker grid levels 0..2
+        while next_level < 3:
+            lvl_mult = next_level * step_bps / 10_000.0
+            lvl_px = anchor_px * (1.0 - lvl_mult) if side == 1 else anchor_px * (1.0 + lvl_mult)
+            touched = (l[i] <= lvl_px) if side == 1 else (h[i] >= lvl_px)
+            if touched:
+                add_notional = base_notional * level_weights[next_level]
+                add_qty = add_notional / max(lvl_px, 1e-12)
+                fee = add_notional * (maker_fee_bps / 10_000.0)
+                avg_px = (qty * avg_px + add_qty * lvl_px) / max(qty + add_qty, 1e-12)
+                qty += add_qty
+                cycle_fees += fee
+                next_level += 1
+            else:
+                break
+
+        if qty <= 0.0:
+            continue
+
+        # Track worst floating uPnL
+        adv_px = l[i] if side == 1 else h[i]
+        upnl_adv = float(side) * qty * (adv_px - avg_px)
+        if upnl_adv < worst_upnl:
+            worst_upnl = upnl_adv
+        if equity + upnl_adv < peak_eq - max_dd:
+            max_dd = max(max_dd, peak_eq - (equity + upnl_adv))
+
+        tp_bps = max(95.0, 1.05 * step_bps)
+        tp_px = avg_px * (1.0 + float(side) * tp_bps / 10_000.0)
+        sl_px = avg_px * (1.0 - float(side) * hard_sl_bps / 10_000.0)
+
+        sl_hit = (l[i] <= sl_px) if side == 1 else (h[i] >= sl_px)
+        tp_hit = (h[i] >= tp_px) if side == 1 else (l[i] <= tp_px)
+        ttl_hit = (i - cycle_start_i) >= int(cycle_ttl_minutes)
+
+        closed = False
+        realized = 0.0
+        if sl_hit:
+            exit_fee = qty * sl_px * ((taker_fee_bps + 0.5 * spread_bps) / 10_000.0)
+            realized = float(side) * qty * (sl_px - avg_px) - cycle_fees - exit_fee
+            closed = True
+        elif tp_hit:
+            exit_fee = qty * tp_px * (maker_fee_bps / 10_000.0)
+            realized = float(side) * qty * (tp_px - avg_px) - cycle_fees - exit_fee
+            if cycle_regime == "RANGE_CHOP":
+                n_range_tp += 1
+            closed = True
+        elif ttl_hit or i == n - 1:
+            ex_px = float(c[i])
+            exit_fee = qty * ex_px * ((taker_fee_bps + 0.5 * spread_bps) / 10_000.0)
+            realized = float(side) * qty * (ex_px - avg_px) - cycle_fees - exit_fee
+            closed = True
+
+        if closed:
+            n_cycles += 1
+            total_pnl += realized
+            if cycle_regime == "RANGE_CHOP":
+                range_pnl += realized
+            else:
+                trend_shock_pnl += realized
+            if realized >= 0.0:
+                gross_wins += realized
+            else:
+                gross_losses += abs(realized)
+            equity += realized
+            if equity > peak_eq:
+                peak_eq = equity
+            max_dd = max(max_dd, peak_eq - equity)
+            side = 0
+            qty = 0.0
+            avg_px = 0.0
+            next_level = 0
+
+    pf = (gross_wins / gross_losses) if gross_losses > 1e-9 else (10.0 if gross_wins > 0 else 0.0)
+    v1_max_dd = float(v1_ref.get("baseline_max_dd_vst") or 0.0)
+    dd_red_pct = ((max_dd - v1_max_dd) / max(v1_max_dd, 1e-6) * 100.0) if v1_max_dd > 0.0 else 0.0
+    v1_tp = int(v1_ref.get("baseline_total_tp_fills") or 0)
+    range_ret_pct = min(100.0, 100.0 * n_range_tp / max(1, v1_tp)) if v1_tp > 0 else 100.0
+    return {
+        "available": True,
+        "version": "XRP_DYNDCA_V3_MIRROR_POSTONLY",
+        "n_cycles": int(n_cycles),
+        "v3_total_pnl_vst": round(total_pnl, 2),
+        "v3_range_pnl_vst": round(range_pnl, 2),
+        "v3_trend_shock_pnl_vst": round(trend_shock_pnl, 2),
+        "v3_pf": round(pf, 3),
+        "v3_max_dd_vst": round(max_dd, 2),
+        "v3_worst_upnl_vst": round(worst_upnl, 2),
+        "v1_base_net_pnl_vst": float(v1_ref.get("base_net_pnl_vst") or 0.0),
+        "v1_base_max_dd_vst": v1_max_dd,
+        "max_dd_change_vs_v1_pct": round(dd_red_pct, 2),
+        "range_rev_retention_pct": round(range_ret_pct, 2),
+        "passes_ag09_xrp": bool(total_pnl > 0.0 and dd_red_pct <= -50.0 and range_ret_pct >= 80.0),
+    }
+
+
 # V3 arena isolation and checkpoint primitives. Real model execution must be
 # explicitly wired by a caller; no provider calls are made by these classes.
 import asyncio

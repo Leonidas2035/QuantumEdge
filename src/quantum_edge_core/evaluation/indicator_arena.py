@@ -2249,6 +2249,404 @@ def build_llm_dataset_factory_v3(
     }
 
 
+def compute_weighted_huber_loss(
+    y_true: Sequence[float] | np.ndarray,
+    y_pred: Sequence[float] | np.ndarray,
+    sample_weight: Sequence[float] | np.ndarray | None = None,
+    *,
+    delta: float = 1.5,
+) -> float:
+    """Weighted Huber loss for ``y_net_r`` regression, normalized so ``sum(w) == N_eff``."""
+    yt = np.asarray(y_true, dtype=np.float64)
+    yp = np.asarray(y_pred, dtype=np.float64)
+    if yt.size == 0:
+        return 0.0
+    err = np.abs(yt - yp)
+    d = max(float(delta), 1e-6)
+    loss = np.where(err <= d, 0.5 * err * err, d * (err - 0.5 * d))
+    if sample_weight is None:
+        return float(np.mean(loss))
+    w = np.asarray(sample_weight, dtype=np.float64)
+    w = np.maximum(w, 0.0)
+    w_sum = float(np.sum(w))
+    if w_sum <= 1e-12:
+        return float(np.mean(loss))
+    # Normalize weights so sum(w) == N_eff = (sum w)^2 / sum(w^2)
+    w_sq = float(np.sum(w * w))
+    n_eff = (w_sum * w_sum) / max(w_sq, 1e-12)
+    w_norm = w * (n_eff / w_sum)
+    return float(np.sum(w_norm * loss) / max(float(np.sum(w_norm)), 1e-12))
+
+
+def compute_trade_and_calendar_sharpe(
+    net_r: Sequence[float] | np.ndarray,
+    t0_ms: Sequence[int] | np.ndarray | None = None,
+) -> dict[str, float]:
+    """Audit Upgrade 3: Report BOTH per-trade Sharpe (``trade_SR``) and 365d calendar Sharpe (``calendar_SR``)."""
+    r = np.asarray(net_r, dtype=np.float64)
+    r = r[np.isfinite(r)]
+    if r.size < 2:
+        return {"trade_SR": 0.0, "calendar_SR": 0.0, "n_trades": int(r.size), "n_days": 0}
+    std_t = float(np.std(r, ddof=1))
+    trade_sr = float(np.mean(r) / std_t) if std_t > 1e-12 else 0.0
+
+    if t0_ms is not None and len(t0_ms) == len(net_r):
+        ts = np.asarray(t0_ms, dtype=np.int64)
+        day_buckets = ts // 86_400_000
+        d_min = int(np.min(day_buckets))
+        d_max = int(np.max(day_buckets))
+        n_days = max(1, d_max - d_min + 1)
+        daily = np.zeros(n_days, dtype=np.float64)
+        for d_b, rv in zip(day_buckets, np.asarray(net_r, dtype=np.float64)):
+            if np.isfinite(rv):
+                daily[int(d_b - d_min)] += float(rv)
+        std_d = float(np.std(daily, ddof=1)) if n_days >= 2 else 0.0
+        cal_sr = float((np.mean(daily) / std_d) * math.sqrt(365.0)) if std_d > 1e-12 else 0.0
+        return {
+            "trade_SR": round(trade_sr, 4),
+            "calendar_SR": round(cal_sr, 4),
+            "n_trades": int(r.size),
+            "n_days": int(n_days),
+        }
+    return {
+        "trade_SR": round(trade_sr, 4),
+        "calendar_SR": round(trade_sr * math.sqrt(min(float(r.size), 365.0)), 4),
+        "n_trades": int(r.size),
+        "n_days": int(r.size),
+    }
+
+
+def evaluate_ag05_cmda_consistency(
+    fold_cmda_values: Sequence[float],
+    *,
+    n_test_ratio: float | None = None,
+    independent_oos_paths: bool = False,
+    min_pos_fold_pct: float = 80.0,
+    min_t_stat: float = 2.0,
+    min_mean_cmda: float = 0.0015,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Audit Upgrade 2 (Nadeau–Bengio corrected AG-05): rejects 1-week spikes & overlapping CPCV SE inflation.
+
+    When ``independent_oos_paths=False``, applies Nadeau–Bengio variance correction:
+      ``Var_NB = (1/K + n_test / n_train) * s^2``
+    where default ``n_test / n_train = 2/4 = 0.50`` for ``CPCV(6, 2)`` (strictly tighter than naive ``s/sqrt(K)``).
+    When ``independent_oos_paths=True``, treats inputs as disjoint OOS paths (``n_test_ratio = 0.0``).
+    """
+    arr = np.asarray(fold_cmda_values, dtype=np.float64)
+    if arr.size < 5 or not np.isfinite(arr).all():
+        raise ValueError("Need >= 5 finite CPCV fold cMDA values")
+
+    k_folds = int(arr.size)
+    mean_v = float(np.mean(arr))
+    s_std = float(np.std(arr, ddof=1))
+    s_var = s_std * s_std
+
+    se_naive = s_std / math.sqrt(k_folds)
+    t_naive = mean_v / max(se_naive, 1e-12)
+
+    if independent_oos_paths:
+        ratio = 0.0
+    else:
+        ratio = 0.50 if n_test_ratio is None else max(0.0, float(n_test_ratio))
+    var_nb = ((1.0 / float(k_folds)) + ratio) * s_var
+    se_nb = math.sqrt(max(var_nb, 0.0))
+    t_corrected = mean_v / max(se_nb, 1e-12)
+
+    pos_pct = float(np.mean(arr > 0.0) * 100.0)
+    try:
+        from scipy import stats as _scipy_stats
+
+        if np.allclose(arr, 0.0):
+            p_wilc = 1.0
+        else:
+            _, p_wilc_raw = _scipy_stats.wilcoxon(arr, alternative="greater", zero_method="wilcox")
+            p_wilc = float(p_wilc_raw)
+    except Exception:
+        # Exact normal-approx one-sided p-value fallback
+        p_wilc = float(1.0 - _norm_cdf(t_corrected))
+
+    passed = bool(
+        pos_pct >= float(min_pos_fold_pct)
+        and t_corrected >= float(min_t_stat)
+        and mean_v > float(min_mean_cmda)
+        and p_wilc < float(alpha)
+    )
+    return {
+        "k_folds": k_folds,
+        "mean_cmda": round(mean_v, 6),
+        "std_cmda": round(s_std, 6),
+        "pos_fold_pct": round(pos_pct, 2),
+        "t_stat_naive": round(t_naive, 4),
+        "t_stat_corrected": round(t_corrected, 4),
+        "nadeau_bengio_ratio": round(ratio, 4),
+        "p_wilcoxon": round(p_wilc, 6),
+        "passed": passed,
+    }
+
+
+def evaluate_ag08_selective_calibration(
+    y_binary: Sequence[int] | np.ndarray,
+    p_beta: Sequence[float] | np.ndarray,
+    net_r: Sequence[float] | np.ndarray,
+    *,
+    max_aece_10: float = 0.05,
+    min_top25_ev_lift_r: float = 0.15,
+    min_rank_ic: float = 0.05,
+    min_selective_bss: float = 0.02,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Arena v3.5 AG-08 Selective Calibration gate (realizable at crypto SNR AUC ~ 0.55–0.58)."""
+    y = np.asarray(y_binary, dtype=np.float64)
+    p = np.clip(np.asarray(p_beta, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    r = np.asarray(net_r, dtype=np.float64)
+    n = int(min(y.size, p.size, r.size))
+    if n < 20:
+        return {
+            "n_samples": n,
+            "passed": False,
+            "reason": "INSUFFICIENT_SAMPLES",
+        }
+    y, p, r = y[:n], p[:n], r[:n]
+
+    # 1) AECE_10 (Adaptive Equal-Mass 10-bin ECE)
+    order = np.argsort(p)
+    bins = np.array_split(order, 10)
+    aece = 0.0
+    for b_idx in bins:
+        if b_idx.size == 0:
+            continue
+        aece += (b_idx.size / float(n)) * abs(float(np.mean(p[b_idx])) - float(np.mean(y[b_idx])))
+
+    # 2) Global LogLoss vs Base-Rate LogLoss & Global BSS
+    base_rate = float(np.clip(np.mean(y), 1e-6, 1.0 - 1e-6))
+    ll_model = float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p)))
+    ll_base = float(-(base_rate * math.log(base_rate) + (1.0 - base_rate) * math.log(1.0 - base_rate)))
+    brier_model = float(np.mean((p - y) ** 2))
+    brier_base = float(np.mean((base_rate - y) ** 2))
+    bss_global = 1.0 - (brier_model / max(brier_base, 1e-12))
+
+    # 3) Top-25% EV Lift (Net R) & Selective BSS on p >= Q_75
+    q75 = float(np.quantile(p, 0.75))
+    top_mask = p >= q75
+    if int(np.sum(top_mask)) < 5:
+        top_mask = np.zeros(n, dtype=bool)
+        top_mask[order[-max(5, n // 4) :]] = True
+    ev_all_r = float(np.mean(r))
+    ev_top25_r = float(np.mean(r[top_mask]))
+    top25_ev_lift_r = ev_top25_r - ev_all_r
+
+    brier_top_model = float(np.mean((p[top_mask] - y[top_mask]) ** 2))
+    brier_top_base = float(np.mean((base_rate - y[top_mask]) ** 2))
+    selective_bss = 1.0 - (brier_top_model / max(brier_top_base, 1e-12))
+
+    # 4) Spearman Rank IC(p_Beta, net_r) and one-sided p-value
+    rank_ic = float(spearman_corr(p, r))
+    if abs(rank_ic) >= 1.0 - 1e-12:
+        p_ic = 0.0 if rank_ic > 0 else 1.0
+    else:
+        t_ic = rank_ic * math.sqrt(max(n - 2, 1) / max(1.0 - rank_ic * rank_ic, 1e-12))
+        p_ic = float(1.0 - _norm_cdf(t_ic))
+
+    passed = bool(
+        aece <= float(max_aece_10)
+        and ll_model < ll_base
+        and bss_global > 0.0
+        and top25_ev_lift_r >= float(min_top25_ev_lift_r)
+        and rank_ic >= float(min_rank_ic)
+        and p_ic < float(alpha)
+        and selective_bss >= float(min_selective_bss)
+    )
+    return {
+        "n_samples": n,
+        "aece_10": round(aece, 5),
+        "log_loss": round(ll_model, 5),
+        "base_rate_log_loss": round(ll_base, 5),
+        "bss_global": round(bss_global, 5),
+        "ev_all_r": round(ev_all_r, 4),
+        "ev_top25_r": round(ev_top25_r, 4),
+        "top25_ev_lift_r": round(top25_ev_lift_r, 4),
+        "rank_ic": round(rank_ic, 4),
+        "rank_ic_p_value": round(p_ic, 6),
+        "selective_bss_q75": round(selective_bss, 5),
+        "passed": passed,
+    }
+
+
+def evaluate_high_risk_sub_arena(
+    weekly_returns_r: Sequence[float] | np.ndarray,
+    weekly_realized_vol: Sequence[float] | np.ndarray,
+    weekly_active_trades: Sequence[int] | np.ndarray,
+    trade_returns_r: Sequence[float] | np.ndarray,
+    *,
+    weekly_returns_r_2x_spread: Sequence[float] | np.ndarray | None = None,
+    cross_liquidations: int = 0,
+    min_participation_pct: float = 60.0,
+    min_ccr: float = 0.25,
+    min_tail_2r_pct: float = 35.0,
+    alpha_vs_cash: float = 0.05,
+    n_bootstrap: int = 500,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """High-Risk & Active-Alpha Sub-Arena (ODT Sec 3.5 & 6.3).
+
+    Disqualifies Always-Flat / low-participation portfolios (``Part%_Top20 < 60%``),
+    scores Crisis Capture Ratio (CCR), bootstrap p-value vs Always-Flat (Cash),
+    2x spread/slippage stress survival, 1m flash-spike survival (``cross_liquidations == 0``),
+    and positive right-tail share ``Tail>=2R >= 35%``.
+    """
+    w_r = np.asarray(weekly_returns_r, dtype=np.float64)
+    w_v = np.asarray(weekly_realized_vol, dtype=np.float64)
+    w_n = np.asarray(weekly_active_trades, dtype=np.int64)
+    t_r = np.asarray(trade_returns_r, dtype=np.float64)
+
+    n_weeks = int(min(w_r.size, w_v.size, w_n.size))
+    if n_weeks < 5:
+        return {"n_weeks": n_weeks, "disqualified": True, "passed": False, "reason": "INSUFFICIENT_WEEKS"}
+    w_r, w_v, w_n = w_r[:n_weeks], w_v[:n_weeks], w_n[:n_weeks]
+
+    q80 = float(np.quantile(w_v, 0.80))
+    top_mask = w_v >= q80
+    if int(np.sum(top_mask)) == 0:
+        top_mask[int(np.argmax(w_v))] = True
+
+    n_top = int(np.sum(top_mask))
+    part_top20_pct = float(np.mean(w_n[top_mask] > 0) * 100.0)
+    crisis_r = w_r[top_mask]
+    crisis_sum_r = float(np.sum(crisis_r))
+    # Crisis Capture Ratio: sum of crisis R normalized by sum of crisis |R| + 1e-9 (or volatility-scaled return)
+    crisis_std = float(np.std(crisis_r, ddof=1)) if crisis_r.size >= 2 else max(abs(crisis_sum_r), 1.0)
+    ccr = float(np.mean(crisis_r) / max(crisis_std, 1e-6))
+
+    # Block-bootstrap one-sided p-value vs Always-Flat (Cash = 0.0)
+    rng = np.random.default_rng(int(seed))
+    if part_top20_pct <= 0.0 or crisis_r.size == 0:
+        p_vs_cash = 1.0
+    else:
+        boot_means = np.empty(max(50, int(n_bootstrap)), dtype=np.float64)
+        for b in range(len(boot_means)):
+            idx = rng.integers(0, crisis_r.size, size=crisis_r.size)
+            boot_means[b] = float(np.mean(crisis_r[idx]))
+        p_vs_cash = float(np.mean(boot_means <= 0.0))
+
+    # 2x spread stress check
+    if weekly_returns_r_2x_spread is not None:
+        w_r_2x = np.asarray(weekly_returns_r_2x_spread, dtype=np.float64)[:n_weeks]
+        crisis_sum_r_2x = float(np.sum(w_r_2x[top_mask]))
+    else:
+        # Conservative stress deduction: -0.05R per active trade in crisis weeks
+        crisis_sum_r_2x = float(np.sum(crisis_r - 0.05 * w_n[top_mask]))
+
+    # Crisis Sortino & Full Calmar
+    downside = crisis_r[crisis_r < 0.0]
+    down_std = float(np.sqrt(np.mean(downside * downside))) if downside.size > 0 else 0.0
+    crisis_sortino = float(np.mean(crisis_r) / down_std) if down_std > 1e-9 else (10.0 if crisis_sum_r > 0 else 0.0)
+
+    eq = np.cumsum(w_r)
+    dd = eq - np.maximum.accumulate(np.maximum(eq, 0.0))
+    full_max_dd_r = float(np.min(dd)) if dd.size > 0 else 0.0
+    full_calmar = float(np.sum(w_r) / max(abs(full_max_dd_r), 1e-6)) if np.sum(w_r) != 0 else 0.0
+
+    # Tail >= 2R share among winning trades (or all trades if wins exist)
+    wins = t_r[t_r > 0.0]
+    tail_2r_pct = float(np.mean(wins >= 2.0) * 100.0) if wins.size > 0 else 0.0
+
+    disqualified = part_top20_pct < float(min_participation_pct)
+    passed = bool(
+        (not disqualified)
+        and ccr >= float(min_ccr)
+        and p_vs_cash < float(alpha_vs_cash)
+        and tail_2r_pct >= float(min_tail_2r_pct)
+        and crisis_sum_r_2x > 0.0
+        and int(cross_liquidations) == 0
+    )
+    return {
+        "n_weeks": n_weeks,
+        "n_top20_weeks": n_top,
+        "part_top20_pct": round(part_top20_pct, 2),
+        "disqualified": disqualified,
+        "crisis_sum_r": round(crisis_sum_r, 4),
+        "crisis_sum_r_2x_spread": round(crisis_sum_r_2x, 4),
+        "ccr": round(ccr, 4),
+        "p_vs_cash": round(p_vs_cash, 6),
+        "crisis_sortino": round(crisis_sortino, 4),
+        "full_calmar": round(full_calmar, 4),
+        "full_max_dd_r": round(full_max_dd_r, 4),
+        "tail_ge_2r_pct": round(tail_2r_pct, 2),
+        "cross_liquidations": int(cross_liquidations),
+        "passed": passed,
+    }
+
+
+def evaluate_4y_lorco_and_walk_forward(
+    net_r_by_epoch: Mapping[str, Sequence[float] | np.ndarray],
+    *,
+    min_pf_r: float = 1.05,
+    min_passing_epochs: int = 3,
+    max_bear_dd_r: float = -12.0,
+) -> dict[str, Any]:
+    """4-year Expanding Walk-Forward (E1->E2, E1..2->E3, E1..3->E4) + LORCO survival gate (AG-07)."""
+    epoch_order = (
+        "E1_2022_BEAR",
+        "E2_2023_RECOVERY",
+        "E3_2024_ETF_HALVING",
+        "E4_2025_2026_INSTITUTIONAL",
+    )
+    epoch_metrics: dict[str, dict[str, Any]] = {}
+    passing_epochs = 0
+    post_etf_passing = False
+
+    for ep in epoch_order:
+        arr = np.asarray(net_r_by_epoch.get(ep, []), dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        pf_r = _safe_profit_factor(arr)
+        max_dd_r = _safe_max_dd_r(arr)
+        sum_r = float(np.sum(arr)) if arr.size > 0 else 0.0
+        ep_ok = bool(arr.size > 0 and pf_r >= float(min_pf_r))
+        if ep_ok:
+            passing_epochs += 1
+            if ep in ("E3_2024_ETF_HALVING", "E4_2025_2026_INSTITUTIONAL"):
+                post_etf_passing = True
+        epoch_metrics[ep] = {
+            "n_trades": int(arr.size),
+            "sum_r": round(sum_r, 4),
+            "ev_r": round(float(np.mean(arr)) if arr.size > 0 else 0.0, 4),
+            "pf_r": round(pf_r, 4),
+            "max_dd_r": round(max_dd_r, 4),
+            "passes_pf": ep_ok,
+        }
+
+    # Expanding Walk-Forward pairs
+    wf_steps: list[dict[str, Any]] = []
+    for k in range(1, len(epoch_order)):
+        train_eps = epoch_order[:k]
+        test_ep = epoch_order[k]
+        train_arr = np.concatenate([np.asarray(net_r_by_epoch.get(e, []), dtype=np.float64) for e in train_eps])
+        test_arr = np.asarray(net_r_by_epoch.get(test_ep, []), dtype=np.float64)
+        wf_steps.append(
+            {
+                "train_epochs": list(train_eps),
+                "test_epoch": test_ep,
+                "train_pf_r": round(_safe_profit_factor(train_arr), 4),
+                "test_pf_r": round(_safe_profit_factor(test_arr), 4),
+                "test_sum_r": round(float(np.sum(test_arr)) if test_arr.size else 0.0, 4),
+            }
+        )
+
+    bear_dd = float(epoch_metrics["E1_2022_BEAR"]["max_dd_r"])
+    bear_dd_ok = bear_dd > float(max_bear_dd_r)
+    passed = bool(passing_epochs >= int(min_passing_epochs) and post_etf_passing and bear_dd_ok)
+    return {
+        "epochs": epoch_metrics,
+        "walk_forward_steps": wf_steps,
+        "passing_epochs": int(passing_epochs),
+        "post_etf_passing": post_etf_passing,
+        "bear_2022_max_dd_r": round(bear_dd, 4),
+        "bear_dd_ok": bear_dd_ok,
+        "passed": passed,
+    }
+
+
 __all__ = [
     "ArenaV3FeatureScorecard",
     "BetaAbmCalibrator",
@@ -2262,9 +2660,15 @@ __all__ = [
     "classify_4way_regime",
     "compute_ic_and_halflife",
     "compute_sample_uniqueness_weights",
+    "compute_trade_and_calendar_sharpe",
+    "compute_weighted_huber_loss",
     "deflated_sharpe_ratio",
+    "evaluate_4y_lorco_and_walk_forward",
+    "evaluate_ag05_cmda_consistency",
+    "evaluate_ag08_selective_calibration",
     "evaluate_calibrators_on_blind",
     "evaluate_dual_venue_signal_returns",
+    "evaluate_high_risk_sub_arena",
     "evaluate_regime_stability_and_btc_ablation",
     "evaluate_risk_veto_utility",
     "evaluate_strategy_firewall",
