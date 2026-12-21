@@ -318,13 +318,74 @@ def _session_model_fields(args: argparse.Namespace, local_model: str | None = No
     }
 
 
+def poll_local_llm_metrics(
+    urls: Sequence[str] = ("http://127.0.0.1:8081", "http://127.0.0.1:8082"),
+    *,
+    timeout_sec: float = 1.5,
+    transport: Any | None = None,
+) -> dict[str, Any]:
+    """Read-only best-effort /metrics (or /health fallback) poll of local llama-server endpoints."""
+    import httpx
+
+    out: dict[str, Any] = {}
+    tot_prompt_tok = 0.0
+    tot_pred_tok = 0.0
+    try:
+        with httpx.Client(transport=transport, timeout=max(0.2, float(timeout_sec))) as cli:
+            for base in urls:
+                b = str(base).rstrip("/")
+                entry: dict[str, Any] = {"status": "UNAVAILABLE"}
+                try:
+                    r = cli.get(f"{b}/metrics")
+                    if r.status_code == 200 and r.text:
+                        entry["status"] = "OK_METRICS"
+                        for raw_l in r.text.splitlines():
+                            line = raw_l.strip()
+                            if not line or line.startswith("#"):
+                                continue
+                            parts = line.split()
+                            if len(parts) < 2:
+                                continue
+                            metric_k, metric_v = parts[0], parts[1]
+                            try:
+                                fv = float(metric_v)
+                            except ValueError:
+                                continue
+                            if "prompt_tokens_total" in metric_k:
+                                entry["prompt_tokens_total"] = int(fv)
+                                tot_prompt_tok += fv
+                            elif "tokens_predicted_total" in metric_k:
+                                entry["tokens_predicted_total"] = int(fv)
+                                tot_pred_tok += fv
+                            elif "requests_processing" in metric_k:
+                                entry["requests_processing"] = int(fv)
+                        out[b] = entry
+                        continue
+                except Exception:
+                    pass
+                try:
+                    rh = cli.get(f"{b}/health")
+                    if rh.status_code == 200:
+                        entry["status"] = "OK_HEALTH"
+                except Exception:
+                    pass
+                out[b] = entry
+    except Exception:
+        pass
+    return {
+        "endpoints": out,
+        "total_prompt_tokens": int(tot_prompt_tok),
+        "total_predicted_tokens": int(tot_pred_tok),
+    }
+
+
 def _render_session_report(summary: dict[str, Any]) -> str:
     u = summary.get("usage_summary") or {}
     api = summary.get("api_stats") or {}
     cycles = summary.get("cycles") or []
     errors = summary.get("errors") or []
     watcher_actions = summary.get("watcher_actions") or []
-    be_moves = sum(1 for a in watcher_actions if "MOVED_BE_SL" in str(a))
+    be_moves = sum(1 for a in watcher_actions if ("MOVED_BE_SL" in str(a) or "WATCHER_BE_" in str(a)))
     trades_submitted = sum(
         1
         for c in cycles
@@ -381,6 +442,12 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"NET_PNL_VST={net_pnl}",
         f"SCOPED_REALIZED_PNL_VST={summary.get('scoped_realized_pnl_vst')}",
         f"ACCOUNT_EQUITY_DELTA_VST={summary.get('account_equity_delta_vst')}",
+        f"REALIZED_TRADE_PNL_VST={(summary.get('income_reconciliation') or {}).get('realized_trade_pnl_vst')}",
+        f"FUNDING_NET_VST={(summary.get('income_reconciliation') or {}).get('funding_net_vst')}",
+        f"FEES_VST={(summary.get('income_reconciliation') or {}).get('fees_vst')}",
+        f"FOREIGN_ACCOUNT_DRIFT_VST={(summary.get('income_reconciliation') or {}).get('foreign_account_drift_vst')}",
+        f"LOCAL_LLM_PROMPT_TOKENS={(summary.get('local_llm_telemetry') or {}).get('total_prompt_tokens', 0)}",
+        f"LOCAL_LLM_PREDICTED_TOKENS={(summary.get('local_llm_telemetry') or {}).get('total_predicted_tokens', 0)}",
         f"CYCLES_COMPLETED={summary.get('cycles_count', len(cycles))}",
         f"CYCLE_ERRORS={summary.get('cycle_errors_count', len(errors))}",
         f"TRADES_SUBMITTED={trades_submitted}",
@@ -1288,11 +1355,16 @@ async def run_persistent_session(
         hourly_strategist=hourly_strategist,
         cpu_llm_lock=shared_cpu_llm_lock,
         allocated_budget_vst=getattr(args, "allocated_budget_vst", None),
+        entry_mechanics=str(getattr(args, "entry_mechanics", "single") or "single"),
+        cli_max_risk_vst=getattr(args, "max_risk_vst", None),
+        portfolio_heat_cap_r=float(getattr(args, "portfolio_heat_cap_r", 1.8) or 1.8),
+        cli_limit_runaway_bps=limit_runaway_bps,
     ) if policy_port else None
     watcher.event_sink = _handle_bridge_event
     if policy_bridge is not None:
         watcher.trading_journal = policy_bridge.journal
         watcher.on_exchange_close = policy_bridge.record_exchange_close
+        policy_bridge.emit_effective_risk_config()
 
     replay_arg = getattr(args, "record_replay", None)
     replay_recorder: MarketSnapshotRecorder | None = None
@@ -2189,6 +2261,28 @@ async def run_persistent_session(
         api_snap=final_api_stats,
         finished=finished_utc,
     )
+    if not dry_run:
+        try:
+            from quantum_edge_core.execution.bingx_vst_adapter import reconcile_vst_income_breakdown
+
+            since_ms_inc = int(datetime.fromisoformat(session_started_utc).timestamp() * 1000)
+            eq_delta = (
+                float(end_equity_vst) - float(start_equity_vst)
+                if (end_equity_vst is not None and start_equity_vst is not None)
+                else None
+            )
+            summary["income_reconciliation"] = await asyncio.to_thread(
+                reconcile_vst_income_breakdown,
+                ex_client,
+                symbols,
+                since_ms=since_ms_inc,
+                account_equity_delta_vst=eq_delta,
+            )
+        except Exception as inc_exc:
+            summary["income_reconciliation"] = {"errors": [f"{type(inc_exc).__name__}:{inc_exc}"]}
+    if director_mode == "external-tui" and not dry_run:
+        with contextlib.suppress(Exception):
+            summary["local_llm_telemetry"] = await asyncio.to_thread(poll_local_llm_metrics)
     summary["ram_summary_path"] = str(ram_path)
     summary["latest_session_ram_path"] = str(latest_session_path)
     summary["replay_path"] = str(replay_recorder.path) if replay_recorder is not None else None
@@ -2376,6 +2470,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit-order-ttl-min", type=float, default=None, help="Cancel unfilled entry LIMIT orders older than N minutes (default: 20.0, 0=disabled)")
     parser.add_argument("--stale-limit-hard-ttl-sec", type=float, default=7200.0, help="Emergency hard-TTL in seconds for managed resting LIMIT orders (default: 7200.0)")
     parser.add_argument("--limit-runaway-bps", type=float, default=45.0, help="Price runaway threshold in bps from resting LIMIT order triggering wakeup/escalation (default: 45.0)")
+    parser.add_argument("--entry-mechanics", choices=("single", "ladder_60_25_15", "ladder_70_20_10"), default="single", help="Entry execution mechanic (default: single)")
+    parser.add_argument("--portfolio-heat-cap-r", type=float, default=1.8, help="Max correlated same-side portfolio heat in R multiples (default: 1.8)")
     parser.add_argument("--no-new-entries-before-end-min", type=float, default=30.0, help="Block new opening entries within N minutes before session end (default: 30.0, supports 6h-30d sessions)")
     parser.add_argument("--enable-stepped-profit", action="store_true", default=False, help="Enable stepped partial TP (+0.7R) and SL trailing in watcher")
     parser.add_argument("--no-breakeven-sl", dest="enable_breakeven_sl", action="store_false", default=True, help="Disable deterministic breakeven SL move in watcher")

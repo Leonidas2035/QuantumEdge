@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -30,6 +31,7 @@ from quantum_edge_core.execution.bingx_vst_adapter import (
     cancel_vst_order_by_id,
     is_vst_sandbox_client,
 )
+from quantum_edge_core.execution.venue_profile import VenueProfile
 from quantum_edge_core.execution.harness_bridge import PaperExchangeClient
 from quantum_edge_core.execution.market_context_serializer import MarketContextSerializer
 from quantum_edge_core.execution.order_ledger import OrderThesisState
@@ -445,6 +447,272 @@ class LocalCpuRiskCritic:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class LadderStepPlan:
+    step_index: int
+    weight: float
+    price: float
+    qty: float
+    notional_vst: float
+
+
+@dataclass(frozen=True, slots=True)
+class LadderOrderBundle:
+    symbol: str
+    side: Literal["LONG", "SHORT"]
+    weights: tuple[float, float, float]
+    steps: tuple[LadderStepPlan, ...]
+    shared_sl_price: float
+    struct_tp_price: float
+    weighted_avg_entry: float
+    total_qty: float
+    total_notional_vst: float
+    safe_leverage: int
+    worst_sl_loss_vst: float
+
+
+def resolve_effective_risk_budget_vst(
+    *,
+    allocated_budget_vst: float = 10_000.0,
+    pair_budget_vst: float | None = None,
+    cli_max_risk_vst: float | None = None,
+    env_max_risk_vst: float | None = None,
+    default_max_risk_vst: float = 50.0,
+    hard_cap_pct: float = 0.02,
+    conviction_6: float = 0.65,
+    har_vol_bps: float = 45.0,
+    target_vol_bps: float = 45.0,
+    current_dd_pct: float = 0.0,
+    cppi_floor_dd: float = 0.15,
+    is_asia_open: bool = False,
+    asia_open_mult: float = 0.85,
+) -> dict[str, float]:
+    """Explicit priority hierarchy: Hard Safety Cap > Explicit CLI > Env > Default + VolTarget + CPPI.
+
+    Hard Safety Cap = ``hard_cap_pct`` (default 2.0%) of ``allocated_budget_vst`` (e.g. $200 on $10,000).
+    """
+    cap_basis = float(allocated_budget_vst) if float(allocated_budget_vst) > 0.0 else float(pair_budget_vst or 10_000.0)
+    hard_cap = max(10.0, cap_basis * float(hard_cap_pct))
+    if cli_max_risk_vst is not None and float(cli_max_risk_vst) > 0.0:
+        base_r = min(hard_cap, float(cli_max_risk_vst))
+        source = "CLI"
+    elif env_max_risk_vst is not None and float(env_max_risk_vst) > 0.0:
+        base_r = min(hard_cap, float(env_max_risk_vst))
+        source = "ENV"
+    else:
+        base_r = min(hard_cap, float(default_max_risk_vst))
+        source = "DEFAULT"
+
+    vol_scalar = max(0.60, min(1.30, float(target_vol_bps) / max(float(har_vol_bps), 15.0)))
+    conv_mult = 0.75 + 0.50 * max(0.0, min(1.0, float(conviction_6)))
+    cppi_cushion = max(0.0, 1.0 - max(0.0, float(current_dd_pct)) / max(float(cppi_floor_dd), 1e-6))
+    sess_mult = min(1.0, max(0.10, float(asia_open_mult))) if is_asia_open else 1.0
+    eff_r = min(hard_cap, base_r * vol_scalar * conv_mult * cppi_cushion * sess_mult)
+    return {
+        "hard_cap_vst": round(hard_cap, 2),
+        "base_r_vst": round(base_r, 2),
+        "vol_scalar": round(vol_scalar, 3),
+        "conv_mult": round(conv_mult, 3),
+        "cppi_cushion": round(cppi_cushion, 3),
+        "sess_mult": round(sess_mult, 2),
+        "effective_1r_vst": round(eff_r, 2),
+        "source": source,
+    }
+
+
+def apply_directional_portfolio_heat_cap(
+    *,
+    requested_risk_vst: float,
+    base_r_vst: float,
+    open_same_side_risk_vst: float,
+    min_risk_vst: float = 12.0,
+    heat_cap_r: float = 1.8,
+) -> dict[str, Any]:
+    """Enforce correlated Net Directional Portfolio Heat Cap across same-side positions & resting entries."""
+    cap_r = max(0.5, min(2.0, float(heat_cap_r)))
+    max_heat_vst = cap_r * max(0.0, float(base_r_vst))
+    used_vst = max(0.0, float(open_same_side_risk_vst))
+    remaining_heat = max(0.0, max_heat_vst - used_vst)
+    req_r = max(0.0, float(requested_risk_vst))
+    if remaining_heat < float(min_risk_vst):
+        return {
+            "vetoed": True,
+            "code": "PORTFOLIO_HEAT_CAP_EXCEEDED",
+            "effective_1r_vst": 0.0,
+            "remaining_heat_vst": round(remaining_heat, 2),
+            "max_heat_vst": round(max_heat_vst, 2),
+            "open_same_side_risk_vst": round(used_vst, 2),
+            "heat_cap_r": round(cap_r, 2),
+            "scaled_down": False,
+        }
+    eff_r = min(req_r, remaining_heat)
+    return {
+        "vetoed": False,
+        "code": None,
+        "effective_1r_vst": round(eff_r, 2),
+        "remaining_heat_vst": round(remaining_heat, 2),
+        "max_heat_vst": round(max_heat_vst, 2),
+        "open_same_side_risk_vst": round(used_vst, 2),
+        "heat_cap_r": round(cap_r, 2),
+        "scaled_down": eff_r + 1e-6 < req_r,
+    }
+
+
+def compute_spread_aware_runaway_floor_bps(
+    *,
+    cli_runaway_bps: float,
+    observed_spread_bps: float,
+    atr_15m_bps: float,
+    spread_mult: float = 1.8,
+    atr_mult: float = 0.75,
+) -> float:
+    """Eliminates false LIMIT_RUNAWAY alerts when VST spread (22-28 bps) exceeds static 15 bps."""
+    return round(
+        max(
+            float(cli_runaway_bps),
+            float(spread_mult) * max(0.0, float(observed_spread_bps)),
+            float(atr_mult) * max(0.0, float(atr_15m_bps)),
+        ),
+        2,
+    )
+
+
+def build_quantized_ladder_bundle(
+    *,
+    venue: VenueProfile,
+    symbol: str,
+    side: Literal["LONG", "SHORT"],
+    ref_price: float,
+    sl_dist_bps: float,
+    effective_1r_vst: float,
+    observed_spread_bps: float,
+    weights: tuple[float, float, float] = (0.60, 0.25, 0.15),
+    offsets_sl_mult: tuple[float, float, float] = (0.0, 0.30, 0.60),
+    tp_r_mult: float = 2.0,
+    max_leverage_cap: int = 50,
+    safety_factor: float = 0.75,
+) -> LadderOrderBundle:
+    """Exact tick/step-quantized 60/25/15% (or 70/20/10%) ladder respecting 1R worst-case SL cap."""
+    if abs(sum(weights) - 1.0) > 1e-6:
+        raise ValueError(f"Ladder weights must sum to 1.0, got {weights}")
+    spec = venue.get_spec(symbol)
+    side_u: Literal["LONG", "SHORT"] = "LONG" if str(side).upper() == "LONG" else "SHORT"
+    d_sign = 1.0 if side_u == "LONG" else -1.0
+    eff_spread = max(float(observed_spread_bps), float(spec.typical_spread_bps))
+    min_tp_r = 1.75 if eff_spread > 10.0 else 1.30
+    eff_tp_r = max(float(tp_r_mult), min_tp_r)
+    tail_buf_bps = 8.0 if venue.is_sandbox else 5.0
+
+    px_round = "FLOOR" if side_u == "LONG" else "CEIL"
+    tp_round = "CEIL" if side_u == "LONG" else "FLOOR"
+    sl_round = "LONG_SL" if side_u == "LONG" else "SHORT_SL"
+
+    step_prices = [
+        float(
+            venue.quantize_price(
+                symbol,
+                float(ref_price) * (1.0 - d_sign * float(m) * (float(sl_dist_bps) / 10_000.0)),
+                rounding_mode=px_round,
+            )
+        )
+        for m in offsets_sl_mult
+    ]
+    sl_px = float(
+        venue.quantize_price(
+            symbol,
+            float(ref_price) * (1.0 - d_sign * (float(sl_dist_bps) / 10_000.0)),
+            rounding_mode=sl_round,
+        )
+    )
+    tp_px = float(
+        venue.quantize_price(
+            symbol,
+            float(ref_price) * (1.0 + d_sign * eff_tp_r * (float(sl_dist_bps) / 10_000.0)),
+            rounding_mode=tp_round,
+        )
+    )
+
+    avg_full = sum(float(w) * float(p) for w, p in zip(weights, step_prices))
+    sl_eff = sl_px * (1.0 - d_sign * (0.5 * eff_spread + tail_buf_bps) / 10_000.0)
+    maker_r = float(venue.maker_fee_bps) / 10_000.0
+    taker_r = float(venue.taker_fee_bps) / 10_000.0
+    loss_per_unit = d_sign * (avg_full - sl_eff) + avg_full * maker_r + sl_eff * taker_r
+    if loss_per_unit <= 0.0:
+        raise ValueError("Invalid bracket geometry: non-positive loss_per_unit")
+
+    raw_q_tot = float(effective_1r_vst) / loss_per_unit
+    step_plans: list[LadderStepPlan] = []
+    for idx, (w, px_i) in enumerate(zip(weights, step_prices), start=1):
+        q_i = float(venue.quantize_qty(symbol, raw_q_tot * float(w)))
+        if q_i <= 0.0:
+            q_i = float(spec.min_qty)
+        step_plans.append(
+            LadderStepPlan(
+                step_index=idx,
+                weight=float(w),
+                price=px_i,
+                qty=q_i,
+                notional_vst=round(q_i * px_i, 4),
+            )
+        )
+
+    tot_qty = sum(s.qty for s in step_plans)
+    tot_not = sum(s.notional_vst for s in step_plans)
+    w_avg = (tot_not / tot_qty) if tot_qty > 0.0 else float(ref_price)
+
+    # Re-evaluate worst-case SL loss on exact quantized quantities; trim step 1 if quantized sum > 1.02 * 1R
+    worst_loss = sum(
+        s.qty * (d_sign * (s.price - sl_eff) + s.price * maker_r + sl_eff * taker_r)
+        for s in step_plans
+    )
+    if worst_loss > float(effective_1r_vst) * 1.02 and len(step_plans) > 0:
+        scale_down = (float(effective_1r_vst) * 1.00) / max(worst_loss, 1e-9)
+        trimmed: list[LadderStepPlan] = []
+        for s in step_plans:
+            q_new = float(venue.quantize_qty(symbol, s.qty * scale_down))
+            trimmed.append(
+                LadderStepPlan(
+                    step_index=s.step_index,
+                    weight=s.weight,
+                    price=s.price,
+                    qty=q_new,
+                    notional_vst=round(q_new * s.price, 4),
+                )
+            )
+        step_plans = [s for s in trimmed if s.qty > 0.0] or trimmed
+        tot_qty = sum(s.qty for s in step_plans)
+        tot_not = sum(s.notional_vst for s in step_plans)
+        w_avg = (tot_not / tot_qty) if tot_qty > 0.0 else float(ref_price)
+        worst_loss = sum(
+            s.qty * (d_sign * (s.price - sl_eff) + s.price * maker_r + sl_eff * taker_r)
+            for s in step_plans
+        )
+
+    sl_frac_avg = abs(w_avg - sl_px) / max(w_avg, 1e-9)
+    safe_lev = int(
+        venue.max_safe_leverage_for_sl(
+            symbol,
+            side_u,
+            sl_frac_avg,
+            safety_factor=float(safety_factor),
+            max_leverage_cap=int(max_leverage_cap),
+        )
+    )
+    return LadderOrderBundle(
+        symbol=symbol.upper(),
+        side=side_u,
+        weights=(float(weights[0]), float(weights[1]), float(weights[2])),
+        steps=tuple(step_plans),
+        shared_sl_price=sl_px,
+        struct_tp_price=tp_px,
+        weighted_avg_entry=round(w_avg, 8),
+        total_qty=round(tot_qty, 8),
+        total_notional_vst=round(tot_not, 4),
+        safe_leverage=max(1, safe_lev),
+        worst_sl_loss_vst=round(worst_loss, 4),
+    )
+
+
 class DaemonPolicyBridgeServer:
     """Serialize director mutations in the same event loop as the watcher."""
 
@@ -482,6 +750,10 @@ class DaemonPolicyBridgeServer:
         flip_flop_cooldown_sec: float = 2700.0,
         symbol_loss_brake_count: int = 2,
         symbol_loss_pause_sec: float = 5400.0,
+        entry_mechanics: str = "single",
+        cli_max_risk_vst: float | None = None,
+        portfolio_heat_cap_r: float = 1.8,
+        cli_limit_runaway_bps: float | None = None,
     ):
         self.port = port
         self.token_file = Path(token_file)
@@ -555,10 +827,22 @@ class DaemonPolicyBridgeServer:
         self.entry_cutoff_active = False
         self.entry_cutoff_reason: str | None = None
         self.wake_reason: str = "INITIAL_BOOT"
+        self.entry_mechanics: str = str(entry_mechanics or "single").strip().lower()
+        if self.entry_mechanics not in ("single", "ladder_60_25_15", "ladder_70_20_10"):
+            self.entry_mechanics = "single"
+        self.cli_max_risk_vst: float | None = (
+            float(cli_max_risk_vst) if (cli_max_risk_vst is not None and float(cli_max_risk_vst) > 0.0) else None
+        )
+        self.portfolio_heat_cap_r: float = max(0.5, min(2.0, float(portfolio_heat_cap_r)))
+        self.cli_limit_runaway_bps: float = float(
+            cli_limit_runaway_bps
+            if cli_limit_runaway_bps is not None
+            else (getattr(watcher, "limit_runaway_bps", 45.0) or 45.0)
+        )
         self.wakeup_schedule: dict[str, Any] = {
             "wake_in_sec": 60.0,
             "on_fill": True,
-            "limit_runaway_bps": min(15.0, float(getattr(watcher, "limit_runaway_bps", 15.0))),
+            "limit_runaway_bps": round(self.cli_limit_runaway_bps, 2),
             "price_triggers": [],
             "reason": "DEFAULT_CYCLE_SLEEP",
             "scheduled_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -876,6 +1160,153 @@ class DaemonPolicyBridgeServer:
             })
         return {"open_positions": pos_out, "open_orders": ord_out}
 
+    def emit_effective_risk_config(self) -> dict[str, Any]:
+        """Emit a single structured EFFECTIVE_RISK_CONFIG event at startup."""
+        guard = self.bridge.executor.risk_guard
+        alloc_b = float(self.allocated_budget_vst or 10_000.0)
+        pair_b = float(getattr(guard.config, "pair_capital_budget_vst", None) or self.budget_envelope.pair_budget_vst or 2000.0)
+        cli_max_r = self.cli_max_risk_vst
+        if cli_max_r is None:
+            cfg_max_r = getattr(guard.config, "max_risk_per_trade_vst", None)
+            cli_max_r = float(cfg_max_r) if (cfg_max_r is not None and float(cfg_max_r) > 0.0) else None
+        env_raw = os.environ.get("QE_MAX_RISK_PER_TRADE_VST")
+        env_max_r = float(env_raw) if (env_raw and env_raw.strip()) else None
+        resolved = resolve_effective_risk_budget_vst(
+            allocated_budget_vst=alloc_b,
+            pair_budget_vst=pair_b,
+            cli_max_risk_vst=cli_max_r,
+            env_max_risk_vst=env_max_r,
+            default_max_risk_vst=50.0,
+        )
+        cfg_payload = {
+            "allocated_budget_vst": round(alloc_b, 2),
+            "hard_cap_vst": resolved["hard_cap_vst"],
+            "base_r_vst": resolved["base_r_vst"],
+            "risk_source": resolved["source"],
+            "max_margin_vst": round(float(getattr(guard.config, "max_margin_vst", 800.0) or 800.0), 2),
+            "pair_capital_budget_vst": round(pair_b, 2),
+            "portfolio_heat_cap_r": round(self.portfolio_heat_cap_r, 2),
+            "entry_mechanics": self.entry_mechanics,
+            "runaway_floor_policy": {
+                "cli_runaway_bps": round(self.cli_limit_runaway_bps, 2),
+                "spread_mult": 1.8,
+                "atr_mult": 0.75,
+            },
+        }
+        if self.event_sink is not None:
+            try:
+                self.event_sink("EFFECTIVE_RISK_CONFIG", cfg_payload)
+            except Exception:
+                pass
+        print(f"EFFECTIVE_RISK_CONFIG {json.dumps(cfg_payload, sort_keys=True)}", flush=True)
+        return cfg_payload
+
+    def _effective_runaway_floor_bps(self, symbol: str | None = None) -> float:
+        """Compute spread- and ATR-aware LIMIT_RUNAWAY floor in bps (never shrinks to static 15 bps)."""
+        max_spread = 0.0
+        max_atr = 0.0
+        bundle = self._bundle
+        if bundle is not None and isinstance(getattr(bundle, "contexts_by_symbol", None), Mapping):
+            syms = [symbol.upper()] if symbol else sorted(self.allowed_symbols)
+            for s in syms:
+                ctx = bundle.contexts_by_symbol.get(s)
+                if not isinstance(ctx, Mapping):
+                    continue
+                sp = float((ctx.get("market_snapshot") or {}).get("spread_bps") or 0.0)
+                if sp > max_spread:
+                    max_spread = sp
+                ohlcv15 = ((ctx.get("ohlcv_by_tf") or {}).get("15m")) or []
+                if len(ohlcv15) >= 2:
+                    try:
+                        prof = MarketContextSerializer.build_structural_profile("15m", ohlcv15)
+                        atr_b = float(prof.get("atr_bps") or 0.0)
+                        if atr_b > max_atr:
+                            max_atr = atr_b
+                    except Exception:
+                        pass
+        if max_spread <= 0.0 and self.venue is not None and (bundle is not None or symbol is not None):
+            syms = [symbol.upper()] if symbol else sorted(self.allowed_symbols)
+            for s in syms:
+                try:
+                    sp = float(self.venue.get_spec(s).typical_spread_bps)
+                    if sp > max_spread:
+                        max_spread = sp
+                except Exception:
+                    pass
+        return compute_spread_aware_runaway_floor_bps(
+            cli_runaway_bps=self.cli_limit_runaway_bps,
+            observed_spread_bps=max_spread,
+            atr_15m_bps=max_atr,
+            spread_mult=1.8,
+            atr_mult=0.75,
+        )
+
+    def _estimate_open_same_side_risk_vst(
+        self,
+        *,
+        side: str,
+        status: Mapping[str, Any],
+        default_risk_vst: float,
+    ) -> float:
+        """Sum estimated risk_at_sl_vst across open positions + resting entry orders on the same side."""
+        side_u = str(side or "").upper()
+        if side_u not in ("LONG", "SHORT"):
+            return 0.0
+        # Map journal risk_1r_vst by (symbol, side) when available
+        journal_risk: dict[tuple[str, str], float] = {}
+        if self.journal is not None and hasattr(self.journal, "list_active_entries"):
+            try:
+                for entry in self.journal.list_active_entries():
+                    s_u = str(getattr(entry, "symbol", "") or "").upper()
+                    sd_u = str(getattr(entry, "side", "") or "").upper()
+                    r1 = getattr(entry, "risk_1r_vst", None)
+                    if s_u in self.allowed_symbols and sd_u == side_u and r1 is not None and float(r1) > 0:
+                        journal_risk[(s_u, sd_u)] = float(r1)
+            except Exception:
+                pass
+
+        counted_syms: set[str] = set()
+        total_risk = 0.0
+        for p in (status.get("open_positions") or []):
+            if not isinstance(p, Mapping):
+                continue
+            psym = str(p.get("symbol") or "").upper()
+            pside = str(p.get("positionSide") or p.get("side") or "").upper()
+            qty = float(p.get("contracts") or 0.0)
+            if psym not in self.allowed_symbols or pside != side_u or qty <= 0.0:
+                continue
+            counted_syms.add(psym)
+            if (psym, side_u) in journal_risk:
+                total_risk += journal_risk[(psym, side_u)]
+            else:
+                en_px = float(p.get("entry_price") or p.get("entryPrice") or p.get("mark_price") or 0.0)
+                sl_px = getattr(self.watcher, "_planned_sl_by_pos", {}).get((psym, side_u))
+                if en_px > 0 and sl_px and float(sl_px) > 0:
+                    total_risk += abs(en_px - float(sl_px)) * qty
+                else:
+                    total_risk += float(default_risk_vst)
+
+        for o in (status.get("open_orders") or []):
+            if not isinstance(o, Mapping):
+                continue
+            osym = str(o.get("symbol") or "").upper()
+            if osym not in self.allowed_symbols or osym in counted_syms:
+                continue
+            if o.get("reduceOnly") is True:
+                continue
+            otype = str(o.get("rawType") or o.get("type") or "").upper()
+            if otype != "LIMIT":
+                continue
+            pos_side = str(o.get("positionSide") or "").upper()
+            w_side = str(o.get("side") or "").lower()
+            odir = pos_side if pos_side in ("LONG", "SHORT") else ("LONG" if w_side == "buy" else "SHORT")
+            if odir != side_u:
+                continue
+            counted_syms.add(osym)
+            total_risk += journal_risk.get((osym, side_u), float(default_risk_vst))
+
+        return round(total_risk, 4)
+
     def publish(self, bundle, *, forecasts_by_symbol: Mapping[str, Any] | None = None):
         """Publish one coherent market cycle. All subsequent GET requests are RAM-only."""
         now = datetime.now(timezone.utc)
@@ -901,6 +1332,31 @@ class DaemonPolicyBridgeServer:
             profile = MarketContextSerializer.build_structural_profile("15m", ohlcv_map.get("15m") or [])
             prof_4h = MarketContextSerializer.build_structural_profile("4h", ohlcv_map.get("4h") or []) if ohlcv_map.get("4h") else {}
             prof_1d = MarketContextSerializer.build_structural_profile("1d", ohlcv_map.get("1d") or []) if ohlcv_map.get("1d") else {}
+            # Propagate live kyle_lambda_z, spread_bps, atr_15m_bps & mark_price into watcher cache
+            if hasattr(self.watcher, "update_market_data"):
+                inst_f = ctx.get("institutional_features") or {}
+                flow_v1 = ctx.get("flow_v1") or (micro.get("orderflow") or {}).get("metrics") or {}
+                kyle_z_val = (
+                    inst_f.get("kyle_lambda_z")
+                    if inst_f.get("kyle_lambda_z") is not None
+                    else (
+                        flow_v1.get("kyle_lambda_z")
+                        if flow_v1.get("kyle_lambda_z") is not None
+                        else (ctx.get("microstructure") or {}).get("kyle_lambda_z")
+                    )
+                )
+                try:
+                    self.watcher.update_market_data(
+                        symbol,
+                        {
+                            "mark_price": float(px or 0.0),
+                            "spread_bps": float(spread or 0.0),
+                            "atr_15m_bps": float(profile.get("atr_bps") or 0.0),
+                            **({"kyle_lambda_z": float(kyle_z_val)} if kyle_z_val is not None else {}),
+                        },
+                    )
+                except Exception:
+                    pass
             zones = (micro.get("liqmap") or {}).get("zones") or []
             nearest = {}
             for zone in zones:
@@ -1672,61 +2128,109 @@ class DaemonPolicyBridgeServer:
 
             eff_lev = int(intent.leverage or guard.config.max_leverage or 25)
             sl_frac = max(abs(float(entry) - eff_sl) / float(entry), 1e-6)
-            env_risk_cap = os.environ.get("QE_MAX_RISK_PER_TRADE_VST")
-            try:
-                default_micro_risk = float(env_risk_cap) if env_risk_cap else 24.0
-            except (TypeError, ValueError):
-                default_micro_risk = 24.0
-            max_risk_cap = min(
-                float(getattr(guard.config, "max_risk_per_trade_vst", default_micro_risk) or default_micro_risk),
-                default_micro_risk,
+
+            # Transparent Risk Priority Hierarchy: Hard Safety Cap (2% allocated) > Explicit CLI > Env > Default (50 VST)
+            alloc_budget = float(self.allocated_budget_vst or 10_000.0)
+            pair_budget = float(
+                getattr(guard.config, "pair_capital_budget_vst", None)
+                or self.budget_envelope.pair_budget_vst
+                or 2000.0
             )
+            cli_max_r = self.cli_max_risk_vst
+            if cli_max_r is None:
+                cfg_max_r = getattr(guard.config, "max_risk_per_trade_vst", None)
+                cli_max_r = float(cfg_max_r) if (cfg_max_r is not None and float(cfg_max_r) > 0.0) else None
+            env_risk_raw = os.environ.get("QE_MAX_RISK_PER_TRADE_VST")
+            try:
+                env_max_r = float(env_risk_raw) if (env_risk_raw and env_risk_raw.strip()) else None
+            except (TypeError, ValueError):
+                env_max_r = None
+
             now_utc = self._now_utc_fn()
             asia_open_window = 20 <= int(now_utc.hour) < 24
-            if asia_open_window:
-                try:
-                    asia_mult = min(1.0, max(0.1, float(os.environ.get("QE_ASIA_OPEN_RISK_MULT", "0.5"))))
-                except (TypeError, ValueError):
-                    asia_mult = 0.5
-                if asia_mult < 1.0:
-                    max_risk_cap = round(max_risk_cap * asia_mult, 2)
-                    auto_clamped_sl_tp = True
-                    clamp_notes.append(f"SESSION_RISK_THROTTLE_ASIA_OPEN(mult={asia_mult:.2f},cap={max_risk_cap:.2f})")
-                ev_chk = trade_payload.get("ev_net_bps")
-                if ev_chk is None and isinstance(trade_payload.get("scenario_eval"), Mapping):
-                    ev_chk = trade_payload["scenario_eval"].get("ev_net_bps")
-                if ev_chk is not None:
-                    try:
-                        if float(ev_chk) < 8.0:
-                            self.deterministic_pre_vetos += 1
-                            return result(
-                                False,
-                                "ASIA_OPEN_MIN_EV_NOT_MET",
-                                detail=f"SESSION_RISK_THROTTLE_ASIA_OPEN (20:00-24:00 UTC) requires ev_net_bps >= 8.0 (got {float(ev_chk):.1f})",
-                            )
-                    except (TypeError, ValueError):
-                        pass
+            try:
+                asia_mult = min(1.0, max(0.10, float(os.environ.get("QE_ASIA_OPEN_RISK_MULT", "0.85"))))
+            except (TypeError, ValueError):
+                asia_mult = 0.85
+
+            # Extract causal DD % and conviction for smooth VolTarget + CPPI sizing
+            cppi_dd_pct = 0.0
+            if self._peak_equity_vst and self._peak_equity_vst > 0 and self._last_equity_vst is not None:
+                cppi_dd_pct = max(0.0, (self._peak_equity_vst - self._last_equity_vst) / self._peak_equity_vst)
+            conv_val = float(intent.confidence) if intent.confidence is not None else 0.65
+            risk_res = resolve_effective_risk_budget_vst(
+                allocated_budget_vst=alloc_budget,
+                pair_budget_vst=pair_budget,
+                cli_max_risk_vst=cli_max_r,
+                env_max_risk_vst=env_max_r,
+                default_max_risk_vst=50.0,
+                hard_cap_pct=0.02,
+                conviction_6=conv_val,
+                har_vol_bps=45.0,
+                target_vol_bps=45.0,
+                current_dd_pct=cppi_dd_pct,
+                cppi_floor_dd=0.15,
+                is_asia_open=asia_open_window,
+                asia_open_mult=asia_mult,
+            )
+            base_r_vst = float(risk_res["base_r_vst"])
+            max_risk_cap = float(risk_res["effective_1r_vst"])
+            if asia_open_window and asia_mult < 1.0:
+                auto_clamped_sl_tp = True
+                clamp_notes.append(f"SESSION_RISK_THROTTLE_ASIA_OPEN(mult={asia_mult:.2f},cap={max_risk_cap:.2f})")
+
+            # Correlated Net Directional Portfolio Heat Cap across same-side positions & resting entries
+            min_risk_floor = min(float(getattr(guard.config, "min_risk_per_trade_vst", 12.0) or 12.0), base_r_vst)
+            open_same_side_r = self._estimate_open_same_side_risk_vst(
+                side=side,
+                status=status,
+                default_risk_vst=base_r_vst,
+            )
+            heat_res = apply_directional_portfolio_heat_cap(
+                requested_risk_vst=max_risk_cap,
+                base_r_vst=base_r_vst,
+                open_same_side_risk_vst=open_same_side_r,
+                min_risk_vst=min_risk_floor,
+                heat_cap_r=self.portfolio_heat_cap_r,
+            )
+            if heat_res["vetoed"]:
+                self.deterministic_pre_vetos += 1
+                return result(
+                    False,
+                    "PORTFOLIO_HEAT_CAP_EXCEEDED",
+                    detail=(
+                        f"Net {side} portfolio heat cap exceeded: open={heat_res['open_same_side_risk_vst']:.2f} "
+                        f"+ min_risk={min_risk_floor:.2f} > max_heat={heat_res['max_heat_vst']:.2f} "
+                        f"({heat_res['heat_cap_r']:.2f}R)"
+                    ),
+                )
+            if heat_res["scaled_down"]:
+                max_risk_cap = float(heat_res["effective_1r_vst"])
+                auto_clamped_sl_tp = True
+                clamp_notes.append(
+                    f"PORTFOLIO_HEAT_SCALE({side}:rem={heat_res['remaining_heat_vst']:.2f},cap={max_risk_cap:.2f})"
+                )
+
             if intent.margin_vst is None or float(intent.margin_vst) <= 25.0:
-                pair_budget = float(guard.config.pair_capital_budget_vst or self.budget_envelope.pair_budget_vst or 1000.0)
-                min_risk = min(float(getattr(guard.config, "min_risk_per_trade_vst", 12.0) or 12.0), max_risk_cap)
-                max_risk = max_risk_cap
-                r_pct = float(getattr(guard.config, "risk_per_trade_r_pct", 0.05) or 0.05)
-                cppi_raw = ((self._snapshot or {}).get("cppi_status") or {}).get("multiplier", 1.0)
-                try:
-                    cppi_mult = min(1.0, max(0.25, float(cppi_raw)))
-                except (TypeError, ValueError):
-                    cppi_mult = 1.0
-                base_risk = max(min_risk, min(max_risk, pair_budget * r_pct))
-                target_risk_vst = min(max_risk_cap, max(min(10.0, max_risk_cap), base_risk * cppi_mult))
+                target_risk_vst = max(min(min_risk_floor, max_risk_cap), max_risk_cap)
                 max_notional = min(
-                    float(getattr(guard.config, "max_notional_per_pair_vst", 10_000.0) or 10_000.0),
+                    float(getattr(guard.config, "max_notional_per_pair_vst", 20_000.0) or 20_000.0),
                     pair_budget * float(getattr(guard.config, "max_effective_leverage_per_pair", 10.0) or 10.0),
                 )
                 notional = min(target_risk_vst / sl_frac, max_notional)
-                max_lev = int(guard.config.max_leverage or 25)
+                safe_lev_cap = int(
+                    self.venue.max_safe_leverage_for_sl(
+                        req.symbol,
+                        side,
+                        sl_frac,
+                        safety_factor=0.75,
+                        max_leverage_cap=int(guard.config.max_leverage or 25),
+                    )
+                )
+                max_lev = max(1, min(int(guard.config.max_leverage or 25), safe_lev_cap))
                 max_margin = min(
-                    float(guard.config.max_margin_vst or 400.0),
-                    pair_budget * float(self.budget_envelope.core_margin_cap_pct or 0.40),
+                    float(guard.config.max_margin_vst or 800.0),
+                    pair_budget * max(0.50, float(self.budget_envelope.core_margin_cap_pct or 0.50)),
                 )
                 if notional > max_margin * max_lev:
                     notional = max_margin * max_lev
@@ -2036,6 +2540,38 @@ class DaemonPolicyBridgeServer:
             o for o in (status.get("open_orders") or [])
             if isinstance(o, Mapping) and str(o.get("symbol") or "").upper() in self.allowed_symbols
         ]
+
+        # Pre-Fill SL Registration BEFORE submitting entry order(s) (eliminates WATCHER_REPAIRED_MISSING_SL race!)
+        pre_sl_px = decision.get("sl_price")
+        pre_tp_px = decision.get("tp_price")
+        pre_entry_px = decision.get("entry_price") or ref
+        pre_margin = decision.get("margin_vst")
+        pre_lev = decision.get("leverage")
+        pre_qty = (
+            round((float(pre_margin) * float(pre_lev)) / float(pre_entry_px), 6)
+            if opening and pre_margin and pre_lev and pre_entry_px and float(pre_entry_px) > 0
+            else 0.0
+        )
+        if opening and pre_sl_px and float(pre_sl_px) > 0:
+            if hasattr(self.watcher, "register_planned_ladder"):
+                try:
+                    self.watcher.register_planned_ladder(
+                        ladder_id=decision_id,
+                        symbol=req.symbol,
+                        side=side,
+                        sl_price=float(pre_sl_px),
+                        tp_price=float(pre_tp_px) if pre_tp_px else None,
+                        expected_total_qty=float(pre_qty),
+                        entry_ref_price=float(pre_entry_px or 0.0),
+                    )
+                except Exception:
+                    pass
+            elif hasattr(self.watcher, "register_planned_sl"):
+                try:
+                    self.watcher.register_planned_sl(req.symbol, side, float(pre_sl_px))
+                except Exception:
+                    pass
+
         order = self.bridge.submit_decision(
             lean,
             current_price=ref,
@@ -2482,16 +3018,18 @@ class DaemonPolicyBridgeServer:
         reason = str(data.get("reason") or "SCHEDULED_SLEEP")[:180]
         if data.get("wake_reason"):
             self.wake_reason = str(data["wake_reason"])[:180]
+        runaway_floor = self._effective_runaway_floor_bps()
+        eff_runaway = max(runaway_bps, runaway_floor)
         self.wakeup_schedule = {
             "wake_in_sec": round(wake_in, 2),
             "on_fill": on_fill,
-            "limit_runaway_bps": round(runaway_bps, 2),
+            "limit_runaway_bps": round(eff_runaway, 2),
             "price_triggers": clean_triggers,
             "reason": reason,
             "scheduled_at_utc": datetime.now(timezone.utc).isoformat(),
         }
         if hasattr(self.watcher, "limit_runaway_bps"):
-            self.watcher.limit_runaway_bps = round(runaway_bps, 2)
+            self.watcher.limit_runaway_bps = round(eff_runaway, 2)
         if self.event_sink is not None:
             try:
                 self.event_sink("DIRECTOR_SCHEDULE_WAKEUP", dict(self.wakeup_schedule))

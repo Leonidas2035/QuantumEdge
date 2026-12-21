@@ -16,6 +16,9 @@ NO_CRITIC=0
 SYMBOLS="BNBUSDT,LINKUSDT,AAVEUSDT"
 ANCHOR_SYMBOLS="BTCUSDT"
 ALLOCATED_BUDGET_VST="10000"
+MAX_RISK_VST="50"
+ENTRY_MECHANICS="single"
+PORTFOLIO_HEAT_CAP_R="1.8"
 
 usage() {
   cat <<'EOF'
@@ -59,6 +62,18 @@ while [ $# -gt 0 ]; do
       ;;
     --allocated-budget-vst)
       ALLOCATED_BUDGET_VST="${2:-10000}"
+      shift 2
+      ;;
+    --max-risk-vst)
+      MAX_RISK_VST="${2:-50}"
+      shift 2
+      ;;
+    --entry-mechanics)
+      ENTRY_MECHANICS="${2:-single}"
+      shift 2
+      ;;
+    --portfolio-heat-cap-r)
+      PORTFOLIO_HEAT_CAP_R="${2:-1.8}"
       shift 2
       ;;
     --prompt)
@@ -208,8 +223,9 @@ setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
     --allocated-budget-vst "$ALLOCATED_BUDGET_VST" \
     --duration-minutes "$DAEMON_DURATION" --cycle-interval-sec 60 --min-wakeup-interval-sec 30 \
     --protection-interval-sec 5 --protection-idle-interval-sec 10 \
-    --max-leverage 25 --shark-margin-vst 400 --max-margin-vst 400 --max-notional-vst 10000 --max-open-legs "$MAX_OPEN_LEGS" \
-    --pair-capital-budget-vst 1000 --risk-per-trade-r-pct 0.05 --max-risk-vst 80 --max-effective-leverage-per-pair 10 --max-pair-loss-vst 200 \
+    --max-leverage 25 --shark-margin-vst 400 --max-margin-vst 800 --max-notional-vst 20000 --max-open-legs "$MAX_OPEN_LEGS" \
+    --pair-capital-budget-vst 2000 --risk-per-trade-r-pct 0.05 --max-risk-vst "$MAX_RISK_VST" --max-effective-leverage-per-pair 10 --max-pair-loss-vst 200 \
+    --entry-mechanics "$ENTRY_MECHANICS" --portfolio-heat-cap-r "$PORTFOLIO_HEAT_CAP_R" \
     --snapshot-format v45 --enable-external-signal-feeds \
     --stale-limit-hard-ttl-sec 7200 --limit-runaway-bps 45 --no-new-entries-before-end-min 20 \
     --enable-coingecko --hub-zmq-endpoint tcp://127.0.0.1:5555 --shm-dir /dev/shm/quantumedge \

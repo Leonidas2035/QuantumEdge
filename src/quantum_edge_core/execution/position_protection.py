@@ -14,7 +14,7 @@ import time
 import uuid
 import json
 import math
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -55,6 +55,22 @@ DEFAULT_ALLOWED_SYMBOLS: tuple[str, ...] = (
     "LINKUSDT",
     "AAVEUSDT",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedLadderProtection:
+    """Pre-fill SL/TP & ladder metadata registered BEFORE submitting entry orders."""
+
+    ladder_id: str
+    symbol: str
+    side: str
+    sl_price: float
+    tp_price: float | None = None
+    expected_total_qty: float = 0.0
+    entry_ref_price: float = 0.0
+    created_ts_ms: int = 0
+    ttl_ladder_min: float = 60.0
+    step_order_ids: tuple[str, ...] = ()
 
 
 class PositionProtectionWatcher:
@@ -174,6 +190,12 @@ class PositionProtectionWatcher:
         self._pos_first_seen_ts: dict[tuple[str, str], float] = {}
         self._partial_tp_done: dict[tuple[str, str], float] = {}
         self._planned_sl_by_pos: dict[tuple[str, str], float] = {}
+        self._planned_ladders: dict[tuple[str, str], PlannedLadderProtection] = {}
+        self._limit_runaway_last_emitted: dict[str, tuple[float, float]] = {}
+        self.limit_runaway_cooldown_sec: float = 90.0
+        self.limit_runaway_min_growth_bps: float = 10.0
+        self._open_orders_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self.open_orders_cache_ttl_sec: float = 3.0
         self._last_director_activity_ts = time.time()
         self.pending_limit_escalations: dict[str, dict[str, Any]] = {}
         self.enable_breakeven_sl = bool(enable_breakeven_sl)
@@ -818,6 +840,150 @@ class PositionProtectionWatcher:
             self._planned_sl_by_pos[(sym_u, side_u)] = float(sl_price)
             self._last_director_activity_ts = time.time()
 
+    def register_planned_ladder(
+        self,
+        *,
+        ladder_id: str,
+        symbol: str,
+        side: str,
+        sl_price: float,
+        tp_price: float | None = None,
+        expected_total_qty: float = 0.0,
+        entry_ref_price: float = 0.0,
+        created_ts_ms: int | None = None,
+        ttl_ladder_min: float = 60.0,
+        step_order_ids: Sequence[str] = (),
+    ) -> PlannedLadderProtection:
+        """Register pre-fill SL/TP & ladder metadata BEFORE submitting entry orders."""
+        sym_u = str(symbol or "").strip().upper()
+        side_u = "LONG" if "LONG" in str(side).upper() or str(side).upper() == "BUY" else "SHORT"
+        ts_ms = int(created_ts_ms if created_ts_ms is not None else time.time() * 1000)
+        plan = PlannedLadderProtection(
+            ladder_id=str(ladder_id),
+            symbol=sym_u,
+            side=side_u,
+            sl_price=float(sl_price),
+            tp_price=(float(tp_price) if tp_price is not None and float(tp_price) > 0 else None),
+            expected_total_qty=max(0.0, float(expected_total_qty)),
+            entry_ref_price=max(0.0, float(entry_ref_price)),
+            created_ts_ms=ts_ms,
+            ttl_ladder_min=max(1.0, float(ttl_ladder_min)),
+            step_order_ids=tuple(str(x) for x in step_order_ids if str(x).strip()),
+        )
+        self._planned_ladders[(sym_u, side_u)] = plan
+        if float(sl_price) > 0.0:
+            self._planned_sl_by_pos[(sym_u, side_u)] = float(sl_price)
+            self._last_director_activity_ts = time.time()
+        return plan
+
+    def _fetch_open_orders_cached(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        """Shared short-TTL open-orders cache (default 3.0s) to cut 6h REST polling."""
+        now_m = time.monotonic()
+        if self._open_orders_cache is not None and (now_m - self._open_orders_cache[0]) < self.open_orders_cache_ttl_sec:
+            cached = self._open_orders_cache[1]
+        else:
+            if not hasattr(self.client, "fetch_open_orders"):
+                return []
+            raw = _exec_rest_call(self.client, self.client.fetch_open_orders)
+            cached = [dict(o) for o in (raw or []) if isinstance(o, Mapping)]
+            self._open_orders_cache = (now_m, cached)
+        if symbol is None:
+            return list(cached)
+        sym_u = str(symbol).strip().upper()
+        return [o for o in cached if str(o.get("symbol") or "").replace("/USDT:USDT", "USDT").replace("-", "").upper() == sym_u]
+
+    def sync_ladder_sl_create_first_cancel_second(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        live_qty: float,
+        mark_price: float,
+        open_orders: Sequence[Mapping[str, Any]],
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomic create-first, cancel-second SL sizing for growing ladder fills + auto-cancel steps 2..3 at +0.60R / TTL.
+
+        Zero naked window: places replacement STOP_MARKET (MARK_PRICE, positionSide, NO reduceOnly in Hedge Mode)
+        covering full ``live_qty`` FIRST, and ONLY after confirmed ``new_order_id`` cancels stale SL orders.
+        """
+        sym_u = str(symbol).strip().upper()
+        side_u = "LONG" if "LONG" in str(side).upper() else "SHORT"
+        key = (sym_u, side_u)
+        now_s = float(now_ts if now_ts is not None else time.time())
+        plan = self._planned_ladders.get(key)
+        sl_price = (plan.sl_price if plan is not None else self._planned_sl_by_pos.get(key))
+        actions: list[str] = []
+        cancelled_steps: list[str] = []
+        sl_result: dict[str, Any] | None = None
+
+        sym_orders = [o for o in open_orders if str(o.get("symbol") or "").upper() == sym_u]
+        existing_sl_orders: list[Mapping[str, Any]] = []
+        resting_entry_limits: list[Mapping[str, Any]] = []
+        for o in sym_orders:
+            raw_t = str(o.get("rawType") or o.get("type") or "").upper()
+            ps = str(o.get("positionSide") or "").upper()
+            if ps and ps != side_u:
+                continue
+            if "STOP" in raw_t and "TAKE" not in raw_t:
+                existing_sl_orders.append(o)
+            elif raw_t == "LIMIT" and not o.get("reduceOnly"):
+                resting_entry_limits.append(o)
+
+        # 1) Create-first, cancel-second SL sync when live_qty > 0 and SL missing or under-sized
+        if float(live_qty) > 0.0 and sl_price is not None and float(sl_price) > 0.0:
+            covered_qty = sum(float(o.get("amount") or o.get("contracts") or 0.0) for o in existing_sl_orders)
+            stale_sl_ids = [str(o.get("id") or "").strip() for o in existing_sl_orders if str(o.get("id") or "").strip()]
+            need_resize = (len(existing_sl_orders) != 1) or (abs(covered_qty - float(live_qty)) / max(float(live_qty), 1e-9) > 0.01)
+            if need_resize:
+                if not self.dry_run:
+                    sl_result = move_vst_stop_loss(
+                        self.client,
+                        symbol=sym_u,
+                        position_side=side_u,
+                        contracts=float(live_qty),
+                        new_stop_price=float(sl_price),
+                        old_order_ids=stale_sl_ids,
+                        decision_id=f"lad-{int(now_s)}",
+                    )
+                actions.append(
+                    f"LADDER_SL_SYNCED:{sym_u}:{side_u}:qty={float(live_qty):.4f}:sl={float(sl_price)}:replaced={len(stale_sl_ids)}"
+                )
+
+        # 2) Auto-cancel remaining unfilled ladder steps 2..3 on >= +0.60R favorable move OR ttl_ladder_min expiry
+        if plan is not None and resting_entry_limits:
+            d_sign = 1.0 if side_u == "LONG" else -1.0
+            sl_dist = abs(plan.entry_ref_price - plan.sl_price) if plan.entry_ref_price > 0 else 0.0
+            fav_r = (
+                d_sign * (float(mark_price) - plan.entry_ref_price) / sl_dist
+                if (sl_dist > 1e-12 and float(mark_price) > 0 and plan.entry_ref_price > 0)
+                else 0.0
+            )
+            age_min = max(0.0, (now_s * 1000.0 - float(plan.created_ts_ms)) / 60_000.0)
+            cancel_reason: str | None = None
+            if fav_r >= 0.60:
+                cancel_reason = f"FAV_MOVE_{fav_r:.2f}R"
+            elif age_min >= plan.ttl_ladder_min:
+                cancel_reason = f"LADDER_TTL_{age_min:.1f}m"
+            if cancel_reason is not None:
+                for ro in resting_entry_limits:
+                    oid = str(ro.get("id") or "").strip()
+                    if not oid:
+                        continue
+                    if not self.dry_run:
+                        cancel_vst_order_by_id(self.client, sym_u, oid)
+                    cancelled_steps.append(oid)
+                if cancelled_steps:
+                    actions.append(f"LADDER_STEPS_CANCELLED:{sym_u}:{side_u}:{cancel_reason}:n={len(cancelled_steps)}")
+
+        return {
+            "symbol": sym_u,
+            "side": side_u,
+            "sl_result": sl_result,
+            "cancelled_step_ids": cancelled_steps,
+            "actions": actions,
+        }
+
     def note_director_activity(self, ts_sec: float | None = None) -> None:
         self._last_director_activity_ts = time.time() if ts_sec is None else float(ts_sec)
 
@@ -987,8 +1153,16 @@ class PositionProtectionWatcher:
             del self._position_first_seen_ts[stale_seen]
         for stale_rep in [k for k in self._sl_repair_attempts if k not in active_pos_keys]:
             del self._sl_repair_attempts[stale_rep]
-        for stale_pl in [k for k in self._planned_sl_by_pos if k not in active_pos_keys]:
+        # Preserve _planned_sl_by_pos while a pending pre-fill ladder/order is active within TTL (prevents fill-race deletion!)
+        now_pl_ms = time.time() * 1000.0
+        for stale_pl in list(self._planned_sl_by_pos.keys()):
+            if stale_pl in active_pos_keys:
+                continue
+            plan_l = self._planned_ladders.get(stale_pl)
+            if plan_l is not None and (now_pl_ms - float(plan_l.created_ts_ms)) < (plan_l.ttl_ladder_min * 60_000.0):
+                continue
             del self._planned_sl_by_pos[stale_pl]
+            self._planned_ladders.pop(stale_pl, None)
         # Notify PolicyBridge on any owned position that transitioned from open -> flat without a recent cursor fill
         now_close_wall = time.time()
         for disappeared_key in list(self._last_seen_open_positions.keys()):
@@ -1144,8 +1318,15 @@ class PositionProtectionWatcher:
                 )
                 kyle_lambda_z = float(
                     md_sym.get("kyle_lambda_z")
-                    or ord_obj.get("kyle_lambda_z")
-                    or 0.0
+                    if md_sym.get("kyle_lambda_z") is not None
+                    else (ord_obj.get("kyle_lambda_z") or 0.0)
+                )
+                spread_o = float(md_sym.get("spread_bps") or ord_obj.get("spread_bps") or 0.0)
+                atr15_o = float(md_sym.get("atr_15m_bps") or ord_obj.get("atr_15m_bps") or 0.0)
+                eff_runaway_bps = max(
+                    float(self.limit_runaway_bps),
+                    1.8 * max(0.0, spread_o),
+                    0.75 * max(0.0, atr15_o),
                 )
                 lim_verdict = evaluate_limit_order_lifecycle(
                     order_id=oid,
@@ -1155,16 +1336,25 @@ class PositionProtectionWatcher:
                     current_mark_price=mark_o,
                     order_age_sec=age_sec,
                     stale_limit_hard_ttl_sec=eff_hard_ttl_sec,
-                    limit_runaway_bps=self.limit_runaway_bps,
+                    limit_runaway_bps=eff_runaway_bps,
                 )
                 if lim_verdict.status == "LIMIT_RUNAWAY_ESCALATION":
                     esc_payload = lim_verdict.to_dict()
                     esc_payload["kyle_lambda_z"] = round(kyle_lambda_z, 3)
                     esc_payload["adaptive_review_ttl_min"] = adaptive_review_ttl_min
+                    esc_payload["effective_runaway_floor_bps"] = round(eff_runaway_bps, 2)
                     self.pending_limit_escalations[oid] = esc_payload
-                    actions_taken.append(
-                        f"LIMIT_RUNAWAY:{sym_o}:{oid}:{lim_verdict.runaway_bps:.1f}bps:kyle_z={kyle_lambda_z:.2f}"
+                    prev_emit = self._limit_runaway_last_emitted.get(oid)
+                    should_emit = (
+                        prev_emit is None
+                        or (now_ts - prev_emit[0]) >= self.limit_runaway_cooldown_sec
+                        or (lim_verdict.runaway_bps - prev_emit[1]) >= self.limit_runaway_min_growth_bps
                     )
+                    if should_emit:
+                        self._limit_runaway_last_emitted[oid] = (now_ts, float(lim_verdict.runaway_bps))
+                        actions_taken.append(
+                            f"LIMIT_RUNAWAY:{sym_o}:{oid}:{lim_verdict.runaway_bps:.1f}bps:kyle_z={kyle_lambda_z:.2f}"
+                        )
                 elif (
                     age_sec >= adaptive_review_ttl_min * 60.0
                     and lim_verdict.status == "ACTIVE_WAITING"

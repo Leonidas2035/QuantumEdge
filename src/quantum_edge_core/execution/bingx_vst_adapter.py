@@ -1860,6 +1860,179 @@ def fetch_vst_income_history(client, symbol, *, since_ms=None, limit=50):
         cursor = next_cursor
 
 
+def place_vst_batch_orders(
+    client: Any,
+    *,
+    symbol: str,
+    side: str,
+    steps: Sequence[Mapping[str, Any]],
+    post_only: bool = True,
+    decision_id: str | None = None,
+) -> dict[str, Any]:
+    """Place up to 5 BingX VST Hedge-Mode LIMIT orders via ``batchOrders`` with sequential fallback.
+
+    Strictly omits ``reduceOnly`` in Hedge Mode (uses ``positionSide=LONG|SHORT``) to prevent error 109400.
+    """
+    if not is_vst_sandbox_client(client):
+        raise RuntimeError(
+            "Refusing to place batch orders: client is not verified in BingX VST sandbox mode or REAL_TRADING is enabled."
+        )
+    if not steps or len(steps) > 5:
+        raise ValueError(f"BingX batchOrders requires 1..5 orders, got {len(steps) if steps else 0}")
+
+    compact = normalize_compact_symbol(symbol) or str(symbol).strip().upper()
+    bingx_sym = f"{compact[:-4]}-USDT" if compact.endswith("USDT") and len(compact) > 4 else compact
+    ccxt_sym = to_ccxt_swap_symbol(compact)
+    pos_side = "LONG" if "LONG" in str(side).upper() else "SHORT"
+    wire_side_upper = "BUY" if pos_side == "LONG" else "SELL"
+    wire_side_ccxt = wire_side_upper.lower()
+    suffix = (decision_id or uuid.uuid4().hex[:8]).replace(" ", "")[:14]
+
+    batch_payload: list[dict[str, Any]] = []
+    for idx, st in enumerate(steps, start=1):
+        px = quantize_price_for_symbol(compact, float(st["price"]), client=client, position_side=pos_side)
+        qty = float(st["qty"])
+        if px <= 0.0 or qty <= 0.0:
+            raise ValueError(f"Invalid ladder step {idx}: price={px}, qty={qty}")
+        coid = f"qe-lad-{compact.lower()}-{suffix}-{idx}"[:36]
+        item: dict[str, Any] = {
+            "symbol": bingx_sym,
+            "type": "LIMIT",
+            "side": wire_side_upper,
+            "positionSide": pos_side,
+            "price": px,
+            "quantity": qty,
+            "timeInForce": "PostOnly" if post_only else "GTC",
+            "clientOrderId": coid,
+        }
+        batch_payload.append(item)
+
+    batch_method = getattr(client, "swapV2PrivatePostTradeBatchOrders", None)
+    order_ids: list[str] = []
+    mode_used = "batchOrders"
+    fallback_reason: str | None = None
+
+    if callable(batch_method):
+        try:
+            import json as _json
+
+            resp = _exec_rest_call(
+                client,
+                batch_method,
+                {"batchOrders": _json.dumps(batch_payload, separators=(",", ":"))},
+            )
+            data = (resp.get("data") or {}) if isinstance(resp, Mapping) else {}
+            raw_orders = data.get("orders") if isinstance(data, Mapping) else (data if isinstance(data, list) else [])
+            if isinstance(raw_orders, list) and len(raw_orders) == len(batch_payload):
+                for ro in raw_orders:
+                    oid = str((ro or {}).get("orderId") or (ro or {}).get("id") or "").strip()
+                    if oid:
+                        order_ids.append(oid)
+            if len(order_ids) != len(batch_payload):
+                raise RuntimeError(f"batchOrders incomplete response ({len(order_ids)}/{len(batch_payload)})")
+        except Exception as exc:
+            order_ids.clear()
+            fallback_reason = str(exc)
+
+    if not order_ids:
+        mode_used = "sequential_fallback"
+        for item in batch_payload:
+            params: dict[str, Any] = {
+                "positionSide": pos_side,
+                "hedged": True,
+                "timeInForce": item["timeInForce"],
+                "clientOrderId": item["clientOrderId"],
+            }
+            created = _exec_rest_call(
+                client,
+                client.create_order,
+                ccxt_sym,
+                "LIMIT",
+                wire_side_ccxt,
+                float(item["quantity"]),
+                float(item["price"]),
+                params,
+            )
+            oid = ""
+            if isinstance(created, Mapping):
+                raw_id = created.get("id")
+                if raw_id is None and isinstance(created.get("info"), Mapping):
+                    raw_id = created["info"].get("orderId")
+                oid = str(raw_id or item["clientOrderId"]).strip()
+            order_ids.append(oid or item["clientOrderId"])
+
+    invalidate_vst_status_cache(client)
+    return {
+        "symbol": compact,
+        "position_side": pos_side,
+        "mode": mode_used,
+        "fallback_reason": fallback_reason,
+        "order_ids": order_ids,
+        "orders_submitted": len(order_ids),
+        "payload": batch_payload,
+    }
+
+
+def reconcile_vst_income_breakdown(
+    client: Any,
+    symbols: Sequence[str],
+    *,
+    since_ms: int | None = None,
+    account_equity_delta_vst: float | None = None,
+) -> dict[str, Any]:
+    """Reconcile paginated BingX ``user/income`` deduplicated by ``tranId`` into PnL/Funding/Fees/Foreign drift."""
+    seen: dict[str, Mapping[str, Any]] = {}
+    errors: list[str] = []
+    for sym in dict.fromkeys(str(s).strip().upper() for s in symbols if str(s).strip()):
+        try:
+            rows = fetch_vst_income_history(client, sym, since_ms=since_ms, limit=200)
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    continue
+                info = r.get("info") if isinstance(r.get("info"), Mapping) else {}
+                tid = str(r.get("tranId") or r.get("id") or info.get("tranId") or "").strip()
+                if not tid:
+                    continue
+                seen[tid] = r
+        except Exception as exc:
+            errors.append(f"{sym}:{type(exc).__name__}:{exc}")
+
+    realized_trade_pnl = 0.0
+    funding_net = 0.0
+    fees_total = 0.0
+    for r in seen.values():
+        info = r.get("info") if isinstance(r.get("info"), Mapping) else {}
+        inc_type = str(r.get("incomeType") or info.get("incomeType") or "").upper()
+        raw_val = r.get("income") if r.get("income") is not None else info.get("income", 0.0)
+        try:
+            val = float(raw_val or 0.0)
+        except (TypeError, ValueError):
+            val = 0.0
+        if inc_type == "REALIZED_PNL":
+            realized_trade_pnl += val
+        elif inc_type == "FUNDING_FEE":
+            funding_net += val
+        elif inc_type in ("COMMISSION", "TRADING_FEE", "FEE"):
+            fees_total += val
+
+    scoped_net = realized_trade_pnl + funding_net + fees_total
+    foreign_drift = (
+        round(float(account_equity_delta_vst) - scoped_net, 4)
+        if account_equity_delta_vst is not None
+        else None
+    )
+    return {
+        "tran_count": len(seen),
+        "realized_trade_pnl_vst": round(realized_trade_pnl, 4),
+        "funding_net_vst": round(funding_net, 4),
+        "fees_vst": round(fees_total, 4),
+        "scoped_net_income_vst": round(scoped_net, 4),
+        "account_equity_delta_vst": (round(float(account_equity_delta_vst), 4) if account_equity_delta_vst is not None else None),
+        "foreign_account_drift_vst": foreign_drift,
+        "errors": errors,
+    }
+
+
 def create_public_bingx_mainnet_client() -> ccxt.bingx:
     """Unauthenticated public swap-data client; never loads credentials or enables VST writes."""
     client = ccxt.bingx({"enableRateLimit": True, "options": {"defaultType": "swap"}})
