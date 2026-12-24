@@ -626,3 +626,57 @@ def test_track1_repair_limit_review_aliases_quiet_pending_bbo_and_scoped_report(
     assert "NET_PNL_VST=0.0" in rep
     assert "OPEN_ORDERS_LOCKED_MARGIN_VST=400.0" in rep
     assert "ACCOUNT_EQUITY_DELTA_VST=-758.22" in rep
+
+
+def test_tactical_webp_chart_4_futures_overlays_and_failsoft(tmp_path: Path) -> None:
+    import time as _time
+
+    ctx_full = _sample_ctx(610.0)
+    t0 = 1_760_000_000_000
+    ctx_full["btc_leader"] = {"chg_15m_bps": 12.0, "chg_1h_bps": 45.0, "chg_4h_bps": 120.0, "btc_4h_regime": "BULL"}
+    ctx_full["orderbook"] = {
+        "bids": [[609.5, 42.0], [608.8, 120.0], [607.5, 85.0]],
+        "asks": [[610.5, 35.0], [611.2, 110.0], [612.4, 95.0]],
+        "l2_source": "WS_DEPTH",
+    }
+    ctx_full["oi_series"] = [[t0 + i * 900_000, 10_000_000.0 + i * 50_000.0] for i in range(48)]
+    ctx_full["oi_delta_1h_pct"] = 1.45
+    ctx_full["funding_rate_bps"] = 1.25
+    ctx_full["active_trade"] = {
+        "kind": "POS",
+        "side": "LONG",
+        "entry": 608.5,
+        "sl": 604.0,
+        "tp": 616.5,
+        "upnl_vst": 14.2,
+    }
+
+    t_start = _time.perf_counter()
+    res = render_tactical_pair_chart_webp("BNBUSDT", ctx_full, out_ram_dir=tmp_path)
+    elapsed_s = _time.perf_counter() - t_start
+    assert res["webp_bytes"][:4] == b"RIFF" and res["webp_bytes"][8:12] == b"WEBP"
+    assert len(res["webp_bytes"]) < 160_000
+    assert elapsed_s < 1.0
+    assert res["heatmap_active"] is True
+    assert res["liq_source"] == "LIQ:REAL_OI"
+    assert res["l2_walls_plotted"] >= 4
+    assert res["btc_regime"] == "BULL"
+
+    # Fail-soft when orderbook, oi_series, btc_leader, active_trade are absent
+    ctx_min = _sample_ctx(610.0)
+    res_min = render_tactical_pair_chart_webp("BNBUSDT", ctx_min, position=None, out_ram_dir=tmp_path)
+    assert res_min["webp_bytes"][:4] == b"RIFF"
+    assert res_min["liq_source"] == "LIQ:VOL_PROXY"
+    assert res_min["l2_walls_plotted"] == 0
+    assert res_min["btc_regime"] == "NA"
+
+    # PolicyBridge enriches chart_ctx from RAM snapshot/orderbook/BTCUSDT anchor
+    bridge = _make_bridge(tmp_path)
+    bridge._bundle.contexts_by_symbol["BNBUSDT"]["microstructure_and_liquidity"]["orderbook"] = ctx_full["orderbook"]
+    bridge._bundle.contexts_by_symbol["BNBUSDT"]["microstructure_and_liquidity"]["oi_series"] = ctx_full["oi_series"]
+    st, payload = bridge._apply_tier2_chart({"symbol": "BNBUSDT", "turn_id": "t_overlay"})
+    assert st == 200 and payload["ok"] is True
+    assert payload["heatmap_active"] is True
+    assert payload["liq_source"] == "LIQ:REAL_OI"
+    assert payload["l2_walls_plotted"] >= 4
+    assert payload["btc_regime"] in ("BULL", "BEAR", "RANGE")

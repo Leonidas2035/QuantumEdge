@@ -26,6 +26,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
+import numpy as np
 
 from quantum_edge_core.execution.storage_policy import get_ram_tmp_dir
 
@@ -178,6 +179,128 @@ def _fmt_ts_label(ts_ms: float, tf_label: str) -> str:
         return ""
 
 
+def _compute_2d_liq_heatmap(
+    symbol: str,
+    bars: Sequence[tuple[float, float, float, float, float, float]],
+    *,
+    oi_series: Any = None,
+    price_bins: int = 96,
+) -> tuple[dict[str, Any] | None, str]:
+    """Reuse tools/liqmap/model.py::build_heatmap (fail-soft if < 15 bars or error)."""
+    has_real_oi = isinstance(oi_series, (list, tuple)) and len(oi_series) >= 2
+    liq_source = "LIQ:REAL_OI" if has_real_oi else "LIQ:VOL_PROXY"
+    if len(bars) < 15:
+        return None, liq_source
+    try:
+        from tools.liqmap.model import build_heatmap
+
+        rows = [[float(b[0]), float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5])] for b in bars]
+        hm = build_heatmap(
+            rows,
+            price_bins=int(price_bins),
+            oi_series=oi_series if has_real_oi else None,
+            symbol=symbol,
+        )
+        return hm if isinstance(hm, Mapping) else None, liq_source
+    except Exception:
+        return None, liq_source
+
+
+def _overlay_heatmap_on_ax(
+    ax_price: Any,
+    hm: Mapping[str, Any],
+    *,
+    n_bars: int,
+    y_lo: float,
+    y_hi: float,
+) -> list[dict[str, Any]]:
+    """Render semi-transparent CoinGlass-style 2D heatmap (alpha<=0.42) and return top magnets."""
+    grid_raw = hm.get("grid")
+    meta = hm.get("meta") or {}
+    p_min = meta.get("price_min")
+    p_max = meta.get("price_max")
+    if grid_raw is None or p_min is None or p_max is None:
+        return []
+    grid = np.asarray(grid_raw, dtype=np.float64)
+    if grid.ndim != 2 or grid.size == 0:
+        return []
+    pos_vals = grid[grid > 0.0]
+    if pos_vals.size == 0:
+        return []
+    scale = float(np.percentile(pos_vals, 98.0))
+    if scale <= 1e-12:
+        return []
+    norm = np.clip(grid / scale, 0.0, 1.0)
+    cmap = plt.get_cmap("inferno")
+    rgba = cmap(norm)
+    # Values < 0.25 fully transparent; [0.25..1.0] mapped smoothly to [0..0.42]
+    alpha = np.where(norm < 0.25, 0.0, ((norm - 0.25) / 0.75) * 0.42)
+    rgba[..., 3] = alpha
+    ax_price.imshow(
+        rgba,
+        origin="lower",
+        aspect="auto",
+        extent=[0.0, max(1.0, float(n_bars - 1)), float(p_min), float(p_max)],
+        zorder=1,
+        interpolation="bilinear",
+        clip_on=True,
+    )
+
+    zones = hm.get("zones") or []
+    short_z = [z for z in zones if isinstance(z, Mapping) and str(z.get("side") or "").upper().startswith("SHORT") and isinstance(z.get("price"), (int, float)) and y_lo <= float(z["price"]) <= y_hi]
+    long_z = [z for z in zones if isinstance(z, Mapping) and str(z.get("side") or "").upper().startswith("LONG") and isinstance(z.get("price"), (int, float)) and y_lo <= float(z["price"]) <= y_hi]
+    short_z.sort(key=lambda z: -float(z.get("intensity") or 0.0))
+    long_z.sort(key=lambda z: -float(z.get("intensity") or 0.0))
+    return list(short_z[:2]) + list(long_z[:2])
+
+
+def _overlay_l2_depth_profile(
+    ax_price: Any,
+    orderbook: Mapping[str, Any] | None,
+    *,
+    n_bars: int,
+    y_lo: float,
+    y_hi: float,
+) -> int:
+    """Draw right-edge L2 orderbook bid/ask wall histogram inside rightmost 10% of 5m x-axis."""
+    if not isinstance(orderbook, Mapping):
+        return 0
+    bids_raw = orderbook.get("bids") or []
+    asks_raw = orderbook.get("asks") or []
+    levels: list[tuple[str, float, float]] = []
+    for side, rows in (("B", bids_raw), ("A", asks_raw)):
+        for row in rows[:20]:
+            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                try:
+                    px, qty = float(row[0]), float(row[1])
+                except (TypeError, ValueError):
+                    continue
+                if qty > 0.0 and y_lo <= px <= y_hi:
+                    levels.append((side, px, qty))
+    if not levels:
+        return 0
+    max_q = max(q for _, _, q in levels)
+    if max_q <= 0.0:
+        return 0
+    x_right = float(n_bars) + max(2.0, float(n_bars) * 0.12)
+    max_bar_w = max(1.0, float(n_bars) * 0.10)
+    bar_h = max((y_hi - y_lo) / 70.0, 1e-8)
+    for side, px, qty in levels:
+        w_bar = (qty / max_q) * max_bar_w
+        col = "#26a69a" if side == "B" else "#ef5350"
+        ax_price.barh(
+            px,
+            w_bar,
+            left=x_right - w_bar,
+            height=bar_h,
+            color=col,
+            alpha=0.38,
+            edgecolor="none",
+            zorder=2,
+        )
+    return len(levels)
+
+
 def _draw_tf_panel(
     ax_price: Any,
     ax_vol: Any,
@@ -189,7 +312,11 @@ def _draw_tf_panel(
     d1_hi: float | None = None,
     liq_magnets: Sequence[Mapping[str, Any]] = (),
     position: Mapping[str, Any] | None = None,
-) -> None:
+    heatmap: Mapping[str, Any] | None = None,
+    orderbook: Mapping[str, Any] | None = None,
+    use_cvd_subpanel: bool = False,
+) -> int:
+    l2_plotted = 0
     for ax in (ax_price, ax_vol, ax_osc):
         ax.set_facecolor(_BG_AX)
         ax.grid(True, color=_GRID, linewidth=0.45, alpha=0.8)
@@ -199,7 +326,7 @@ def _draw_tf_panel(
 
     if not bars:
         ax_price.text(0.5, 0.5, f"{tf_label}: NO DATA", color=_MUTED, ha="center", va="center", transform=ax_price.transAxes)
-        return
+        return 0
 
     n = len(bars)
     xs = list(range(n))
@@ -207,33 +334,47 @@ def _draw_tf_panel(
     highs = [b[2] for b in bars]
     lows = [b[3] for b in bars]
     vols = [b[5] for b in bars]
+    last_c = closes[-1]
+
+    p_lo = min(lows)
+    p_hi = max(highs)
+    # Expand ylim slightly if active trade SL/TP are within 2.5% of current price
+    if isinstance(position, Mapping):
+        for k in ("entry", "entry_price", "sl", "sl_price", "tp", "tp_price"):
+            v = position.get(k)
+            if isinstance(v, (int, float)) and v > 0 and last_c > 0 and abs(float(v) - last_c) / last_c <= 0.025:
+                p_lo = min(p_lo, float(v))
+                p_hi = max(p_hi, float(v))
+    pad = max((p_hi - p_lo) * 0.10, p_hi * 0.001)
+    y_lo, y_hi = p_lo - pad, p_hi + pad
+
+    # 2D Liquidation Heatmap (zorder=1 behind candles)
+    hm_magnets: list[dict[str, Any]] = []
+    if isinstance(heatmap, Mapping):
+        hm_magnets = _overlay_heatmap_on_ax(ax_price, heatmap, n_bars=n, y_lo=y_lo, y_hi=y_hi)
 
     # Candlesticks
     for i, (_ts, o, h, l_val, c, _v) in enumerate(bars):
         col = _UP if c >= o else _DN
-        ax_price.plot([i, i], [l_val, h], color=col, linewidth=0.85, zorder=2)
+        ax_price.plot([i, i], [l_val, h], color=col, linewidth=0.85, zorder=3)
         body_lo = min(o, c)
         body_h = max(abs(c - o), (h - l_val) * 0.04, 1e-9)
-        ax_price.add_patch(Rectangle((i - 0.32, body_lo), 0.64, body_h, facecolor=col, edgecolor=col, linewidth=0.4, zorder=3))
+        ax_price.add_patch(Rectangle((i - 0.32, body_lo), 0.64, body_h, facecolor=col, edgecolor=col, linewidth=0.4, zorder=4))
 
     ema9 = _ema(closes, 9)
     ema20 = _ema(closes, 20)
     vwap = _rolling_vwap(bars)
     bb_lo, bb_hi = _bb20(closes, 20)
 
-    ax_price.fill_between(xs, bb_lo, bb_hi, color=_BB, alpha=0.10, zorder=1)
+    ax_price.fill_between(xs, bb_lo, bb_hi, color=_BB, alpha=0.10, zorder=2)
     ax_price.plot(xs, bb_lo, color=_BB, linewidth=0.6, linestyle="--", alpha=0.65, zorder=2)
     ax_price.plot(xs, bb_hi, color=_BB, linewidth=0.6, linestyle="--", alpha=0.65, zorder=2)
-    ax_price.plot(xs, ema9, color=_EMA9, linewidth=0.95, zorder=4)
-    ax_price.plot(xs, ema20, color=_EMA20, linewidth=0.95, zorder=4)
+    ax_price.plot(xs, ema9, color=_EMA9, linewidth=0.95, zorder=5)
+    ax_price.plot(xs, ema20, color=_EMA20, linewidth=0.95, zorder=5)
     if n >= 15:
         ema50 = _ema(closes, 50)
-        ax_price.plot(xs, ema50, color=_EMA50, linewidth=0.8, linestyle="--", alpha=0.75, zorder=4)
-    ax_price.plot(xs, vwap, color=_VWAP, linewidth=0.85, linestyle="-.", zorder=4)
-
-    p_lo = min(lows)
-    p_hi = max(highs)
-    pad = max((p_hi - p_lo) * 0.10, p_hi * 0.001)
+        ax_price.plot(xs, ema50, color=_EMA50, linewidth=0.8, linestyle="--", alpha=0.75, zorder=5)
+    ax_price.plot(xs, vwap, color=_VWAP, linewidth=0.85, linestyle="-.", zorder=5)
 
     # Recent Swing H/L markers (last 16 bars)
     sw_start = max(0, n - 16)
@@ -242,39 +383,69 @@ def _draw_tf_panel(
     ax_price.scatter([sw_hi_idx], [highs[sw_hi_idx]], marker="v", s=22, color=_DN, zorder=6)
     ax_price.scatter([sw_lo_idx], [lows[sw_lo_idx]], marker="^", s=22, color=_UP, zorder=6)
 
-    # 24h H/L lines with right-edge inside-plot tags (ha="right", compact dark bbox so prices never clip)
     tag_bbox = dict(boxstyle="round,pad=0.18", facecolor=_BG_FIG, edgecolor="none", alpha=0.82)
+    # 24h H/L lines
     for lvl, tag in ((d1_hi, "24hH"), (d1_lo, "24hL")):
-        if lvl is not None and (p_lo - pad * 1.8) <= lvl <= (p_hi + pad * 1.8):
+        if lvl is not None and y_lo <= lvl <= y_hi:
             ax_price.axhline(lvl, color=_D1, linewidth=0.75, linestyle=":", alpha=0.85)
             ax_price.text(
-                n - 0.5, lvl, f"{tag} {lvl:.5g}", color=_D1, fontsize=5.8,
-                ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
+                0.3, lvl, f"{tag} {lvl:.5g}", color=_D1, fontsize=5.6,
+                ha="left", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
             )
 
-    # LiqMap S/L magnets (if present and in view)
-    for mag in list(liq_magnets or [])[:4]:
+    # LiqMap magnet lines (prefer heatmap top-2 S/L zones, fallback to liq_magnets)
+    mags_to_draw = hm_magnets if hm_magnets else list(liq_magnets or [])[:4]
+    drawn_y: list[float] = []
+    min_label_sep = max((y_hi - y_lo) * 0.06, 1e-8)
+    for mag in mags_to_draw:
         m_px = mag.get("price")
         m_side = str(mag.get("side") or "").upper()
-        if isinstance(m_px, (int, float)) and (p_lo - pad * 1.5) <= float(m_px) <= (p_hi + pad * 1.5):
-            m_col = _LIQ_S if "SHORT" in m_side or m_side == "S" else _LIQ_L
-            m_lbl = "LiqS" if m_col == _LIQ_S else "LiqL"
-            ax_price.axhline(float(m_px), color=m_col, linewidth=0.65, linestyle=":", alpha=0.75)
+        if isinstance(m_px, (int, float)) and y_lo <= float(m_px) <= y_hi:
+            is_short = "SHORT" in m_side or m_side == "S"
+            m_col = "#ff7b72" if is_short else "#39c5cf"
+            m_lbl = "S-LIQ" if is_short else "L-LIQ"
+            ax_price.axhline(float(m_px), color=m_col, linewidth=0.7, linestyle=":", alpha=0.80, zorder=6)
+            if all(abs(float(m_px) - py) >= min_label_sep for py in drawn_y):
+                drawn_y.append(float(m_px))
+                ax_price.text(
+                    n - 0.5, float(m_px), f"{m_lbl} {float(m_px):.5g}", color=m_col, fontsize=5.5,
+                    ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
+                )
+
+    # Live Position / Active Order Overlay (ENTRY solid, SL red dashed, TP cyan dashed)
+    if isinstance(position, Mapping):
+        kind = str(position.get("kind") or "POS").upper()
+        side_p = str(position.get("side") or "").upper()
+        entry_v = position.get("entry") if position.get("entry") is not None else position.get("entry_price")
+        sl_v = position.get("sl") if position.get("sl") is not None else position.get("sl_price")
+        tp_v = position.get("tp") if position.get("tp") is not None else position.get("tp_price")
+        if isinstance(entry_v, (int, float)) and entry_v > 0:
+            e_col = "#d29922" if kind == "LIMIT" else _ENTRY
+            e_tag = f"LMT@{float(entry_v):.5g}" if kind == "LIMIT" else f"{side_p or 'POS'}@{float(entry_v):.5g}"
+            ax_price.axhline(float(entry_v), color=e_col, linewidth=1.15, linestyle="-", alpha=0.95, zorder=8)
             ax_price.text(
-                0.3, float(m_px), f"{m_lbl} {float(m_px):.5g}", color=m_col, fontsize=5.5,
-                ha="left", va="bottom", bbox=tag_bbox, clip_on=True, zorder=7,
+                n - 0.5, float(entry_v), e_tag, color=e_col, fontsize=6.0,
+                ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=9,
+            )
+        if isinstance(sl_v, (int, float)) and sl_v > 0:
+            ax_price.axhline(float(sl_v), color=_SL, linewidth=1.0, linestyle="--", alpha=0.92, zorder=8)
+            ax_price.text(
+                n - 0.5, float(sl_v), f"SL {float(sl_v):.5g}", color=_SL, fontsize=5.8,
+                ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=9,
+            )
+        if isinstance(tp_v, (int, float)) and tp_v > 0:
+            ax_price.axhline(float(tp_v), color="#39c5cf", linewidth=1.0, linestyle="--", alpha=0.92, zorder=8)
+            ax_price.text(
+                n - 0.5, float(tp_v), f"TP {float(tp_v):.5g}", color="#39c5cf", fontsize=5.8,
+                ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=9,
             )
 
-    # Open position overlays
-    if isinstance(position, Mapping):
-        for key, col, lbl in (("entry_price", _ENTRY, "ENTRY"), ("sl_price", _SL, "SL"), ("tp_price", _TP, "TP")):
-            val = position.get(key)
-            if isinstance(val, (int, float)) and val > 0:
-                ax_price.axhline(float(val), color=col, linewidth=1.0, linestyle="--", alpha=0.92)
-                ax_price.text(
-                    n - 0.5, float(val), f"{lbl} {float(val):.5g}", color=col, fontsize=6.0,
-                    ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=8,
-                )
+    # L2 Orderbook depth profile on 5m panel (rightmost 10% + 12% padding)
+    x_right = n + 0.6
+    if orderbook is not None:
+        l2_plotted = _overlay_l2_depth_profile(ax_price, orderbook, n_bars=n, y_lo=y_lo, y_hi=y_hi)
+        if l2_plotted > 0:
+            x_right = float(n) + max(2.2, float(n) * 0.125)
 
     rsi_vals = _rsi14(closes, 14)
     mh_vals = _macd_hist(closes)
@@ -282,8 +453,8 @@ def _draw_tf_panel(
     last_rsi = rsi_vals[-1] if rsi_vals else 50.0
     last_mh = mh_vals[-1] if mh_vals else 0.0
 
-    ax_price.set_xlim(-0.8, n + 0.6)
-    ax_price.set_ylim(p_lo - pad, p_hi + pad)
+    ax_price.set_xlim(-0.8, x_right)
+    ax_price.set_ylim(y_lo, y_hi)
     ax_price.yaxis.tick_right()
     ax_price.tick_params(labelbottom=False)
     ax_price.set_title(
@@ -303,23 +474,38 @@ def _draw_tf_panel(
     ax_vol.tick_params(labelbottom=False)
     ax_vol.text(0.01, 0.72, "Vol", color=_MUTED, fontsize=6.0, transform=ax_vol.transAxes)
 
-    # Strip 2: RSI(14) + 70/30 bands + MACD(12,26,9) histogram
+    # Strip 2: RSI(14) + either Orderflow Delta/CVD (on 5m) or MACD histogram (on 15m/1h)
     ax_osc.plot(xs, rsi_vals, color=_RSI, linewidth=0.9, zorder=4)
     ax_osc.axhline(70.0, color=_DN, linewidth=0.5, linestyle="--", alpha=0.55)
     ax_osc.axhline(30.0, color=_UP, linewidth=0.5, linestyle="--", alpha=0.55)
     ax_osc.set_ylim(5.0, 95.0)
     ax_osc.yaxis.tick_right()
     ax_osc.set_yticks([30, 70])
-    ax_osc.text(0.01, 0.72, "RSI14 / MACD", color=_MUTED, fontsize=5.8, transform=ax_osc.transAxes)
 
-    max_m = max((abs(x) for x in mh_vals), default=1.0) or 1.0
-    ax_macd = ax_osc.twinx()
-    m_cols = [_UP if x >= 0 else _DN for x in mh_vals]
-    ax_macd.bar(xs, [x / max_m for x in mh_vals], width=0.55, color=m_cols, alpha=0.40, zorder=2)
-    ax_macd.axhline(0.0, color=_MUTED, linewidth=0.4, alpha=0.45)
-    ax_macd.set_ylim(-1.25, 1.25)
-    ax_macd.set_yticks([])
-    for sp in ax_macd.spines.values():
+    ax_twin = ax_osc.twinx()
+    if use_cvd_subpanel:
+        bar_deltas = [
+            b[5] * ((2.0 * b[4] - b[2] - b[3]) / max(b[2] - b[3], 1e-12))
+            for b in bars
+        ]
+        cvd_line = np.cumsum(bar_deltas)
+        max_d = max((abs(x) for x in bar_deltas), default=1.0) or 1.0
+        max_c = max(float(np.max(np.abs(cvd_line))), 1.0) if len(cvd_line) else 1.0
+        d_cols = [_UP if x >= 0 else _DN for x in bar_deltas]
+        ax_twin.bar(xs, [x / max_d for x in bar_deltas], width=0.55, color=d_cols, alpha=0.35, zorder=2)
+        ax_twin.plot(xs, cvd_line / max_c, color="#39c5cf", linewidth=0.95, zorder=3)
+        ax_twin.axhline(0.0, color=_MUTED, linewidth=0.4, alpha=0.45)
+        ax_twin.set_ylim(-1.25, 1.25)
+        ax_osc.text(0.01, 0.72, "RSI14 / Delta+CVD", color=_MUTED, fontsize=5.8, transform=ax_osc.transAxes)
+    else:
+        max_m = max((abs(x) for x in mh_vals), default=1.0) or 1.0
+        m_cols = [_UP if x >= 0 else _DN for x in mh_vals]
+        ax_twin.bar(xs, [x / max_m for x in mh_vals], width=0.55, color=m_cols, alpha=0.40, zorder=2)
+        ax_twin.axhline(0.0, color=_MUTED, linewidth=0.4, alpha=0.45)
+        ax_twin.set_ylim(-1.25, 1.25)
+        ax_osc.text(0.01, 0.72, "RSI14 / MACD", color=_MUTED, fontsize=5.8, transform=ax_osc.transAxes)
+    ax_twin.set_yticks([])
+    for sp in ax_twin.spines.values():
         sp.set_visible(False)
 
     # Real UTC time labels on X-axis (5-6 evenly spaced ticks with minimum gap before final bar)
@@ -331,7 +517,8 @@ def _draw_tf_panel(
     tick_labels = [_fmt_ts_label(bars[idx][0], tf_label) for idx in tick_idxs]
     ax_osc.set_xticks(tick_idxs)
     ax_osc.set_xticklabels(tick_labels, fontsize=6.0, color=_MUTED)
-    ax_osc.set_xlim(-0.8, n + 0.6)
+    ax_osc.set_xlim(-0.8, x_right)
+    return l2_plotted
 
 
 def render_symbol_multitf_chart(
@@ -670,24 +857,35 @@ def render_tactical_pair_chart_webp(
                 except (TypeError, ValueError):
                     pass
 
+    active_trade = ctx.get("active_trade") if isinstance(ctx.get("active_trade"), Mapping) else position
+    btc_leader = ctx.get("btc_leader") if isinstance(ctx.get("btc_leader"), Mapping) else {}
+    orderbook = ctx.get("orderbook") if isinstance(ctx.get("orderbook"), Mapping) else (micro.get("orderbook") if isinstance(micro.get("orderbook"), Mapping) else None)
+    oi_series = ctx.get("oi_series") or micro.get("oi_series")
+
+    hm_1h, liq_src_1h = _compute_2d_liq_heatmap(sym, bars_1h, oi_series=oi_series, price_bins=96)
+    hm_15m, liq_src_15m = _compute_2d_liq_heatmap(sym, bars_15m, oi_series=oi_series, price_bins=96)
+    heatmap_active = bool(hm_1h is not None or hm_15m is not None)
+    liq_source = liq_src_15m if hm_15m is not None else liq_src_1h
+
     dpi = 100
     w = max(320, int(width))
     h = max(240, int(height))
     fig = plt.figure(figsize=(w / dpi, h / dpi), dpi=dpi, facecolor=_BG_FIG)
-    outer = fig.add_gridspec(2, 2, wspace=0.14, hspace=0.22, left=0.03, right=0.94, top=0.90, bottom=0.05)
+    outer = fig.add_gridspec(2, 2, wspace=0.14, hspace=0.22, left=0.03, right=0.94, top=0.86, bottom=0.05)
 
-    # Top-left: 1h, Top-right: 15m, Bottom spanning both columns: 5m tactical tape
+    # Top-left: 1h (with 2D heatmap), Top-right: 15m (with 2D heatmap + active_trade), Bottom: 5m (L2 depth + CVD + active_trade)
     panel_specs = (
-        (outer[0, 0], f"{sym} 1h", bars_1h),
-        (outer[0, 1], f"{sym} 15m", bars_15m),
-        (outer[1, :], f"{sym} 5m (Tactical)", bars_5m),
+        (outer[0, 0], f"{sym} 1h", bars_1h, hm_1h, None, None, False),
+        (outer[0, 1], f"{sym} 15m", bars_15m, hm_15m, None, active_trade, False),
+        (outer[1, :], f"{sym} 5m (Tactical)", bars_5m, None, orderbook, active_trade, True),
     )
-    for gs_slot, title_lbl, bars in panel_specs:
+    l2_walls_plotted = 0
+    for gs_slot, title_lbl, bars, hm_obj, ob_obj, pos_obj, use_cvd in panel_specs:
         inner = gs_slot.subgridspec(3, 1, height_ratios=[4.6, 0.9, 1.3], hspace=0.05)
         ax_p = fig.add_subplot(inner[0])
         ax_v = fig.add_subplot(inner[1], sharex=ax_p)
         ax_o = fig.add_subplot(inner[2], sharex=ax_p)
-        _draw_tf_panel(
+        plotted = _draw_tf_panel(
             ax_p,
             ax_v,
             ax_o,
@@ -696,27 +894,49 @@ def render_tactical_pair_chart_webp(
             d1_lo=d1_lo,
             d1_hi=d1_hi,
             liq_magnets=liq_magnets,
-            position=position,
+            position=pos_obj,
+            heatmap=hm_obj,
+            orderbook=ob_obj,
+            use_cvd_subpanel=use_cvd,
         )
+        l2_walls_plotted += int(plotted or 0)
 
-    pos_tag = ""
-    if isinstance(position, Mapping) and position.get("side"):
-        pos_tag = f"  POS={position.get('side')}@{position.get('entry_price')}"
-    atr_tag = f"  ATR5m={atr_bps:.1f}bp" if isinstance(atr_bps, (int, float)) else ""
-    rsi_tag = f"  RSI5m={rsi14:.1f}" if isinstance(rsi14, (int, float)) else ""
+    spr_s = f"{float(spr):.1f}bp" if isinstance(spr, (int, float)) else "NA"
+    atr_tag = f" ATR5m={atr_bps:.1f}bp" if isinstance(atr_bps, (int, float)) else ""
+    rsi_tag = f" RSI5m={rsi14:.1f}" if isinstance(rsi14, (int, float)) else ""
     fig.suptitle(
-        f"{sym} Tactical  |  px={last_price}  spr={spr}bp{atr_tag}{rsi_tag}{pos_tag}",
+        f"{sym} Tactical | px={last_price} spr={spr_s}{atr_tag}{rsi_tag}",
         color=_TEXT,
-        fontsize=9.8,
+        fontsize=9.6,
         fontweight="bold",
-        y=0.975,
+        y=0.978,
+    )
+
+    b1 = btc_leader.get("chg_1h_bps")
+    b4 = btc_leader.get("chg_4h_bps")
+    btc_reg = str(btc_leader.get("btc_4h_regime") or "NA")
+    b1_s = f"{float(b1):+.0f}bp" if isinstance(b1, (int, float)) else "NA"
+    b4_s = f"{float(b4):+.0f}bp" if isinstance(b4, (int, float)) else "NA"
+    oi_d1h = ctx.get("oi_delta_1h_pct")
+    oi_str = f"{float(oi_d1h):+.2f}%" if isinstance(oi_d1h, (int, float)) else "NA"
+    fund_bps = ctx.get("funding_rate_bps")
+    if fund_bps is None and isinstance(snap.get("funding_rate"), (int, float)):
+        fund_bps = float(snap["funding_rate"]) * 1e4
+    fund_str = f"{float(fund_bps):+.2f}bp" if isinstance(fund_bps, (int, float)) else "NA"
+    fig.text(
+        0.5,
+        0.940,
+        f"BTC 1h={b1_s} 4h={b4_s} ({btc_reg}) | OI1h={oi_str} | Fund={fund_str} | {liq_source}",
+        color="#d2a8ff",
+        fontsize=7.4,
+        ha="center",
     )
     fig.text(
         0.5,
-        0.935,
-        "EMA9 cyan  EMA20 amber  EMA50 white  VWAP magenta  BB20 shaded  24h H/L orange  Liq S/L green/red",
+        0.906,
+        "EMA9/20/50 VWAP BB20 | Heatmap=LiqPools | RightBars=L2Depth",
         color=_MUTED,
-        fontsize=6.9,
+        fontsize=6.8,
         ha="center",
     )
 
@@ -749,6 +969,10 @@ def render_tactical_pair_chart_webp(
         "ram_path": str(out_file),
         "last_price": last_price,
         "rsi14": rsi14,
+        "heatmap_active": heatmap_active,
+        "liq_source": liq_source,
+        "l2_walls_plotted": l2_walls_plotted,
+        "btc_regime": btc_reg,
     }
 
 

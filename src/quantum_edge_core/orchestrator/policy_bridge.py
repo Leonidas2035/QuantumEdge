@@ -3364,15 +3364,103 @@ class DaemonPolicyBridgeServer:
                 continue
             qty = float(p.get("contracts") or p.get("qty") or 0.0)
             if qty > 0.0:
+                entry = p.get("entry_price") or p.get("entryPrice")
+                sl = p.get("sl_price") or p.get("stopLossPrice")
+                tp = p.get("tp_price") or p.get("takeProfitPrice")
+                upnl = p.get("unrealized_pnl") or p.get("unrealizedPnl") or 0.0
                 return {
+                    "kind": "POS",
                     "symbol": sym,
                     "side": str(p.get("positionSide") or p.get("side") or "").upper(),
                     "qty": qty,
-                    "entry_price": p.get("entry_price") or p.get("entryPrice"),
-                    "sl_price": p.get("sl_price") or p.get("stopLossPrice"),
-                    "tp_price": p.get("tp_price") or p.get("takeProfitPrice"),
+                    "entry": entry,
+                    "sl": sl,
+                    "tp": tp,
+                    "entry_price": entry,
+                    "sl_price": sl,
+                    "tp_price": tp,
+                    "upnl_vst": upnl,
+                }
+        for o in status.get("open_orders") or ():
+            if not isinstance(o, Mapping):
+                continue
+            if str(o.get("symbol") or "").upper() != sym:
+                continue
+            if bool(o.get("reduceOnly") or o.get("ro")):
+                continue
+            if str(o.get("rawType") or o.get("type") or "").upper() != "LIMIT":
+                continue
+            px = o.get("price")
+            if px is not None:
+                sl_j = tp_j = None
+                try:
+                    for plan in (self.journal.list_active_entries() if self.journal is not None else []):
+                        if str(getattr(plan, "symbol", "") or "").upper() == sym:
+                            sl_j = getattr(plan, "sl_price", None)
+                            tp_j = getattr(plan, "tp_price", None)
+                            break
+                except Exception:
+                    pass
+                return {
+                    "kind": "LIMIT",
+                    "symbol": sym,
+                    "side": str(o.get("positionSide") or o.get("side") or "").upper(),
+                    "entry": px,
+                    "sl": sl_j,
+                    "tp": tp_j,
+                    "entry_price": px,
+                    "sl_price": sl_j,
+                    "tp_price": tp_j,
+                    "upnl_vst": 0.0,
                 }
         return None
+
+    def _tier2_btc_leader_context(self) -> dict[str, Any]:
+        bundle = self._bundle
+        contexts = getattr(bundle, "contexts_by_symbol", None) or {}
+        btc_ctx = contexts.get("BTCUSDT")
+        if not isinstance(btc_ctx, Mapping):
+            return {}
+        ohlcv = btc_ctx.get("ohlcv_by_tf") or {}
+
+        def _ret_bps(rows: Any, lookback: int = 1) -> float | None:
+            if not isinstance(rows, list) or len(rows) < lookback + 1:
+                return None
+            def _close(r: Any) -> float | None:
+                if isinstance(r, Mapping):
+                    v = r.get("c") if r.get("c") is not None else r.get("close")
+                elif isinstance(r, (list, tuple)) and len(r) >= 5:
+                    v = r[4]
+                else:
+                    return None
+                try:
+                    fv = float(v)
+                    return fv if fv > 0 else None
+                except (TypeError, ValueError):
+                    return None
+            c0 = _close(rows[-1 - lookback])
+            c1 = _close(rows[-1])
+            if c0 and c1:
+                return round((c1 / c0 - 1.0) * 1e4, 1)
+            return None
+
+        c15 = _ret_bps(ohlcv.get("15m"), 1)
+        c1h = _ret_bps(ohlcv.get("1h"), 1)
+        c4h = _ret_bps(ohlcv.get("4h"), 1)
+        if c4h is None:
+            c4h = _ret_bps(ohlcv.get("1h"), 4)
+        reg = "RANGE"
+        if isinstance(c4h, (int, float)):
+            if c4h >= 60.0:
+                reg = "BULL"
+            elif c4h <= -60.0:
+                reg = "BEAR"
+        return {
+            "chg_15m_bps": c15,
+            "chg_1h_bps": c1h,
+            "chg_4h_bps": c4h,
+            "btc_4h_regime": reg,
+        }
 
     def _build_tier2_deep_dive(self, symbol: str) -> tuple[int, dict[str, Any]]:
         sym = str(symbol or "").strip().upper()
@@ -3521,9 +3609,41 @@ class DaemonPolicyBridgeServer:
         from quantum_edge_core.orchestrator.chart_renderer import render_tactical_pair_chart_webp
 
         pos = self._tier2_position_for_symbol(sym)
+        micro = ctx.get("microstructure_and_liquidity") or {}
+        snap = ctx.get("market_snapshot") or {}
+        inst = micro.get("institutional_features") or {}
+        chart_ctx = dict(ctx)
+        if not chart_ctx.get("btc_leader"):
+            chart_ctx["btc_leader"] = self._tier2_btc_leader_context()
+        if not chart_ctx.get("orderbook"):
+            ob = micro.get("orderbook") or micro.get("l2_orderbook") or ctx.get("l2_orderbook")
+            if isinstance(ob, Mapping):
+                chart_ctx["orderbook"] = ob
+        if not chart_ctx.get("oi_series"):
+            ois = micro.get("oi_series") or ctx.get("oi_series")
+            if isinstance(ois, list) and ois:
+                chart_ctx["oi_series"] = ois
+        if chart_ctx.get("oi_delta_1h_pct") is None:
+            chart_ctx["oi_delta_1h_pct"] = (
+                (inst.get("oi_delta_1h_pct") if isinstance(inst, Mapping) else None)
+                or micro.get("oi_delta_1h_pct")
+                or snap.get("oi_delta_1h_pct")
+            )
+        if chart_ctx.get("funding_rate_bps") is None:
+            fr = snap.get("funding_rate")
+            if isinstance(fr, (int, float)):
+                chart_ctx["funding_rate_bps"] = round(float(fr) * 1e4, 2)
+        if pos is not None and not chart_ctx.get("active_trade"):
+            chart_ctx["active_trade"] = pos
+        if not chart_ctx.get("orderflow"):
+            chart_ctx["orderflow"] = {
+                "cvd": micro.get("cvd_or_delta"),
+                "imbalance_top10": micro.get("imbalance_top10"),
+            }
+
         rendered = render_tactical_pair_chart_webp(
             sym,
-            ctx,
+            chart_ctx,
             position=pos,
             out_ram_dir=self.tier2_chart_ram_dir,
         )
@@ -3541,6 +3661,10 @@ class DaemonPolicyBridgeServer:
             "ram_path": rendered["ram_path"],
             "last_price": rendered["last_price"],
             "rsi14": rendered["rsi14"],
+            "heatmap_active": bool(rendered.get("heatmap_active", False)),
+            "liq_source": str(rendered.get("liq_source") or "LIQ:VOL_PROXY"),
+            "l2_walls_plotted": int(rendered.get("l2_walls_plotted", 0)),
+            "btc_regime": str(rendered.get("btc_regime") or "NA"),
             "image_b64": image_b64,
         }
         # Prune stale cache entries (>60s) to keep RAM bounded
