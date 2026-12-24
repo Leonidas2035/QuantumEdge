@@ -77,18 +77,18 @@ for ln in open(sys.argv[1], encoding="utf-8"):
     except Exception:
         continue
 if rows:
-    sum_in = sum(int(r.get("input_tokens") or 0) for r in rows)
+    sum_fresh = sum(int(r.get("fresh_input_tokens") if r.get("fresh_input_tokens") is not None else r.get("input_tokens") or 0) for r in rows)
     sum_cache = sum(int(r.get("cache_read_tokens") or 0) for r in rows)
-    sum_fresh = sum(int(r.get("fresh_input_tokens") or 0) for r in rows)
+    sum_prompt = sum_fresh + sum_cache
     sum_out = sum(int(r.get("output_tokens") or 0) for r in rows)
     sum_think = sum(int(r.get("thinking_tokens") or 0) for r in rows)
-    avg_hit = (100.0 * sum_cache / sum_in) if sum_in > 0 else 0.0
+    avg_hit = (100.0 * sum_cache / sum_prompt) if sum_prompt > 0 else 0.0
     last = rows[-1]
     print(" ", json.dumps({
         "turns": len(rows),
         "model": last.get("model"),
         "conversation_id": last.get("conversation_id"),
-        "sum_input_tokens": sum_in,
+        "sum_prompt_tokens": sum_prompt,
         "sum_cache_read_tokens": sum_cache,
         "avg_cache_hit_pct": round(avg_hit, 2),
         "sum_fresh_input_tokens": sum_fresh,

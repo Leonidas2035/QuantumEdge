@@ -425,7 +425,7 @@ class HermesLiveDirectorOrchestrator:
     screener_model: str = "gemma-4-e4b-it-q4_k_m"
     screener_timeout_sec: float = 6.0
     screener_min_hold_conf: float = 0.70
-    screener_ev_override_bps: float = 15.0
+    screener_ev_override_bps: float = 40.0
     cloud_heartbeat_sec: float = 1800.0
     quota_fallback_cooldown_sec: float = 1800.0
     tier2_max_charts_per_turn: int = 2
@@ -440,8 +440,9 @@ class HermesLiveDirectorOrchestrator:
     cloud_candle_tf: str = "none"
     cloud_candle_buffer_sec: int = 15
     cloud_min_gap_after_kickoff_sec: int = 180
+    cloud_candle_min_gap_sec: int = 240
     cloud_alarm_cooldown_sec: int = 300
-    cloud_candle_coalesce_sec: int = 60
+    cloud_candle_coalesce_sec: int = 180
 
     epoch: int = 1
     wakeups_in_epoch: int = 0
@@ -635,6 +636,7 @@ class HermesLiveDirectorOrchestrator:
         snapshot: Mapping[str, Any] | None,
         *,
         screener_poster: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+        log_decision: bool = True,
     ) -> tuple[bool, str, str]:
         """Stage-1 local Screener gate. Returns (escalate, route_reason, screener_hint)."""
         wr = str(wake_reason or "").upper()
@@ -644,22 +646,26 @@ class HermesLiveDirectorOrchestrator:
         # Deterministic safety/alpha bypasses
         if wr.startswith(("INITIAL_SESSION_START", "FRESH_EPOCH", "FILL_DETECTED", "POSITION_CLOSED", "LIMIT_FILLED", "LIMIT_RUNAWAY", "PRICE_TRIGGER", "STOP_HIT")):
             self._screener_escalated_count += 1
-            self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_EVENT", max_abs_ev_bps=max_ev)
+            if log_decision:
+                self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_EVENT", max_abs_ev_bps=max_ev)
             return True, "BYPASS_EVENT", ""
         if isinstance(snapshot, Mapping):
             truth = snapshot.get("provider_truth") or {}
             open_pos = [p for p in (truth.get("open_positions") or []) if isinstance(p, Mapping) and float(p.get("qty") or p.get("contracts") or 0.0) > 0.0]
             if open_pos:
                 self._screener_escalated_count += 1
-                self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_OPEN_POSITION", max_abs_ev_bps=max_ev)
+                if log_decision:
+                    self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_OPEN_POSITION", max_abs_ev_bps=max_ev)
                 return True, "BYPASS_OPEN_POSITION", ""
         if self.cloud_heartbeat_sec > 0 and (now_m - self._last_cloud_call_mono) >= self.cloud_heartbeat_sec:
             self._screener_escalated_count += 1
-            self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_HEARTBEAT", max_abs_ev_bps=max_ev)
+            if log_decision:
+                self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_HEARTBEAT", max_abs_ev_bps=max_ev)
             return True, "BYPASS_HEARTBEAT", ""
         if max_ev >= self.screener_ev_override_bps:
             self._screener_escalated_count += 1
-            self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_EV_OVERRIDE", max_abs_ev_bps=max_ev)
+            if log_decision:
+                self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_EV_OVERRIDE", max_abs_ev_bps=max_ev)
             return True, "BYPASS_EV_OVERRIDE", f"SCREENER_HINT|EV_OVERRIDE|max_ev={max_ev:.1f}bps"
         if not str(self.screener_url or "").strip():
             return True, "NO_SCREENER", ""
@@ -730,42 +736,45 @@ class HermesLiveDirectorOrchestrator:
         except Exception as exc:
             lat_ms = (time.perf_counter() - t0) * 1000.0
             self._screener_escalated_count += 1
-            self._record_screener_decision(
-                wake_reason=wake_reason,
-                decision="ESCALATE_CLOUD",
-                confidence=None,
-                route_reason=f"FAIL_OPEN:{type(exc).__name__}",
-                latency_ms=lat_ms,
-                max_abs_ev_bps=max_ev,
-            )
+            if log_decision:
+                self._record_screener_decision(
+                    wake_reason=wake_reason,
+                    decision="ESCALATE_CLOUD",
+                    confidence=None,
+                    route_reason=f"FAIL_OPEN:{type(exc).__name__}",
+                    latency_ms=lat_ms,
+                    max_abs_ev_bps=max_ev,
+                )
             return True, f"SCREENER_FAIL_OPEN:{type(exc).__name__}", ""
 
         if decision == "SKIP_HOLD" and conf >= float(self.screener_min_hold_conf):
             self._screener_skipped_count += 1
+            if log_decision:
+                self._record_screener_decision(
+                    wake_reason=wake_reason,
+                    decision="SKIP_HOLD",
+                    confidence=conf,
+                    route_reason="SCREENER_HOLD",
+                    symbol=sym,
+                    setup=setup,
+                    latency_ms=lat_ms,
+                    max_abs_ev_bps=max_ev,
+                )
+            return False, "SCREENER_SKIP_HOLD", ""
+
+        self._screener_escalated_count += 1
+        hint = f"SCREENER_HINT|{sym}|{setup}|conf={conf:.2f}|{reason}"
+        if log_decision:
             self._record_screener_decision(
                 wake_reason=wake_reason,
-                decision="SKIP_HOLD",
+                decision="ESCALATE_CLOUD",
                 confidence=conf,
-                route_reason="SCREENER_HOLD",
+                route_reason="SCREENER_ESCALATE",
                 symbol=sym,
                 setup=setup,
                 latency_ms=lat_ms,
                 max_abs_ev_bps=max_ev,
             )
-            return False, "SCREENER_SKIP_HOLD", ""
-
-        self._screener_escalated_count += 1
-        hint = f"SCREENER_HINT|{sym}|{setup}|conf={conf:.2f}|{reason}"
-        self._record_screener_decision(
-            wake_reason=wake_reason,
-            decision="ESCALATE_CLOUD",
-            confidence=conf,
-            route_reason="SCREENER_ESCALATE",
-            symbol=sym,
-            setup=setup,
-            latency_ms=lat_ms,
-            max_abs_ev_bps=max_ev,
-        )
         return True, "SCREENER_ESCALATE", hint
 
     def _is_hybrid_3phase_enabled(self) -> bool:
@@ -983,18 +992,34 @@ class HermesLiveDirectorOrchestrator:
             try:
                 resp = poster(screener_endpoint, recon_req, 8.0)
                 content = str((((resp.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
-                parsed = json.loads(content)
-                market_summary = str(parsed.get("market_summary") or "")[:160]
-                for item in parsed.get("recon_candidates") or []:
-                    if isinstance(item, Mapping):
+                parsed = self._extract_json_dict_loose(content)
+                market_summary = str(parsed.get("market_summary") or parsed.get("summary") or "")[:160]
+                raw_items = parsed.get("recon_candidates") or parsed.get("candidates") or parsed.get("setups") or []
+                for item in raw_items:
+                    if not isinstance(item, Mapping):
+                        continue
+                    sym_i = str(item.get("symbol") or item.get("pair") or item.get("sym") or "").strip().upper()
+                    raw_bias = str(item.get("bias") or item.get("side") or item.get("direction") or item.get("action") or "WAIT").strip().upper()
+                    if raw_bias in ("LONG", "BUY", "OPEN_LONG"):
+                        bias_i = "LONG"
+                    elif raw_bias in ("SHORT", "SELL", "OPEN_SHORT"):
+                        bias_i = "SHORT"
+                    else:
+                        bias_i = "WAIT"
+                    raw_conf = item.get("confidence") if item.get("confidence") is not None else item.get("conf")
+                    try:
+                        conf_i = max(0.0, min(1.0, float(raw_conf or 0.0)))
+                    except (TypeError, ValueError):
+                        conf_i = 0.0
+                    if sym_i:
                         recon_candidates.append({
-                            "symbol": str(item.get("symbol") or "").upper(),
-                            "bias": str(item.get("bias") or "WAIT").upper(),
+                            "symbol": sym_i,
+                            "bias": bias_i,
                             "entry_zone": str(item.get("entry_zone") or "")[:32],
                             "sl_zone": str(item.get("sl_zone") or "")[:32],
                             "tp_zone": str(item.get("tp_zone") or "")[:32],
                             "edge_summary": str(item.get("edge_summary") or "")[:80],
-                            "confidence": float(item.get("confidence") or 0.0),
+                            "confidence": conf_i,
                         })
             except Exception as exc:
                 market_summary = f"RECON_FAIL_OPEN:{type(exc).__name__}"
@@ -1100,6 +1125,39 @@ class HermesLiveDirectorOrchestrator:
         )
         return dossier
 
+    @staticmethod
+    def _extract_json_dict_loose(text: str) -> dict[str, Any]:
+        raw = str(text or "").strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+        start = raw.find("{")
+        end = raw.rfind("}")
+        if start >= 0 and end > start:
+            parsed = json.loads(raw[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        raise ValueError("No JSON object found in local recon output")
+
+    @staticmethod
+    def _is_flat_entry_cutoff(snapshot: Mapping[str, Any] | None) -> bool:
+        if not isinstance(snapshot, Mapping):
+            return False
+        if not bool(snapshot.get("entry_cutoff_active")):
+            return False
+        truth = snapshot.get("provider_truth") or {}
+        open_pos = [
+            p for p in (truth.get("open_positions") or [])
+            if isinstance(p, Mapping) and float(p.get("qty") or p.get("contracts") or 0.0) > 0.0
+        ]
+        open_ords = [o for o in (truth.get("open_orders") or []) if isinstance(o, Mapping)]
+        return not open_pos and not open_ords
+
     def _advance_next_candle_wake(self, now_utc: float, *, respect_kickoff_gap: bool = False) -> float:
         tf = str(self.cloud_candle_tf or "none").strip().lower()
         if tf not in ("15m", "30m"):
@@ -1197,6 +1255,31 @@ class HermesLiveDirectorOrchestrator:
 
         # 3b) Scheduled UTC candle close (+15s buffer)
         if tf in ("15m", "30m") and self._next_candle_wake_ts > 0.0 and now_utc >= self._next_candle_wake_ts:
+            if self._is_flat_entry_cutoff(snapshot):
+                self._pending_coalesced_alarm = False
+                self._advance_next_candle_wake(now_utc, respect_kickoff_gap=False)
+                self._write_runtime_phase_state(now_utc=now_utc)
+                self._record_phase_event(
+                    phase="CLOUD_SLEEP_LOOP",
+                    wake_reason=wake_reason,
+                    decision="SKIP_HOLD",
+                    route_reason="ENTRY_CUTOFF_SKIP_CLOUD",
+                    cloud_called=False,
+                    max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+                )
+                return False, "ENTRY_CUTOFF_SKIP_CLOUD", float(max(10, int(self.default_wake_sec)))
+            if not self._pending_coalesced_alarm and self._last_cloud_utc_ts > 0.0 and (now_utc - self._last_cloud_utc_ts) < float(self.cloud_candle_min_gap_sec):
+                self._advance_next_candle_wake(now_utc, respect_kickoff_gap=False)
+                self._write_runtime_phase_state(now_utc=now_utc)
+                self._record_phase_event(
+                    phase="CLOUD_SLEEP_LOOP",
+                    wake_reason=f"CANDLE_CLOSE_{tf.upper()}",
+                    decision="SKIP_HOLD",
+                    route_reason="CANDLE_CLOSE_MIN_GAP_SKIPPED",
+                    cloud_called=False,
+                    max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+                )
+                return False, "CANDLE_CLOSE_MIN_GAP_SKIPPED", float(max(10, int(self.default_wake_sec)))
             reason = "ALARM_AND_CANDLE_CLOSE" if self._pending_coalesced_alarm else f"CANDLE_CLOSE_{tf.upper()}"
             self._pending_coalesced_alarm = False
             self.run_local_recon_pass(
@@ -1221,17 +1304,41 @@ class HermesLiveDirectorOrchestrator:
             )
             return True, reason, 0.0
 
-        # 3c) Screener check / EV override
+        # 3b-cutoff) Suppress non-critical cloud wakes when flat inside entry-cutoff window
+        if self._is_flat_entry_cutoff(snapshot):
+            time_to_candle = (self._next_candle_wake_ts - now_utc) if self._next_candle_wake_ts > 0.0 else 1e9
+            poll_sleep = min(float(max(10, int(self.default_wake_sec))), max(1.0, time_to_candle))
+            self._record_phase_event(
+                phase="CLOUD_SLEEP_LOOP",
+                wake_reason=wake_reason,
+                decision="SKIP_HOLD",
+                route_reason="ENTRY_CUTOFF_SKIP_CLOUD",
+                cloud_called=False,
+                max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+            )
+            self._write_runtime_phase_state(now_utc=now_utc)
+            return False, "ENTRY_CUTOFF_SKIP_CLOUD", poll_sleep
+
+        # 3c) Screener check / EV override (log_decision=False -> emit exactly ONE record below)
         escalate, route_reason, hint = self.should_escalate_to_cloud(
             wake_reason,
             snapshot,
             screener_poster=screener_poster,
+            log_decision=False,
         )
         self._last_screener_hint = hint
         time_to_candle = (self._next_candle_wake_ts - now_utc) if self._next_candle_wake_ts > 0.0 else 1e9
         poll_sleep = min(float(max(10, int(self.default_wake_sec))), max(1.0, time_to_candle))
 
         if not escalate:
+            self._record_phase_event(
+                phase="CLOUD_SLEEP_LOOP",
+                wake_reason=wake_reason,
+                decision="SKIP_HOLD",
+                route_reason=route_reason,
+                cloud_called=False,
+                max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+            )
             self._write_runtime_phase_state(now_utc=now_utc)
             return False, "CLOUD_SLEEP_HOLD", poll_sleep
 
@@ -1298,8 +1405,11 @@ class HermesLiveDirectorOrchestrator:
         thinking_tokens: int,
         total_tokens: int,
     ) -> dict[str, Any]:
-        fresh_in = max(0, input_tokens - cache_read_tokens)
-        cache_pct = (100.0 * cache_read_tokens / input_tokens) if input_tokens > 0 else 0.0
+        # agy CLI reports input_tokens as uncached fresh input separately from cache_read_tokens
+        fresh_in = max(0, int(input_tokens))
+        cache_in = max(0, int(cache_read_tokens))
+        total_prompt = fresh_in + cache_in
+        cache_pct = (100.0 * cache_in / max(1, total_prompt)) if total_prompt > 0 else 0.0
         rec = {
             "ts_utc": datetime.now(timezone.utc).isoformat(),
             "turn": int(self.total_wakeups),
@@ -1310,8 +1420,9 @@ class HermesLiveDirectorOrchestrator:
             "is_resume": bool(is_resume),
             "rc": int(rc),
             "latency_ms": round(float(latency_ms), 1),
-            "input_tokens": int(input_tokens),
-            "cache_read_tokens": int(cache_read_tokens),
+            "input_tokens": int(fresh_in),
+            "cache_read_tokens": int(cache_in),
+            "total_prompt_tokens": int(total_prompt),
             "fresh_input_tokens": int(fresh_in),
             "output_tokens": int(output_tokens),
             "thinking_tokens": int(thinking_tokens),
@@ -2105,7 +2216,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--screener-model", default="gemma-4-e4b-it-q4_k_m")
     p.add_argument("--screener-timeout-sec", type=float, default=6.0)
     p.add_argument("--screener-min-hold-conf", type=float, default=0.70)
-    p.add_argument("--screener-ev-override-bps", type=float, default=15.0)
+    p.add_argument("--screener-ev-override-bps", type=float, default=40.0)
     p.add_argument("--cloud-heartbeat-sec", type=float, default=1800.0)
     p.add_argument("--quota-fallback-cooldown-sec", type=float, default=1800.0)
     p.add_argument("--tier2-max-charts-per-turn", type=int, default=2)
@@ -2118,7 +2229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cloud-candle-buffer-sec", type=int, default=15, help="Settlement buffer in seconds after UTC candle boundary")
     p.add_argument("--cloud-min-gap-after-kickoff-sec", type=int, default=180, help="Min gap between kickoff and first routine candle wake")
     p.add_argument("--cloud-alarm-cooldown-sec", type=int, default=300, help="Cooldown between non-critical local alarm escalations to Cloud")
-    p.add_argument("--cloud-candle-coalesce-sec", type=int, default=60, help="Coalesce non-critical alarm within N sec of next UTC candle close")
+    p.add_argument("--cloud-candle-coalesce-sec", type=int, default=180, help="Coalesce non-critical alarm within N sec of next UTC candle close")
     return p
 
 

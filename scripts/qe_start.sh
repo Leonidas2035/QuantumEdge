@@ -21,6 +21,7 @@ ENTRY_MECHANICS="single"
 PORTFOLIO_HEAT_CAP_R="1.8"
 CLOUD_CANDLE_TF="30m"
 CLOUD_STARTUP_DELAY_SEC="120"
+NO_NEW_ENTRIES_CUTOFF_MIN=""
 
 usage() {
   cat <<'EOF'
@@ -87,6 +88,10 @@ while [ $# -gt 0 ]; do
       ;;
     --cloud-startup-delay-sec)
       CLOUD_STARTUP_DELAY_SEC="${2:-120}"
+      shift 2
+      ;;
+    --no-new-entries-before-end-min)
+      NO_NEW_ENTRIES_CUTOFF_MIN="${2:-}"
       shift 2
       ;;
     --prompt)
@@ -190,6 +195,14 @@ rm -f "$TOKEN_FILE" "$RUN_DIR/daemon.log" "$RUN_DIR/director.log" "$RUN_DIR/even
   /dev/shm/quantumedge/journal/trading_journal.json /dev/shm/quantumedge/journal/trading_journal.md
 
 DAEMON_DURATION=$((DURATION_MIN + 5))
+if [ -z "$NO_NEW_ENTRIES_CUTOFF_MIN" ]; then
+  NO_NEW_ENTRIES_CUTOFF_MIN=$(( DURATION_MIN / 5 ))
+  if [ "$NO_NEW_ENTRIES_CUTOFF_MIN" -lt 3 ]; then
+    NO_NEW_ENTRIES_CUTOFF_MIN=3
+  elif [ "$NO_NEW_ENTRIES_CUTOFF_MIN" -gt 15 ]; then
+    NO_NEW_ENTRIES_CUTOFF_MIN=15
+  fi
+fi
 CRITIC_ARGS=()
 if [ "$NO_CRITIC" -eq 0 ]; then
   CRITIC_ARGS=(
@@ -241,7 +254,7 @@ setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
     --pair-capital-budget-vst 2000 --risk-per-trade-r-pct 0.05 --max-risk-vst "$MAX_RISK_VST" --max-effective-leverage-per-pair 10 --max-pair-loss-vst 200 \
     --entry-mechanics "$ENTRY_MECHANICS" --portfolio-heat-cap-r "$PORTFOLIO_HEAT_CAP_R" \
     --snapshot-format v45 --enable-external-signal-feeds \
-    --stale-limit-hard-ttl-sec 7200 --limit-runaway-bps 45 --no-new-entries-before-end-min 20 \
+    --stale-limit-hard-ttl-sec 7200 --limit-runaway-bps 45 --no-new-entries-before-end-min "$NO_NEW_ENTRIES_CUTOFF_MIN" \
     --enable-coingecko --hub-zmq-endpoint tcp://127.0.0.1:5555 --shm-dir /dev/shm/quantumedge \
     "${CRITIC_ARGS[@]}" \
     "${STRAT_ARGS[@]}" \
@@ -306,7 +319,8 @@ if [ "$MODE" = "agy-cloud" ] || [ "$MODE" = "hybrid-helium-webp" ]; then
       --cloud-candle-buffer-sec 15
       --cloud-min-gap-after-kickoff-sec 180
       --cloud-alarm-cooldown-sec 300
-      --cloud-candle-coalesce-sec 60
+      --cloud-candle-coalesce-sec 180
+      --screener-ev-override-bps 40.0
     )
   fi
   setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \

@@ -377,3 +377,105 @@ def test_critic_prebrief_timeout_fails_open(tmp_path: Path) -> None:
     )
     assert dossier["critic_prebrief"][0]["verdict"] == "CAUTION"
     assert "CRITIC_FAIL_OPEN" in dossier["critic_prebrief"][0]["risk_note"]
+
+
+def test_live_hotfixes_usage_math_cutoff_mingap_single_log_and_loose_recon(tmp_path: Path) -> None:
+    director = HermesLiveDirectorOrchestrator(
+        hermes_home=tmp_path,
+        director_cli="agy",
+        screener_url="http://127.0.0.1:8081/v1",
+        cloud_startup_delay_sec=0,
+        cloud_candle_tf="30m",
+        cloud_candle_buffer_sec=15,
+        cloud_candle_min_gap_sec=240,
+        cloud_alarm_cooldown_sec=300,
+        cloud_candle_coalesce_sec=180,
+    )
+    director.journal.ram_dir = tmp_path
+    director.usage_log_path = tmp_path / "agy_usage.jsonl"
+
+    # 1) Cache-hit math: input_tokens is fresh uncached input, cache_read_tokens is separate
+    rec = director._record_agy_usage(
+        wake_reason="CLOUD_STARTUP_KICKOFF",
+        is_resume=True,
+        rc=0,
+        latency_ms=1200.0,
+        conv_id="cid-1",
+        input_tokens=1000,
+        cache_read_tokens=2695,
+        output_tokens=200,
+        thinking_tokens=50,
+        total_tokens=3945,
+    )
+    assert rec["fresh_input_tokens"] == 1000
+    assert rec["total_prompt_tokens"] == 3695
+    assert 0.0 <= rec["cache_hit_pct"] <= 100.0
+    assert round(100.0 * 2695 / 3695, 2) == rec["cache_hit_pct"]
+
+    # 2) Loose markdown-fenced recon JSON with key aliases persists into dossier + phase state
+    def _loose_poster(_url: str, _body: dict, _timeout: float) -> dict:
+        fenced = '```json\n{"summary":"ok","candidates":[{"pair":"BNBUSDT","side":"OPEN_LONG","conf":0.82}]}\n```'
+        return {"choices": [{"message": {"content": fenced}}]}
+
+    dossier = director.run_local_recon_pass(
+        {"v45_p2_dynamic": "PAIR_V2|BNBUSDT|evL=10.0"},
+        deep_dive_fetcher=lambda _s: {"ok": False},
+        llm_poster=_loose_poster,
+    )
+    assert dossier["recon_candidates"] == [{
+        "symbol": "BNBUSDT",
+        "bias": "LONG",
+        "entry_zone": "",
+        "sl_zone": "",
+        "tp_zone": "",
+        "edge_summary": "",
+        "confidence": 0.82,
+    }]
+    director._write_runtime_phase_state(now_utc=_utc_ts(12, 20, 0))
+    ps = json.loads((tmp_path / "runtime_phase_state.json").read_text(encoding="utf-8"))
+    assert ps["last_recon_candidates"] == [{"symbol": "BNBUSDT", "bias": "LONG", "confidence": 0.82}]
+
+    # 3) Single JSONL routing record on ALARM_COOLDOWN_SUPPRESSED (no duplicate ESCALATE_CLOUD row)
+    log_path = tmp_path / "screener_routing.jsonl"
+    log_path.unlink(missing_ok=True)
+    director._kickoff_done = True
+    director._last_cloud_utc_ts = _utc_ts(12, 20, 0)
+    director._last_cloud_call_mono = 10_000_000_000.0
+    director._next_candle_wake_ts = _utc_ts(12, 30, 15)
+
+    def _esc_poster(_url: str, _body: dict, _timeout: float) -> dict:
+        return {"choices": [{"message": {"content": json.dumps({"decision": "ESCALATE_CLOUD", "confidence": 0.9, "symbol": "BNBUSDT", "setup": "S1", "reason": "go"})}}]}
+
+    call_cd, reason_cd, _ = director.evaluate_3phase_action(
+        elapsed_sec=300.0,
+        now_utc=_utc_ts(12, 22, 0),
+        wake_reason="TIMER_EXPIRED:180s",
+        snapshot={"v45_p2_dynamic": "PAIR_V2|BNBUSDT|evL=10.0", "provider_truth": {"open_positions": [], "open_orders": []}},
+        screener_poster=_esc_poster,
+    )
+    assert call_cd is False and reason_cd == "ALARM_COOLDOWN_SUPPRESSED"
+    rows = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 1
+    assert rows[0]["route_reason"] == "ALARM_COOLDOWN_SUPPRESSED"
+
+    # 4) Routine candle wake skipped if Cloud completed a turn < 240s ago
+    director._last_cloud_utc_ts = _utc_ts(12, 28, 10)
+    call_mg, reason_mg, _ = director.evaluate_3phase_action(
+        elapsed_sec=600.0,
+        now_utc=_utc_ts(12, 30, 15),
+        wake_reason="TIMER_EXPIRED:125s",
+        snapshot={"v45_p2_dynamic": "PAIR_V2|BNBUSDT|evL=10.0", "provider_truth": {"open_positions": [], "open_orders": []}},
+        screener_poster=_esc_poster,
+    )
+    assert call_mg is False and reason_mg == "CANDLE_CLOSE_MIN_GAP_SKIPPED"
+    assert director._next_candle_wake_ts == _utc_ts(13, 0, 15)
+
+    # 5) Entry cutoff suppresses non-critical cloud wakes when flat
+    call_cut, reason_cut, _ = director.evaluate_3phase_action(
+        elapsed_sec=900.0,
+        now_utc=_utc_ts(12, 40, 0),
+        wake_reason="TIMER_EXPIRED:180s",
+        snapshot={"entry_cutoff_active": True, "v45_p2_dynamic": "PAIR_V2|BNBUSDT|evL=50.0", "provider_truth": {"open_positions": [], "open_orders": []}},
+        screener_poster=_esc_poster,
+    )
+    assert call_cut is False and reason_cut == "ENTRY_CUTOFF_SKIP_CLOUD"
