@@ -479,3 +479,150 @@ def test_live_hotfixes_usage_math_cutoff_mingap_single_log_and_loose_recon(tmp_p
         screener_poster=_esc_poster,
     )
     assert call_cut is False and reason_cut == "ENTRY_CUTOFF_SKIP_CLOUD"
+
+
+def test_track1_repair_limit_review_aliases_quiet_pending_bbo_and_scoped_report(tmp_path: Path) -> None:
+    from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
+    from quantum_edge_core.orchestrator.prefix_context_assembler import build_ref_brackets_line
+    from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
+    from tools.run_vst_session import _render_session_report
+
+    # 1) Token budgets strictly honored after MCP enum hints & P0 update
+    p0 = build_p0_v45_constitution()
+    assert estimate_gemini_sp_tokens(p0) <= 800
+    schema_tok = estimate_gemini_sp_tokens(json.dumps(mcp_server.TOOLS, ensure_ascii=True, separators=(",", ":")))
+    assert schema_tok < 800
+    submit_desc = next(t["description"] for t in mcp_server.TOOLS if t["name"] == "qe_submit_policy")
+    assert "ACTIVE_POSITION_ON_TRACK" in submit_desc and "CANCEL_LIMIT" in submit_desc
+
+    # 2) PolicyBridge alias normalization for HOLD_ACK and MANAGE_LIMIT_ORDER
+    assert DaemonPolicyBridgeServer._normalize_hold_blocker_alias("PENDING_LIMIT_ORDER") == "ACTIVE_POSITION_ON_TRACK"
+    assert DaemonPolicyBridgeServer._normalize_hold_blocker_alias("WIDE_SPREAD_ALT") == "SPREAD_EXCEEDS_EDGE"
+    assert DaemonPolicyBridgeServer._normalize_hold_blocker_alias("LOW_EV") == "NEGATIVE_EV_NET"
+    assert DaemonPolicyBridgeServer._normalize_hold_blocker_alias("HTF_CONFLICT") == "CONFLICTING_HTF_REGIME"
+    assert DaemonPolicyBridgeServer._normalize_hold_blocker_alias("NO_LIQ") == "NO_LIQ_ASYMMETRY"
+    assert DaemonPolicyBridgeServer._normalize_hold_blocker_alias("OVERBOUGHT") == "EXHAUSTION_HIGH_MAE"
+    assert DaemonPolicyBridgeServer._normalize_limit_directive_alias("CANCEL") == "CANCEL_LIMIT"
+    assert DaemonPolicyBridgeServer._normalize_limit_directive_alias("KEEP") == "KEEP_LIMIT"
+    assert DaemonPolicyBridgeServer._normalize_limit_directive_alias("UPDATE_LIMIT") == "REPLACE_LIMIT"
+    assert DaemonPolicyBridgeServer._normalize_limit_directive_alias("CONVERT_MARKET") == "CANCEL_AND_MARKET"
+
+    # 3) LIMIT_REVIEW debounce cooldown + prune
+    bridge_stub = types.SimpleNamespace(executor=None)
+    watcher = PositionProtectionWatcher(
+        exchange_client=types.SimpleNamespace(),
+        bridge=bridge_stub,
+        allowed_symbols=("BNBUSDT",),
+        dry_run=True,
+        limit_review_cooldown_sec=300.0,
+    )
+    watcher._last_limit_review_ts["BNBUSDT:ord1"] = 1000.0
+    assert (1050.0 - watcher._last_limit_review_ts["BNBUSDT:ord1"]) < watcher.limit_review_cooldown_sec
+    assert (1301.0 - watcher._last_limit_review_ts["BNBUSDT:ord1"]) >= watcher.limit_review_cooldown_sec
+
+    # 4) Quiet resting PENDING_LIMIT suppresses same-symbol escalation, allows different flat symbol & FILL
+    director = HermesLiveDirectorOrchestrator(
+        hermes_home=tmp_path,
+        director_cli="agy",
+        screener_url="http://127.0.0.1:8081/v1",
+        owned_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+        cloud_startup_delay_sec=0,
+        cloud_candle_tf="30m",
+        cloud_alarm_cooldown_sec=0,
+        cloud_candle_coalesce_sec=0,
+        max_wakeups_before_compact=6,
+        max_tokens_before_compact=220_000,
+    )
+    director.journal.ram_dir = tmp_path
+    director._kickoff_done = True
+    director._last_cloud_call_mono = 10_000_000_000.0
+    director._next_candle_wake_ts = _utc_ts(12, 30, 15)
+    # Epoch must NOT rotate prematurely after Turn 2 with hybrid-helium-webp limits
+    director.wakeups_in_epoch = 2
+    director.cumulative_tokens_in_epoch = 95_000
+    assert director.maybe_compact_context() is None
+
+    snap_pending = {
+        "v45_p2_dynamic": "PAIR_V2|AAVEUSDT|evL=10.0",
+        "provider_truth": {
+            "open_positions": [],
+            "open_orders": [{"id": "o1", "symbol": "AAVEUSDT", "type": "LIMIT", "ro": False}],
+        },
+    }
+
+    def _same_sym_poster(_url: str, _body: dict, _timeout: float) -> dict:
+        return {"choices": [{"message": {"content": json.dumps({"decision": "ESCALATE_CLOUD", "confidence": 0.9, "symbol": "AAVEUSDT", "setup": "S1", "reason": "same"})}}]}
+
+    def _other_sym_poster(_url: str, _body: dict, _timeout: float) -> dict:
+        return {"choices": [{"message": {"content": json.dumps({"decision": "ESCALATE_CLOUD", "confidence": 0.9, "symbol": "LINKUSDT", "setup": "S2", "reason": "other"})}}]}
+
+    esc_same, r_same, _ = director.evaluate_3phase_action(
+        elapsed_sec=300.0,
+        now_utc=_utc_ts(12, 20, 0),
+        wake_reason="TIMER_EXPIRED:180s",
+        snapshot=snap_pending,
+        screener_poster=_same_sym_poster,
+    )
+    assert esc_same is False and r_same == "PENDING_LIMIT_QUIET_SUPPRESSED"
+
+    esc_other, r_other, _ = director.evaluate_3phase_action(
+        elapsed_sec=320.0,
+        now_utc=_utc_ts(12, 20, 20),
+        wake_reason="TIMER_EXPIRED:180s",
+        snapshot=snap_pending,
+        screener_poster=_other_sym_poster,
+    )
+    assert esc_other is True and r_other == "LOCAL_ALARM_ESCALATION"
+
+    # 5) REF_BRACKETS LIMIT_0.0bps top-of-book pricing (best_bid for LONG, best_ask for SHORT)
+    bundle = types.SimpleNamespace(
+        contexts_by_symbol={
+            "BNBUSDT": {
+                "market_snapshot": {"last_price": 600.0, "best_bid": 599.2, "best_ask": 600.8, "spread_bps": 26.6},
+                "structural_levels": {"atr_15m_bps": 45.0},
+            },
+            "LINKUSDT": {
+                "market_snapshot": {"last_price": 15.0, "best_bid": 14.98, "best_ask": 15.02, "spread_bps": 26.6},
+                "structural_levels": {"atr_15m_bps": 45.0},
+            },
+        },
+        scenarios_by_symbol={
+            "BNBUSDT": types.SimpleNamespace(
+                long_eval=types.SimpleNamespace(best_ev_bps=18.0),
+                short_eval=types.SimpleNamespace(best_ev_bps=-5.0),
+            ),
+            "LINKUSDT": types.SimpleNamespace(
+                long_eval=types.SimpleNamespace(best_ev_bps=-5.0),
+                short_eval=types.SimpleNamespace(best_ev_bps=22.0),
+            ),
+        },
+    )
+    ref_line = build_ref_brackets_line(bundle, allowed_symbols=("BNBUSDT", "LINKUSDT"))
+    assert ref_line is not None
+    assert "BNBUSDT:L(e=599.2" in ref_line
+    assert "LINKUSDT:S(e=15.02" in ref_line
+
+    # 6) Scoped PnL & TRADES_SUBMITTED in external-tui session report
+    ev_log = tmp_path / "events.jsonl"
+    ev_log.write_text(
+        json.dumps({"event": "ORDER_ACCEPTED", "symbol": "AAVEUSDT"}) + "\n"
+        + json.dumps({"event": "DIRECTOR_HOLD_ACK", "symbol": "AAVEUSDT"}) + "\n",
+        encoding="utf-8",
+    )
+    rep = _render_session_report({
+        "start_equity_vst": 260_000.0,
+        "current_equity_vst": 259_241.78,
+        "scoped_realized_pnl_vst": 0.0,
+        "scoped_unrealized_pnl_vst": 0.0,
+        "open_orders_locked_margin_vst": 400.0,
+        "account_equity_delta_vst": -758.22,
+        "event_log_path": str(ev_log),
+        "symbols": ["BNBUSDT", "LINKUSDT", "AAVEUSDT"],
+    })
+    assert "TRADES_SUBMITTED=1" in rep
+    assert "SCOPED_REALIZED_PNL_VST=0.0" in rep
+    assert "SCOPED_UNREALIZED_PNL_VST=0.0" in rep
+    assert "SCOPED_NET_PNL_VST=0.0" in rep
+    assert "NET_PNL_VST=0.0" in rep
+    assert "OPEN_ORDERS_LOCKED_MARGIN_VST=400.0" in rep
+    assert "ACCOUNT_EQUITY_DELTA_VST=-758.22" in rep

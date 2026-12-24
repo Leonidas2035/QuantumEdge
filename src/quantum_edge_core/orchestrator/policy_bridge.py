@@ -2673,9 +2673,10 @@ class DaemonPolicyBridgeServer:
         if req.symbol and req.symbol not in self.allowed_symbols:
             return result(False, "SYMBOL_OUTSIDE_AGENT_SCOPE", detail=f"Symbol {req.symbol!r} outside agent owned scope {sorted(self.allowed_symbols)}")
         if req.kind == "HOLD_ACK":
-            value = req.payload.get("hold_blocker_code")
+            raw_blocker = str(req.payload.get("hold_blocker_code") or "").strip().upper()
+            blocker_val = self._normalize_hold_blocker_alias(raw_blocker)
             try:
-                blocker = HoldBlockerCode(value)
+                blocker = HoldBlockerCode(blocker_val)
             except ValueError:
                 return result(False, "INVALID_HOLD_ACK", detail="hold_blocker_code must be one of " +
                               ",".join(v.value for v in HoldBlockerCode if v != HoldBlockerCode.NONE))
@@ -2732,7 +2733,8 @@ class DaemonPolicyBridgeServer:
             return result(True, "LOCK_POLICY_APPLIED")
 
         if req.kind == "MANAGE_LIMIT_ORDER":
-            directive = str(req.payload.get("directive") or req.payload.get("limit_action") or "").upper()
+            raw_dir = str(req.payload.get("directive") or req.payload.get("limit_action") or "").strip().upper()
+            directive = self._normalize_limit_directive_alias(raw_dir)
             if directive not in ("KEEP_LIMIT", "REPLACE_LIMIT", "CANCEL_AND_MARKET", "CANCEL_LIMIT"):
                 return result(
                     False,
@@ -3314,6 +3316,38 @@ class DaemonPolicyBridgeServer:
                 return await asyncio.to_thread(self._apply_tier2_chart, body_obj)
             return self._apply_wakeup_schedule(body_obj)
         return 404, {"ok": False, "code": "NOT_FOUND"}
+
+    @staticmethod
+    def _normalize_hold_blocker_alias(raw: str) -> str:
+        val = str(raw or "").strip().upper().replace(" ", "_").replace("-", "_")
+        if not val:
+            return val
+        if any(val.startswith(p) for p in ("PENDING_LIMIT", "WAITING_FILL", "ORDER_PENDING", "ACTIVE_ORDER", "POSITION_ON_TRACK")):
+            return "ACTIVE_POSITION_ON_TRACK"
+        if any(val.startswith(p) for p in ("WIDE_SPREAD", "SPREAD_TOO_WIDE")):
+            return "SPREAD_EXCEEDS_EDGE"
+        if any(val.startswith(p) for p in ("NO_EDGE", "LOW_EV", "NEG_EV")):
+            return "NEGATIVE_EV_NET"
+        if any(val.startswith(p) for p in ("CONFLICT", "HTF_CONFLICT")):
+            return "CONFLICTING_HTF_REGIME"
+        if val.startswith("NO_LIQ"):
+            return "NO_LIQ_ASYMMETRY"
+        if any(val.startswith(p) for p in ("EXHAUST", "OVERBOUGHT", "OVERSOLD")):
+            return "EXHAUSTION_HIGH_MAE"
+        return val
+
+    @staticmethod
+    def _normalize_limit_directive_alias(raw: str) -> str:
+        val = str(raw or "").strip().upper().replace(" ", "_").replace("-", "_")
+        if val in ("CANCEL", "CANCEL_ORDER"):
+            return "CANCEL_LIMIT"
+        if val in ("KEEP", "HOLD_LIMIT"):
+            return "KEEP_LIMIT"
+        if val in ("REPLACE", "UPDATE_LIMIT", "REPRICE"):
+            return "REPLACE_LIMIT"
+        if val in ("MARKET", "CONVERT_MARKET"):
+            return "CANCEL_AND_MARKET"
+        return val
 
     def _tier2_allowed_symbols(self) -> frozenset[str]:
         return frozenset(self.allowed_symbols) | frozenset(self.anchor_symbols)

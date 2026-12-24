@@ -123,6 +123,7 @@ class PositionProtectionWatcher:
         event_sink: Callable[[dict[str, Any]], None] | None = None,
         on_exchange_close: Callable[..., None] | None = None,
         enable_missing_sl_repair: bool = True,
+        limit_review_cooldown_sec: float = 300.0,
     ) -> None:
         self.event_sink = event_sink
         self.on_exchange_close = on_exchange_close
@@ -194,6 +195,8 @@ class PositionProtectionWatcher:
         self._limit_runaway_last_emitted: dict[str, tuple[float, float]] = {}
         self.limit_runaway_cooldown_sec: float = 90.0
         self.limit_runaway_min_growth_bps: float = 10.0
+        self._last_limit_review_ts: dict[str, float] = {}
+        self.limit_review_cooldown_sec: float = max(0.0, float(limit_review_cooldown_sec))
         self._open_orders_cache: tuple[float, list[dict[str, Any]]] | None = None
         self.open_orders_cache_ttl_sec: float = 3.0
         self._last_director_activity_ts = time.time()
@@ -1364,9 +1367,13 @@ class PositionProtectionWatcher:
                     esc_payload["kyle_lambda_z"] = round(kyle_lambda_z, 3)
                     esc_payload["adaptive_review_ttl_min"] = adaptive_review_ttl_min
                     self.pending_limit_escalations[oid] = esc_payload
-                    actions_taken.append(
-                        f"LIMIT_REVIEW:{sym_o}:{oid}:{adaptive_review_ttl_min:.1f}m"
-                    )
+                    review_key = f"{sym_o}:{oid}"
+                    last_rev = self._last_limit_review_ts.get(review_key, -1e9)
+                    if (now_ts - last_rev) >= self.limit_review_cooldown_sec:
+                        self._last_limit_review_ts[review_key] = now_ts
+                        actions_taken.append(
+                            f"LIMIT_REVIEW:{sym_o}:{oid}:{adaptive_review_ttl_min:.1f}m"
+                        )
                 elif oid in self.pending_limit_escalations and lim_verdict.status == "ACTIVE_WAITING":
                     del self.pending_limit_escalations[oid]
 
@@ -1407,6 +1414,8 @@ class PositionProtectionWatcher:
                     actions_taken.append(f"DRY_WOULD_EXPIRE_LIMIT:{sym_o}:{oid}")
         for stale_oid in [oid for oid in self.pending_limit_escalations if oid not in active_limit_ids]:
             del self.pending_limit_escalations[stale_oid]
+        for rev_key in [k for k in self._last_limit_review_ts if k.rsplit(":", 1)[-1] not in active_limit_ids]:
+            del self._last_limit_review_ts[rev_key]
 
         # 3. Check open scoped positions for missing SL + stale feed (with grace period) or imminent liquidation
         feed_stale = (now_ts - self._last_feed_ts) > self.stale_feed_limit_sec

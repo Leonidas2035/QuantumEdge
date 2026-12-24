@@ -1342,6 +1342,42 @@ class HermesLiveDirectorOrchestrator:
             self._write_runtime_phase_state(now_utc=now_utc)
             return False, "CLOUD_SLEEP_HOLD", poll_sleep
 
+        # Quiet resting PENDING_LIMIT suppression: don't wake Cloud for the same symbol unless hard alarm or another flat symbol triggers
+        if isinstance(snapshot, Mapping) and not hard_alarm:
+            truth = snapshot.get("provider_truth") or {}
+            open_pos = [
+                p for p in (truth.get("open_positions") or [])
+                if isinstance(p, Mapping) and float(p.get("qty") or p.get("contracts") or 0.0) > 0.0
+            ]
+            resting_entry_syms = {
+                str(o.get("symbol") or "").upper()
+                for o in (truth.get("open_orders") or [])
+                if isinstance(o, Mapping)
+                and not bool(o.get("ro") or o.get("reduceOnly"))
+                and str(o.get("type") or "").upper() == "LIMIT"
+                and o.get("symbol")
+            }
+            if not open_pos and resting_entry_syms:
+                proposed_sym = ""
+                if hint.startswith("SCREENER_HINT|"):
+                    parts_h = hint.split("|")
+                    if len(parts_h) >= 2 and parts_h[1] != "EV_OVERRIDE":
+                        proposed_sym = parts_h[1].strip().upper()
+                owned_set = {str(s).upper() for s in (self.owned_symbols or ())}
+                new_other_sym = bool(proposed_sym and proposed_sym != "NONE" and proposed_sym not in resting_entry_syms and (not owned_set or proposed_sym in owned_set))
+                if not new_other_sym:
+                    self._record_phase_event(
+                        phase="CLOUD_SLEEP_LOOP",
+                        wake_reason=wake_reason,
+                        decision="SKIP_HOLD",
+                        route_reason="PENDING_LIMIT_QUIET_SUPPRESSED",
+                        cloud_called=False,
+                        symbol=proposed_sym or sorted(resting_entry_syms)[0],
+                        max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+                    )
+                    self._write_runtime_phase_state(now_utc=now_utc)
+                    return False, "PENDING_LIMIT_QUIET_SUPPRESSED", poll_sleep
+
         # Cooldown check for non-critical escalations
         if (now_utc - self._last_cloud_utc_ts) < float(self.cloud_alarm_cooldown_sec):
             self._record_phase_event(

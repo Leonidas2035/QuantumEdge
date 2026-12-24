@@ -91,7 +91,7 @@ HERMES_CORE_DNA_V5 = HERMES_CORE_DNA_V5_ADDENDUM
 SYSTEM_PROMPT_P0_V45 = """QE HERMES v4.5 (P0) — 3-SETUP PLAYBOOK
 1. FEEDS: Signal=alpha; VST=exec; REAL_TRADING=false; NA=absent.
 2. PILLARS: P1 BTC/beta; P2 reg/HMM; P3 OI/fund; P4 walls; P5 spr/ATR/EV; T5M vw/e9/bb/sw; REF_BRACKETS=SL/TP ($24, $12 20-24UTC).
-3. PLAYBOOK: Check open pos first. Scan PAIR_V2+REF_BRACKETS (max 3). Active Plans: 0=FLAT. NEVER divide SL/TP! Copy exact sl and tp from REF_BRACKETS. Pick ONE or WAIT:
+3. PLAYBOOK: Check open pos first. Scan ALL free owned PAIR_V2+REF_BRACKETS. Active Plans: 0=FLAT. NEVER divide SL/TP! Use REF_BRACKETS top-of-book LIMIT (0bps, copy sl and tp). Pick ONE or WAIT:
 - S1_VWAP_PULLBACK: VWAP/EMA pullback.
 - S2_SWEEP_REVERSAL: sw sweep+T5M/CVD/wall.
 - S3_RANGE_EXTREME: fade+wall.

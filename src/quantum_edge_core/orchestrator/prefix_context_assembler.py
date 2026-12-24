@@ -1460,7 +1460,7 @@ def build_ref_brackets_line(
     bias_u = str(strat_bias or "").strip().upper()
     venue = build_venue_profile("BINGX_VST")
 
-    candidates: list[tuple[float, str, str, float, float, float]] = []
+    candidates: list[tuple[float, str, str, float, float, float, float | None, float | None]] = []
     for sym in sorted(contexts.keys()):
         sym_u = str(sym).upper()
         if allowed_set is not None and sym_u not in allowed_set:
@@ -1478,6 +1478,16 @@ def build_ref_brackets_line(
         spread_bps = float(market.get("spread_bps") or spec.typical_spread_bps or 5.0)
         if spread_bps > 30.0:
             continue
+        raw_bid = market.get("best_bid") or market.get("bid") or market.get("bid_price")
+        raw_ask = market.get("best_ask") or market.get("ask") or market.get("ask_price")
+        try:
+            best_bid = float(raw_bid) if raw_bid is not None and float(raw_bid) > 0 else None
+        except (TypeError, ValueError):
+            best_bid = None
+        try:
+            best_ask = float(raw_ask) if raw_ask is not None and float(raw_ask) > 0 else None
+        except (TypeError, ValueError):
+            best_ask = None
         micro = ctx.get("microstructure_and_liquidity") or {}
         inst = micro.get("institutional_features") or inst_map.get(sym) or {}
         structural = ctx.get("structural_levels") or {}
@@ -1500,7 +1510,7 @@ def build_ref_brackets_line(
             side_code = "S"
         else:
             side_code = "L" if l_val >= s_val else "S"
-        candidates.append((best_ev, sym_u, side_code, px, spread_bps, atr_bps))
+        candidates.append((best_ev, sym_u, side_code, px, spread_bps, atr_bps, best_bid, best_ask))
 
     if not candidates:
         return None
@@ -1508,7 +1518,7 @@ def build_ref_brackets_line(
         return None
 
     limit = max(1, int(max_pairs))
-    chosen: list[tuple[float, str, str, float, float, float]] = []
+    chosen: list[tuple[float, str, str, float, float, float, float | None, float | None]] = []
     btc_row = next((c for c in candidates if c[1] == "BTCUSDT"), None)
     if btc_row is not None:
         chosen.append(btc_row)
@@ -1520,7 +1530,7 @@ def build_ref_brackets_line(
         chosen.append(row)
 
     items: list[str] = []
-    for _ev, sym, side_code, px, spread_bps, atr_bps in chosen:
+    for _ev, sym, side_code, px, spread_bps, atr_bps, best_bid, best_ask in chosen:
         if spread_bps > 10.0:
             # Wide-spread alts (e.g. BNB/LINK/AAVE at 21-30bps): >=2.5x spread SL and 1.75R-2.0R passive LIMIT TP
             sl_dist_bps = max(2.5 * spread_bps, 0.90 * atr_bps, 26.0) * 1.02
@@ -1529,11 +1539,17 @@ def build_ref_brackets_line(
             # Tight-spread pairs (<=10bps): 1.35R micro-scalp target
             sl_dist_bps = max(1.85 * spread_bps, 0.85 * atr_bps, 26.0) * 1.05
             eff_rr = rr_target
-        sl_dist = px * (sl_dist_bps / 10_000.0)
+        # LIMIT_0.0bps top-of-book passive pricing (best_bid for LONG, best_ask for SHORT)
+        if side_code == "L" and best_bid is not None:
+            e_q = venue.quantize_price(sym, best_bid, rounding_mode="FLOOR")
+        elif side_code == "S" and best_ask is not None:
+            e_q = venue.quantize_price(sym, best_ask, rounding_mode="CEIL")
+        else:
+            e_q = venue.quantize_price(sym, px, rounding_mode="NEAREST")
+        sl_dist = e_q * (sl_dist_bps / 10_000.0)
         cost_bps = spread_bps + 10.0
         min_tp_bps = max(eff_rr * sl_dist_bps, spread_bps + 12.0, 1.02 * (sl_dist_bps + cost_bps) + cost_bps)
-        min_tp_dist = px * (min_tp_bps / 10_000.0)
-        e_q = venue.quantize_price(sym, px, rounding_mode="NEAREST")
+        min_tp_dist = e_q * (min_tp_bps / 10_000.0)
         if side_code == "L":
             sl_q = venue.quantize_price(sym, max(e_q - sl_dist, e_q * 0.5), rounding_mode="FLOOR")
             real_risk = max(e_q - sl_q, sl_dist)

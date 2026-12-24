@@ -305,7 +305,11 @@ if [ "$MODE" = "agy-cloud" ] || [ "$MODE" = "hybrid-helium-webp" ]; then
   mkdir -p "$AGY_WS" /dev/shm/quantumedge/charts
   chmod 700 "$AGY_WS"
   SCREENER_ARGS=()
+  MAX_WAKEUPS_COMPACT=12
+  MAX_TOKENS_COMPACT=80000
   if [ "$MODE" = "hybrid-helium-webp" ]; then
+    MAX_WAKEUPS_COMPACT=6
+    MAX_TOKENS_COMPACT=220000
     SCREENER_ARGS=(
       --screener-url http://127.0.0.1:8081/v1
       --screener-model gemma-4-e4b-it-q4_k_m
@@ -335,8 +339,8 @@ if [ "$MODE" = "agy-cloud" ] || [ "$MODE" = "hybrid-helium-webp" ]; then
       --poll-interval-sec 5 \
       --candle-align-sec 300 \
       --candle-close-delay-sec 5 \
-      --max-wakeups-before-compact 12 \
-      --max-tokens-before-compact 80000 \
+      --max-wakeups-before-compact "$MAX_WAKEUPS_COMPACT" \
+      --max-tokens-before-compact "$MAX_TOKENS_COMPACT" \
       --journal-ram-dir "$RUN_DIR" \
       --journal-backup-dir "$REP_DIR/journal_backup" \
       --symbols "$SYMBOLS" \

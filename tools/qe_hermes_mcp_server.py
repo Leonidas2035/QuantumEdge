@@ -19,7 +19,12 @@ TOOLS = [
     },
     {
         "name": "qe_submit_policy",
-        "description": "Trade/limit/pyramid/lock/hold/pause.",
+        "description": (
+            "Trade/limit/hold. "
+            "hold_blocker_code:SPREAD_EXCEEDS_EDGE|CONFLICTING_HTF_REGIME|NO_LIQ_ASYMMETRY|"
+            "ACTIVE_POSITION_ON_TRACK|EXHAUSTION_HIGH_MAE|NEGATIVE_EV_NET. "
+            "directive:KEEP_LIMIT|REPLACE_LIMIT|CANCEL_AND_MARKET|CANCEL_LIMIT."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {

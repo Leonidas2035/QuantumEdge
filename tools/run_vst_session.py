@@ -396,11 +396,25 @@ def _render_session_report(summary: dict[str, Any]) -> str:
     if event_path and not director_orders:
         try:
             with Path(event_path).open(encoding="utf-8") as fh:
-                director_orders = sum(
-                    1 for line in fh
-                    if (lambda e: e.get("event") == "DIRECTOR_MUTATION" and e.get("ok") is True
-                        and e.get("order_status") in {"SUBMITTED", "FILLED", "UNKNOWN"})(json.loads(line))
-                )
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_name = str(ev.get("event") or ev.get("event_type") or "")
+                    if ev_name == "ORDER_ACCEPTED":
+                        director_orders += 1
+                    elif (
+                        ev_name == "DIRECTOR_MUTATION"
+                        and ev.get("ok") is True
+                        and ev.get("order_status") in {"SUBMITTED", "FILLED", "UNKNOWN"}
+                    ):
+                        director_orders += 1
         except (OSError, ValueError, TypeError):
             pass
     trades_submitted += director_orders
@@ -411,6 +425,17 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         if (start_eq is not None and cur_eq is not None)
         else None
     )
+    scoped_realized = summary.get("scoped_realized_pnl_vst")
+    scoped_unrealized = float(summary.get("scoped_unrealized_pnl_vst") or 0.0)
+    scoped_net = (
+        round(float(scoped_realized) + scoped_unrealized, 4)
+        if scoped_realized is not None
+        else None
+    )
+    display_net_pnl = scoped_net if scoped_net is not None else net_pnl
+    acct_eq_delta = summary.get("account_equity_delta_vst")
+    if acct_eq_delta is None:
+        acct_eq_delta = net_pnl
     sess_status = summary.get("session_status") or summary.get("status") or "IN_PROGRESS"
     last_upd = summary.get("updated_utc") or summary.get("finished_utc") or summary.get("started_utc")
 
@@ -438,10 +463,12 @@ def _render_session_report(summary: dict[str, Any]) -> str:
         f"EXIT_FLAT_VERIFIED={str((summary.get('exit_cleanup') or {}).get('exit_flat_verified', False)).lower()}",
         f"EXIT_FLAT_RETRIES={(summary.get('exit_cleanup') or {}).get('retries', 0)}",
         f"OPEN_ORDERS_LOCKED_MARGIN_VST={summary.get('open_orders_locked_margin_vst', 0.0)}",
-        f"EST_TRUE_PNL_VST={net_pnl}",
-        f"NET_PNL_VST={net_pnl}",
-        f"SCOPED_REALIZED_PNL_VST={summary.get('scoped_realized_pnl_vst')}",
-        f"ACCOUNT_EQUITY_DELTA_VST={summary.get('account_equity_delta_vst')}",
+        f"EST_TRUE_PNL_VST={display_net_pnl}",
+        f"NET_PNL_VST={display_net_pnl}",
+        f"SCOPED_REALIZED_PNL_VST={scoped_realized}",
+        f"SCOPED_UNREALIZED_PNL_VST={round(scoped_unrealized, 4)}",
+        f"SCOPED_NET_PNL_VST={scoped_net}",
+        f"ACCOUNT_EQUITY_DELTA_VST={acct_eq_delta}",
         f"REALIZED_TRADE_PNL_VST={(summary.get('income_reconciliation') or {}).get('realized_trade_pnl_vst')}",
         f"FUNDING_NET_VST={(summary.get('income_reconciliation') or {}).get('funding_net_vst')}",
         f"FEES_VST={(summary.get('income_reconciliation') or {}).get('fees_vst')}",
@@ -1593,6 +1620,7 @@ async def run_persistent_session(
             "reuse_session": reuse_session,
             "symbols": list(symbols),
             "scoped_realized_pnl_vst": sum(r["realized_net_pnl_vst"] for r in order_ledger.list_closed_trades(symbols=symbols, since_utc=session_started_utc)),
+            "scoped_unrealized_pnl_vst": upnl_val,
             "account_equity_delta_vst": cur_eq - start_equity_vst if cur_eq is not None and start_equity_vst is not None else None,
             "start_equity_vst": start_equity_vst,
             "current_equity_vst": cur_eq,
