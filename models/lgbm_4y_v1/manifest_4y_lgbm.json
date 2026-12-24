@@ -1,0 +1,330 @@
+{
+  "schema_version": "1.0.0",
+  "generated_utc": "2026-12-24T14:16:25.103715+00:00",
+  "core_symbols": [
+    "BNBUSDT",
+    "LINKUSDT",
+    "AAVEUSDT"
+  ],
+  "anchor_symbol": "BTCUSDT",
+  "xrp_isolated": true,
+  "horizon_hours": 12,
+  "zero_lookahead_max_diff": 0.0,
+  "promoted": false,
+  "verdict": "REJECTED_NO_EDGE",
+  "gates": {
+    "zero_lookahead": true,
+    "long_bss_gt_002": false,
+    "long_logloss_beats_base": true,
+    "long_aece_le_006": true,
+    "long_pbo_lt_025": true,
+    "long_spa_p_lt_005": false,
+    "long_mainnet_pf_ge_115": false,
+    "long_mainnet_trades_ge_40": false,
+    "short_bss_gt_002": false,
+    "short_logloss_beats_base": true,
+    "short_aece_le_006": true,
+    "short_pbo_lt_025": true,
+    "short_spa_p_lt_005": false,
+    "short_mainnet_pf_ge_115": false,
+    "short_mainnet_trades_ge_40": false
+  },
+  "selected_features_count": 29,
+  "selected_features": [
+    "cos_dow",
+    "btc_dvol_z_72h",
+    "sin_dow",
+    "sin_hour",
+    "cos_hour",
+    "btc_dvol",
+    "vol_ratio_4h_24h",
+    "funding_8h_bps",
+    "btc_rv_24h_bps",
+    "oi_delta_4h_pct",
+    "rv_24h_bps",
+    "basis_bps",
+    "resid_alpha_4h_bps",
+    "oi_delta_1h_pct",
+    "funding_z_72h",
+    "oi_delta_24h_pct",
+    "btc_ret_24h",
+    "oi_price_quadrant",
+    "ls_ratio_delta_4h",
+    "ema20_50_spread_bps",
+    "ls_ratio_log",
+    "ret_1h",
+    "basis_delta_4h",
+    "eth_btc_dvol_spread",
+    "resid_alpha_24h_bps",
+    "btc_ret_4h",
+    "basis_z_72h",
+    "btc_ret_1h",
+    "ls_ratio_z_72h"
+  ],
+  "artifacts": {
+    "lgbm_long": {
+      "file": "lgbm_long.txt",
+      "sha256": "ac6f918cce7caf703e012b6e2828f4ba24b3544a594001f526d14282c24e230c"
+    },
+    "lgbm_short": {
+      "file": "lgbm_short.txt",
+      "sha256": "7ca9ccc6db5db0384d12cb69d80b1b815d8868ae12fd25ba5c0f0b8cecdf25d6"
+    },
+    "calibrator": {
+      "file": "calibrator.json"
+    },
+    "selected_features": {
+      "file": "selected_features.json"
+    }
+  },
+  "model_sha256": "36a1e9bb1ae6a66eb501b853e3328dfc01a81f4f4e8d76068bb32e178767442b",
+  "split": {
+    "dev_rows": 91448,
+    "blind_rows": 32460,
+    "purged_rows": 216,
+    "dev_start_utc": "2022-01-01T00:00:00+00:00",
+    "dev_end_utc": "2025-09-23T11:00:00+00:00",
+    "blind_start_utc": "2025-09-26T12:00:00+00:00",
+    "blind_end_utc": "2026-12-21T07:00:00+00:00"
+  },
+  "epochs": {
+    "E1_2022_BEAR": {
+      "rows": 19700,
+      "long_tp_rate": 0.2116,
+      "short_tp_rate": 0.2424,
+      "mean_sl_bps": 161.74
+    },
+    "E2_2023_RECOVERY": {
+      "rows": 26280,
+      "long_tp_rate": 0.2031,
+      "short_tp_rate": 0.2157,
+      "mean_sl_bps": 123.51
+    },
+    "E3_2024_ETF_HALVING": {
+      "rows": 26352,
+      "long_tp_rate": 0.206,
+      "short_tp_rate": 0.2211,
+      "mean_sl_bps": 153.73
+    },
+    "E4_2025_2026_LATE": {
+      "rows": 51792,
+      "long_tp_rate": 0.2047,
+      "short_tp_rate": 0.222,
+      "mean_sl_bps": 137.76
+    }
+  },
+  "long_head": {
+    "side": "LONG",
+    "calibrator": {
+      "method": "beta",
+      "a": 0.533934498362049,
+      "b": 0.0,
+      "c": -0.5000227107957904
+    },
+    "base_rate_dev": 0.20789,
+    "ev_threshold_bps": 0.0,
+    "oof_metrics": {
+      "lgbm_logloss": 0.50776,
+      "logreg_logloss": 0.50879,
+      "blend_logloss": 0.50676,
+      "cal_logloss": 0.50548,
+      "beta_logloss": 0.50548,
+      "platt_logloss": 0.50557,
+      "chosen_calibrator": "beta",
+      "pbo": 0.1333
+    },
+    "blind_metrics": {
+      "bss": 0.0042,
+      "logloss": 0.49936,
+      "base_logloss": 0.50142,
+      "aece_10": 0.018,
+      "hansen_spa_p": 1.0,
+      "hansen_spa_t": 0.0,
+      "mainnet": {
+        "n_trades": 0,
+        "win_rate": 0.0,
+        "profit_factor": 0.0,
+        "expectancy_bps": 0.0,
+        "max_dd_r": 0.0,
+        "lomo_pf": 0.0
+      },
+      "vst": {
+        "n_trades": 0,
+        "win_rate": 0.0,
+        "profit_factor": 0.0,
+        "expectancy_bps": 0.0,
+        "max_dd_r": 0.0,
+        "lomo_pf": 0.0
+      },
+      "by_symbol": {
+        "AAVEUSDT": {
+          "bss": 0.00303,
+          "logloss": 0.51407,
+          "mainnet": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          },
+          "vst": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          }
+        },
+        "BNBUSDT": {
+          "bss": 0.00456,
+          "logloss": 0.48876,
+          "mainnet": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          },
+          "vst": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          }
+        },
+        "LINKUSDT": {
+          "bss": 0.00507,
+          "logloss": 0.49525,
+          "mainnet": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          },
+          "vst": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          }
+        }
+      }
+    }
+  },
+  "short_head": {
+    "side": "SHORT",
+    "calibrator": {
+      "method": "beta",
+      "a": 1.0118038157802085,
+      "b": 0.0,
+      "c": 0.20575801927558335
+    },
+    "base_rate_dev": 0.22242,
+    "ev_threshold_bps": 0.0,
+    "oof_metrics": {
+      "lgbm_logloss": 0.52175,
+      "logreg_logloss": 0.5231,
+      "blend_logloss": 0.52115,
+      "cal_logloss": 0.52053,
+      "beta_logloss": 0.52053,
+      "platt_logloss": 0.52063,
+      "chosen_calibrator": "beta",
+      "pbo": 0.1333
+    },
+    "blind_metrics": {
+      "bss": 0.00575,
+      "logloss": 0.53203,
+      "base_logloss": 0.53501,
+      "aece_10": 0.02305,
+      "hansen_spa_p": 0.05547,
+      "hansen_spa_t": 1.8271,
+      "mainnet": {
+        "n_trades": 0,
+        "win_rate": 0.0,
+        "profit_factor": 0.0,
+        "expectancy_bps": 0.0,
+        "max_dd_r": 0.0,
+        "lomo_pf": 0.0
+      },
+      "vst": {
+        "n_trades": 0,
+        "win_rate": 0.0,
+        "profit_factor": 0.0,
+        "expectancy_bps": 0.0,
+        "max_dd_r": 0.0,
+        "lomo_pf": 0.0
+      },
+      "by_symbol": {
+        "AAVEUSDT": {
+          "bss": 0.00809,
+          "logloss": 0.52871,
+          "mainnet": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          },
+          "vst": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          }
+        },
+        "BNBUSDT": {
+          "bss": 0.00623,
+          "logloss": 0.52967,
+          "mainnet": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          },
+          "vst": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          }
+        },
+        "LINKUSDT": {
+          "bss": 0.00297,
+          "logloss": 0.5377,
+          "mainnet": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          },
+          "vst": {
+            "n_trades": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "expectancy_bps": 0.0,
+            "max_dd_r": 0.0,
+            "lomo_pf": 0.0
+          }
+        }
+      }
+    }
+  }
+}

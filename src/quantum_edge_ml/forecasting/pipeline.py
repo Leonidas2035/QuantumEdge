@@ -994,11 +994,77 @@ class ForecastModelCache:
         )
 
 
+class Cycle4YLGBMInferenceAdapter:
+    """Opt-in, gate-protected inference adapter for ``models/lgbm_4y_v1/``.
+
+    Refuses to activate when ``manifest_4y_lgbm.json`` has ``promoted=False`` unless
+    ``allow_unpromoted=True`` is explicitly passed (e.g. shadow evaluation).
+    """
+
+    def __init__(self, model_dir: Any, *, allow_unpromoted: bool = False) -> None:
+        from pathlib import Path as _Path
+
+        self.model_dir = _Path(model_dir)
+        self.allow_unpromoted = bool(allow_unpromoted)
+        self.active: bool = False
+        self.promoted: bool = False
+        self.model_sha256: str = ""
+        self.selected_features: list[str] = []
+        self._calibrator: dict[str, Any] = {}
+        self._booster_long: Any = None
+        self._booster_short: Any = None
+        self._load_if_allowed()
+
+    def _load_if_allowed(self) -> None:
+        import json as _json
+
+        manifest_path = self.model_dir / "manifest_4y_lgbm.json"
+        if not manifest_path.exists():
+            return
+        manifest = _json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.promoted = bool(manifest.get("promoted", False))
+        self.model_sha256 = str(manifest.get("model_sha256") or "")
+        if not self.promoted and not self.allow_unpromoted:
+            return
+        import lightgbm as _lgb
+
+        self.selected_features = list(manifest.get("selected_features") or [])
+        cal_path = self.model_dir / "calibrator.json"
+        long_path = self.model_dir / "lgbm_long.txt"
+        short_path = self.model_dir / "lgbm_short.txt"
+        if not (self.selected_features and cal_path.exists() and long_path.exists() and short_path.exists()):
+            return
+        self._calibrator = _json.loads(cal_path.read_text(encoding="utf-8"))
+        self._booster_long = _lgb.Booster(model_file=str(long_path))
+        self._booster_short = _lgb.Booster(model_file=str(short_path))
+        self.active = True
+
+    def predict_calibrated_barriers(self, feature_row: Mapping[str, float]) -> dict[str, Any]:
+        """Return calibrated LONG/SHORT TP probabilities for one causal 1h feature row."""
+        if not self.active or self._booster_long is None or self._booster_short is None:
+            raise RuntimeError("Cycle4YLGBMInferenceAdapter is inactive (missing or unpromoted model)")
+        from quantum_edge_ml.forecasting.cycle4y_trainer import apply_calibrator
+
+        x = np.array([[float(feature_row.get(c, 0.0) or 0.0) for c in self.selected_features]], dtype=np.float64)
+        raw_l = float(self._booster_long.predict(x)[0])
+        raw_s = float(self._booster_short.predict(x)[0])
+        p_l = float(apply_calibrator(raw_l, self._calibrator.get("long") or {"method": "platt", "a": 1.0, "c": 0.0}))
+        p_s = float(apply_calibrator(raw_s, self._calibrator.get("short") or {"method": "platt", "a": 1.0, "c": 0.0}))
+        return {
+            "p_long_tp": round(p_l, 6),
+            "p_short_tp": round(p_s, 6),
+            "ev_bias_score": round(p_l - p_s, 6),
+            "model_sha256": self.model_sha256,
+            "promoted": self.promoted,
+        }
+
+
 __all__ = [
     "AdaptiveConformalCalibrator",
     "CalibrationMetrics",
     "CausalHMMFilter",
     "CausalRegimeOutput",
+    "Cycle4YLGBMInferenceAdapter",
     "EGARCHVolatilityModel",
     "ForecastBundleV1",
     "ForecastModelCache",
