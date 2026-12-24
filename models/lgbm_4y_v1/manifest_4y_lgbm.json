@@ -1,6 +1,6 @@
 {
-  "schema_version": "1.0.0",
-  "generated_utc": "2026-12-24T14:16:25.103715+00:00",
+  "schema_version": "lgbm_4y_3class_v2",
+  "generated_utc": "2026-12-24T14:53:40.852979+00:00",
   "core_symbols": [
     "BNBUSDT",
     "LINKUSDT",
@@ -8,26 +8,28 @@
   ],
   "anchor_symbol": "BTCUSDT",
   "xrp_isolated": true,
+  "selected_config": "12h_all_bars",
   "horizon_hours": 12,
+  "event_filter": "none",
   "zero_lookahead_max_diff": 0.0,
   "promoted": false,
-  "verdict": "REJECTED_NO_EDGE",
+  "verdict": "REJECTED_NO_EDGE_DIAGNOSTIC_READY",
   "gates": {
     "zero_lookahead": true,
-    "long_bss_gt_002": false,
+    "long_mc_bss_gt_0015": true,
     "long_logloss_beats_base": true,
-    "long_aece_le_006": true,
+    "long_aece_tp_le_006": true,
     "long_pbo_lt_025": true,
     "long_spa_p_lt_005": false,
     "long_mainnet_pf_ge_115": false,
-    "long_mainnet_trades_ge_40": false,
-    "short_bss_gt_002": false,
+    "long_mainnet_trades_ge_40": true,
+    "short_mc_bss_gt_0015": true,
     "short_logloss_beats_base": true,
-    "short_aece_le_006": true,
+    "short_aece_tp_le_006": true,
     "short_pbo_lt_025": true,
     "short_spa_p_lt_005": false,
     "short_mainnet_pf_ge_115": false,
-    "short_mainnet_trades_ge_40": false
+    "short_mainnet_trades_ge_40": true
   },
   "selected_features_count": 29,
   "selected_features": [
@@ -64,11 +66,11 @@
   "artifacts": {
     "lgbm_long": {
       "file": "lgbm_long.txt",
-      "sha256": "ac6f918cce7caf703e012b6e2828f4ba24b3544a594001f526d14282c24e230c"
+      "sha256": "1fc12f09c9fdc6bcf8a0a3d81b654cff5e0d0e5811b0a6df362773d0055a6033"
     },
     "lgbm_short": {
       "file": "lgbm_short.txt",
-      "sha256": "7ca9ccc6db5db0384d12cb69d80b1b815d8868ae12fd25ba5c0f0b8cecdf25d6"
+      "sha256": "19ddd880b00c069fa3eb95daefba3b54f9618fb2c384886bbca4d99f69f5607a"
     },
     "calibrator": {
       "file": "calibrator.json"
@@ -77,236 +79,1499 @@
       "file": "selected_features.json"
     }
   },
-  "model_sha256": "36a1e9bb1ae6a66eb501b853e3328dfc01a81f4f4e8d76068bb32e178767442b",
-  "split": {
-    "dev_rows": 91448,
-    "blind_rows": 32460,
-    "purged_rows": 216,
-    "dev_start_utc": "2022-01-01T00:00:00+00:00",
-    "dev_end_utc": "2025-09-23T11:00:00+00:00",
-    "blind_start_utc": "2025-09-26T12:00:00+00:00",
-    "blind_end_utc": "2026-12-21T07:00:00+00:00"
-  },
-  "epochs": {
-    "E1_2022_BEAR": {
-      "rows": 19700,
-      "long_tp_rate": 0.2116,
-      "short_tp_rate": 0.2424,
-      "mean_sl_bps": 161.74
-    },
-    "E2_2023_RECOVERY": {
-      "rows": 26280,
-      "long_tp_rate": 0.2031,
-      "short_tp_rate": 0.2157,
-      "mean_sl_bps": 123.51
-    },
-    "E3_2024_ETF_HALVING": {
-      "rows": 26352,
-      "long_tp_rate": 0.206,
-      "short_tp_rate": 0.2211,
-      "mean_sl_bps": 153.73
-    },
-    "E4_2025_2026_LATE": {
-      "rows": 51792,
-      "long_tp_rate": 0.2047,
-      "short_tp_rate": 0.222,
-      "mean_sl_bps": 137.76
-    }
-  },
-  "long_head": {
-    "side": "LONG",
-    "calibrator": {
-      "method": "beta",
-      "a": 0.533934498362049,
-      "b": 0.0,
-      "c": -0.5000227107957904
-    },
-    "base_rate_dev": 0.20789,
-    "ev_threshold_bps": 0.0,
-    "oof_metrics": {
-      "lgbm_logloss": 0.50776,
-      "logreg_logloss": 0.50879,
-      "blend_logloss": 0.50676,
-      "cal_logloss": 0.50548,
-      "beta_logloss": 0.50548,
-      "platt_logloss": 0.50557,
-      "chosen_calibrator": "beta",
-      "pbo": 0.1333
-    },
-    "blind_metrics": {
-      "bss": 0.0042,
-      "logloss": 0.49936,
-      "base_logloss": 0.50142,
-      "aece_10": 0.018,
-      "hansen_spa_p": 1.0,
-      "hansen_spa_t": 0.0,
-      "mainnet": {
-        "n_trades": 0,
-        "win_rate": 0.0,
-        "profit_factor": 0.0,
-        "expectancy_bps": 0.0,
-        "max_dd_r": 0.0,
-        "lomo_pf": 0.0
+  "model_sha256": "a25465c6609c914208886807c9a4cfff35c203294770504540ea7bce1e5be883",
+  "matrix": {
+    "12h_all_bars": {
+      "name": "12h_all_bars",
+      "horizon_hours": 12,
+      "event_filter": "none",
+      "zero_lookahead_max_diff": 0.0,
+      "split": {
+        "dev_rows": 91448,
+        "blind_rows": 32460,
+        "purged_rows": 216,
+        "dev_start_utc": "2022-01-01T00:00:00+00:00",
+        "dev_end_utc": "2025-09-23T11:00:00+00:00",
+        "blind_start_utc": "2025-09-26T12:00:00+00:00",
+        "blind_end_utc": "2026-12-21T07:00:00+00:00"
       },
-      "vst": {
-        "n_trades": 0,
-        "win_rate": 0.0,
-        "profit_factor": 0.0,
-        "expectancy_bps": 0.0,
-        "max_dd_r": 0.0,
-        "lomo_pf": 0.0
+      "selected_features": [
+        "cos_dow",
+        "btc_dvol_z_72h",
+        "sin_dow",
+        "sin_hour",
+        "cos_hour",
+        "btc_dvol",
+        "vol_ratio_4h_24h",
+        "funding_8h_bps",
+        "btc_rv_24h_bps",
+        "oi_delta_4h_pct",
+        "rv_24h_bps",
+        "basis_bps",
+        "resid_alpha_4h_bps",
+        "oi_delta_1h_pct",
+        "funding_z_72h",
+        "oi_delta_24h_pct",
+        "btc_ret_24h",
+        "oi_price_quadrant",
+        "ls_ratio_delta_4h",
+        "ema20_50_spread_bps",
+        "ls_ratio_log",
+        "ret_1h",
+        "basis_delta_4h",
+        "eth_btc_dvol_spread",
+        "resid_alpha_24h_bps",
+        "btc_ret_4h",
+        "basis_z_72h",
+        "btc_ret_1h",
+        "ls_ratio_z_72h"
+      ],
+      "oof_avg_ll_improvement": 0.0188,
+      "promoted": false,
+      "gates": {
+        "zero_lookahead": true,
+        "long_mc_bss_gt_0015": true,
+        "long_logloss_beats_base": true,
+        "long_aece_tp_le_006": true,
+        "long_pbo_lt_025": true,
+        "long_spa_p_lt_005": false,
+        "long_mainnet_pf_ge_115": false,
+        "long_mainnet_trades_ge_40": true,
+        "short_mc_bss_gt_0015": true,
+        "short_logloss_beats_base": true,
+        "short_aece_tp_le_006": true,
+        "short_pbo_lt_025": true,
+        "short_spa_p_lt_005": false,
+        "short_mainnet_pf_ge_115": false,
+        "short_mainnet_trades_ge_40": true
       },
-      "by_symbol": {
-        "AAVEUSDT": {
-          "bss": 0.00303,
-          "logloss": 0.51407,
+      "long_head": {
+        "side": "LONG",
+        "calibrator": {
+          "method": "ovr_simplex",
+          "per_class": [
+            {
+              "method": "beta",
+              "a": 0.43118353211687205,
+              "b": 0.9310244490028768,
+              "c": -0.4242730541243023
+            },
+            {
+              "method": "platt",
+              "a": 1.1547643326718915,
+              "c": 0.4354537953281819
+            },
+            {
+              "method": "beta",
+              "a": 0.5237675926885885,
+              "b": 0.0,
+              "c": -0.5193868426392884
+            }
+          ]
+        },
+        "mu_timeout_bps": 60.79,
+        "ev_threshold_bps": 4.0,
+        "class_dist_blind": {
+          "sl_pct": 54.21,
+          "to_pct": 25.73,
+          "tp_pct": 20.06
+        },
+        "oof_metrics": {
+          "base_logloss": 1.00702,
+          "cal_logloss": 0.98595,
+          "ll_improvement": 0.02107,
+          "temp_logloss": 0.99106,
+          "ovr_logloss": 0.98595,
+          "chosen_calibrator": "ovr_simplex",
+          "pbo": 0.0
+        },
+        "blind_metrics": {
+          "mc_bss": 0.02323,
+          "logloss": 0.98015,
+          "base_logloss": 1.00371,
+          "aece_tp_10": 0.01662,
+          "hansen_spa_p": 0.61519,
+          "hansen_spa_t": 0.1113,
           "mainnet": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+            "n_trades": 1822,
+            "win_rate": 0.3996,
+            "profit_factor": 0.9005,
+            "expectancy_bps": -7.093,
+            "max_dd_r": 152.082,
+            "lomo_pf": 0.868
           },
           "vst": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+            "n_trades": 1822,
+            "win_rate": 0.388,
+            "profit_factor": 0.789,
+            "expectancy_bps": -16.1,
+            "max_dd_r": 284.292,
+            "lomo_pf": 0.7602
+          },
+          "by_symbol": {
+            "AAVEUSDT": {
+              "mc_bss": 0.01324,
+              "logloss": 0.98666,
+              "mainnet": {
+                "n_trades": 557,
+                "win_rate": 0.395,
+                "profit_factor": 0.9275,
+                "expectancy_bps": -6.868,
+                "max_dd_r": 43.024,
+                "lomo_pf": 0.8956
+              },
+              "vst": {
+                "n_trades": 557,
+                "win_rate": 0.3878,
+                "profit_factor": 0.8408,
+                "expectancy_bps": -15.885,
+                "max_dd_r": 61.354,
+                "lomo_pf": 0.8118
+              }
+            },
+            "BNBUSDT": {
+              "mc_bss": 0.0301,
+              "logloss": 0.979,
+              "mainnet": {
+                "n_trades": 777,
+                "win_rate": 0.4028,
+                "profit_factor": 0.8972,
+                "expectancy_bps": -5.24,
+                "max_dd_r": 84.058,
+                "lomo_pf": 0.8503
+              },
+              "vst": {
+                "n_trades": 777,
+                "win_rate": 0.3874,
+                "profit_factor": 0.7456,
+                "expectancy_bps": -14.249,
+                "max_dd_r": 155.109,
+                "lomo_pf": 0.6996
+              }
+            },
+            "LINKUSDT": {
+              "mc_bss": 0.02629,
+              "logloss": 0.97477,
+              "mainnet": {
+                "n_trades": 488,
+                "win_rate": 0.3996,
+                "profit_factor": 0.8659,
+                "expectancy_bps": -10.301,
+                "max_dd_r": 47.745,
+                "lomo_pf": 0.8185
+              },
+              "vst": {
+                "n_trades": 488,
+                "win_rate": 0.3893,
+                "profit_factor": 0.7644,
+                "expectancy_bps": -19.291,
+                "max_dd_r": 75.284,
+                "lomo_pf": 0.7215
+              }
+            }
           }
         },
-        "BNBUSDT": {
-          "bss": 0.00456,
-          "logloss": 0.48876,
+        "top_features": [
+          {
+            "feature": "sin_dow",
+            "gain": 1002.6
+          },
+          {
+            "feature": "cos_dow",
+            "gain": 980.36
+          },
+          {
+            "feature": "rv_24h_bps",
+            "gain": 706.4
+          },
+          {
+            "feature": "btc_dvol",
+            "gain": 599.86
+          },
+          {
+            "feature": "sin_hour",
+            "gain": 551.73
+          },
+          {
+            "feature": "btc_rv_24h_bps",
+            "gain": 510.79
+          },
+          {
+            "feature": "ema20_50_spread_bps",
+            "gain": 401.0
+          },
+          {
+            "feature": "cos_hour",
+            "gain": 380.17
+          },
+          {
+            "feature": "vol_ratio_4h_24h",
+            "gain": 328.18
+          },
+          {
+            "feature": "btc_dvol_z_72h",
+            "gain": 268.12
+          }
+        ]
+      },
+      "short_head": {
+        "side": "SHORT",
+        "calibrator": {
+          "method": "ovr_simplex",
+          "per_class": [
+            {
+              "method": "beta",
+              "a": 0.707361868735183,
+              "b": 0.0,
+              "c": 0.5237166714439468
+            },
+            {
+              "method": "platt",
+              "a": 1.0238583349483066,
+              "c": 0.22120462213646075
+            },
+            {
+              "method": "beta",
+              "a": 0.9187437797365384,
+              "b": 0.1305142781265871,
+              "c": 0.03820349868171493
+            }
+          ]
+        },
+        "mu_timeout_bps": 53.511,
+        "ev_threshold_bps": 4.0,
+        "class_dist_blind": {
+          "sl_pct": 51.01,
+          "to_pct": 26.35,
+          "tp_pct": 22.65
+        },
+        "oof_metrics": {
+          "base_logloss": 1.0229,
+          "cal_logloss": 1.00637,
+          "ll_improvement": 0.01653,
+          "temp_logloss": 1.01119,
+          "ovr_logloss": 1.00637,
+          "chosen_calibrator": "ovr_simplex",
+          "pbo": 0.0
+        },
+        "blind_metrics": {
+          "mc_bss": 0.01621,
+          "logloss": 1.01322,
+          "base_logloss": 1.03159,
+          "aece_tp_10": 0.01979,
+          "hansen_spa_p": 0.66667,
+          "hansen_spa_t": 0.0795,
           "mainnet": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+            "n_trades": 675,
+            "win_rate": 0.3807,
+            "profit_factor": 0.8976,
+            "expectancy_bps": -6.175,
+            "max_dd_r": 56.956,
+            "lomo_pf": 0.8456
           },
           "vst": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+            "n_trades": 675,
+            "win_rate": 0.3704,
+            "profit_factor": 0.7652,
+            "expectancy_bps": -15.374,
+            "max_dd_r": 109.683,
+            "lomo_pf": 0.7215
+          },
+          "by_symbol": {
+            "AAVEUSDT": {
+              "mc_bss": 0.01781,
+              "logloss": 1.00556,
+              "mainnet": {
+                "n_trades": 130,
+                "win_rate": 0.4,
+                "profit_factor": 1.0068,
+                "expectancy_bps": 0.584,
+                "max_dd_r": 9.062,
+                "lomo_pf": 0.9013
+              },
+              "vst": {
+                "n_trades": 130,
+                "win_rate": 0.4,
+                "profit_factor": 0.9036,
+                "expectancy_bps": -8.741,
+                "max_dd_r": 11.888,
+                "lomo_pf": 0.8084
+              }
+            },
+            "BNBUSDT": {
+              "mc_bss": 0.01533,
+              "logloss": 1.01919,
+              "mainnet": {
+                "n_trades": 345,
+                "win_rate": 0.3594,
+                "profit_factor": 0.7454,
+                "expectancy_bps": -11.9,
+                "max_dd_r": 51.764,
+                "lomo_pf": 0.7007
+              },
+              "vst": {
+                "n_trades": 345,
+                "win_rate": 0.3478,
+                "profit_factor": 0.5968,
+                "expectancy_bps": -21.004,
+                "max_dd_r": 90.582,
+                "lomo_pf": 0.5612
+              }
+            },
+            "LINKUSDT": {
+              "mc_bss": 0.01552,
+              "logloss": 1.0149,
+              "mainnet": {
+                "n_trades": 200,
+                "win_rate": 0.405,
+                "profit_factor": 0.9897,
+                "expectancy_bps": -0.694,
+                "max_dd_r": 17.3,
+                "lomo_pf": 0.9279
+              },
+              "vst": {
+                "n_trades": 200,
+                "win_rate": 0.39,
+                "profit_factor": 0.8619,
+                "expectancy_bps": -9.975,
+                "max_dd_r": 22.684,
+                "lomo_pf": 0.8086
+              }
+            }
           }
         },
-        "LINKUSDT": {
-          "bss": 0.00507,
-          "logloss": 0.49525,
-          "mainnet": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+        "top_features": [
+          {
+            "feature": "sin_dow",
+            "gain": 945.57
           },
-          "vst": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+          {
+            "feature": "cos_dow",
+            "gain": 675.68
+          },
+          {
+            "feature": "rv_24h_bps",
+            "gain": 627.13
+          },
+          {
+            "feature": "vol_ratio_4h_24h",
+            "gain": 464.02
+          },
+          {
+            "feature": "btc_dvol_z_72h",
+            "gain": 447.76
+          },
+          {
+            "feature": "btc_dvol",
+            "gain": 446.32
+          },
+          {
+            "feature": "btc_rv_24h_bps",
+            "gain": 438.79
+          },
+          {
+            "feature": "sin_hour",
+            "gain": 367.58
+          },
+          {
+            "feature": "ema20_50_spread_bps",
+            "gain": 342.37
+          },
+          {
+            "feature": "eth_btc_dvol_spread",
+            "gain": 336.92
           }
-        }
+        ]
       }
-    }
-  },
-  "short_head": {
-    "side": "SHORT",
-    "calibrator": {
-      "method": "beta",
-      "a": 1.0118038157802085,
-      "b": 0.0,
-      "c": 0.20575801927558335
     },
-    "base_rate_dev": 0.22242,
-    "ev_threshold_bps": 0.0,
-    "oof_metrics": {
-      "lgbm_logloss": 0.52175,
-      "logreg_logloss": 0.5231,
-      "blend_logloss": 0.52115,
-      "cal_logloss": 0.52053,
-      "beta_logloss": 0.52053,
-      "platt_logloss": 0.52063,
-      "chosen_calibrator": "beta",
-      "pbo": 0.1333
-    },
-    "blind_metrics": {
-      "bss": 0.00575,
-      "logloss": 0.53203,
-      "base_logloss": 0.53501,
-      "aece_10": 0.02305,
-      "hansen_spa_p": 0.05547,
-      "hansen_spa_t": 1.8271,
-      "mainnet": {
-        "n_trades": 0,
-        "win_rate": 0.0,
-        "profit_factor": 0.0,
-        "expectancy_bps": 0.0,
-        "max_dd_r": 0.0,
-        "lomo_pf": 0.0
+    "12h_causal_events": {
+      "name": "12h_causal_events",
+      "horizon_hours": 12,
+      "event_filter": "causal_events",
+      "zero_lookahead_max_diff": 0.0,
+      "split": {
+        "dev_rows": 66285,
+        "blind_rows": 22200,
+        "purged_rows": 139,
+        "dev_start_utc": "2022-01-01T04:00:00+00:00",
+        "dev_end_utc": "2025-09-08T13:00:00+00:00",
+        "blind_start_utc": "2025-09-11T14:00:00+00:00",
+        "blind_end_utc": "2026-12-21T07:00:00+00:00"
       },
-      "vst": {
-        "n_trades": 0,
-        "win_rate": 0.0,
-        "profit_factor": 0.0,
-        "expectancy_bps": 0.0,
-        "max_dd_r": 0.0,
-        "lomo_pf": 0.0
+      "selected_features": [
+        "cos_dow",
+        "btc_dvol_z_72h",
+        "sin_hour",
+        "sin_dow",
+        "btc_dvol",
+        "vol_ratio_4h_24h",
+        "cos_hour",
+        "funding_8h_bps",
+        "btc_rv_24h_bps",
+        "oi_delta_4h_pct",
+        "rv_24h_bps",
+        "resid_alpha_4h_bps",
+        "oi_delta_24h_pct",
+        "oi_price_quadrant",
+        "bb_pct_b_20",
+        "oi_delta_1h_pct",
+        "basis_bps",
+        "funding_z_72h",
+        "ls_ratio_delta_4h",
+        "ret_1h",
+        "basis_z_72h",
+        "basis_delta_4h",
+        "ema20_50_spread_bps",
+        "ls_ratio_log",
+        "btc_ret_4h",
+        "btc_ret_1h",
+        "btc_ret_24h",
+        "ls_ratio_z_72h"
+      ],
+      "oof_avg_ll_improvement": 0.01767,
+      "promoted": false,
+      "gates": {
+        "zero_lookahead": true,
+        "long_mc_bss_gt_0015": true,
+        "long_logloss_beats_base": true,
+        "long_aece_tp_le_006": true,
+        "long_pbo_lt_025": true,
+        "long_spa_p_lt_005": false,
+        "long_mainnet_pf_ge_115": false,
+        "long_mainnet_trades_ge_40": true,
+        "short_mc_bss_gt_0015": false,
+        "short_logloss_beats_base": true,
+        "short_aece_tp_le_006": true,
+        "short_pbo_lt_025": true,
+        "short_spa_p_lt_005": false,
+        "short_mainnet_pf_ge_115": false,
+        "short_mainnet_trades_ge_40": false
       },
-      "by_symbol": {
-        "AAVEUSDT": {
-          "bss": 0.00809,
-          "logloss": 0.52871,
+      "long_head": {
+        "side": "LONG",
+        "calibrator": {
+          "method": "ovr_simplex",
+          "per_class": [
+            {
+              "method": "beta",
+              "a": 1.1900221628441139,
+              "b": 0.36274054332807926,
+              "c": 0.46891611469399874
+            },
+            {
+              "method": "beta",
+              "a": 1.0369623356785764,
+              "b": 1.2208285426900936,
+              "c": 0.3134109430657092
+            },
+            {
+              "method": "beta",
+              "a": 0.5981372316132983,
+              "b": 0.0,
+              "c": -0.3981874394883583
+            }
+          ]
+        },
+        "mu_timeout_bps": 63.622,
+        "ev_threshold_bps": 18.0,
+        "class_dist_blind": {
+          "sl_pct": 54.56,
+          "to_pct": 25.43,
+          "tp_pct": 20.0
+        },
+        "oof_metrics": {
+          "base_logloss": 1.00419,
+          "cal_logloss": 0.98504,
+          "ll_improvement": 0.01915,
+          "temp_logloss": 0.9901,
+          "ovr_logloss": 0.98504,
+          "chosen_calibrator": "ovr_simplex",
+          "pbo": 0.0
+        },
+        "blind_metrics": {
+          "mc_bss": 0.01934,
+          "logloss": 0.9812,
+          "base_logloss": 1.0011,
+          "aece_tp_10": 0.01168,
+          "hansen_spa_p": 1.0,
+          "hansen_spa_t": 0.0,
           "mainnet": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+            "n_trades": 380,
+            "win_rate": 0.3632,
+            "profit_factor": 0.7886,
+            "expectancy_bps": -18.196,
+            "max_dd_r": 60.094,
+            "lomo_pf": 0.7254
           },
           "vst": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+            "n_trades": 380,
+            "win_rate": 0.3553,
+            "profit_factor": 0.703,
+            "expectancy_bps": -27.148,
+            "max_dd_r": 81.533,
+            "lomo_pf": 0.6467
+          },
+          "by_symbol": {
+            "AAVEUSDT": {
+              "mc_bss": 0.01122,
+              "logloss": 0.98821,
+              "mainnet": {
+                "n_trades": 148,
+                "win_rate": 0.3311,
+                "profit_factor": 0.7514,
+                "expectancy_bps": -29.427,
+                "max_dd_r": 29.417,
+                "lomo_pf": 0.6887
+              },
+              "vst": {
+                "n_trades": 148,
+                "win_rate": 0.3311,
+                "profit_factor": 0.6902,
+                "expectancy_bps": -38.402,
+                "max_dd_r": 35.422,
+                "lomo_pf": 0.6326
+              }
+            },
+            "BNBUSDT": {
+              "mc_bss": 0.02567,
+              "logloss": 0.97857,
+              "mainnet": {
+                "n_trades": 130,
+                "win_rate": 0.4154,
+                "profit_factor": 0.937,
+                "expectancy_bps": -2.977,
+                "max_dd_r": 20.794,
+                "lomo_pf": 0.8306
+              },
+              "vst": {
+                "n_trades": 130,
+                "win_rate": 0.4,
+                "profit_factor": 0.7712,
+                "expectancy_bps": -11.932,
+                "max_dd_r": 30.705,
+                "lomo_pf": 0.683
+              }
+            },
+            "LINKUSDT": {
+              "mc_bss": 0.02125,
+              "logloss": 0.9766,
+              "mainnet": {
+                "n_trades": 102,
+                "win_rate": 0.3431,
+                "profit_factor": 0.7599,
+                "expectancy_bps": -21.295,
+                "max_dd_r": 21.277,
+                "lomo_pf": 0.6522
+              },
+              "vst": {
+                "n_trades": 102,
+                "win_rate": 0.3333,
+                "profit_factor": 0.6793,
+                "expectancy_bps": -30.212,
+                "max_dd_r": 25.409,
+                "lomo_pf": 0.5819
+              }
+            }
           }
         },
-        "BNBUSDT": {
-          "bss": 0.00623,
-          "logloss": 0.52967,
+        "top_features": [
+          {
+            "feature": "cos_dow",
+            "gain": 706.68
+          },
+          {
+            "feature": "sin_dow",
+            "gain": 654.51
+          },
+          {
+            "feature": "rv_24h_bps",
+            "gain": 599.7
+          },
+          {
+            "feature": "bb_pct_b_20",
+            "gain": 478.27
+          },
+          {
+            "feature": "btc_dvol",
+            "gain": 474.94
+          },
+          {
+            "feature": "sin_hour",
+            "gain": 443.85
+          },
+          {
+            "feature": "btc_rv_24h_bps",
+            "gain": 358.85
+          },
+          {
+            "feature": "ema20_50_spread_bps",
+            "gain": 321.95
+          },
+          {
+            "feature": "cos_hour",
+            "gain": 298.1
+          },
+          {
+            "feature": "btc_ret_24h",
+            "gain": 241.35
+          }
+        ]
+      },
+      "short_head": {
+        "side": "SHORT",
+        "calibrator": {
+          "method": "ovr_simplex",
+          "per_class": [
+            {
+              "method": "beta",
+              "a": 0.3620044788394736,
+              "b": 0.49933955229030086,
+              "c": -0.06217840050338537
+            },
+            {
+              "method": "platt",
+              "a": 1.0044778610383478,
+              "c": 0.2453271656153594
+            },
+            {
+              "method": "beta",
+              "a": 1.0421027267123921,
+              "b": 0.0,
+              "c": 0.19498965715241123
+            }
+          ]
+        },
+        "mu_timeout_bps": 55.656,
+        "ev_threshold_bps": 18.0,
+        "class_dist_blind": {
+          "sl_pct": 50.78,
+          "to_pct": 26.78,
+          "tp_pct": 22.44
+        },
+        "oof_metrics": {
+          "base_logloss": 1.01985,
+          "cal_logloss": 1.00367,
+          "ll_improvement": 0.01618,
+          "temp_logloss": 1.01032,
+          "ovr_logloss": 1.00367,
+          "chosen_calibrator": "ovr_simplex",
+          "pbo": 0.0
+        },
+        "blind_metrics": {
+          "mc_bss": 0.01482,
+          "logloss": 1.01609,
+          "base_logloss": 1.03351,
+          "aece_tp_10": 0.02606,
+          "hansen_spa_p": 0.13493,
+          "hansen_spa_t": 1.1243,
           "mainnet": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+            "n_trades": 3,
+            "win_rate": 0.3333,
+            "profit_factor": 0.3151,
+            "expectancy_bps": -75.803,
+            "max_dd_r": 1.546,
+            "lomo_pf": 0.3151
           },
           "vst": {
-            "n_trades": 0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "expectancy_bps": 0.0,
-            "max_dd_r": 0.0,
-            "lomo_pf": 0.0
+            "n_trades": 3,
+            "win_rate": 0.3333,
+            "profit_factor": 0.2763,
+            "expectancy_bps": -84.103,
+            "max_dd_r": 1.628,
+            "lomo_pf": 0.2763
+          },
+          "by_symbol": {
+            "AAVEUSDT": {
+              "mc_bss": 0.01368,
+              "logloss": 1.0133,
+              "mainnet": {
+                "n_trades": 2,
+                "win_rate": 0.5,
+                "profit_factor": 0.4364,
+                "expectancy_bps": -67.572,
+                "max_dd_r": 1.032,
+                "lomo_pf": 0.4364
+              },
+              "vst": {
+                "n_trades": 2,
+                "win_rate": 0.5,
+                "profit_factor": 0.3884,
+                "expectancy_bps": -75.872,
+                "max_dd_r": 1.068,
+                "lomo_pf": 0.3884
+              }
+            },
+            "BNBUSDT": {
+              "mc_bss": 0.01673,
+              "logloss": 1.02115,
+              "mainnet": {
+                "n_trades": 0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": 0.0,
+                "max_dd_r": 0.0,
+                "lomo_pf": 0.0
+              },
+              "vst": {
+                "n_trades": 0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": 0.0,
+                "max_dd_r": 0.0,
+                "lomo_pf": 0.0
+              }
+            },
+            "LINKUSDT": {
+              "mc_bss": 0.01402,
+              "logloss": 1.01377,
+              "mainnet": {
+                "n_trades": 1,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": -92.266,
+                "max_dd_r": 0.513,
+                "lomo_pf": 0.0
+              },
+              "vst": {
+                "n_trades": 1,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": -100.566,
+                "max_dd_r": 0.56,
+                "lomo_pf": 0.0
+              }
+            }
           }
         },
-        "LINKUSDT": {
-          "bss": 0.00297,
-          "logloss": 0.5377,
+        "top_features": [
+          {
+            "feature": "sin_dow",
+            "gain": 690.2
+          },
+          {
+            "feature": "cos_dow",
+            "gain": 506.69
+          },
+          {
+            "feature": "rv_24h_bps",
+            "gain": 473.65
+          },
+          {
+            "feature": "bb_pct_b_20",
+            "gain": 432.61
+          },
+          {
+            "feature": "btc_dvol",
+            "gain": 358.84
+          },
+          {
+            "feature": "ema20_50_spread_bps",
+            "gain": 329.8
+          },
+          {
+            "feature": "btc_rv_24h_bps",
+            "gain": 327.56
+          },
+          {
+            "feature": "vol_ratio_4h_24h",
+            "gain": 323.55
+          },
+          {
+            "feature": "btc_dvol_z_72h",
+            "gain": 316.65
+          },
+          {
+            "feature": "sin_hour",
+            "gain": 307.73
+          }
+        ]
+      }
+    },
+    "24h_all_bars": {
+      "name": "24h_all_bars",
+      "horizon_hours": 24,
+      "event_filter": "none",
+      "zero_lookahead_max_diff": 0.0,
+      "split": {
+        "dev_rows": 91421,
+        "blind_rows": 32451,
+        "purged_rows": 216,
+        "dev_start_utc": "2022-01-01T00:00:00+00:00",
+        "dev_end_utc": "2025-09-23T02:00:00+00:00",
+        "blind_start_utc": "2025-09-26T03:00:00+00:00",
+        "blind_end_utc": "2026-12-20T19:00:00+00:00"
+      },
+      "selected_features": [
+        "cos_dow",
+        "sin_dow",
+        "btc_dvol_z_72h",
+        "btc_rv_24h_bps",
+        "vol_ratio_4h_24h",
+        "funding_8h_bps",
+        "btc_ret_24h",
+        "btc_dvol",
+        "sin_hour",
+        "rv_24h_bps",
+        "ema20_50_spread_bps",
+        "rsi_14_norm",
+        "ls_ratio_log",
+        "ls_ratio_delta_4h",
+        "resid_alpha_24h_bps",
+        "ret_4h",
+        "funding_z_72h",
+        "btc_ret_4h",
+        "cos_hour",
+        "oi_delta_24h_pct",
+        "basis_bps",
+        "basis_delta_4h",
+        "basis_z_72h",
+        "ret_1h",
+        "eth_btc_dvol_spread",
+        "oi_delta_1h_pct",
+        "ls_ratio_z_72h",
+        "oi_delta_4h_pct",
+        "btc_ret_1h"
+      ],
+      "oof_avg_ll_improvement": 0.01534,
+      "promoted": false,
+      "gates": {
+        "zero_lookahead": true,
+        "long_mc_bss_gt_0015": false,
+        "long_logloss_beats_base": true,
+        "long_aece_tp_le_006": true,
+        "long_pbo_lt_025": true,
+        "long_spa_p_lt_005": false,
+        "long_mainnet_pf_ge_115": true,
+        "long_mainnet_trades_ge_40": false,
+        "short_mc_bss_gt_0015": false,
+        "short_logloss_beats_base": true,
+        "short_aece_tp_le_006": true,
+        "short_pbo_lt_025": false,
+        "short_spa_p_lt_005": false,
+        "short_mainnet_pf_ge_115": false,
+        "short_mainnet_trades_ge_40": true
+      },
+      "long_head": {
+        "side": "LONG",
+        "calibrator": {
+          "method": "ovr_simplex",
+          "per_class": [
+            {
+              "method": "beta",
+              "a": 0.0,
+              "b": 0.36115542291499,
+              "c": 0.13621594845710708
+            },
+            {
+              "method": "beta",
+              "a": 1.1487813363350354,
+              "b": 0.04976581767819077,
+              "c": 0.8316721952723499
+            },
+            {
+              "method": "beta",
+              "a": 0.13816712209522936,
+              "b": 0.0,
+              "c": -0.7380233145929688
+            }
+          ]
+        },
+        "mu_timeout_bps": 68.299,
+        "ev_threshold_bps": 8.0,
+        "class_dist_blind": {
+          "sl_pct": 63.69,
+          "to_pct": 8.23,
+          "tp_pct": 28.08
+        },
+        "oof_metrics": {
+          "base_logloss": 0.85611,
+          "cal_logloss": 0.84014,
+          "ll_improvement": 0.01597,
+          "temp_logloss": 0.84697,
+          "ovr_logloss": 0.84014,
+          "chosen_calibrator": "ovr_simplex",
+          "pbo": 0.2
+        },
+        "blind_metrics": {
+          "mc_bss": 0.00955,
+          "logloss": 0.83194,
+          "base_logloss": 0.84953,
+          "aece_tp_10": 0.01337,
+          "hansen_spa_p": 0.07696,
+          "hansen_spa_t": 1.8936,
+          "mainnet": {
+            "n_trades": 7,
+            "win_rate": 0.5714,
+            "profit_factor": 1.6231,
+            "expectancy_bps": 51.384,
+            "max_dd_r": 1.999,
+            "lomo_pf": 1.2944
+          },
+          "vst": {
+            "n_trades": 7,
+            "win_rate": 0.5714,
+            "profit_factor": 1.4763,
+            "expectancy_bps": 40.97,
+            "max_dd_r": 2.063,
+            "lomo_pf": 1.2096
+          },
+          "by_symbol": {
+            "AAVEUSDT": {
+              "mc_bss": 0.00235,
+              "logloss": 0.81672,
+              "mainnet": {
+                "n_trades": 2,
+                "win_rate": 0.5,
+                "profit_factor": 2.0941,
+                "expectancy_bps": 143.428,
+                "max_dd_r": 1.008,
+                "lomo_pf": 2.0941
+              },
+              "vst": {
+                "n_trades": 2,
+                "win_rate": 0.5,
+                "profit_factor": 1.9854,
+                "expectancy_bps": 133.278,
+                "max_dd_r": 1.04,
+                "lomo_pf": 1.9854
+              }
+            },
+            "BNBUSDT": {
+              "mc_bss": 0.01529,
+              "logloss": 0.83857,
+              "mainnet": {
+                "n_trades": 3,
+                "win_rate": 1.0,
+                "profit_factor": 99.0,
+                "expectancy_bps": 129.284,
+                "max_dd_r": 0.0,
+                "lomo_pf": 99.0
+              },
+              "vst": {
+                "n_trades": 3,
+                "win_rate": 1.0,
+                "profit_factor": 99.0,
+                "expectancy_bps": 117.284,
+                "max_dd_r": 0.0,
+                "lomo_pf": 99.0
+              }
+            },
+            "LINKUSDT": {
+              "mc_bss": 0.01076,
+              "logloss": 0.84053,
+              "mainnet": {
+                "n_trades": 2,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": -157.51,
+                "max_dd_r": 1.44,
+                "lomo_pf": 0.0
+              },
+              "vst": {
+                "n_trades": 2,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": -165.81,
+                "max_dd_r": 1.537,
+                "lomo_pf": 0.0
+              }
+            }
+          }
+        },
+        "top_features": [
+          {
+            "feature": "cos_dow",
+            "gain": 781.99
+          },
+          {
+            "feature": "sin_dow",
+            "gain": 599.02
+          },
+          {
+            "feature": "rsi_14_norm",
+            "gain": 448.12
+          },
+          {
+            "feature": "btc_dvol",
+            "gain": 349.87
+          },
+          {
+            "feature": "btc_rv_24h_bps",
+            "gain": 321.65
+          },
+          {
+            "feature": "eth_btc_dvol_spread",
+            "gain": 308.09
+          },
+          {
+            "feature": "ema20_50_spread_bps",
+            "gain": 235.4
+          },
+          {
+            "feature": "btc_ret_24h",
+            "gain": 202.49
+          },
+          {
+            "feature": "rv_24h_bps",
+            "gain": 202.0
+          },
+          {
+            "feature": "funding_8h_bps",
+            "gain": 170.04
+          }
+        ]
+      },
+      "short_head": {
+        "side": "SHORT",
+        "calibrator": {
+          "method": "ovr_simplex",
+          "per_class": [
+            {
+              "method": "beta",
+              "a": 0.32001265130854745,
+              "b": 0.0,
+              "c": 0.6212166331229563
+            },
+            {
+              "method": "beta",
+              "a": 1.1456047933140276,
+              "b": 0.0,
+              "c": 0.814597512797824
+            },
+            {
+              "method": "beta",
+              "a": 0.2598669864751772,
+              "b": 0.5071958944011082,
+              "c": -0.7182554632010756
+            }
+          ]
+        },
+        "mu_timeout_bps": 61.206,
+        "ev_threshold_bps": 4.0,
+        "class_dist_blind": {
+          "sl_pct": 60.73,
+          "to_pct": 8.19,
+          "tp_pct": 31.07
+        },
+        "oof_metrics": {
+          "base_logloss": 0.86585,
+          "cal_logloss": 0.85114,
+          "ll_improvement": 0.0147,
+          "temp_logloss": 0.85703,
+          "ovr_logloss": 0.85114,
+          "chosen_calibrator": "ovr_simplex",
+          "pbo": 0.3333
+        },
+        "blind_metrics": {
+          "mc_bss": 0.00376,
+          "logloss": 0.85965,
+          "base_logloss": 0.87126,
+          "aece_tp_10": 0.02476,
+          "hansen_spa_p": 0.41229,
+          "hansen_spa_t": 0.73,
+          "mainnet": {
+            "n_trades": 131,
+            "win_rate": 0.374,
+            "profit_factor": 1.0134,
+            "expectancy_bps": 1.149,
+            "max_dd_r": 25.686,
+            "lomo_pf": 0.9251
+          },
+          "vst": {
+            "n_trades": 131,
+            "win_rate": 0.374,
+            "profit_factor": 0.9094,
+            "expectancy_bps": -8.253,
+            "max_dd_r": 31.492,
+            "lomo_pf": 0.8319
+          },
+          "by_symbol": {
+            "AAVEUSDT": {
+              "mc_bss": 0.0044,
+              "logloss": 0.85754,
+              "mainnet": {
+                "n_trades": 35,
+                "win_rate": 0.4,
+                "profit_factor": 0.9401,
+                "expectancy_bps": -6.537,
+                "max_dd_r": 6.707,
+                "lomo_pf": 0.6456
+              },
+              "vst": {
+                "n_trades": 35,
+                "win_rate": 0.4,
+                "profit_factor": 0.8599,
+                "expectancy_bps": -16.0,
+                "max_dd_r": 7.452,
+                "lomo_pf": 0.5898
+              }
+            },
+            "BNBUSDT": {
+              "mc_bss": 0.00368,
+              "logloss": 0.86959,
+              "mainnet": {
+                "n_trades": 34,
+                "win_rate": 0.2941,
+                "profit_factor": 0.8923,
+                "expectancy_bps": -6.65,
+                "max_dd_r": 12.905,
+                "lomo_pf": 0.6464
+              },
+              "vst": {
+                "n_trades": 34,
+                "win_rate": 0.2941,
+                "profit_factor": 0.7644,
+                "expectancy_bps": -15.929,
+                "max_dd_r": 15.675,
+                "lomo_pf": 0.545
+              }
+            },
+            "LINKUSDT": {
+              "mc_bss": 0.00319,
+              "logloss": 0.85182,
+              "mainnet": {
+                "n_trades": 62,
+                "win_rate": 0.4032,
+                "profit_factor": 1.1136,
+                "expectancy_bps": 9.765,
+                "max_dd_r": 12.402,
+                "lomo_pf": 1.0268
+              },
+              "vst": {
+                "n_trades": 62,
+                "win_rate": 0.4032,
+                "profit_factor": 1.0036,
+                "expectancy_bps": 0.331,
+                "max_dd_r": 13.75,
+                "lomo_pf": 0.9225
+              }
+            }
+          }
+        },
+        "top_features": [
+          {
+            "feature": "cos_dow",
+            "gain": 842.75
+          },
+          {
+            "feature": "sin_dow",
+            "gain": 575.01
+          },
+          {
+            "feature": "btc_rv_24h_bps",
+            "gain": 413.39
+          },
+          {
+            "feature": "rsi_14_norm",
+            "gain": 370.96
+          },
+          {
+            "feature": "btc_dvol",
+            "gain": 351.09
+          },
+          {
+            "feature": "eth_btc_dvol_spread",
+            "gain": 346.47
+          },
+          {
+            "feature": "rv_24h_bps",
+            "gain": 254.26
+          },
+          {
+            "feature": "btc_dvol_z_72h",
+            "gain": 180.13
+          },
+          {
+            "feature": "btc_ret_24h",
+            "gain": 149.06
+          },
+          {
+            "feature": "funding_8h_bps",
+            "gain": 146.99
+          }
+        ]
+      }
+    },
+    "24h_causal_events": {
+      "name": "24h_causal_events",
+      "horizon_hours": 24,
+      "event_filter": "causal_events",
+      "zero_lookahead_max_diff": 0.0,
+      "split": {
+        "dev_rows": 66267,
+        "blind_rows": 22187,
+        "purged_rows": 141,
+        "dev_start_utc": "2022-01-01T04:00:00+00:00",
+        "dev_end_utc": "2025-09-08T04:00:00+00:00",
+        "blind_start_utc": "2025-09-11T05:00:00+00:00",
+        "blind_end_utc": "2026-12-20T19:00:00+00:00"
+      },
+      "selected_features": [
+        "cos_dow",
+        "sin_dow",
+        "btc_dvol_z_72h",
+        "btc_rv_24h_bps",
+        "funding_8h_bps",
+        "vol_ratio_4h_24h",
+        "sin_hour",
+        "rv_24h_bps",
+        "btc_dvol",
+        "btc_ret_24h",
+        "ls_ratio_log",
+        "funding_z_72h",
+        "ls_ratio_delta_4h",
+        "cos_hour",
+        "oi_price_quadrant",
+        "ema20_50_spread_bps",
+        "btc_ret_4h",
+        "resid_alpha_4h_bps",
+        "resid_alpha_24h_bps",
+        "oi_delta_24h_pct",
+        "basis_z_72h",
+        "basis_bps",
+        "ls_ratio_z_72h",
+        "basis_delta_4h",
+        "ret_1h",
+        "oi_delta_4h_pct",
+        "oi_delta_1h_pct",
+        "btc_ret_1h"
+      ],
+      "oof_avg_ll_improvement": 0.01332,
+      "promoted": false,
+      "gates": {
+        "zero_lookahead": true,
+        "long_mc_bss_gt_0015": false,
+        "long_logloss_beats_base": true,
+        "long_aece_tp_le_006": true,
+        "long_pbo_lt_025": true,
+        "long_spa_p_lt_005": true,
+        "long_mainnet_pf_ge_115": false,
+        "long_mainnet_trades_ge_40": true,
+        "short_mc_bss_gt_0015": false,
+        "short_logloss_beats_base": true,
+        "short_aece_tp_le_006": true,
+        "short_pbo_lt_025": false,
+        "short_spa_p_lt_005": true,
+        "short_mainnet_pf_ge_115": false,
+        "short_mainnet_trades_ge_40": false
+      },
+      "long_head": {
+        "side": "LONG",
+        "calibrator": {
+          "method": "ovr_simplex",
+          "per_class": [
+            {
+              "method": "beta",
+              "a": 0.0,
+              "b": 0.34218982597274444,
+              "c": 0.15474911741198707
+            },
+            {
+              "method": "beta",
+              "a": 1.1756926407102104,
+              "b": 0.0,
+              "c": 0.9854451784510931
+            },
+            {
+              "method": "beta",
+              "a": 0.17670569113728662,
+              "b": 0.0,
+              "c": -0.6795971725916734
+            }
+          ]
+        },
+        "mu_timeout_bps": 72.306,
+        "ev_threshold_bps": 4.0,
+        "class_dist_blind": {
+          "sl_pct": 64.01,
+          "to_pct": 8.03,
+          "tp_pct": 27.95
+        },
+        "oof_metrics": {
+          "base_logloss": 0.85106,
+          "cal_logloss": 0.83654,
+          "ll_improvement": 0.01452,
+          "temp_logloss": 0.84207,
+          "ovr_logloss": 0.83654,
+          "chosen_calibrator": "ovr_simplex",
+          "pbo": 0.1333
+        },
+        "blind_metrics": {
+          "mc_bss": 0.00657,
+          "logloss": 0.83203,
+          "base_logloss": 0.84453,
+          "aece_tp_10": 0.01413,
+          "hansen_spa_p": 0.03648,
+          "hansen_spa_t": 2.0933,
+          "mainnet": {
+            "n_trades": 214,
+            "win_rate": 0.3738,
+            "profit_factor": 0.9049,
+            "expectancy_bps": -6.289,
+            "max_dd_r": 14.288,
+            "lomo_pf": 0.8133
+          },
+          "vst": {
+            "n_trades": 214,
+            "win_rate": 0.3738,
+            "profit_factor": 0.7822,
+            "expectancy_bps": -15.54,
+            "max_dd_r": 30.839,
+            "lomo_pf": 0.7005
+          },
+          "by_symbol": {
+            "AAVEUSDT": {
+              "mc_bss": -0.001,
+              "logloss": 0.81645,
+              "mainnet": {
+                "n_trades": 46,
+                "win_rate": 0.2826,
+                "profit_factor": 0.7406,
+                "expectancy_bps": -28.09,
+                "max_dd_r": 14.666,
+                "lomo_pf": 0.5696
+              },
+              "vst": {
+                "n_trades": 46,
+                "win_rate": 0.2826,
+                "profit_factor": 0.6744,
+                "expectancy_bps": -37.195,
+                "max_dd_r": 16.649,
+                "lomo_pf": 0.5169
+              }
+            },
+            "BNBUSDT": {
+              "mc_bss": 0.0131,
+              "logloss": 0.83374,
+              "mainnet": {
+                "n_trades": 117,
+                "win_rate": 0.3932,
+                "profit_factor": 1.0635,
+                "expectancy_bps": 2.957,
+                "max_dd_r": 12.454,
+                "lomo_pf": 0.9786
+              },
+              "vst": {
+                "n_trades": 117,
+                "win_rate": 0.3932,
+                "profit_factor": 0.8774,
+                "expectancy_bps": -6.323,
+                "max_dd_r": 18.831,
+                "lomo_pf": 0.8021
+              }
+            },
+            "LINKUSDT": {
+              "mc_bss": 0.00748,
+              "logloss": 0.84658,
+              "mainnet": {
+                "n_trades": 51,
+                "win_rate": 0.4118,
+                "profit_factor": 0.8928,
+                "expectancy_bps": -7.837,
+                "max_dd_r": 6.415,
+                "lomo_pf": 0.722
+              },
+              "vst": {
+                "n_trades": 51,
+                "win_rate": 0.4118,
+                "profit_factor": 0.7801,
+                "expectancy_bps": -17.153,
+                "max_dd_r": 6.967,
+                "lomo_pf": 0.6281
+              }
+            }
+          }
+        },
+        "top_features": [
+          {
+            "feature": "cos_dow",
+            "gain": 607.62
+          },
+          {
+            "feature": "sin_dow",
+            "gain": 481.84
+          },
+          {
+            "feature": "btc_dvol",
+            "gain": 293.93
+          },
+          {
+            "feature": "btc_rv_24h_bps",
+            "gain": 258.82
+          },
+          {
+            "feature": "ema20_50_spread_bps",
+            "gain": 225.72
+          },
+          {
+            "feature": "btc_ret_24h",
+            "gain": 171.8
+          },
+          {
+            "feature": "ls_ratio_log",
+            "gain": 164.7
+          },
+          {
+            "feature": "rv_24h_bps",
+            "gain": 144.6
+          },
+          {
+            "feature": "funding_8h_bps",
+            "gain": 140.14
+          },
+          {
+            "feature": "btc_dvol_z_72h",
+            "gain": 139.74
+          }
+        ]
+      },
+      "short_head": {
+        "side": "SHORT",
+        "calibrator": {
+          "method": "ovr_simplex",
+          "per_class": [
+            {
+              "method": "platt",
+              "a": 0.20449236671727217,
+              "c": 0.3758982108188051
+            },
+            {
+              "method": "beta",
+              "a": 1.038877735519846,
+              "b": 0.0,
+              "c": 0.61099971282108
+            },
+            {
+              "method": "beta",
+              "a": 0.558653786382754,
+              "b": 0.0,
+              "c": -0.18915366630021507
+            }
+          ]
+        },
+        "mu_timeout_bps": 64.154,
+        "ev_threshold_bps": 12.0,
+        "class_dist_blind": {
+          "sl_pct": 60.49,
+          "to_pct": 8.41,
+          "tp_pct": 31.1
+        },
+        "oof_metrics": {
+          "base_logloss": 0.85936,
+          "cal_logloss": 0.84725,
+          "ll_improvement": 0.01211,
+          "temp_logloss": 0.85306,
+          "ovr_logloss": 0.84725,
+          "chosen_calibrator": "ovr_simplex",
+          "pbo": 0.3333
+        },
+        "blind_metrics": {
+          "mc_bss": 0.00196,
+          "logloss": 0.86658,
+          "base_logloss": 0.87625,
+          "aece_tp_10": 0.0214,
+          "hansen_spa_p": 0.0065,
+          "hansen_spa_t": 2.6331,
           "mainnet": {
             "n_trades": 0,
             "win_rate": 0.0,
@@ -322,8 +1587,112 @@
             "expectancy_bps": 0.0,
             "max_dd_r": 0.0,
             "lomo_pf": 0.0
+          },
+          "by_symbol": {
+            "AAVEUSDT": {
+              "mc_bss": 0.00051,
+              "logloss": 0.87412,
+              "mainnet": {
+                "n_trades": 0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": 0.0,
+                "max_dd_r": 0.0,
+                "lomo_pf": 0.0
+              },
+              "vst": {
+                "n_trades": 0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": 0.0,
+                "max_dd_r": 0.0,
+                "lomo_pf": 0.0
+              }
+            },
+            "BNBUSDT": {
+              "mc_bss": 0.00429,
+              "logloss": 0.87592,
+              "mainnet": {
+                "n_trades": 0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": 0.0,
+                "max_dd_r": 0.0,
+                "lomo_pf": 0.0
+              },
+              "vst": {
+                "n_trades": 0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": 0.0,
+                "max_dd_r": 0.0,
+                "lomo_pf": 0.0
+              }
+            },
+            "LINKUSDT": {
+              "mc_bss": 0.00101,
+              "logloss": 0.849,
+              "mainnet": {
+                "n_trades": 0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": 0.0,
+                "max_dd_r": 0.0,
+                "lomo_pf": 0.0
+              },
+              "vst": {
+                "n_trades": 0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_bps": 0.0,
+                "max_dd_r": 0.0,
+                "lomo_pf": 0.0
+              }
+            }
           }
-        }
+        },
+        "top_features": [
+          {
+            "feature": "cos_dow",
+            "gain": 598.41
+          },
+          {
+            "feature": "sin_dow",
+            "gain": 397.05
+          },
+          {
+            "feature": "btc_rv_24h_bps",
+            "gain": 305.92
+          },
+          {
+            "feature": "btc_dvol",
+            "gain": 295.4
+          },
+          {
+            "feature": "rv_24h_bps",
+            "gain": 209.48
+          },
+          {
+            "feature": "btc_ret_24h",
+            "gain": 165.48
+          },
+          {
+            "feature": "ls_ratio_z_72h",
+            "gain": 161.2
+          },
+          {
+            "feature": "ls_ratio_log",
+            "gain": 149.93
+          },
+          {
+            "feature": "ema20_50_spread_bps",
+            "gain": 146.71
+          },
+          {
+            "feature": "btc_dvol_z_72h",
+            "gain": 131.97
+          }
+        ]
       }
     }
   }

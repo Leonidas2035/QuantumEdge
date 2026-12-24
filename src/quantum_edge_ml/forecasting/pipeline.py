@@ -1008,6 +1008,7 @@ class Cycle4YLGBMInferenceAdapter:
         self.allow_unpromoted = bool(allow_unpromoted)
         self.active: bool = False
         self.promoted: bool = False
+        self.schema_version: str = "1.0.0"
         self.model_sha256: str = ""
         self.selected_features: list[str] = []
         self._calibrator: dict[str, Any] = {}
@@ -1023,6 +1024,7 @@ class Cycle4YLGBMInferenceAdapter:
             return
         manifest = _json.loads(manifest_path.read_text(encoding="utf-8"))
         self.promoted = bool(manifest.get("promoted", False))
+        self.schema_version = str(manifest.get("schema_version") or "1.0.0")
         self.model_sha256 = str(manifest.get("model_sha256") or "")
         if not self.promoted and not self.allow_unpromoted:
             return
@@ -1039,15 +1041,51 @@ class Cycle4YLGBMInferenceAdapter:
         self._booster_short = _lgb.Booster(model_file=str(short_path))
         self.active = True
 
-    def predict_calibrated_barriers(self, feature_row: Mapping[str, float]) -> dict[str, Any]:
-        """Return calibrated LONG/SHORT TP probabilities for one causal 1h feature row."""
+    def predict_calibrated_barriers(
+        self,
+        feature_row: Mapping[str, float],
+        *,
+        sl_bps: float = 120.0,
+        tp_bps: float = 240.0,
+    ) -> dict[str, Any]:
+        """Return calibrated LONG/SHORT barrier probabilities (supports legacy binary and 3-class v2)."""
         if not self.active or self._booster_long is None or self._booster_short is None:
             raise RuntimeError("Cycle4YLGBMInferenceAdapter is inactive (missing or unpromoted model)")
-        from quantum_edge_ml.forecasting.cycle4y_trainer import apply_calibrator
+        from quantum_edge_ml.forecasting.cycle4y_trainer import (
+            apply_calibrator,
+            apply_multiclass_calibrator,
+            compute_3class_ev_net_bps,
+        )
 
         x = np.array([[float(feature_row.get(c, 0.0) or 0.0) for c in self.selected_features]], dtype=np.float64)
-        raw_l = float(self._booster_long.predict(x)[0])
-        raw_s = float(self._booster_short.predict(x)[0])
+        pred_l = np.asarray(self._booster_long.predict(x), dtype=np.float64)
+        pred_s = np.asarray(self._booster_short.predict(x), dtype=np.float64)
+        if self.schema_version == "lgbm_4y_3class_v2" or (pred_l.ndim == 2 and pred_l.shape[1] == 3):
+            pl = apply_multiclass_calibrator(pred_l, self._calibrator.get("long") or {"method": "temperature", "T": 1.0})[0]
+            ps = apply_multiclass_calibrator(pred_s, self._calibrator.get("short") or {"method": "temperature", "T": 1.0})[0]
+            ev_l = float(compute_3class_ev_net_bps(
+                pl, tp_bps, sl_bps, float(self._calibrator.get("long_mu_timeout_bps") or 0.0),
+                cost_win_bps=4.0, cost_lose_bps=7.7, cost_to_bps=7.7,
+            )[0])
+            ev_s = float(compute_3class_ev_net_bps(
+                ps, tp_bps, sl_bps, float(self._calibrator.get("short_mu_timeout_bps") or 0.0),
+                cost_win_bps=4.0, cost_lose_bps=7.7, cost_to_bps=7.7,
+            )[0])
+            return {
+                "p_long_sl": round(float(pl[0]), 6),
+                "p_long_timeout": round(float(pl[1]), 6),
+                "p_long_tp": round(float(pl[2]), 6),
+                "p_short_sl": round(float(ps[0]), 6),
+                "p_short_timeout": round(float(ps[1]), 6),
+                "p_short_tp": round(float(ps[2]), 6),
+                "ev_long_mainnet_bps": round(ev_l, 3),
+                "ev_short_mainnet_bps": round(ev_s, 3),
+                "model_sha256": self.model_sha256,
+                "promoted": self.promoted,
+            }
+
+        raw_l = float(pred_l.ravel()[0])
+        raw_s = float(pred_s.ravel()[0])
         p_l = float(apply_calibrator(raw_l, self._calibrator.get("long") or {"method": "platt", "a": 1.0, "c": 0.0}))
         p_s = float(apply_calibrator(raw_s, self._calibrator.get("short") or {"method": "platt", "a": 1.0, "c": 0.0}))
         return {

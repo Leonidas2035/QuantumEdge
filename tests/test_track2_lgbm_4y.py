@@ -13,13 +13,19 @@ from quantum_edge_ml.forecasting.cycle4y_trainer import (
     TrainerConfig,
     _align_symbol_frame,
     _fit_beta_calibrator,
+    _fit_ovr_calibrator,
     _fit_platt_calibrator,
+    _fit_temperature_calibrator,
     _validate_symbols,
     apply_calibrator,
+    apply_causal_event_filter,
+    apply_multiclass_calibrator,
     build_causal_features,
+    compute_3class_ev_net_bps,
     compute_aece_10,
     compute_brier_skill_score,
     compute_dual_triple_barrier_labels,
+    simulate_non_overlapping_trades,
     split_dev_purge_blind,
     verify_zero_lookahead,
 )
@@ -130,3 +136,55 @@ def test_inference_adapter_blocks_unpromoted_unless_explicit(tmp_path: Path) -> 
     assert adapter.active is False
     with pytest.raises(RuntimeError):
         adapter.predict_calibrated_barriers({"ret_1h": 1.0})
+
+
+def test_3class_labels_calibration_ev_nonoverlap_and_event_filter() -> None:
+    # 1) 3-class conservative tie-break + TIMEOUT class
+    n = 40
+    ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * 3_600_000
+    close = np.full(n, 100.0)
+    high = np.full(n, 100.2)
+    low = np.full(n, 99.8)
+    high[1], low[1] = 105.0, 95.0  # bar 0 hits both TP & SL on bar 1 -> 0 (SL_FIRST)
+    df = pd.DataFrame({
+        "ts": ts, "symbol": ["BNBUSDT"] * n, "open": close, "high": high, "low": low,
+        "close": close, "volume": np.full(n, 1000.0), "atr_1h_bps": np.full(n, 50.0), "funding_8h_bps": np.zeros(n),
+    })
+    labeled = compute_dual_triple_barrier_labels(df, TrainerConfig(horizon_hours=12))
+    assert int(labeled.iloc[0]["y_long_3c"]) == 0
+    assert int(labeled.iloc[0]["y_short_3c"]) == 0
+    assert int(labeled.iloc[5]["y_long_3c"]) == 1  # quiet flat -> TIMEOUT
+
+    # 2) Multiclass calibrator simplex sum == 1.0
+    rng = np.random.default_rng(11)
+    raw_p = rng.dirichlet([1.5, 2.5, 1.5], size=300)
+    y_3c = np.array([rng.choice(3, p=row) for row in raw_p], dtype=np.int64)
+    for cal in (_fit_temperature_calibrator(raw_p, y_3c), _fit_ovr_calibrator(raw_p, y_3c)):
+        q = apply_multiclass_calibrator(raw_p, cal)
+        assert q.shape == (300, 3)
+        assert np.allclose(np.sum(q, axis=1), 1.0, atol=1e-6)
+        assert np.all((q >= 0.0) & (q <= 1.0))
+
+    # 3) True 3-outcome EV_net positive when P(TO) is high and P(TP) > P(SL)
+    ev = compute_3class_ev_net_bps(
+        np.array([[0.15, 0.55, 0.30]]),
+        tp_bps=240.0, sl_bps=120.0, mu_timeout_bps=5.0,
+        cost_win_bps=4.0, cost_lose_bps=7.7, cost_to_bps=7.7,
+    )
+    assert float(ev[0]) > 40.0
+
+    # 4) Non-overlapping 1-pos-per-symbol simulation
+    sim_df = pd.DataFrame({
+        "symbol": ["BNBUSDT", "BNBUSDT", "LINKUSDT", "BNBUSDT"],
+        "ts": [1000, 2000, 2000, 5000],
+        "long_exit_ts": [4000, 5000, 4000, 8000],
+        "long_mainnet_bps": [10.0, 10.0, 10.0, 10.0],
+    })
+    taken = simulate_non_overlapping_trades(sim_df, np.array([True, True, True, True]), ret_col="long_mainnet_bps", exit_ts_col="long_exit_ts")
+    assert taken.tolist() == [True, False, True, True]
+
+    # 5) Causal event filter reduces rows strictly causally
+    aligned = _make_synth_aligned(260)
+    feats = build_causal_features(aligned)
+    filtered = apply_causal_event_filter(feats, "causal_events")
+    assert 0 < len(filtered) < len(feats)

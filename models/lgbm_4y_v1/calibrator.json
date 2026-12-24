@@ -1,16 +1,51 @@
 {
+  "schema_version": "lgbm_4y_3class_v2",
   "long": {
-    "method": "beta",
-    "a": 0.533934498362049,
-    "b": 0.0,
-    "c": -0.5000227107957904
+    "method": "ovr_simplex",
+    "per_class": [
+      {
+        "method": "beta",
+        "a": 0.43118353211687205,
+        "b": 0.9310244490028768,
+        "c": -0.4242730541243023
+      },
+      {
+        "method": "platt",
+        "a": 1.1547643326718915,
+        "c": 0.4354537953281819
+      },
+      {
+        "method": "beta",
+        "a": 0.5237675926885885,
+        "b": 0.0,
+        "c": -0.5193868426392884
+      }
+    ]
   },
   "short": {
-    "method": "beta",
-    "a": 1.0118038157802085,
-    "b": 0.0,
-    "c": 0.20575801927558335
+    "method": "ovr_simplex",
+    "per_class": [
+      {
+        "method": "beta",
+        "a": 0.707361868735183,
+        "b": 0.0,
+        "c": 0.5237166714439468
+      },
+      {
+        "method": "platt",
+        "a": 1.0238583349483066,
+        "c": 0.22120462213646075
+      },
+      {
+        "method": "beta",
+        "a": 0.9187437797365384,
+        "b": 0.1305142781265871,
+        "c": 0.03820349868171493
+      }
+    ]
   },
-  "long_ev_threshold_bps": 0.0,
-  "short_ev_threshold_bps": 0.0
+  "long_mu_timeout_bps": 60.79,
+  "short_mu_timeout_bps": 53.511,
+  "long_ev_threshold_bps": 4.0,
+  "short_ev_threshold_bps": 4.0
 }

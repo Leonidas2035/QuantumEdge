@@ -411,6 +411,12 @@ def compute_dual_triple_barrier_labels(
 
     y_long = np.zeros(n, dtype=np.int64)
     y_short = np.zeros(n, dtype=np.int64)
+    y_long_3c = np.ones(n, dtype=np.int64)   # 0=SL_FIRST, 1=TIMEOUT, 2=TP_FIRST
+    y_short_3c = np.ones(n, dtype=np.int64)
+    long_to_ret = np.zeros(n, dtype=np.float64)
+    short_to_ret = np.zeros(n, dtype=np.float64)
+    long_exit_ts = np.zeros(n, dtype=np.int64)
+    short_exit_ts = np.zeros(n, dtype=np.int64)
     long_hold = np.zeros(n, dtype=np.int64)
     short_hold = np.zeros(n, dtype=np.int64)
     long_mainnet_bps = np.zeros(n, dtype=np.float64)
@@ -438,6 +444,7 @@ def compute_dual_triple_barrier_labels(
         l_tp_px = entry * (1.0 + tp_b / 1e4)
         l_sl_px = entry * (1.0 - sl_b / 1e4)
         l_hit = 0
+        l_cls = 1  # TIMEOUT unless TP or SL hit
         l_exit_j = end_i
         l_gross = (close[end_i] / entry - 1.0) * 1e4
         l_exit_fee_mn = cfg.mainnet_taker_sl_bps
@@ -447,23 +454,30 @@ def compute_dual_triple_barrier_labels(
             if hit_sl and hit_tp:
                 # Conservative tie-break: SL wins
                 l_hit = 0
+                l_cls = 0
                 l_exit_j = j
                 l_gross = -sl_b
                 l_exit_fee_mn = cfg.mainnet_taker_sl_bps
                 break
             if hit_sl:
                 l_hit = 0
+                l_cls = 0
                 l_exit_j = j
                 l_gross = -sl_b
                 l_exit_fee_mn = cfg.mainnet_taker_sl_bps
                 break
             if hit_tp:
                 l_hit = 1
+                l_cls = 2
                 l_exit_j = j
                 l_gross = tp_b
                 l_exit_fee_mn = cfg.mainnet_maker_bps
                 break
         y_long[i] = l_hit
+        y_long_3c[i] = l_cls
+        if l_cls == 1:
+            long_to_ret[i] = l_gross
+        long_exit_ts[i] = ts[l_exit_j]
         l_bars = max(1, l_exit_j - i)
         long_hold[i] = l_bars
         long_conc[i : l_exit_j + 1] += 1.0
@@ -476,6 +490,7 @@ def compute_dual_triple_barrier_labels(
         s_tp_px = entry * (1.0 - tp_b / 1e4)
         s_sl_px = entry * (1.0 + sl_b / 1e4)
         s_hit = 0
+        s_cls = 1  # TIMEOUT unless TP or SL hit
         s_exit_j = end_i
         s_gross = (1.0 - close[end_i] / entry) * 1e4
         s_exit_fee_mn = cfg.mainnet_taker_sl_bps
@@ -485,23 +500,30 @@ def compute_dual_triple_barrier_labels(
             if hit_sl and hit_tp:
                 # Conservative tie-break: SL wins
                 s_hit = 0
+                s_cls = 0
                 s_exit_j = j
                 s_gross = -sl_b
                 s_exit_fee_mn = cfg.mainnet_taker_sl_bps
                 break
             if hit_sl:
                 s_hit = 0
+                s_cls = 0
                 s_exit_j = j
                 s_gross = -sl_b
                 s_exit_fee_mn = cfg.mainnet_taker_sl_bps
                 break
             if hit_tp:
                 s_hit = 1
+                s_cls = 2
                 s_exit_j = j
                 s_gross = tp_b
                 s_exit_fee_mn = cfg.mainnet_maker_bps
                 break
         y_short[i] = s_hit
+        y_short_3c[i] = s_cls
+        if s_cls == 1:
+            short_to_ret[i] = s_gross
+        short_exit_ts[i] = ts[s_exit_j]
         s_bars = max(1, s_exit_j - i)
         short_hold[i] = s_bars
         short_conc[i : s_exit_j + 1] += 1.0
@@ -527,6 +549,12 @@ def compute_dual_triple_barrier_labels(
     out["tp_bps"] = tp_bps
     out["y_long_tp"] = y_long
     out["y_short_tp"] = y_short
+    out["y_long_3c"] = y_long_3c
+    out["y_short_3c"] = y_short_3c
+    out["long_timeout_ret_bps"] = long_to_ret
+    out["short_timeout_ret_bps"] = short_to_ret
+    out["long_exit_ts"] = long_exit_ts
+    out["short_exit_ts"] = short_exit_ts
     out["long_hold_bars"] = long_hold
     out["short_hold_bars"] = short_hold
     out["long_mainnet_bps"] = long_mainnet_bps
@@ -1130,17 +1158,580 @@ def _render_audit_markdown(m: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def apply_causal_event_filter(df: pd.DataFrame, mode: str = "none") -> pd.DataFrame:
+    """Strictly causal structural event filter (uses only <= t0 features)."""
+    m = str(mode or "none").strip().lower()
+    if m in ("none", "all_bars", "all"):
+        return df.reset_index(drop=True)
+    if m != "causal_events":
+        raise ValueError(f"Unsupported event_filter mode: {mode!r}")
+    cond = (
+        (df["vwap_z_24h"].abs() >= 1.25)
+        | (df["oi_delta_4h_pct"].abs() >= 1.5)
+        | (df["basis_z_72h"].abs() >= 1.5)
+        | (df["ret_4h"].abs() >= 1.2 * df["atr_1h_bps"].clip(lower=1.0))
+    )
+    return df[cond].reset_index(drop=True)
+
+
+def _softmax_rows(logits: np.ndarray) -> np.ndarray:
+    z = logits - np.max(logits, axis=1, keepdims=True)
+    ez = np.exp(np.clip(z, -40.0, 40.0))
+    return ez / np.maximum(np.sum(ez, axis=1, keepdims=True), 1e-12)
+
+
+def compute_multiclass_logloss(y_3c: np.ndarray, probs: np.ndarray) -> float:
+    yt = np.asarray(y_3c, dtype=np.int64)
+    p = np.clip(np.asarray(probs, dtype=np.float64), 1e-7, 1.0 - 1e-7)
+    p = p / np.maximum(np.sum(p, axis=1, keepdims=True), 1e-12)
+    return float(-np.mean(np.log(p[np.arange(len(yt)), yt])))
+
+
+def compute_multiclass_bss(y_3c: np.ndarray, probs: np.ndarray, base_probs: np.ndarray) -> float:
+    yt = np.asarray(y_3c, dtype=np.int64)
+    oh = np.eye(3, dtype=np.float64)[yt]
+    p = np.clip(np.asarray(probs, dtype=np.float64), 1e-7, 1.0 - 1e-7)
+    p = p / np.maximum(np.sum(p, axis=1, keepdims=True), 1e-12)
+    bp = np.broadcast_to(np.asarray(base_probs, dtype=np.float64), p.shape)
+    bs = float(np.mean(np.sum((p - oh) ** 2, axis=1)))
+    bs_ref = float(np.mean(np.sum((bp - oh) ** 2, axis=1)))
+    return float(1.0 - bs / max(bs_ref, 1e-12))
+
+
+def _fit_temperature_calibrator(raw_probs: np.ndarray, y_3c: np.ndarray) -> dict[str, Any]:
+    p = np.clip(np.asarray(raw_probs, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    log_p = np.log(p)
+    yt = np.asarray(y_3c, dtype=np.int64)
+
+    def _nll(params: np.ndarray) -> float:
+        temp = float(params[0])
+        q = _softmax_rows(log_p / max(temp, 0.05))
+        return float(-np.mean(np.log(np.clip(q[np.arange(len(yt)), yt], 1e-9, 1.0))))
+
+    res = minimize(_nll, x0=np.array([1.0]), bounds=[(0.1, 10.0)], method="L-BFGS-B")
+    return {"method": "temperature", "T": float(res.x[0])}
+
+
+def _fit_ovr_calibrator(raw_probs: np.ndarray, y_3c: np.ndarray) -> dict[str, Any]:
+    p = np.clip(np.asarray(raw_probs, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    yt = np.asarray(y_3c, dtype=np.int64)
+    cals: list[dict[str, Any]] = []
+    for c in range(3):
+        yc = (yt == c).astype(np.int64)
+        bc = _fit_beta_calibrator(p[:, c], yc)
+        pc = _fit_platt_calibrator(p[:, c], yc)
+        cals.append(bc if log_loss(yc, apply_calibrator(p[:, c], bc)) <= log_loss(yc, apply_calibrator(p[:, c], pc)) else pc)
+    return {"method": "ovr_simplex", "per_class": cals}
+
+
+def apply_multiclass_calibrator(raw_probs: np.ndarray, cal: Mapping[str, Any]) -> np.ndarray:
+    p = np.clip(np.asarray(raw_probs, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    if p.ndim == 1:
+        p = p.reshape(1, -1)
+    method = str(cal.get("method") or "temperature").lower()
+    if method == "temperature":
+        return _softmax_rows(np.log(p) / max(float(cal.get("T") or 1.0), 0.05))
+    per_c = cal.get("per_class") or []
+    out = np.zeros_like(p, dtype=np.float64)
+    for c in range(3):
+        out[:, c] = apply_calibrator(p[:, c], per_c[c]) if c < len(per_c) else p[:, c]
+    return out / np.maximum(np.sum(out, axis=1, keepdims=True), 1e-12)
+
+
+def compute_3class_ev_net_bps(
+    probs_3c: np.ndarray,
+    tp_bps: np.ndarray | float,
+    sl_bps: np.ndarray | float,
+    mu_timeout_bps: float,
+    *,
+    cost_win_bps: float,
+    cost_lose_bps: float,
+    cost_to_bps: float,
+) -> np.ndarray:
+    """True 3-outcome EV_net = P(TP)*(TP-c_win) - P(SL)*(SL+c_lose) + P(TO)*(mu_TO-c_to)."""
+    p = np.asarray(probs_3c, dtype=np.float64)
+    if p.ndim == 1:
+        p = p.reshape(1, -1)
+    p_sl, p_to, p_tp = p[:, 0], p[:, 1], p[:, 2]
+    return (
+        p_tp * (np.asarray(tp_bps, dtype=np.float64) - float(cost_win_bps))
+        - p_sl * (np.asarray(sl_bps, dtype=np.float64) + float(cost_lose_bps))
+        + p_to * (float(mu_timeout_bps) - float(cost_to_bps))
+    )
+
+
+def simulate_non_overlapping_trades(
+    df: pd.DataFrame,
+    trade_mask: np.ndarray,
+    *,
+    ret_col: str,
+    exit_ts_col: str,
+) -> np.ndarray:
+    """Enforce realistic 1-position-per-symbol non-overlapping execution; returns boolean mask of taken trades."""
+    taken = np.zeros(len(df), dtype=bool)
+    busy_until: dict[str, int] = {}
+    syms = df["symbol"].to_numpy()
+    ts = df["ts"].to_numpy(dtype=np.int64)
+    ex_ts = df[exit_ts_col].to_numpy(dtype=np.int64)
+    mask = np.asarray(trade_mask, dtype=bool)
+    for i in range(len(df)):
+        if not mask[i]:
+            continue
+        sym = str(syms[i])
+        if ts[i] < busy_until.get(sym, -1):
+            continue
+        taken[i] = True
+        busy_until[sym] = int(ex_ts[i])
+    return taken
+
+
+def _make_lgbm_3class(cfg: TrainerConfig) -> lgb.LGBMClassifier:
+    return lgb.LGBMClassifier(
+        objective="multiclass",
+        num_class=3,
+        max_depth=3,
+        num_leaves=7,
+        min_child_samples=80,
+        n_estimators=140,
+        learning_rate=0.04,
+        subsample=0.7,
+        subsample_freq=1,
+        colsample_bytree=0.7,
+        reg_alpha=1.0,
+        reg_lambda=5.0,
+        n_jobs=int(cfg.n_jobs),
+        random_state=int(cfg.seed),
+        verbose=-1,
+    )
+
+
+def _train_single_side_3class(
+    *,
+    side: str,
+    dev_df: pd.DataFrame,
+    blind_df: pd.DataFrame,
+    features: list[str],
+    cfg: TrainerConfig,
+) -> dict[str, Any]:
+    y_col = "y_long_3c" if side == "LONG" else "y_short_3c"
+    w_col = "w_long" if side == "LONG" else "w_short"
+    to_col = "long_timeout_ret_bps" if side == "LONG" else "short_timeout_ret_bps"
+    mn_col = "long_mainnet_bps" if side == "LONG" else "short_mainnet_bps"
+    vst_col = "long_vst_bps" if side == "LONG" else "short_vst_bps"
+    ex_col = "long_exit_ts" if side == "LONG" else "short_exit_ts"
+
+    X_dev = dev_df[features].to_numpy(dtype=np.float64)
+    y_dev = dev_df[y_col].to_numpy(dtype=np.int64)
+    w_dev = dev_df[w_col].to_numpy(dtype=np.float64)
+    X_blind = blind_df[features].to_numpy(dtype=np.float64)
+    y_blind = blind_df[y_col].to_numpy(dtype=np.int64)
+
+    base_probs = np.array([float(np.mean(y_dev == c)) for c in range(3)], dtype=np.float64)
+    base_probs = np.clip(base_probs, 1e-6, 1.0)
+    base_probs /= np.sum(base_probs)
+
+    wf_cv = PurgedWalkForwardCV(
+        n_splits=5,
+        label_horizon=int(cfg.horizon_hours) + 24,
+        embargo_bars=int(cfg.embargo_hours),
+    )
+    folds = wf_cv.split(len(dev_df))
+
+    oof_lgbm = np.full((len(dev_df), 3), np.nan, dtype=np.float64)
+    oof_lr = np.full((len(dev_df), 3), np.nan, dtype=np.float64)
+    for f in folds:
+        scaler = StandardScaler()
+        Xtr_s = scaler.fit_transform(X_dev[f.train_idx])
+        Xte_s = scaler.transform(X_dev[f.test_idx])
+        lr = LogisticRegression(C=0.2, max_iter=300, random_state=cfg.seed)
+        lr.fit(Xtr_s, y_dev[f.train_idx], sample_weight=w_dev[f.train_idx])
+        oof_lr[f.test_idx] = lr.predict_proba(Xte_s)
+
+        clf = _make_lgbm_3class(cfg)
+        clf.fit(X_dev[f.train_idx], y_dev[f.train_idx], sample_weight=w_dev[f.train_idx])
+        oof_lgbm[f.test_idx] = clf.predict_proba(X_dev[f.test_idx])
+
+    oof_mask = np.all(np.isfinite(oof_lgbm), axis=1) & np.all(np.isfinite(oof_lr), axis=1)
+    y_oof = y_dev[oof_mask]
+    p_oof_lgbm = oof_lgbm[oof_mask]
+    p_oof_lr = oof_lr[oof_mask]
+
+    # Temperature vs OvR calibration strictly on OOF Dev
+    temp_cal = _fit_temperature_calibrator(p_oof_lgbm, y_oof)
+    ovr_cal = _fit_ovr_calibrator(p_oof_lgbm, y_oof)
+    ll_temp = compute_multiclass_logloss(y_oof, apply_multiclass_calibrator(p_oof_lgbm, temp_cal))
+    ll_ovr = compute_multiclass_logloss(y_oof, apply_multiclass_calibrator(p_oof_lgbm, ovr_cal))
+    chosen_cal = temp_cal if ll_temp <= ll_ovr else ovr_cal
+    p_oof_cal = apply_multiclass_calibrator(p_oof_lgbm, chosen_cal)
+    oof_base_ll = compute_multiclass_logloss(y_oof, np.broadcast_to(base_probs, p_oof_cal.shape))
+    oof_cal_ll = compute_multiclass_logloss(y_oof, p_oof_cal)
+
+    # Winsorized conditional timeout mean strictly on DEV OOF
+    to_vals = dev_df[to_col].to_numpy(dtype=np.float64)[oof_mask][y_oof == 1]
+    if len(to_vals) >= 10:
+        lo_w, hi_w = np.percentile(to_vals, [1.0, 99.0])
+        mu_timeout_bps = float(np.mean(np.clip(to_vals, lo_w, hi_w)))
+    else:
+        mu_timeout_bps = float(np.mean(to_vals)) if len(to_vals) else 0.0
+
+    # CPCV(6, 2) PBO on DEV
+    cpcv = CombinatorialPurgedKFoldCV(
+        n_groups=6,
+        k_test=2,
+        purge_bars=int(cfg.horizon_hours) + 12,
+        embargo_bars=int(cfg.embargo_hours),
+    )
+    cpcv_folds = cpcv.split(len(dev_df))
+    perf_mat = np.zeros((len(cpcv_folds), 2), dtype=np.float64)
+    for fi, f in enumerate(cpcv_folds):
+        scaler = StandardScaler()
+        Xtr_s = scaler.fit_transform(X_dev[f.train_idx])
+        Xte_s = scaler.transform(X_dev[f.test_idx])
+        lr_f = LogisticRegression(C=0.2, max_iter=200, random_state=cfg.seed)
+        lr_f.fit(Xtr_s, y_dev[f.train_idx], sample_weight=w_dev[f.train_idx])
+        clf_f = _make_lgbm_3class(cfg)
+        clf_f.fit(X_dev[f.train_idx], y_dev[f.train_idx], sample_weight=w_dev[f.train_idx])
+        perf_mat[fi, 0] = -compute_multiclass_logloss(y_dev[f.test_idx], lr_f.predict_proba(Xte_s))
+        perf_mat[fi, 1] = -compute_multiclass_logloss(y_dev[f.test_idx], clf_f.predict_proba(X_dev[f.test_idx]))
+    pbo = float(compute_pbo(perf_mat))
+
+    # Select EV threshold strictly on OOF Dev
+    c_win_mn = 2.0 * cfg.mainnet_maker_bps
+    c_lose_mn = cfg.mainnet_maker_bps + cfg.mainnet_taker_sl_bps
+    c_to_mn = c_lose_mn
+    oof_ev = compute_3class_ev_net_bps(
+        p_oof_cal,
+        dev_df["tp_bps"].to_numpy(dtype=np.float64)[oof_mask],
+        dev_df["sl_bps"].to_numpy(dtype=np.float64)[oof_mask],
+        mu_timeout_bps,
+        cost_win_bps=c_win_mn,
+        cost_lose_bps=c_lose_mn,
+        cost_to_bps=c_to_mn,
+    )
+    oof_ret_mn = dev_df[mn_col].to_numpy(dtype=np.float64)[oof_mask]
+    best_thresh = 0.0
+    best_score = -1e9
+    for th in (0.0, 4.0, 8.0, 12.0, 18.0):
+        sel = oof_ev > th
+        if int(np.sum(sel)) < 80:
+            continue
+        r_sel = oof_ret_mn[sel]
+        score = float(np.mean(r_sel) / max(float(np.std(r_sel)), 1.0)) * math.sqrt(len(r_sel))
+        if score > best_score:
+            best_score = score
+            best_thresh = float(th)
+
+    # Fit final full-Dev models
+    final_scaler = StandardScaler()
+    X_dev_s = final_scaler.fit_transform(X_dev)
+    X_blind_s = final_scaler.transform(X_blind)
+    final_lr = LogisticRegression(C=0.2, max_iter=300, random_state=cfg.seed)
+    final_lr.fit(X_dev_s, y_dev, sample_weight=w_dev)
+    final_lgbm = _make_lgbm_3class(cfg)
+    final_lgbm.fit(X_dev, y_dev, sample_weight=w_dev)
+
+    p_blind_cal = apply_multiclass_calibrator(final_lgbm.predict_proba(X_blind), chosen_cal)
+    p_blind_lr = final_lr.predict_proba(X_blind_s)
+    p_blind_base = np.broadcast_to(base_probs, p_blind_cal.shape)
+
+    blind_mc_bss = compute_multiclass_bss(y_blind, p_blind_cal, base_probs)
+    blind_ll = compute_multiclass_logloss(y_blind, p_blind_cal)
+    blind_base_ll = compute_multiclass_logloss(y_blind, p_blind_base)
+    blind_aece_tp = compute_aece_10((y_blind == 2).astype(np.int64), p_blind_cal[:, 2], n_bins=10)
+
+    blind_tp = blind_df["tp_bps"].to_numpy(dtype=np.float64)
+    blind_sl = blind_df["sl_bps"].to_numpy(dtype=np.float64)
+    blind_ts = blind_df["ts"].to_numpy(dtype=np.int64)
+    blind_mn = blind_df[mn_col].to_numpy(dtype=np.float64)
+    blind_vst = blind_df[vst_col].to_numpy(dtype=np.float64)
+
+    blind_ev_mn = compute_3class_ev_net_bps(
+        p_blind_cal, blind_tp, blind_sl, mu_timeout_bps,
+        cost_win_bps=c_win_mn, cost_lose_bps=c_lose_mn, cost_to_bps=c_to_mn,
+    )
+    raw_mask = blind_ev_mn > best_thresh
+    taken_mask = simulate_non_overlapping_trades(blind_df, raw_mask, ret_col=mn_col, exit_ts_col=ex_col)
+
+    mn_metrics = _trading_metrics(blind_mn[taken_mask], blind_sl[taken_mask], blind_ts[taken_mask])
+    vst_metrics = _trading_metrics(blind_vst[taken_mask], blind_sl[taken_mask], blind_ts[taken_mask])
+
+    # Daily Hansen SPA test on non-overlapping Blind returns vs Naive(0) & Logistic
+    lr_ev = compute_3class_ev_net_bps(
+        p_blind_lr, blind_tp, blind_sl, mu_timeout_bps,
+        cost_win_bps=c_win_mn, cost_lose_bps=c_lose_mn, cost_to_bps=c_to_mn,
+    )
+    lr_taken = simulate_non_overlapping_trades(blind_df, lr_ev > best_thresh, ret_col=mn_col, exit_ts_col=ex_col)
+    strat_s = np.where(taken_mask, blind_mn, 0.0)
+    lr_s = np.where(lr_taken, blind_mn, 0.0)
+    days = pd.to_datetime(blind_ts, unit="ms", utc=True).strftime("%Y-%m-%d").to_numpy()
+    uniq_days = np.unique(days)
+    if len(uniq_days) >= 10:
+        d_naive = np.array([float(np.sum(strat_s[days == d])) for d in uniq_days])
+        d_lr = np.array([float(np.sum(strat_s[days == d] - lr_s[days == d])) for d in uniq_days])
+        spa = hansen_spa_test(np.column_stack([d_naive, d_lr]), block_len=5, n_boot=2000, alpha=0.05, seed=cfg.seed)
+    else:
+        spa = {"p_spa_consistent": 1.0, "t_spa": 0.0, "spa_rejected_h0": False}
+
+    # Feature importances (gain)
+    imp_vals = final_lgbm.booster_.feature_importance(importance_type="gain")
+    top_feats = [
+        {"feature": f, "gain": round(float(g), 2)}
+        for f, g in sorted(zip(features, imp_vals), key=lambda x: -float(x[1]))[:10]
+    ]
+
+    by_symbol: dict[str, Any] = {}
+    for sym in sorted(blind_df["symbol"].unique()):
+        sm = (blind_df["symbol"] == sym).to_numpy()
+        tm_s = sm & taken_mask
+        by_symbol[str(sym)] = {
+            "mc_bss": round(compute_multiclass_bss(y_blind[sm], p_blind_cal[sm], base_probs), 5),
+            "logloss": round(compute_multiclass_logloss(y_blind[sm], p_blind_cal[sm]), 5),
+            "mainnet": _trading_metrics(blind_mn[tm_s], blind_sl[tm_s], blind_ts[tm_s]),
+            "vst": _trading_metrics(blind_vst[tm_s], blind_sl[tm_s], blind_ts[tm_s]),
+        }
+
+    return {
+        "side": side,
+        "model": final_lgbm,
+        "calibrator": chosen_cal,
+        "mu_timeout_bps": round(mu_timeout_bps, 3),
+        "ev_threshold_bps": best_thresh,
+        "class_dist_blind": {
+            "sl_pct": round(100.0 * float(np.mean(y_blind == 0)), 2),
+            "to_pct": round(100.0 * float(np.mean(y_blind == 1)), 2),
+            "tp_pct": round(100.0 * float(np.mean(y_blind == 2)), 2),
+        },
+        "oof_metrics": {
+            "base_logloss": round(oof_base_ll, 5),
+            "cal_logloss": round(oof_cal_ll, 5),
+            "ll_improvement": round(oof_base_ll - oof_cal_ll, 5),
+            "temp_logloss": round(ll_temp, 5),
+            "ovr_logloss": round(ll_ovr, 5),
+            "chosen_calibrator": chosen_cal["method"],
+            "pbo": round(pbo, 4),
+        },
+        "blind_metrics": {
+            "mc_bss": round(blind_mc_bss, 5),
+            "logloss": round(blind_ll, 5),
+            "base_logloss": round(blind_base_ll, 5),
+            "aece_tp_10": round(blind_aece_tp, 5),
+            "hansen_spa_p": round(float(spa.get("p_spa_consistent", 1.0)), 5),
+            "hansen_spa_t": round(float(spa.get("t_spa", 0.0)), 4),
+            "mainnet": mn_metrics,
+            "vst": vst_metrics,
+            "by_symbol": by_symbol,
+        },
+        "top_features": top_feats,
+    }
+
+
+def _evaluate_3class_gates(zero_lookahead_diff: float, long_res: Mapping[str, Any], short_res: Mapping[str, Any]) -> dict[str, bool]:
+    lb, lo = long_res["blind_metrics"], long_res["oof_metrics"]
+    sb, so = short_res["blind_metrics"], short_res["oof_metrics"]
+    return {
+        "zero_lookahead": bool(zero_lookahead_diff == 0.0),
+        "long_mc_bss_gt_0015": bool(lb["mc_bss"] > 0.015),
+        "long_logloss_beats_base": bool(lb["logloss"] < lb["base_logloss"]),
+        "long_aece_tp_le_006": bool(lb["aece_tp_10"] <= 0.06),
+        "long_pbo_lt_025": bool(lo["pbo"] < 0.25),
+        "long_spa_p_lt_005": bool(lb["hansen_spa_p"] < 0.05),
+        "long_mainnet_pf_ge_115": bool(lb["mainnet"]["profit_factor"] >= 1.15),
+        "long_mainnet_trades_ge_40": bool(lb["mainnet"]["n_trades"] >= 40),
+        "short_mc_bss_gt_0015": bool(sb["mc_bss"] > 0.015),
+        "short_logloss_beats_base": bool(sb["logloss"] < sb["base_logloss"]),
+        "short_aece_tp_le_006": bool(sb["aece_tp_10"] <= 0.06),
+        "short_pbo_lt_025": bool(so["pbo"] < 0.25),
+        "short_spa_p_lt_005": bool(sb["hansen_spa_p"] < 0.05),
+        "short_mainnet_pf_ge_115": bool(sb["mainnet"]["profit_factor"] >= 1.15),
+        "short_mainnet_trades_ge_40": bool(sb["mainnet"]["n_trades"] >= 40),
+    }
+
+
+def run_cycle4y_3class_matrix(
+    base_cfg: TrainerConfig,
+    *,
+    out_model_dir: Path = Path("models/lgbm_4y_v1"),
+    out_report_dir: Path = Path("reports/ml"),
+) -> dict[str, Any]:
+    """Run 4-config 3-class matrix (12h/24h x all_bars/causal_events), pick winner strictly by DEV OOF."""
+    os.environ["REAL_TRADING"] = "false"
+    os.environ["OMP_NUM_THREADS"] = str(int(base_cfg.n_jobs))
+    os.environ["OPENBLAS_NUM_THREADS"] = str(int(base_cfg.n_jobs))
+
+    matrix_specs = (
+        ("12h_all_bars", 12, "none"),
+        ("12h_causal_events", 12, "causal_events"),
+        ("24h_all_bars", 24, "none"),
+        ("24h_causal_events", 24, "causal_events"),
+    )
+    panel_cache: dict[int, tuple[pd.DataFrame, float]] = {}
+    results: dict[str, dict[str, Any]] = {}
+    best_name = ""
+    best_oof_gain = -1e9
+
+    for name, horizon_h, ev_filter in matrix_specs:
+        cfg_i = TrainerConfig(**{**asdict(base_cfg), "horizon_hours": horizon_h})
+        if horizon_h not in panel_cache:
+            panel_cache[horizon_h] = load_cycle4y_panel(cfg_i)
+        panel_raw, z_diff = panel_cache[horizon_h]
+        panel = apply_causal_event_filter(panel_raw, ev_filter)
+        dev_df, blind_df, split_meta = split_dev_purge_blind(panel, dev_fraction=cfg_i.dev_fraction, purge_hours=cfg_i.purge_hours)
+        y_any_tp = ((dev_df["y_long_3c"] == 2) | (dev_df["y_short_3c"] == 2)).astype(np.int64).to_numpy()
+        selected_features = _select_orthogonal_features_dev(dev_df[list(FEATURE_COLUMNS)], y_any_tp)
+
+        long_res = _train_single_side_3class(side="LONG", dev_df=dev_df, blind_df=blind_df, features=selected_features, cfg=cfg_i)
+        short_res = _train_single_side_3class(side="SHORT", dev_df=dev_df, blind_df=blind_df, features=selected_features, cfg=cfg_i)
+        gates = _evaluate_3class_gates(z_diff, long_res, short_res)
+        oof_gain = 0.5 * (long_res["oof_metrics"]["ll_improvement"] + short_res["oof_metrics"]["ll_improvement"])
+        results[name] = {
+            "name": name,
+            "horizon_hours": horizon_h,
+            "event_filter": ev_filter,
+            "zero_lookahead_max_diff": float(z_diff),
+            "split": split_meta,
+            "selected_features": selected_features,
+            "oof_avg_ll_improvement": round(oof_gain, 5),
+            "promoted": all(gates.values()),
+            "gates": gates,
+            "long_res": long_res,
+            "short_res": short_res,
+        }
+        if oof_gain > best_oof_gain:
+            best_oof_gain = oof_gain
+            best_name = name
+
+    win = results[best_name]
+    out_model_dir.mkdir(parents=True, exist_ok=True)
+    long_path = out_model_dir / "lgbm_long.txt"
+    short_path = out_model_dir / "lgbm_short.txt"
+    win["long_res"]["model"].booster_.save_model(str(long_path))
+    win["short_res"]["model"].booster_.save_model(str(short_path))
+
+    cal_payload = {
+        "schema_version": "lgbm_4y_3class_v2",
+        "long": win["long_res"]["calibrator"],
+        "short": win["short_res"]["calibrator"],
+        "long_mu_timeout_bps": win["long_res"]["mu_timeout_bps"],
+        "short_mu_timeout_bps": win["short_res"]["mu_timeout_bps"],
+        "long_ev_threshold_bps": win["long_res"]["ev_threshold_bps"],
+        "short_ev_threshold_bps": win["short_res"]["ev_threshold_bps"],
+    }
+    (out_model_dir / "calibrator.json").write_text(json.dumps(cal_payload, indent=2) + "\n", encoding="utf-8")
+    (out_model_dir / "selected_features.json").write_text(
+        json.dumps({"selected_features": win["selected_features"], "all_features": list(FEATURE_COLUMNS)}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    long_sha = _sha256_file(long_path)
+    short_sha = _sha256_file(short_path)
+
+    def _strip(res_d: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            k: v for k, v in res_d.items() if k not in ("long_res", "short_res")
+        } | {
+            "long_head": {k: v for k, v in res_d["long_res"].items() if k != "model"},
+            "short_head": {k: v for k, v in res_d["short_res"].items() if k != "model"},
+        }
+
+    manifest = {
+        "schema_version": "lgbm_4y_3class_v2",
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "core_symbols": list(base_cfg.core_symbols),
+        "anchor_symbol": base_cfg.anchor_symbol,
+        "xrp_isolated": True,
+        "selected_config": best_name,
+        "horizon_hours": win["horizon_hours"],
+        "event_filter": win["event_filter"],
+        "zero_lookahead_max_diff": win["zero_lookahead_max_diff"],
+        "promoted": bool(win["promoted"]),
+        "verdict": "PROMOTED_READY_FOR_LIVE_SHADOW" if win["promoted"] else "REJECTED_NO_EDGE_DIAGNOSTIC_READY",
+        "gates": win["gates"],
+        "selected_features_count": len(win["selected_features"]),
+        "selected_features": win["selected_features"],
+        "artifacts": {
+            "lgbm_long": {"file": "lgbm_long.txt", "sha256": long_sha},
+            "lgbm_short": {"file": "lgbm_short.txt", "sha256": short_sha},
+            "calibrator": {"file": "calibrator.json"},
+            "selected_features": {"file": "selected_features.json"},
+        },
+        "model_sha256": hashlib.sha256(f"{long_sha}:{short_sha}".encode("ascii")).hexdigest(),
+        "matrix": {k: _strip(v) for k, v in results.items()},
+    }
+    (out_model_dir / "manifest_4y_lgbm.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    out_report_dir.mkdir(parents=True, exist_ok=True)
+    (out_report_dir / "QE_TRACK2_LGBM_4Y_3CLASS_AUDIT_V2.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (out_report_dir / "QE_TRACK2_LGBM_4Y_3CLASS_AUDIT_V2.md").write_text(_render_3class_matrix_md(manifest), encoding="utf-8")
+    return manifest
+
+
+def _render_3class_matrix_md(m: Mapping[str, Any]) -> str:
+    lines = [
+        "# QuantumEdge Track 2 — 4Y 3-Class (SL / TIMEOUT / TP) LightGBM Matrix Audit v2",
+        "",
+        f"- **Verdict:** `{m['verdict']}` (`promoted={m['promoted']}`)",
+        f"- **DEV-OOF Selected Config:** `{m['selected_config']}` (`horizon={m['horizon_hours']}h`, `event_filter={m['event_filter']}`)",
+        f"- **Core symbols:** `{','.join(m['core_symbols'])}` (Anchor: `{m['anchor_symbol']}`, `XRPUSDT` isolated)",
+        f"- **Zero-Lookahead max diff:** `{m['zero_lookahead_max_diff']:.2e}`",
+        "",
+        "## 4-Config Blind Scorecard (Non-Overlapping 1-Pos/Symbol)",
+        "| Config | Head | SL% / TO% / TP% | MC-BSS | LogLoss (Base) | AECE_TP | PBO | SPA p | MN n / WR / PF / EV / DD_R | VST n / WR / PF / EV / DD_R |",
+        "|---|---|---|---:|---:|---:|---:|---:|---|---|",
+    ]
+    for cfg_name, cfg_res in m["matrix"].items():
+        for h_lbl, h_key in (("LONG", "long_head"), ("SHORT", "short_head")):
+            hd = cfg_res[h_key]
+            bm = hd["blind_metrics"]
+            om = hd["oof_metrics"]
+            cd = hd["class_dist_blind"]
+            mn = bm["mainnet"]
+            vs = bm["vst"]
+            lines.append(
+                f"| `{cfg_name}` | {h_lbl} | {cd['sl_pct']}/{cd['to_pct']}/{cd['tp_pct']} | {bm['mc_bss']} | "
+                f"{bm['logloss']} ({bm['base_logloss']}) | {bm['aece_tp_10']} | {om['pbo']} | {bm['hansen_spa_p']} | "
+                f"{mn['n_trades']} / {mn['win_rate']*100:.1f}% / {mn['profit_factor']} / {mn['expectancy_bps']} / {mn['max_dd_r']} | "
+                f"{vs['n_trades']} / {vs['win_rate']*100:.1f}% / {vs['profit_factor']} / {vs['expectancy_bps']} / {vs['max_dd_r']} |"
+            )
+    win = m["matrix"][m["selected_config"]]
+    lines.append("")
+    lines.append(f"## Winning Config (`{m['selected_config']}`) Top-10 Features (Gain)")
+    for h_lbl, h_key in (("LONG", "long_head"), ("SHORT", "short_head")):
+        top_str = ", ".join(f"{f['feature']}({f['gain']})" for f in win[h_key]["top_features"][:10])
+        lines.append(f"- **{h_lbl}:** {top_str}")
+    lines.append("")
+    lines.append(f"## Winning Config (`{m['selected_config']}`) Per-Symbol Blind Breakdown")
+    lines.append("| Symbol | Head | MC-BSS | LogLoss | MN n | MN PF | MN EV_bps | VST PF | VST EV_bps |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    for sym in m["core_symbols"]:
+        for h_lbl, h_key in (("LONG", "long_head"), ("SHORT", "short_head")):
+            sb = win[h_key]["blind_metrics"]["by_symbol"].get(sym, {})
+            if sb:
+                lines.append(
+                    f"| `{sym}` | {h_lbl} | {sb['mc_bss']} | {sb['logloss']} | {sb['mainnet']['n_trades']} | "
+                    f"{sb['mainnet']['profit_factor']} | {sb['mainnet']['expectancy_bps']} | "
+                    f"{sb['vst']['profit_factor']} | {sb['vst']['expectancy_bps']} |"
+                )
+    lines.append("")
+    return "\n".join(lines)
+
+
 __all__ = [
     "CORE_SYMBOLS_DEFAULT",
     "FEATURE_COLUMNS",
     "TrainerConfig",
     "apply_calibrator",
+    "apply_causal_event_filter",
+    "apply_multiclass_calibrator",
     "build_causal_features",
+    "compute_3class_ev_net_bps",
     "compute_aece_10",
     "compute_brier_skill_score",
     "compute_dual_triple_barrier_labels",
+    "compute_multiclass_bss",
+    "compute_multiclass_logloss",
     "load_cycle4y_panel",
+    "run_cycle4y_3class_matrix",
     "run_cycle4y_training",
+    "simulate_non_overlapping_trades",
     "split_dev_purge_blind",
     "verify_zero_lookahead",
 ]

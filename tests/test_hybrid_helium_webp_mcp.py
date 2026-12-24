@@ -680,3 +680,35 @@ def test_tactical_webp_chart_4_futures_overlays_and_failsoft(tmp_path: Path) -> 
     assert payload["liq_source"] == "LIQ:REAL_OI"
     assert payload["l2_walls_plotted"] >= 4
     assert payload["btc_regime"] in ("BULL", "BEAR", "RANGE")
+
+
+def test_chart_5m_title_cvd_and_15m_anti_collision_labels() -> None:
+    import matplotlib.pyplot as plt
+    from quantum_edge_core.orchestrator.chart_renderer import _draw_tf_panel, _extract_ohlcv
+
+    bars = _extract_ohlcv(_sample_bars(50, 440.0, 300_000), limit=50)
+    fig, (ax_p, ax_v, ax_o) = plt.subplots(3, 1)
+    # 5m panel with CVD subpanel must NOT display MACD= in title
+    _draw_tf_panel(
+        ax_p, ax_v, ax_o, "BNBUSDT 5m (Tactical)", bars,
+        use_cvd_subpanel=True, orderflow={"imbalance_top10": 0.35},
+    )
+    t5 = ax_p.get_title(loc="left")
+    assert "MACD=" not in t5 and "Imb=+0.35" in t5
+    plt.close(fig)
+
+    # 15m panel with TP=445.43 and S-LIQ=445.26 (within 0.055*y_span) must relocate S-LIQ away from right edge
+    fig2, (ax_p2, ax_v2, ax_o2) = plt.subplots(3, 1)
+    _draw_tf_panel(
+        ax_p2, ax_v2, ax_o2, "BNBUSDT 15m", bars,
+        position={"kind": "POS", "side": "LONG", "entry": 440.0, "sl": 436.0, "tp": 445.43},
+        liq_magnets=[{"side": "SHORT_LIQ", "price": 445.26, "intensity": 0.9}],
+        use_cvd_subpanel=False,
+    )
+    texts = {t.get_text(): t for t in ax_p2.texts}
+    tp_txt = next(t for k, t in texts.items() if k.startswith("TP "))
+    liq_txt = next(t for k, t in texts.items() if k.startswith("S-LIQ "))
+    # TP stays right-aligned, colliding S-LIQ relocated to left edge (different x and ha)
+    assert tp_txt.get_ha() == "right"
+    assert liq_txt.get_position()[0] != tp_txt.get_position()[0]
+    plt.close(fig2)

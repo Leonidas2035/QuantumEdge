@@ -315,6 +315,7 @@ def _draw_tf_panel(
     heatmap: Mapping[str, Any] | None = None,
     orderbook: Mapping[str, Any] | None = None,
     use_cvd_subpanel: bool = False,
+    orderflow: Mapping[str, Any] | None = None,
 ) -> int:
     l2_plotted = 0
     for ax in (ax_price, ax_vol, ax_osc):
@@ -383,8 +384,13 @@ def _draw_tf_panel(
     ax_price.scatter([sw_hi_idx], [highs[sw_hi_idx]], marker="v", s=22, color=_DN, zorder=6)
     ax_price.scatter([sw_lo_idx], [lows[sw_lo_idx]], marker="^", s=22, color=_UP, zorder=6)
 
-    tag_bbox = dict(boxstyle="round,pad=0.18", facecolor=_BG_FIG, edgecolor="none", alpha=0.82)
-    # 24h H/L lines
+    tag_bbox = dict(facecolor="#0e1117", alpha=0.78, edgecolor="none", pad=1.2)
+    y_span = max(y_hi - y_lo, 1e-8)
+    min_label_sep = 0.055 * y_span
+    left_occupied_y: list[float] = []
+    right_occupied_y: list[float] = []
+
+    # 24h H/L lines (left-aligned)
     for lvl, tag in ((d1_hi, "24hH"), (d1_lo, "24hL")):
         if lvl is not None and y_lo <= lvl <= y_hi:
             ax_price.axhline(lvl, color=_D1, linewidth=0.75, linestyle=":", alpha=0.85)
@@ -392,27 +398,9 @@ def _draw_tf_panel(
                 0.3, lvl, f"{tag} {lvl:.5g}", color=_D1, fontsize=5.6,
                 ha="left", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
             )
+            left_occupied_y.append(float(lvl))
 
-    # LiqMap magnet lines (prefer heatmap top-2 S/L zones, fallback to liq_magnets)
-    mags_to_draw = hm_magnets if hm_magnets else list(liq_magnets or [])[:4]
-    drawn_y: list[float] = []
-    min_label_sep = max((y_hi - y_lo) * 0.06, 1e-8)
-    for mag in mags_to_draw:
-        m_px = mag.get("price")
-        m_side = str(mag.get("side") or "").upper()
-        if isinstance(m_px, (int, float)) and y_lo <= float(m_px) <= y_hi:
-            is_short = "SHORT" in m_side or m_side == "S"
-            m_col = "#ff7b72" if is_short else "#39c5cf"
-            m_lbl = "S-LIQ" if is_short else "L-LIQ"
-            ax_price.axhline(float(m_px), color=m_col, linewidth=0.7, linestyle=":", alpha=0.80, zorder=6)
-            if all(abs(float(m_px) - py) >= min_label_sep for py in drawn_y):
-                drawn_y.append(float(m_px))
-                ax_price.text(
-                    n - 0.5, float(m_px), f"{m_lbl} {float(m_px):.5g}", color=m_col, fontsize=5.5,
-                    ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
-                )
-
-    # Live Position / Active Order Overlay (ENTRY solid, SL red dashed, TP cyan dashed)
+    # Live Position / Active Order Overlay FIRST on right edge (highest priority, zorder=8..9)
     if isinstance(position, Mapping):
         kind = str(position.get("kind") or "POS").upper()
         side_p = str(position.get("side") or "").upper()
@@ -427,18 +415,52 @@ def _draw_tf_panel(
                 n - 0.5, float(entry_v), e_tag, color=e_col, fontsize=6.0,
                 ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=9,
             )
+            right_occupied_y.append(float(entry_v))
         if isinstance(sl_v, (int, float)) and sl_v > 0:
             ax_price.axhline(float(sl_v), color=_SL, linewidth=1.0, linestyle="--", alpha=0.92, zorder=8)
             ax_price.text(
                 n - 0.5, float(sl_v), f"SL {float(sl_v):.5g}", color=_SL, fontsize=5.8,
                 ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=9,
             )
+            right_occupied_y.append(float(sl_v))
         if isinstance(tp_v, (int, float)) and tp_v > 0:
             ax_price.axhline(float(tp_v), color="#39c5cf", linewidth=1.0, linestyle="--", alpha=0.92, zorder=8)
             ax_price.text(
                 n - 0.5, float(tp_v), f"TP {float(tp_v):.5g}", color="#39c5cf", fontsize=5.8,
                 ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=9,
             )
+            right_occupied_y.append(float(tp_v))
+
+    # LiqMap magnet lines with anti-collision slot routing (right -> left -> mid-right 0.72*n)
+    mags_to_draw = hm_magnets if hm_magnets else list(liq_magnets or [])[:4]
+    mid_occupied_y: list[float] = []
+    for mag in mags_to_draw:
+        m_px = mag.get("price")
+        m_side = str(mag.get("side") or "").upper()
+        if isinstance(m_px, (int, float)) and y_lo <= float(m_px) <= y_hi:
+            py = float(m_px)
+            is_short = "SHORT" in m_side or m_side == "S"
+            m_col = "#ff7b72" if is_short else "#39c5cf"
+            m_lbl = "S-LIQ" if is_short else "L-LIQ"
+            ax_price.axhline(py, color=m_col, linewidth=0.7, linestyle=":", alpha=0.80, zorder=6)
+            if all(abs(py - oy) >= min_label_sep for oy in right_occupied_y):
+                right_occupied_y.append(py)
+                ax_price.text(
+                    n - 0.5, py, f"{m_lbl} {py:.5g}", color=m_col, fontsize=5.5,
+                    ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
+                )
+            elif all(abs(py - oy) >= min_label_sep for oy in left_occupied_y):
+                left_occupied_y.append(py)
+                ax_price.text(
+                    max(0.3, n * 0.01), py, f"{m_lbl} {py:.5g}", color=m_col, fontsize=5.5,
+                    ha="left", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
+                )
+            elif all(abs(py - oy) >= min_label_sep for oy in mid_occupied_y):
+                mid_occupied_y.append(py)
+                ax_price.text(
+                    n * 0.72, py, f"{m_lbl} {py:.5g}", color=m_col, fontsize=5.5,
+                    ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
+                )
 
     # L2 Orderbook depth profile on 5m panel (rightmost 10% + 12% padding)
     x_right = n + 0.6
@@ -457,8 +479,23 @@ def _draw_tf_panel(
     ax_price.set_ylim(y_lo, y_hi)
     ax_price.yaxis.tick_right()
     ax_price.tick_params(labelbottom=False)
+    if use_cvd_subpanel:
+        bar_deltas_t = [
+            b[5] * ((2.0 * b[4] - b[2] - b[3]) / max(b[2] - b[3], 1e-12))
+            for b in bars
+        ]
+        last_delta = bar_deltas_t[-1] if bar_deltas_t else 0.0
+        cvd_tot = float(sum(bar_deltas_t))
+        imb_v = orderflow.get("imbalance_top10") if isinstance(orderflow, Mapping) else None
+        if isinstance(imb_v, (int, float)):
+            of_tag = f"Imb={float(imb_v):+.2f}"
+        else:
+            of_tag = f"CVD={'+' if cvd_tot >= 0 else '-'} dVol={last_delta:+.0f}"
+        panel_title = f"{tf_label} | C={closes[-1]:.5g} | RSI={last_rsi:.1f} | {of_tag} | ATR={atr_bp:.0f}bp"
+    else:
+        panel_title = f"{tf_label} | C={closes[-1]:.5g} | RSI={last_rsi:.1f} | MACD={last_mh:+.3g} | ATR={atr_bp:.0f}bp"
     ax_price.set_title(
-        f"{tf_label} | C={closes[-1]:.5g} | RSI={last_rsi:.1f} | MACD={last_mh:+.3g} | ATR={atr_bp:.0f}bp",
+        panel_title,
         color=_TEXT,
         fontsize=7.6,
         loc="left",
@@ -860,6 +897,7 @@ def render_tactical_pair_chart_webp(
     active_trade = ctx.get("active_trade") if isinstance(ctx.get("active_trade"), Mapping) else position
     btc_leader = ctx.get("btc_leader") if isinstance(ctx.get("btc_leader"), Mapping) else {}
     orderbook = ctx.get("orderbook") if isinstance(ctx.get("orderbook"), Mapping) else (micro.get("orderbook") if isinstance(micro.get("orderbook"), Mapping) else None)
+    orderflow = ctx.get("orderflow") if isinstance(ctx.get("orderflow"), Mapping) else {"cvd": micro.get("cvd_or_delta"), "imbalance_top10": micro.get("imbalance_top10")}
     oi_series = ctx.get("oi_series") or micro.get("oi_series")
 
     hm_1h, liq_src_1h = _compute_2d_liq_heatmap(sym, bars_1h, oi_series=oi_series, price_bins=96)
@@ -898,6 +936,7 @@ def render_tactical_pair_chart_webp(
             heatmap=hm_obj,
             orderbook=ob_obj,
             use_cvd_subpanel=use_cvd,
+            orderflow=orderflow if use_cvd else None,
         )
         l2_walls_plotted += int(plotted or 0)
 
