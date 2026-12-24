@@ -399,6 +399,16 @@ class HermesLiveDirectorOrchestrator:
     usage_log_path: Path | None = None
     error_backoff_base_sec: float = 15.0
     max_consecutive_fast_errors: int = 3
+    screener_url: str = ""
+    screener_model: str = "gemma-4-e4b-it-q4_k_m"
+    screener_timeout_sec: float = 6.0
+    screener_min_hold_conf: float = 0.70
+    screener_ev_override_bps: float = 15.0
+    cloud_heartbeat_sec: float = 1800.0
+    quota_fallback_cooldown_sec: float = 1800.0
+    tier2_max_charts_per_turn: int = 2
+    charts_ram_dir: Path = Path("/dev/shm/quantumedge/charts")
+    screener_log_path: Path | None = None
 
     epoch: int = 1
     wakeups_in_epoch: int = 0
@@ -417,6 +427,11 @@ class HermesLiveDirectorOrchestrator:
     _consecutive_fast_errors: int = 0
     _agy_mcp_registered: bool = False
     _last_early_wake_mono: float = -1e9
+    _last_cloud_call_mono: float = -1e9
+    _last_screener_hint: str = ""
+    _quota_exhausted_until_mono: float = -1e9
+    _screener_skipped_count: int = 0
+    _screener_escalated_count: int = 0
 
     def build_agy_mcp_add_command(self) -> list[str]:
         """Build native `agy mcp add` command for quantumedge_bridge stdio server."""
@@ -487,8 +502,230 @@ class HermesLiveDirectorOrchestrator:
         ]
         if resume_session_id:
             cmd.extend(["--resume", str(resume_session_id)])
+        if self.charts_ram_dir and Path(self.charts_ram_dir).exists():
+            cmd.extend(["--add-dir", str(self.charts_ram_dir)])
         cmd.append(f"--print={prompt_text}")
         return cmd
+
+    @staticmethod
+    def _is_quota_error(text: str) -> bool:
+        low = str(text or "").lower()
+        return any(
+            marker in low
+            for marker in (
+                "quota reached",
+                "individual quota",
+                "rate limit",
+                "429",
+                "resets in ",
+                "exceeded your",
+            )
+        )
+
+    def _write_quota_burn_summary(self, *, reason: str, cooldown_sec: float, detail: str) -> Path:
+        target = self.journal.ram_dir / "quota_burn_summary.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        now_utc = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "ts_utc": now_utc,
+            "quota_exhausted_at_utc": now_utc,
+            "reason": str(reason),
+            "cooldown_sec": round(float(cooldown_sec), 1),
+            "detail": str(detail or "")[:400],
+            "model": str(self.model),
+            "cloud_turns_total": int(self.total_wakeups),
+            "screener_skipped": int(self._screener_skipped_count),
+            "screener_escalated": int(self._screener_escalated_count),
+        }
+        tmp = target.with_suffix(".tmp.json")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+        return target
+
+    def _record_screener_decision(
+        self,
+        *,
+        wake_reason: str,
+        decision: str,
+        confidence: float | None,
+        route_reason: str,
+        symbol: str = "",
+        setup: str = "",
+        latency_ms: float = 0.0,
+        max_abs_ev_bps: float = 0.0,
+    ) -> None:
+        target = self.screener_log_path or (self.journal.ram_dir / "screener_routing.jsonl")
+        rec = {
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "wake_reason": str(wake_reason),
+            "decision": str(decision),
+            "confidence": round(float(confidence), 3) if isinstance(confidence, (int, float)) else None,
+            "route_reason": str(route_reason),
+            "symbol": str(symbol),
+            "setup": str(setup),
+            "latency_ms": round(float(latency_ms), 1),
+            "max_abs_ev_bps": round(float(max_abs_ev_bps), 2),
+        }
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    @staticmethod
+    def _extract_max_abs_ev_bps(snapshot: Mapping[str, Any] | None) -> float:
+        if not isinstance(snapshot, Mapping):
+            return 0.0
+        best = 0.0
+        wire = str(snapshot.get("v45_p2_dynamic") or "")
+        for m in re.finditer(r"ev[LS]=([+-]?\d+(?:\.\d+)?)", wire):
+            try:
+                val = abs(float(m.group(1)))
+                if val > best:
+                    best = val
+            except ValueError:
+                pass
+        return best
+
+    def should_escalate_to_cloud(
+        self,
+        wake_reason: str,
+        snapshot: Mapping[str, Any] | None,
+        *,
+        screener_poster: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+    ) -> tuple[bool, str, str]:
+        """Stage-1 local Screener gate. Returns (escalate, route_reason, screener_hint)."""
+        wr = str(wake_reason or "").upper()
+        now_m = time.monotonic()
+        max_ev = self._extract_max_abs_ev_bps(snapshot)
+
+        # Deterministic safety/alpha bypasses
+        if wr.startswith(("INITIAL_SESSION_START", "FRESH_EPOCH", "FILL_DETECTED", "POSITION_CLOSED", "LIMIT_FILLED", "LIMIT_RUNAWAY", "PRICE_TRIGGER", "STOP_HIT")):
+            self._screener_escalated_count += 1
+            self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_EVENT", max_abs_ev_bps=max_ev)
+            return True, "BYPASS_EVENT", ""
+        if isinstance(snapshot, Mapping):
+            truth = snapshot.get("provider_truth") or {}
+            open_pos = [p for p in (truth.get("open_positions") or []) if isinstance(p, Mapping) and float(p.get("qty") or p.get("contracts") or 0.0) > 0.0]
+            if open_pos:
+                self._screener_escalated_count += 1
+                self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_OPEN_POSITION", max_abs_ev_bps=max_ev)
+                return True, "BYPASS_OPEN_POSITION", ""
+        if self.cloud_heartbeat_sec > 0 and (now_m - self._last_cloud_call_mono) >= self.cloud_heartbeat_sec:
+            self._screener_escalated_count += 1
+            self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_HEARTBEAT", max_abs_ev_bps=max_ev)
+            return True, "BYPASS_HEARTBEAT", ""
+        if max_ev >= self.screener_ev_override_bps:
+            self._screener_escalated_count += 1
+            self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_EV_OVERRIDE", max_abs_ev_bps=max_ev)
+            return True, "BYPASS_EV_OVERRIDE", f"SCREENER_HINT|EV_OVERRIDE|max_ev={max_ev:.1f}bps"
+        if not str(self.screener_url or "").strip():
+            return True, "NO_SCREENER", ""
+
+        # Query local :8081 Gemma-4 Screener
+        wire = str((snapshot or {}).get("v45_p2_dynamic") or "")[:3500]
+        endpoint = self.screener_url.rstrip("/")
+        if not endpoint.endswith("/chat/completions"):
+            endpoint = endpoint + "/chat/completions"
+        req_body: dict[str, Any] = {
+            "model": str(self.screener_model),
+            "temperature": 0.0,
+            "max_tokens": 120,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are Stage-1 QuantumEdge Screener. Return strict JSON only: "
+                        '{"decision":"SKIP_HOLD"|"ESCALATE_CLOUD","confidence":0.0-1.0,'
+                        '"symbol":"BNBUSDT|LINKUSDT|AAVEUSDT|NONE","setup":"S1|S2|S3|NONE","reason":"<=12 words"}.'
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"WAKE={wake_reason}\n{wire}",
+                },
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "screener_gate",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "decision": {"type": "string", "enum": ["SKIP_HOLD", "ESCALATE_CLOUD"]},
+                            "confidence": {"type": "number"},
+                            "symbol": {"type": "string"},
+                            "setup": {"type": "string"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["decision", "confidence", "symbol", "setup", "reason"],
+                    },
+                },
+            },
+        }
+        t0 = time.perf_counter()
+        try:
+            if screener_poster is not None:
+                resp = screener_poster(endpoint, req_body, float(self.screener_timeout_sec))
+            else:
+                from urllib.request import Request, urlopen
+                req = Request(
+                    endpoint,
+                    data=json.dumps(req_body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=float(self.screener_timeout_sec)) as fh:
+                    resp = json.loads(fh.read().decode("utf-8"))
+            lat_ms = (time.perf_counter() - t0) * 1000.0
+            content = str((((resp.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
+            parsed = json.loads(content)
+            decision = str(parsed.get("decision") or "ESCALATE_CLOUD").upper()
+            conf = float(parsed.get("confidence") or 0.0)
+            sym = str(parsed.get("symbol") or "NONE").upper()
+            setup = str(parsed.get("setup") or "NONE").upper()
+            reason = str(parsed.get("reason") or "")[:80]
+        except Exception as exc:
+            lat_ms = (time.perf_counter() - t0) * 1000.0
+            self._screener_escalated_count += 1
+            self._record_screener_decision(
+                wake_reason=wake_reason,
+                decision="ESCALATE_CLOUD",
+                confidence=None,
+                route_reason=f"FAIL_OPEN:{type(exc).__name__}",
+                latency_ms=lat_ms,
+                max_abs_ev_bps=max_ev,
+            )
+            return True, f"SCREENER_FAIL_OPEN:{type(exc).__name__}", ""
+
+        if decision == "SKIP_HOLD" and conf >= float(self.screener_min_hold_conf):
+            self._screener_skipped_count += 1
+            self._record_screener_decision(
+                wake_reason=wake_reason,
+                decision="SKIP_HOLD",
+                confidence=conf,
+                route_reason="SCREENER_HOLD",
+                symbol=sym,
+                setup=setup,
+                latency_ms=lat_ms,
+                max_abs_ev_bps=max_ev,
+            )
+            return False, "SCREENER_SKIP_HOLD", ""
+
+        self._screener_escalated_count += 1
+        hint = f"SCREENER_HINT|{sym}|{setup}|conf={conf:.2f}|{reason}"
+        self._record_screener_decision(
+            wake_reason=wake_reason,
+            decision="ESCALATE_CLOUD",
+            confidence=conf,
+            route_reason="SCREENER_ESCALATE",
+            symbol=sym,
+            setup=setup,
+            latency_ms=lat_ms,
+            max_abs_ev_bps=max_ev,
+        )
+        return True, "SCREENER_ESCALATE", hint
 
     def _record_agy_usage(
         self,
@@ -543,6 +780,8 @@ class HermesLiveDirectorOrchestrator:
         """Execute one turn via direct `/home/layman/.local/bin/agy` CLI in isolated workdir."""
         workdir = Path(self.agy_workdir)
         workdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.charts_ram_dir:
+            Path(self.charts_ram_dir).mkdir(parents=True, exist_ok=True)
         if not self.ensure_agy_mcp_registered():
             self.last_latency_ms = 0.0
             self.last_total_tokens = 0
@@ -653,7 +892,8 @@ class HermesLiveDirectorOrchestrator:
                 "- Portfolio directional coherence: do NOT hold opposing correlated alt bets (e.g. LINK LONG + AAVE SHORT) without an explicit relative-strength thesis.\n"
                 "- 3-Setup Playbook: S1_VWAP_PULLBACK, S2_SWEEP_REVERSAL, S3_RANGE_EXTREME (or WAIT if no clean setup).\n"
                 "- Entries: passive LIMIT using valid non-inverted SL/TP from REF_BRACKETS (no margin_vst/leverage overrides). Inverted brackets are rejected with INVALID_BRACKET_GEOMETRY.\n"
-                "- Allowed MCP tools ONLY: qe_get_snapshot, qe_submit_policy, qe_journal_update, qe_schedule_wakeup (never touch repo files).\n"
+                "- Allowed MCP tools ONLY: qe_get_snapshot, qe_get_pair_deep_dive, qe_get_chart, qe_submit_policy, qe_journal_update, qe_schedule_wakeup (never touch repo files).\n"
+                f"- Tier-2 WebP charts: call qe_get_chart(symbol) (max {int(self.tier2_max_charts_per_turn)}/turn) ONLY before OPEN_LONG/OPEN_SHORT, flip/reversal, or stressed open pos.\n"
                 "MANDATORY SEQUENCE ON EVERY WAKEUP:\n"
                 "1. Call qe_get_snapshot to inspect live market, REF_BRACKETS, trading_journal, and provider_truth (positions & orders).\n"
                 "2. Manage open positions/orders FIRST (invalidation, runaway limits, SL/TP).\n"
@@ -662,11 +902,13 @@ class HermesLiveDirectorOrchestrator:
                 "Reply concisely in 3 lines: market/reason, action/journal, next check.\n\n"
                 f"[ACTIVE TRADING JOURNAL]\n{journal_md}"
             )
+        hint_line = f"\n{self._last_screener_hint}" if self._last_screener_hint else ""
         return (
-            f"[5M CANDLE CLOSE WAKEUP #{self.total_wakeups + 1} | UTC={now_utc} | REASON={wake_reason}]\n"
+            f"[5M CANDLE CLOSE WAKEUP #{self.total_wakeups + 1} | UTC={now_utc} | REASON={wake_reason}]{hint_line}\n"
             f"Call qe_get_snapshot, inspect trading_journal and provider_truth (positions & orders), "
             f"manage open positions/orders first, then evaluate {owned_csv} ({anchor_csv} read-only anchor) "
             "using S1/S2/S3 playbook and REF_BRACKETS passive LIMITs (max 2 concurrent, $24 1R). "
+            f"Use qe_get_pair_deep_dive / qe_get_chart (max {int(self.tier2_max_charts_per_turn)}/turn) only for active trade candidates. "
             "Update trading_journal via qe_journal_update for any new/changed/closed plan. Reply in 3 concise lines."
         )
 
@@ -1105,6 +1347,13 @@ class HermesLiveDirectorOrchestrator:
             time.sleep(min(2.0, max(0.2, snap_wait_deadline - time.monotonic())))
 
         while time.monotonic() < deadline:
+            now_m = time.monotonic()
+            rem = deadline - now_m
+            if now_m < self._quota_exhausted_until_mono:
+                sleep_s = min(self._quota_exhausted_until_mono - now_m, max(0.1, rem))
+                time.sleep(sleep_s)
+                wake_reason = "POST_QUOTA_COOLDOWN"
+                continue
             try:
                 bridge_call(
                     "/v1/wakeup",
@@ -1119,6 +1368,31 @@ class HermesLiveDirectorOrchestrator:
             except Exception:
                 pass
 
+            if self.director_cli == "agy" and str(self.screener_url or "").strip():
+                snap_now = None
+                try:
+                    snap_now = _fetch_snap()
+                except Exception:
+                    pass
+                escalate, route_reason, hint = self.should_escalate_to_cloud(wake_reason, snap_now)
+                self._last_screener_hint = hint
+                if not escalate:
+                    print(
+                        f"[SCREENER_GATE] wake={wake_reason} action=SKIP_HOLD "
+                        f"skipped={self._screener_skipped_count} escalated={self._screener_escalated_count}",
+                        flush=True,
+                    )
+                    try:
+                        wake_reason = self.wait_for_next_alarm(
+                            snapshot_fetcher=_fetch_snap,
+                            max_wait_sec=rem,
+                        )
+                    except Exception as exc:
+                        time.sleep(min(5.0, max(0.1, rem)))
+                        wake_reason = f"BRIDGE_POLL_RETRY:{type(exc).__name__}"
+                    continue
+
+            self._last_cloud_call_mono = time.monotonic()
             res = self.run_single_wakeup_turn(wake_reason)
             print(
                 f"[HERMES_DIRECTOR] turn={self.total_wakeups} session={res.session_id} "
@@ -1130,6 +1404,21 @@ class HermesLiveDirectorOrchestrator:
             if rem <= 0:
                 break
             if res.return_code != 0:
+                if self._is_quota_error(self.last_stderr):
+                    cd = max(60.0, float(self.quota_fallback_cooldown_sec))
+                    self._quota_exhausted_until_mono = time.monotonic() + cd
+                    self._write_quota_burn_summary(
+                        reason="QUOTA_EXHAUSTED",
+                        cooldown_sec=cd,
+                        detail=self.last_stderr,
+                    )
+                    print(
+                        f"[QUOTA_FALLBACK] Detected quota/429 error; wrote quota_burn_summary.json, cooling down {cd:.0f}s",
+                        flush=True,
+                    )
+                    time.sleep(min(cd, max(0.05, rem)))
+                    wake_reason = "POST_QUOTA_COOLDOWN"
+                    continue
                 self._consecutive_errors += 1
                 is_fast_fail = (
                     int(self.last_total_tokens) == 0
@@ -1215,6 +1504,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--candle-align-sec", type=int, default=0, help="Align timer wakeups to candle close boundary (e.g. 300 for 5m)")
     p.add_argument("--candle-close-delay-sec", type=float, default=5.0, help="Seconds after candle close boundary to wake up")
     p.add_argument("--error-backoff-base-sec", type=float, default=15.0, help="Base exponential backoff (15->30->60->120s) on CLI errors")
+    p.add_argument("--screener-url", default="", help="Optional Stage-1 local Screener OpenAI URL (e.g. http://127.0.0.1:8081/v1)")
+    p.add_argument("--screener-model", default="gemma-4-e4b-it-q4_k_m")
+    p.add_argument("--screener-timeout-sec", type=float, default=6.0)
+    p.add_argument("--screener-min-hold-conf", type=float, default=0.70)
+    p.add_argument("--screener-ev-override-bps", type=float, default=15.0)
+    p.add_argument("--cloud-heartbeat-sec", type=float, default=1800.0)
+    p.add_argument("--quota-fallback-cooldown-sec", type=float, default=1800.0)
+    p.add_argument("--tier2-max-charts-per-turn", type=int, default=2)
     return p
 
 
@@ -1290,6 +1587,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         candle_close_delay_sec=float(args.candle_close_delay_sec),
         usage_log_path=journal.ram_dir / "agy_usage.jsonl",
         error_backoff_base_sec=float(args.error_backoff_base_sec),
+        screener_url=str(args.screener_url or ""),
+        screener_model=str(args.screener_model or "gemma-4-e4b-it-q4_k_m"),
+        screener_timeout_sec=float(args.screener_timeout_sec),
+        screener_min_hold_conf=float(args.screener_min_hold_conf),
+        screener_ev_override_bps=float(args.screener_ev_override_bps),
+        cloud_heartbeat_sec=float(args.cloud_heartbeat_sec),
+        quota_fallback_cooldown_sec=float(args.quota_fallback_cooldown_sec),
+        tier2_max_charts_per_turn=int(args.tier2_max_charts_per_turn),
     )
     summary = director.run_loop(duration_minutes=args.duration_minutes)
     print(json.dumps(summary, ensure_ascii=False), flush=True)

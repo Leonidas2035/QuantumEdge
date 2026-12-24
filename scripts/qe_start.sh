@@ -22,13 +22,14 @@ PORTFOLIO_HEAT_CAP_R="1.8"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid|agy-cloud] [--model gemini-helium-medium] [--duration-min 240] [--symbols BNBUSDT,LINKUSDT,AAVEUSDT] [--anchor-symbols BTCUSDT] [--allocated-budget-vst 10000] [--prompt "..."] [--no-critic]
+Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid|agy-cloud|hybrid-helium-webp] [--model gemini-helium-medium] [--duration-min 240] [--symbols BNBUSDT,LINKUSDT,AAVEUSDT] [--anchor-symbols BTCUSDT] [--allocated-budget-vst 10000] [--prompt "..."] [--no-critic]
 
 Modes:
-  hermes-local   (Default, recommended) GPU :8081 Director + CPU :8082 Critic ONLY (no :8083 vision strategist; saves ~10 GiB RAM)
-  local-3model   GPU :8081 Director + CPU :8082 Critic + CPU :8083 Vision Strategist (0% cloud quota)
-  cloud-hybrid   GPU :8081 Director + CPU :8082 Critic + agy-cli gemini-4-hydrogen-high Strategist
-  agy-cloud      Direct agy CLI (gemini-helium-medium) on 5m candle close (:00:05, :05:05, ... UTC); local LLMs off blocking path
+  hermes-local       (Default, recommended) GPU :8081 Director + CPU :8082 Critic ONLY (no :8083 vision strategist; saves ~10 GiB RAM)
+  local-3model       GPU :8081 Director + CPU :8082 Critic + CPU :8083 Vision Strategist (0% cloud quota)
+  cloud-hybrid       GPU :8081 Director + CPU :8082 Critic + agy-cli gemini-4-hydrogen-high Strategist
+  agy-cloud          Direct agy CLI (gemini-helium-medium) on 5m candle close (:00:05, :05:05, ... UTC); local LLMs off blocking path
+  hybrid-helium-webp 2-Local + 1-Cloud: :8081 Screener -> Cloud gemini-helium-medium WebP MCP -> :8082 CPU Critic (no :8083)
 Options:
   --model <ID>                 Model ID for agy-cloud mode (default: gemini-helium-medium)
   --symbols <CSV>              Owned tradable symbols (default: BNBUSDT,LINKUSDT,AAVEUSDT)
@@ -97,9 +98,9 @@ while [ $# -gt 0 ]; do
 done
 
 case "$MODE" in
-  hermes-local|local-3model|cloud-hybrid|agy-cloud) ;;
+  hermes-local|local-3model|cloud-hybrid|agy-cloud|hybrid-helium-webp) ;;
   *)
-    echo "ERROR: Invalid --mode '$MODE' (expected hermes-local | local-3model | cloud-hybrid | agy-cloud)" >&2
+    echo "ERROR: Invalid --mode '$MODE' (expected hermes-local | local-3model | cloud-hybrid | agy-cloud | hybrid-helium-webp)" >&2
     exit 2
     ;;
 esac
@@ -217,6 +218,7 @@ setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
   .venv/bin/python -u -m tools.run_vst_session \
     --live-vst --mode event-driven --director-mode external-tui \
     --policy-bridge-port 8765 --policy-bridge-token-file "$TOKEN_FILE" \
+    --tier2-max-charts-per-turn 2 \
     --trading-style shark-lock-ddn --margin-mode CROSS \
     --symbols "$SYMBOLS" \
     --anchor-symbols "$ANCHOR_SYMBOLS" \
@@ -272,11 +274,20 @@ if [ -n "$MISSION_PROMPT" ]; then
   DIR_EXTRA=(--mission-prompt "$MISSION_PROMPT")
 fi
 
-if [ "$MODE" = "agy-cloud" ]; then
-  echo "[5/5] Launching AGY Cloud Director (model=${AGY_MODEL}, 5m candle close +5s, detached, duration=${DURATION_MIN}m)..."
+if [ "$MODE" = "agy-cloud" ] || [ "$MODE" = "hybrid-helium-webp" ]; then
+  echo "[5/5] Launching AGY Cloud Director (mode=${MODE}, model=${AGY_MODEL}, 5m candle close +5s, detached, duration=${DURATION_MIN}m)..."
   AGY_WS="/dev/shm/quantumedge/agy_director_ws"
-  mkdir -p "$AGY_WS"
+  mkdir -p "$AGY_WS" /dev/shm/quantumedge/charts
   chmod 700 "$AGY_WS"
+  SCREENER_ARGS=()
+  if [ "$MODE" = "hybrid-helium-webp" ]; then
+    SCREENER_ARGS=(
+      --screener-url http://127.0.0.1:8081/v1
+      --screener-model gemma-4-e4b-it-q4_k_m
+      --cloud-heartbeat-sec 1800
+      --tier2-max-charts-per-turn 2
+    )
+  fi
   setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
     .venv/bin/python -u -m tools.run_hermes_live_director \
       --director-cli agy \
@@ -295,6 +306,7 @@ if [ "$MODE" = "agy-cloud" ]; then
       --journal-backup-dir "$REP_DIR/journal_backup" \
       --symbols "$SYMBOLS" \
       --anchor-symbols "$ANCHOR_SYMBOLS" \
+      "${SCREENER_ARGS[@]}" \
       "${DIR_EXTRA[@]}" \
       > "$RUN_DIR/director.log" 2>&1 < /dev/null
 else

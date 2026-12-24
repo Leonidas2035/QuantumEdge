@@ -1359,6 +1359,8 @@ async def run_persistent_session(
         cli_max_risk_vst=getattr(args, "max_risk_vst", None),
         portfolio_heat_cap_r=float(getattr(args, "portfolio_heat_cap_r", 1.8) or 1.8),
         cli_limit_runaway_bps=limit_runaway_bps,
+        anchor_symbols=tuple(s.strip().upper() for s in str(getattr(args, "anchor_symbols", "BTCUSDT") or "BTCUSDT").split(",") if s.strip()),
+        tier2_max_charts_per_turn=int(getattr(args, "tier2_max_charts_per_turn", 2) or 2),
     ) if policy_port else None
     watcher.event_sink = _handle_bridge_event
     if policy_bridge is not None:
@@ -2478,6 +2480,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--director-mode", choices=("internal-llm", "external-tui"), default="internal-llm")
     parser.add_argument("--policy-bridge-port", type=int, default=0)
     parser.add_argument("--policy-bridge-token-file", default="/dev/shm/quantumedge/policy_bridge.token")
+    parser.add_argument("--tier2-max-charts-per-turn", type=int, default=2, help="Max Tier-2 WebP charts served per director turn (default: 2)")
     parser.add_argument("--no-btc-leader", dest="include_btc_leader", action="store_false", default=True, help="Disable read-only BTC_LEADER pulse in PreFetchCoordinator")
     cg_grp = parser.add_mutually_exclusive_group()
     cg_grp.add_argument("--enable-coingecko", dest="enable_coingecko", action="store_true", default=None, help="Enable CoinGecko global market intelligence (default: auto-enabled on --live-vst)")

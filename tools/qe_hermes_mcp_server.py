@@ -14,12 +14,12 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 TOOLS = [
     {
         "name": "qe_get_snapshot",
-        "description": "Read market, Truth, Journal, CPPI & pillars.",
+        "description": "Snapshot.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "qe_submit_policy",
-        "description": "Submit trade, limit, pyramid, lock, HOLD_ACK or pause.",
+        "description": "Trade/limit/pyramid/lock/hold/pause.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -33,51 +33,39 @@ TOOLS = [
                         "SET_ENTRIES_PAUSED",
                     ]
                 },
-                "idempotency_key": {"type": "string", "maxLength": 96},
-                "snapshot_id": {"type": "string", "maxLength": 64},
+                "idempotency_key": {"type": "string"},
+                "snapshot_id": {"type": "string"},
                 "symbol": {"type": "string"},
-                "payload": {
-                    "type": "object",
-                    "description": (
-                        "TRADE: symbol,action,order_type,entry_price,sl_price,tp_price,confidence,regime_read,primary_edge,counter_thesis. "
-                        "LIMIT: directive,order_id,trade_intent. PYRAMID: action,sl_price,tp_price. LOCK: lock_id,mode. HOLD: hold_blocker_code."
-                    ),
-                },
-                "rationale": {"type": "string", "maxLength": 220},
+                "payload": {"type": "object"},
+                "rationale": {"type": "string"},
             },
             "required": ["kind"],
-            "additionalProperties": True,
         },
     },
     {
         "name": "qe_journal_update",
-        "description": "Journal: plan_id,symbol,tactic,conviction_tier,pillars_passed,status,entry_thesis,tp_plan,notes,lesson.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"plan_id": {"type": "string"}},
-            "required": [],
-            "additionalProperties": True,
-        },
+        "description": "Journal plan.",
+        "inputSchema": {"type": "object", "properties": {"plan_id": {"type": "string"}}},
     },
     {
         "name": "qe_schedule_wakeup",
-        "description": "Alarm: wake_in_sec,on_fill,limit_runaway_bps,price_triggers,reason.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"wake_in_sec": {"type": "number"}},
-            "required": ["wake_in_sec"],
-            "additionalProperties": True,
-        },
+        "description": "Alarm.",
+        "inputSchema": {"type": "object", "properties": {"wake_in_sec": {"type": "number"}}, "required": ["wake_in_sec"]},
     },
     {
         "name": "qe_consult_hourly_strategist",
-        "description": "Consult 1h Strategist (cooldown, fail-open).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"director_notes": {"type": "string"}},
-            "required": [],
-            "additionalProperties": True,
-        },
+        "description": "1h strat.",
+        "inputSchema": {"type": "object", "properties": {"director_notes": {"type": "string"}}},
+    },
+    {
+        "name": "qe_get_pair_deep_dive",
+        "description": "Deep dive.",
+        "inputSchema": {"type": "object", "properties": {"symbol": {"type": "string"}}, "required": ["symbol"]},
+    },
+    {
+        "name": "qe_get_chart",
+        "description": "WebP chart.",
+        "inputSchema": {"type": "object", "properties": {"symbol": {"type": "string"}, "turn_id": {"type": "string"}}, "required": ["symbol"]},
     },
 ]
 TOOL_ROUTES = {
@@ -86,6 +74,8 @@ TOOL_ROUTES = {
     "qe_journal_update": ("/v1/journal", True),
     "qe_schedule_wakeup": ("/v1/wakeup", True),
     "qe_consult_hourly_strategist": ("/v1/consult_strategist", True),
+    "qe_get_pair_deep_dive": ("/v1/tier2/deep_dive/", False),
+    "qe_get_chart": ("/v1/tier2/chart", True),
 }
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_LINE_BYTES = 24_576
@@ -186,7 +176,9 @@ class _NoRedirect(HTTPRedirectHandler):
 
 def bridge_call(route, payload=None, *, timeout=None):
     """Send bounded, nonredirecting requests to the configured loopback endpoint."""
-    if route not in ("/v1/health", "/v1/snapshot", "/v1/policy", "/v1/journal", "/v1/wakeup"):
+    is_deep_dive = bool(re.fullmatch(r"/v1/tier2/deep_dive/[A-Z0-9]{4,16}", str(route or "")))
+    is_chart = route == "/v1/tier2/chart"
+    if route not in ("/v1/health", "/v1/snapshot", "/v1/policy", "/v1/journal", "/v1/wakeup", "/v1/consult_strategist") and not is_deep_dive and not is_chart:
         raise ValueError("Invalid bridge route")
     endpoint = urlsplit(os.environ.get("QE_POLICY_BRIDGE_URL", "http://127.0.0.1:8765"))
     if (endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port
@@ -213,9 +205,10 @@ def bridge_call(route, payload=None, *, timeout=None):
         response = opener.open(request, timeout=eff_timeout)
     except HTTPError as exc:
         response = exc
+    max_resp = 512_000 if is_chart else (32_000 if is_deep_dive else 12_000)
     with response:
-        raw = response.read(12_001)
-        if len(raw) > 12_000:
+        raw = response.read(max_resp + 1)
+        if len(raw) > max_resp:
             raise ValueError("Bridge response budget exceeded")
         return json.loads(raw)
 
@@ -256,12 +249,33 @@ def handle_jsonrpc_message(message):
     if name == "qe_get_snapshot" and arguments:
         return reply(error=(-32602, "Invalid snapshot arguments"))
     route, takes_body = TOOL_ROUTES[name]
+    if name == "qe_get_pair_deep_dive":
+        sym = str(arguments.get("symbol") or "").strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{4,16}", sym):
+            return reply(error=(-32602, "Invalid symbol"))
+        route = f"/v1/tier2/deep_dive/{sym}"
+        takes_body = False
     try:
         result = bridge_call(route, arguments if takes_body else None)
         if name == "qe_get_snapshot" and isinstance(result, dict):
             result = compact_v45_snapshot(result)
     except (ValueError, TypeError, OSError, URLError):
         result = {"ok": False, "code": "BRIDGE_UNAVAILABLE"}
+    if name == "qe_get_chart" and isinstance(result, dict) and result.get("ok") is True and result.get("image_b64"):
+        img_b64 = str(result["image_b64"])
+        meta_line = (
+            f"CHART_META|sym={result.get('symbol')}|px={result.get('last_price')}"
+            f"|rsi14={result.get('rsi14')}|bar_ts={result.get('bar_ts_5m')}"
+            f"|cached={result.get('cached')}|sha={str(result.get('sha256') or '')[:12]}"
+            f"|ram_path={result.get('ram_path')}"
+        )
+        return reply(result={
+            "content": [
+                {"type": "text", "text": meta_line},
+                {"type": "image", "data": img_b64, "mimeType": str(result.get("mime_type") or "image/webp")},
+            ],
+            "isError": False,
+        })
     return reply(result={
         "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=True, separators=(",", ":"))}],
         "isError": result.get("ok") is False,

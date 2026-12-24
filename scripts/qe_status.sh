@@ -98,6 +98,41 @@ if rows:
 ' "$RUN_DIR/agy_usage.jsonl" || true
 fi
 
+if [ -s "$RUN_DIR/screener_routing.jsonl" ] || [ -s "$RUN_DIR/quota_burn_summary.json" ] || [ -s "$RUN_DIR/agy_usage.jsonl" ]; then
+  echo "--- HYBRID QUOTA-BURN SUMMARY ---"
+  .venv/bin/python -c '
+import json, pathlib, sys
+run_dir = pathlib.Path(sys.argv[1])
+def _load_jsonl(p):
+    if not p.exists():
+        return []
+    out = []
+    for ln in p.read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            out.append(json.loads(ln))
+        except Exception:
+            pass
+    return out
+scr = _load_jsonl(run_dir / "screener_routing.jsonl")
+agy = _load_jsonl(run_dir / "agy_usage.jsonl")
+skipped = sum(1 for r in scr if r.get("decision") == "SKIP_HOLD")
+escalated = sum(1 for r in scr if r.get("decision") == "ESCALATE_CLOUD")
+qb_path = run_dir / "quota_burn_summary.json"
+qb = json.loads(qb_path.read_text(encoding="utf-8")) if qb_path.exists() else None
+print(" ", json.dumps({
+    "screener_decisions": len(scr),
+    "screener_skipped_hold": skipped,
+    "screener_escalated_cloud": escalated,
+    "cloud_skip_rate_pct": round(100.0 * skipped / len(scr), 1) if scr else 0.0,
+    "cloud_turns_recorded": len(agy),
+    "quota_exhausted_at_utc": qb.get("quota_exhausted_at_utc") if isinstance(qb, dict) else None,
+}, ensure_ascii=False))
+' "$RUN_DIR" || true
+fi
+
 if [ -s "$RUN_DIR/events.jsonl" ]; then
   echo "--- Last 5 CPU Critic (:8082) Verdicts ---"
   grep -E "LOCAL_CRITIC_VERDICT|LOCAL_CRITIC_VETO" "$RUN_DIR/events.jsonl" 2>/dev/null | tail -n 5 | sed 's/^/  /' || echo "  (none yet)"

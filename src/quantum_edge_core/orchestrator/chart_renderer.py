@@ -14,7 +14,10 @@ Renders crisp 2x2 (4h / 1h / 15m / 5m) PNG charts (~220-380 KB each) into
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import io
 import math
+import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -594,9 +597,165 @@ def render_local_vision_composite_jpeg(
     return out, symbols[:2]
 
 
+def render_tactical_pair_chart_webp(
+    symbol: str,
+    snapshot_ctx: Mapping[str, Any],
+    *,
+    position: Mapping[str, Any] | None = None,
+    width: int = 896,
+    height: int = 672,
+    quality: int = 82,
+    out_ram_dir: Path | str = "/dev/shm/quantumedge/charts",
+) -> dict[str, Any]:
+    """Render an 896x672 tactical WebP chart (1h / 15m / 5m) in RAM.
+
+    Returns a dictionary containing raw ``webp_bytes``, ``sha256``, geometry,
+    ``bar_ts_5m``, ``visible_levels``, ``ram_path``, ``last_price``, and ``rsi14``.
+    """
+    sym = str(symbol or "").strip().upper()
+    ctx = snapshot_ctx if isinstance(snapshot_ctx, Mapping) else {}
+    ohlcv = ctx.get("ohlcv_by_tf") or {}
+    bars_1h = _extract_ohlcv(ohlcv.get("1h") or [], limit=48)
+    bars_15m = _extract_ohlcv(ohlcv.get("15m") or [], limit=48)
+    bars_5m = _extract_ohlcv(ohlcv.get("5m") or [], limit=60)
+    bars_1d = _extract_ohlcv(ohlcv.get("1d") or [], limit=3)
+
+    d1_lo = bars_1d[-1][3] if bars_1d else (min(b[3] for b in bars_1h[-24:]) if bars_1h else None)
+    d1_hi = bars_1d[-1][2] if bars_1d else (max(b[2] for b in bars_1h[-24:]) if bars_1h else None)
+    bar_ts_5m = int(bars_5m[-1][0]) if bars_5m else (int(bars_15m[-1][0]) if bars_15m else 0)
+
+    closes_5m = [b[4] for b in bars_5m] if bars_5m else [b[4] for b in bars_15m]
+    rsi_vals = _rsi14(closes_5m)
+    rsi14 = round(float(rsi_vals[-1]), 1) if rsi_vals and rsi_vals[-1] is not None else None
+    atr_bps = _atr14_bps(bars_5m) if bars_5m else (_atr14_bps(bars_15m) if bars_15m else None)
+
+    snap = ctx.get("market_snapshot") or {}
+    last_price = snap.get("last_price")
+    if last_price is None and closes_5m:
+        last_price = closes_5m[-1]
+    if last_price is not None:
+        try:
+            last_price = float(last_price)
+        except (TypeError, ValueError):
+            last_price = None
+    spr = snap.get("spread_bps")
+
+    micro = ctx.get("microstructure_and_liquidity") or {}
+    raw_liq = micro.get("liqmap") or {}
+    liq_magnets: list[Mapping[str, Any]] = []
+    if isinstance(raw_liq, Mapping):
+        for k in ("clusters", "magnets", "levels"):
+            if isinstance(raw_liq.get(k), list):
+                liq_magnets.extend(m for m in raw_liq[k] if isinstance(m, Mapping))
+    elif isinstance(raw_liq, list):
+        liq_magnets.extend(m for m in raw_liq if isinstance(m, Mapping))
+
+    visible_levels: dict[str, Any] = {}
+    if d1_hi is not None:
+        visible_levels["d1_high"] = round(float(d1_hi), 6)
+    if d1_lo is not None:
+        visible_levels["d1_low"] = round(float(d1_lo), 6)
+    if bars_5m:
+        visible_levels["sw_high_5m"] = round(float(max(b[2] for b in bars_5m[-20:])), 6)
+        visible_levels["sw_low_5m"] = round(float(min(b[3] for b in bars_5m[-20:])), 6)
+    if bars_15m:
+        visible_levels["sw_high_15m"] = round(float(max(b[2] for b in bars_15m[-20:])), 6)
+        visible_levels["sw_low_15m"] = round(float(min(b[3] for b in bars_15m[-20:])), 6)
+    if isinstance(position, Mapping) and position.get("side"):
+        for pk in ("entry_price", "sl_price", "tp_price"):
+            pv = position.get(pk)
+            if pv is not None:
+                try:
+                    visible_levels[f"pos_{pk}"] = round(float(pv), 6)
+                except (TypeError, ValueError):
+                    pass
+
+    dpi = 100
+    w = max(320, int(width))
+    h = max(240, int(height))
+    fig = plt.figure(figsize=(w / dpi, h / dpi), dpi=dpi, facecolor=_BG_FIG)
+    outer = fig.add_gridspec(2, 2, wspace=0.14, hspace=0.22, left=0.03, right=0.94, top=0.90, bottom=0.05)
+
+    # Top-left: 1h, Top-right: 15m, Bottom spanning both columns: 5m tactical tape
+    panel_specs = (
+        (outer[0, 0], f"{sym} 1h", bars_1h),
+        (outer[0, 1], f"{sym} 15m", bars_15m),
+        (outer[1, :], f"{sym} 5m (Tactical)", bars_5m),
+    )
+    for gs_slot, title_lbl, bars in panel_specs:
+        inner = gs_slot.subgridspec(3, 1, height_ratios=[4.6, 0.9, 1.3], hspace=0.05)
+        ax_p = fig.add_subplot(inner[0])
+        ax_v = fig.add_subplot(inner[1], sharex=ax_p)
+        ax_o = fig.add_subplot(inner[2], sharex=ax_p)
+        _draw_tf_panel(
+            ax_p,
+            ax_v,
+            ax_o,
+            title_lbl,
+            bars,
+            d1_lo=d1_lo,
+            d1_hi=d1_hi,
+            liq_magnets=liq_magnets,
+            position=position,
+        )
+
+    pos_tag = ""
+    if isinstance(position, Mapping) and position.get("side"):
+        pos_tag = f"  POS={position.get('side')}@{position.get('entry_price')}"
+    atr_tag = f"  ATR5m={atr_bps:.1f}bp" if isinstance(atr_bps, (int, float)) else ""
+    rsi_tag = f"  RSI5m={rsi14:.1f}" if isinstance(rsi14, (int, float)) else ""
+    fig.suptitle(
+        f"{sym} Tactical  |  px={last_price}  spr={spr}bp{atr_tag}{rsi_tag}{pos_tag}",
+        color=_TEXT,
+        fontsize=9.8,
+        fontweight="bold",
+        y=0.975,
+    )
+    fig.text(
+        0.5,
+        0.935,
+        "EMA9 cyan  EMA20 amber  EMA50 white  VWAP magenta  BB20 shaded  24h H/L orange  Liq S/L green/red",
+        color=_MUTED,
+        fontsize=6.9,
+        ha="center",
+    )
+
+    buf = io.BytesIO()
+    fig.savefig(
+        buf,
+        format="webp",
+        facecolor=_BG_FIG,
+        dpi=dpi,
+        pil_kwargs={"quality": int(quality), "method": 4},
+    )
+    plt.close(fig)
+    webp_bytes = buf.getvalue()
+    sha256 = hashlib.sha256(webp_bytes).hexdigest()
+
+    ram_dir = Path(out_ram_dir)
+    ram_dir.mkdir(parents=True, exist_ok=True)
+    out_file = ram_dir / f"{sym}_tactical.webp"
+    tmp_file = ram_dir / f".{sym}_tactical.{os.getpid()}.tmp.webp"
+    tmp_file.write_bytes(webp_bytes)
+    os.replace(tmp_file, out_file)
+
+    return {
+        "webp_bytes": webp_bytes,
+        "sha256": sha256,
+        "width": w,
+        "height": h,
+        "bar_ts_5m": bar_ts_5m,
+        "visible_levels": visible_levels,
+        "ram_path": str(out_file),
+        "last_price": last_price,
+        "rsi14": rsi14,
+    }
+
+
 __all__ = [
     "render_symbol_multitf_chart",
     "render_hourly_chart_pack",
     "render_local_vision_composite_jpeg",
+    "render_tactical_pair_chart_webp",
     "select_chart_symbols",
 ]

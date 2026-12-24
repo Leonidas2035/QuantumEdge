@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -754,6 +755,9 @@ class DaemonPolicyBridgeServer:
         cli_max_risk_vst: float | None = None,
         portfolio_heat_cap_r: float = 1.8,
         cli_limit_runaway_bps: float | None = None,
+        anchor_symbols: tuple[str, ...] = ("BTCUSDT",),
+        tier2_max_charts_per_turn: int = 2,
+        tier2_chart_ram_dir: str | Path = "/dev/shm/quantumedge/charts",
     ):
         self.port = port
         self.token_file = Path(token_file)
@@ -823,6 +827,12 @@ class DaemonPolicyBridgeServer:
         self._last_norm_notes: list[str] = []
         self._last_chart_meta: dict[str, Any] = {}
         self.max_concurrent_positions: int = 3
+        self.anchor_symbols: frozenset[str] = frozenset(str(s).strip().upper() for s in (anchor_symbols or ()) if str(s).strip())
+        self.tier2_max_charts_per_turn: int = max(0, int(tier2_max_charts_per_turn))
+        self.tier2_chart_ram_dir: Path = Path(tier2_chart_ram_dir)
+        self._tier2_chart_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+        self._tier2_turn_chart_counts: dict[str, int] = {}
+        self.tier2_charts_served: int = 0
         self.entries_paused = False
         self.entry_cutoff_active = False
         self.entry_cutoff_reason: str | None = None
@@ -935,6 +945,7 @@ class DaemonPolicyBridgeServer:
             "entries_paused": self.entries_paused,
             "entry_cutoff_active": cutoff_on,
             "dry_run": self.dry_run,
+            "tier2_charts_served": self.tier2_charts_served,
         }
 
     def _position_status(self):
@@ -3281,7 +3292,10 @@ class DaemonPolicyBridgeServer:
             return (200, snapshot) if snapshot is not None else (503, {"ok": False, "code": "SNAPSHOT_NOT_READY"})
         if (method, path) == ("GET", "/v1/wakeup"):
             return 200, {"ok": True, "wake_reason": self.wake_reason, "wakeup_schedule": dict(self.wakeup_schedule)}
-        if method == "POST" and path in ("/v1/policy", "/v1/journal", "/v1/wakeup", "/v1/consult_strategist"):
+        if method == "GET" and path.startswith("/v1/tier2/deep_dive/"):
+            sym = path.removeprefix("/v1/tier2/deep_dive/").strip().upper()
+            return self._build_tier2_deep_dive(sym)
+        if method == "POST" and path in ("/v1/policy", "/v1/journal", "/v1/wakeup", "/v1/consult_strategist", "/v1/tier2/chart"):
             size = int(headers.get("content-length", 0))
             if not 0 < size <= MAX_BODY or "transfer-encoding" in headers:
                 raise ValueError("Invalid request size")
@@ -3296,8 +3310,217 @@ class DaemonPolicyBridgeServer:
                 return self._apply_journal_update(body_obj)
             if path == "/v1/consult_strategist":
                 return await self._apply_consult_strategist(body_obj)
+            if path == "/v1/tier2/chart":
+                return await asyncio.to_thread(self._apply_tier2_chart, body_obj)
             return self._apply_wakeup_schedule(body_obj)
         return 404, {"ok": False, "code": "NOT_FOUND"}
+
+    def _tier2_allowed_symbols(self) -> frozenset[str]:
+        return frozenset(self.allowed_symbols) | frozenset(self.anchor_symbols)
+
+    def _tier2_position_for_symbol(self, symbol: str) -> dict[str, Any] | None:
+        sym = str(symbol or "").strip().upper()
+        status = self._position_status()
+        if not isinstance(status, Mapping):
+            return None
+        for p in status.get("open_positions") or ():
+            if not isinstance(p, Mapping):
+                continue
+            if str(p.get("symbol") or "").upper() != sym:
+                continue
+            qty = float(p.get("contracts") or p.get("qty") or 0.0)
+            if qty > 0.0:
+                return {
+                    "symbol": sym,
+                    "side": str(p.get("positionSide") or p.get("side") or "").upper(),
+                    "qty": qty,
+                    "entry_price": p.get("entry_price") or p.get("entryPrice"),
+                    "sl_price": p.get("sl_price") or p.get("stopLossPrice"),
+                    "tp_price": p.get("tp_price") or p.get("takeProfitPrice"),
+                }
+        return None
+
+    def _build_tier2_deep_dive(self, symbol: str) -> tuple[int, dict[str, Any]]:
+        sym = str(symbol or "").strip().upper()
+        if not sym or not re.fullmatch(r"[A-Z0-9]{4,16}", sym) or sym not in self._tier2_allowed_symbols():
+            return 400, {
+                "ok": False,
+                "code": "INVALID_SYMBOL",
+                "symbol": sym,
+                "allowed_symbols": sorted(self._tier2_allowed_symbols()),
+            }
+        bundle = self._bundle
+        contexts = getattr(bundle, "contexts_by_symbol", None) or {}
+        ctx = contexts.get(sym)
+        if not isinstance(ctx, Mapping):
+            return 503, {"ok": False, "code": "SYMBOL_CONTEXT_NOT_READY", "symbol": sym}
+
+        snap = ctx.get("market_snapshot") or {}
+        micro = ctx.get("microstructure_and_liquidity") or {}
+        ohlcv = ctx.get("ohlcv_by_tf") or {}
+        bars_5m = list(ohlcv.get("5m") or [])[-12:]
+        bars_15m = list(ohlcv.get("15m") or [])[-8:]
+        bars_1h = list(ohlcv.get("1h") or [])[-6:]
+
+        def _compact_bars(rows: list[Any]) -> list[list[Any]]:
+            out: list[list[Any]] = []
+            for r in rows:
+                if isinstance(r, Mapping):
+                    out.append([r.get("ts") or r.get("t"), r.get("o"), r.get("h"), r.get("l"), r.get("c"), r.get("v")])
+                elif isinstance(r, (list, tuple)) and len(r) >= 5:
+                    out.append(list(r[:6]))
+            return out
+
+        scenarios = getattr(bundle, "scenarios_by_symbol", None) or {}
+        sc = scenarios.get(sym)
+        ev_long = getattr(getattr(sc, "long_eval", None), "best_ev_bps", None) if sc is not None else None
+        ev_short = getattr(getattr(sc, "short_eval", None), "best_ev_bps", None) if sc is not None else None
+        forecasts = getattr(bundle, "forecasts_by_symbol", None) or {}
+        fc = forecasts.get(sym)
+        hmm_regime = getattr(getattr(fc, "regime", None), "state", None) if fc is not None else None
+
+        pos = self._tier2_position_for_symbol(sym)
+        raw_liq = micro.get("liqmap") or {}
+        liq_levels: list[dict[str, Any]] = []
+        if isinstance(raw_liq, Mapping):
+            for k in ("clusters", "magnets", "levels"):
+                items = raw_liq.get(k)
+                if isinstance(items, list):
+                    for m in items[:6]:
+                        if isinstance(m, Mapping):
+                            liq_levels.append({
+                                "side": m.get("side"),
+                                "price": m.get("price"),
+                                "dist_pct": m.get("dist_pct"),
+                                "intensity": m.get("intensity"),
+                            })
+        elif isinstance(raw_liq, list):
+            for m in raw_liq[:6]:
+                if isinstance(m, Mapping):
+                    liq_levels.append({
+                        "side": m.get("side"),
+                        "price": m.get("price"),
+                        "dist_pct": m.get("dist_pct"),
+                        "intensity": m.get("intensity"),
+                    })
+
+        px = snap.get("last_price")
+        spr = snap.get("spread_bps")
+        funding = snap.get("funding_rate")
+        oi_usd = snap.get("open_interest_usd") or micro.get("open_interest_usd")
+        imb = micro.get("imbalance_top10")
+        cvd = micro.get("cvd_or_delta")
+        pos_tag = f"{pos['side']}@{pos['entry_price']}" if pos else "FLAT"
+        wire = (
+            f"DEEP_DIVE|{sym}|px={px}|spr={spr}bp|fr={funding}|oi={oi_usd}"
+            f"|imb={imb}|cvd={cvd}|hmm={hmm_regime}|evL={ev_long}|evS={ev_short}|pos={pos_tag}"
+        )
+        return 200, {
+            "ok": True,
+            "symbol": sym,
+            "is_anchor": sym in self.anchor_symbols and sym not in self.allowed_symbols,
+            "last_price": px,
+            "spread_bps": spr,
+            "funding_rate": funding,
+            "open_interest_usd": oi_usd,
+            "imbalance_top10": imb,
+            "cvd_or_delta": cvd,
+            "hmm_regime": hmm_regime,
+            "ev_long_bps": ev_long,
+            "ev_short_bps": ev_short,
+            "liq_levels": liq_levels[:6],
+            "position": pos,
+            "bars_5m_tail": _compact_bars(bars_5m),
+            "bars_15m_tail": _compact_bars(bars_15m),
+            "bars_1h_tail": _compact_bars(bars_1h),
+            "deep_dive_wire": wire[:2400],
+        }
+
+    def _apply_tier2_chart(self, data: Any) -> tuple[int, dict[str, Any]]:
+        if not isinstance(data, Mapping):
+            return 400, {"ok": False, "code": "BAD_REQUEST"}
+        sym = str(data.get("symbol") or "").strip().upper()
+        if not sym or not re.fullmatch(r"[A-Z0-9]{4,16}", sym) or sym not in self._tier2_allowed_symbols():
+            return 400, {
+                "ok": False,
+                "code": "INVALID_SYMBOL",
+                "symbol": sym,
+                "allowed_symbols": sorted(self._tier2_allowed_symbols()),
+            }
+        turn_id = str(data.get("turn_id") or "").strip()[:64] or "default"
+        used = self._tier2_turn_chart_counts.get(turn_id, 0)
+        if used >= self.tier2_max_charts_per_turn:
+            return 200, {
+                "ok": False,
+                "code": "CHART_BUDGET_EXCEEDED",
+                "symbol": sym,
+                "turn_id": turn_id,
+                "max_per_turn": self.tier2_max_charts_per_turn,
+                "used": used,
+            }
+        bundle = self._bundle
+        contexts = getattr(bundle, "contexts_by_symbol", None) or {}
+        ctx = contexts.get(sym)
+        if not isinstance(ctx, Mapping):
+            return 503, {"ok": False, "code": "SYMBOL_CONTEXT_NOT_READY", "symbol": sym}
+
+        ohlcv = ctx.get("ohlcv_by_tf") or {}
+        raw_5m = ohlcv.get("5m") or []
+        bar_ts_5m = 0
+        if raw_5m:
+            last_bar = raw_5m[-1]
+            if isinstance(last_bar, Mapping):
+                bar_ts_5m = int(last_bar.get("ts") or last_bar.get("t") or 0)
+            elif isinstance(last_bar, (list, tuple)) and last_bar:
+                bar_ts_5m = int(last_bar[0] or 0)
+
+        now_mono = time.monotonic()
+        cache_key = (sym, bar_ts_5m)
+        cached_entry = self._tier2_chart_cache.get(cache_key)
+        if cached_entry is not None and (now_mono - cached_entry[0]) <= 60.0:
+            payload = dict(cached_entry[1])
+            payload["cached"] = True
+            self._tier2_turn_chart_counts[turn_id] = used + 1
+            self.tier2_charts_served += 1
+            return 200, payload
+
+        from quantum_edge_core.orchestrator.chart_renderer import render_tactical_pair_chart_webp
+
+        pos = self._tier2_position_for_symbol(sym)
+        rendered = render_tactical_pair_chart_webp(
+            sym,
+            ctx,
+            position=pos,
+            out_ram_dir=self.tier2_chart_ram_dir,
+        )
+        image_b64 = base64.b64encode(rendered["webp_bytes"]).decode("ascii")
+        payload = {
+            "ok": True,
+            "symbol": sym,
+            "mime_type": "image/webp",
+            "width": rendered["width"],
+            "height": rendered["height"],
+            "bar_ts_5m": rendered["bar_ts_5m"],
+            "sha256": rendered["sha256"],
+            "cached": False,
+            "visible_levels": rendered["visible_levels"],
+            "ram_path": rendered["ram_path"],
+            "last_price": rendered["last_price"],
+            "rsi14": rendered["rsi14"],
+            "image_b64": image_b64,
+        }
+        # Prune stale cache entries (>60s) to keep RAM bounded
+        self._tier2_chart_cache = {
+            k: v for k, v in self._tier2_chart_cache.items() if (now_mono - v[0]) <= 60.0
+        }
+        self._tier2_chart_cache[cache_key] = (now_mono, payload)
+        # Keep only recent 32 turn counters
+        if len(self._tier2_turn_chart_counts) > 32 and turn_id not in self._tier2_turn_chart_counts:
+            oldest = next(iter(self._tier2_turn_chart_counts))
+            self._tier2_turn_chart_counts.pop(oldest, None)
+        self._tier2_turn_chart_counts[turn_id] = used + 1
+        self.tier2_charts_served += 1
+        return 200, payload
 
     async def _apply_consult_strategist(self, data: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         if self.hourly_strategist is None:
