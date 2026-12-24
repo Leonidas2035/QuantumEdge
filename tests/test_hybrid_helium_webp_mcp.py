@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import types
@@ -10,7 +11,7 @@ from quantum_edge_core.orchestrator.chart_renderer import render_tactical_pair_c
 from quantum_edge_core.orchestrator.policy_bridge import DaemonPolicyBridgeServer
 from quantum_edge_core.orchestrator.prompts import build_p0_v45_constitution
 import tools.qe_hermes_mcp_server as mcp_server
-from tools.run_hermes_live_director import HermesLiveDirectorOrchestrator
+from tools.run_hermes_live_director import HermesLiveDirectorOrchestrator, compute_next_candle_wake_ts
 
 
 def _sample_bars(n: int = 50, base_px: float = 600.0, step_ms: int = 300_000) -> list[list[float]]:
@@ -206,3 +207,173 @@ def test_p0_v45_mentions_tier2_tools_compact() -> None:
     assert "qe_get_pair_deep_dive" in p0
     assert "qe_get_chart" in p0
     assert len(p0) < 2500
+
+
+def _utc_ts(h: int, m: int, s: int) -> float:
+    return datetime(2026, 12, 24, h, m, s, tzinfo=timezone.utc).timestamp()
+
+
+def test_compute_next_candle_wake_ts_exact_boundaries() -> None:
+    assert compute_next_candle_wake_ts(_utc_ts(12, 8, 0), "15m", 15) == _utc_ts(12, 15, 15)
+    assert compute_next_candle_wake_ts(_utc_ts(12, 15, 10), "15m", 15) == _utc_ts(12, 15, 15)
+    assert compute_next_candle_wake_ts(_utc_ts(12, 15, 20), "15m", 15) == _utc_ts(12, 30, 15)
+    assert compute_next_candle_wake_ts(_utc_ts(12, 15, 15), "15m", 15) == _utc_ts(12, 30, 15)
+    assert compute_next_candle_wake_ts(_utc_ts(12, 8, 0), "30m", 15) == _utc_ts(12, 30, 15)
+
+
+def test_3phase_warmup_kickoff_sleep_candle_alarm_coalesce_and_failopen(tmp_path: Path) -> None:
+    director = HermesLiveDirectorOrchestrator(
+        hermes_home=tmp_path,
+        director_cli="agy",
+        screener_url="http://127.0.0.1:8081/v1",
+        critic_prebrief_url="http://127.0.0.1:8082/v1",
+        cloud_startup_delay_sec=120,
+        local_recon_interval_sec=60,
+        default_wake_sec=180,
+        cloud_candle_tf="15m",
+        cloud_candle_buffer_sec=15,
+        cloud_min_gap_after_kickoff_sec=180,
+        cloud_alarm_cooldown_sec=300,
+        cloud_candle_coalesce_sec=60,
+    )
+    director.journal.ram_dir = tmp_path
+
+    def _dd_fetcher(sym: str) -> dict:
+        return {"ok": True, "deep_dive_wire": f"DEEP_DIVE|{sym}|px=600"}
+
+    def _llm_poster(url: str, _body: dict, _timeout: float) -> dict:
+        if ":8082" in url:
+            return {"choices": [{"message": {"content": json.dumps({"audits": [{"symbol": "BNBUSDT", "verdict": "APPROVE", "risk_note": "clean support"}]})}}]}
+        return {
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "market_summary": "BTC steady, BNB pullback",
+                        "recon_candidates": [
+                            {"symbol": "BNBUSDT", "bias": "LONG", "entry_zone": "605", "sl_zone": "598", "tp_zone": "618", "edge_summary": "VWAP reclaim", "confidence": 0.78}
+                        ],
+                    })
+                }
+            }]
+        }
+
+    def _skip_screener(_url: str, _body: dict, _timeout: float) -> dict:
+        return {"choices": [{"message": {"content": json.dumps({"decision": "SKIP_HOLD", "confidence": 0.90, "symbol": "NONE", "setup": "NONE", "reason": "chop"})}}]}
+
+    def _escalate_screener(_url: str, _body: dict, _timeout: float) -> dict:
+        return {"choices": [{"message": {"content": json.dumps({"decision": "ESCALATE_CLOUD", "confidence": 0.85, "symbol": "LINKUSDT", "setup": "S2", "reason": "sweep"})}}]}
+
+    snap = {"v45_p2_dynamic": "PAIR_V2|BNBUSDT|evL=5.0,evS=-2.0", "provider_truth": {"open_positions": []}}
+
+    # Phase 1: warmup at t=0s -> local recon + critic pre-brief, 0 Cloud calls
+    call1, reason1, sleep1 = director.evaluate_3phase_action(
+        elapsed_sec=0.0,
+        now_utc=_utc_ts(12, 11, 0),
+        wake_reason="INITIAL_SESSION_START",
+        snapshot=snap,
+        deep_dive_fetcher=_dd_fetcher,
+        llm_poster=_llm_poster,
+        screener_poster=_skip_screener,
+    )
+    assert call1 is False and reason1 == "WARMUP_LOCAL_RECON" and sleep1 == 60.0
+    assert (tmp_path / "local_recon_dossier.json").exists()
+    assert (tmp_path / "runtime_phase_state.json").exists()
+    assert "BNBUSDT:LONG" in director._last_recon_wire
+    assert "APPROVE" in director._last_recon_wire
+
+    # Phase 2: forced kickoff at t=120s (12:13:00 -> within 180s of 12:15:15, so next candle advances to 12:30:15!)
+    call2, reason2, _ = director.evaluate_3phase_action(
+        elapsed_sec=120.0,
+        now_utc=_utc_ts(12, 13, 0),
+        wake_reason="TIMER_EXPIRED:60s",
+        snapshot=snap,
+        deep_dive_fetcher=_dd_fetcher,
+        llm_poster=_llm_poster,
+        screener_poster=_skip_screener,
+    )
+    assert call2 is True and reason2 == "CLOUD_STARTUP_KICKOFF"
+    assert director._next_candle_wake_ts == _utc_ts(12, 30, 15)
+    kickoff_prompt = director.build_agy_prompt("CLOUD_STARTUP_KICKOFF", is_fresh_epoch=True)
+    assert "LOCAL_RECON_DOSSIER|" in kickoff_prompt
+    assert "FORCED STARTUP KICKOFF" in kickoff_prompt
+
+    # Phase 3a: quiet routine poll stays asleep
+    call3, reason3, _ = director.evaluate_3phase_action(
+        elapsed_sec=300.0,
+        now_utc=_utc_ts(12, 16, 0),
+        wake_reason="TIMER_EXPIRED:180s",
+        snapshot=snap,
+        deep_dive_fetcher=_dd_fetcher,
+        llm_poster=_llm_poster,
+        screener_poster=_skip_screener,
+    )
+    assert call3 is False and reason3 == "CLOUD_SLEEP_HOLD"
+
+    # Phase 3b: hard alarm (FILL_DETECTED) bypasses cooldown immediately
+    call4, reason4, _ = director.evaluate_3phase_action(
+        elapsed_sec=310.0,
+        now_utc=_utc_ts(12, 16, 10),
+        wake_reason="FILL_DETECTED:BNBUSDT:LONG",
+        snapshot=snap,
+        deep_dive_fetcher=_dd_fetcher,
+        llm_poster=_llm_poster,
+        screener_poster=_skip_screener,
+    )
+    assert call4 is True and reason4 == "FILL_DETECTED:BNBUSDT:LONG"
+
+    # Phase 3c: non-critical screener alarm within 60s of candle close coalesces
+    call5, reason5, sleep5 = director.evaluate_3phase_action(
+        elapsed_sec=1100.0,
+        now_utc=_utc_ts(12, 29, 45),
+        wake_reason="TIMER_EXPIRED:180s",
+        snapshot=snap,
+        deep_dive_fetcher=_dd_fetcher,
+        llm_poster=_llm_poster,
+        screener_poster=_escalate_screener,
+    )
+    assert call5 is False and reason5 == "COALESCED_WITH_CANDLE_CLOSE" and sleep5 == 30.0
+
+    # Phase 3d: candle close fires merged ALARM_AND_CANDLE_CLOSE + fresh recon
+    call6, reason6, _ = director.evaluate_3phase_action(
+        elapsed_sec=1135.0,
+        now_utc=_utc_ts(12, 30, 15),
+        wake_reason="TIMER_EXPIRED:30s",
+        snapshot=snap,
+        deep_dive_fetcher=_dd_fetcher,
+        llm_poster=_llm_poster,
+        screener_poster=_skip_screener,
+    )
+    assert call6 is True and reason6 == "ALARM_AND_CANDLE_CLOSE"
+    assert director._next_candle_wake_ts == _utc_ts(12, 45, 15)
+
+
+def test_critic_prebrief_timeout_fails_open(tmp_path: Path) -> None:
+    director = HermesLiveDirectorOrchestrator(
+        hermes_home=tmp_path,
+        director_cli="agy",
+        screener_url="http://127.0.0.1:8081/v1",
+        critic_prebrief_url="http://127.0.0.1:8082/v1",
+    )
+    director.journal.ram_dir = tmp_path
+
+    def _poster(url: str, _body: dict, _timeout: float) -> dict:
+        if ":8082" in url:
+            raise TimeoutError("critic timeout")
+        return {
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "market_summary": "test",
+                        "recon_candidates": [{"symbol": "LINKUSDT", "bias": "SHORT", "confidence": 0.72}],
+                    })
+                }
+            }]
+        }
+
+    dossier = director.run_local_recon_pass(
+        {"v45_p2_dynamic": "PAIR_V2|LINKUSDT|evS=8.0"},
+        deep_dive_fetcher=lambda _s: {"ok": False},
+        llm_poster=_poster,
+    )
+    assert dossier["critic_prebrief"][0]["verdict"] == "CAUTION"
+    assert "CRITIC_FAIL_OPEN" in dossier["critic_prebrief"][0]["risk_note"]

@@ -98,7 +98,7 @@ if rows:
 ' "$RUN_DIR/agy_usage.jsonl" || true
 fi
 
-if [ -s "$RUN_DIR/screener_routing.jsonl" ] || [ -s "$RUN_DIR/quota_burn_summary.json" ] || [ -s "$RUN_DIR/agy_usage.jsonl" ]; then
+if [ -s "$RUN_DIR/screener_routing.jsonl" ] || [ -s "$RUN_DIR/quota_burn_summary.json" ] || [ -s "$RUN_DIR/agy_usage.jsonl" ] || [ -s "$RUN_DIR/runtime_phase_state.json" ]; then
   echo "--- HYBRID QUOTA-BURN SUMMARY ---"
   .venv/bin/python -c '
 import json, pathlib, sys
@@ -122,7 +122,15 @@ skipped = sum(1 for r in scr if r.get("decision") == "SKIP_HOLD")
 escalated = sum(1 for r in scr if r.get("decision") == "ESCALATE_CLOUD")
 qb_path = run_dir / "quota_burn_summary.json"
 qb = json.loads(qb_path.read_text(encoding="utf-8")) if qb_path.exists() else None
+ps_path = run_dir / "runtime_phase_state.json"
+ps = json.loads(ps_path.read_text(encoding="utf-8")) if ps_path.exists() else {}
 print(" ", json.dumps({
+    "phase": ps.get("phase"),
+    "kickoff_done": ps.get("kickoff_done"),
+    "cloud_candle_tf": ps.get("cloud_candle_tf"),
+    "next_candle_wake_utc": ps.get("next_candle_wake_utc"),
+    "last_cloud_reason": ps.get("last_cloud_reason"),
+    "recon_candidates": ps.get("last_recon_candidates") or [],
     "screener_decisions": len(scr),
     "screener_skipped_hold": skipped,
     "screener_escalated_cloud": escalated,

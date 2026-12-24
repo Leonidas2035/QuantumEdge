@@ -365,6 +365,28 @@ def read_usage_prompt_tokens(usage_file: Path | str) -> int:
     )
 
 
+def compute_next_candle_wake_ts(now_utc: float, candle_tf: str, buffer_sec: int = 15) -> float:
+    """Return the next UTC candle-close timestamp strictly after (now_utc - buffer_sec), plus buffer_sec.
+
+    Examples (buffer_sec=15):
+      12:08:00, "15m" -> 12:15:15
+      12:15:10, "15m" -> 12:15:15
+      12:15:20, "15m" -> 12:30:15
+      12:08:00, "30m" -> 12:30:15
+    """
+    tf = str(candle_tf or "none").strip().lower()
+    if tf == "15m":
+        period = 900.0
+    elif tf == "30m":
+        period = 1800.0
+    else:
+        raise ValueError(f"Unsupported candle_tf: {candle_tf!r} (expected '15m' or '30m')")
+    buf = float(buffer_sec)
+    anchor = float(now_utc) - buf
+    next_boundary = (math.floor(anchor / period) + 1.0) * period
+    return next_boundary + buf
+
+
 @dataclass
 class HermesLiveDirectorOrchestrator:
     """Manages one warm persistent Hermes session with Alarm Loop and Rolling Context Compaction."""
@@ -409,6 +431,17 @@ class HermesLiveDirectorOrchestrator:
     tier2_max_charts_per_turn: int = 2
     charts_ram_dir: Path = Path("/dev/shm/quantumedge/charts")
     screener_log_path: Path | None = None
+    cloud_startup_delay_sec: int = 0
+    local_recon_interval_sec: int = 60
+    default_wake_sec: int = 180
+    critic_prebrief_url: str = ""
+    critic_prebrief_model: str = "qwen3.5-4b"
+    critic_prebrief_timeout_sec: float = 8.0
+    cloud_candle_tf: str = "none"
+    cloud_candle_buffer_sec: int = 15
+    cloud_min_gap_after_kickoff_sec: int = 180
+    cloud_alarm_cooldown_sec: int = 300
+    cloud_candle_coalesce_sec: int = 60
 
     epoch: int = 1
     wakeups_in_epoch: int = 0
@@ -432,6 +465,14 @@ class HermesLiveDirectorOrchestrator:
     _quota_exhausted_until_mono: float = -1e9
     _screener_skipped_count: int = 0
     _screener_escalated_count: int = 0
+    _kickoff_done: bool = False
+    _phase: str = "LEGACY"
+    _next_candle_wake_ts: float = 0.0
+    _last_cloud_utc_ts: float = 0.0
+    _last_cloud_reason: str = ""
+    _last_recon_dossier: dict[str, Any] = field(default_factory=dict)
+    _last_recon_wire: str = ""
+    _pending_coalesced_alarm: bool = False
 
     def build_agy_mcp_add_command(self) -> list[str]:
         """Build native `agy mcp add` command for quantumedge_bridge stdio server."""
@@ -727,6 +768,522 @@ class HermesLiveDirectorOrchestrator:
         )
         return True, "SCREENER_ESCALATE", hint
 
+    def _is_hybrid_3phase_enabled(self) -> bool:
+        return bool(
+            self.director_cli == "agy"
+            and str(self.screener_url or "").strip()
+            and (
+                int(self.cloud_startup_delay_sec) > 0
+                or str(self.cloud_candle_tf or "none").strip().lower() in ("15m", "30m")
+            )
+        )
+
+    @staticmethod
+    def _is_hard_alarm_reason(wake_reason: str) -> bool:
+        wr = str(wake_reason or "").upper()
+        return any(
+            tok in wr
+            for tok in (
+                "FILL",
+                "STOP_HIT",
+                "TP_HIT",
+                "LIMIT_RUNAWAY",
+                "INVALIDATION",
+                "OPEN_POS_ALERT",
+                "POSITION_CLOSED",
+                "LIMIT_FILLED",
+            )
+        )
+
+    def _record_phase_event(
+        self,
+        *,
+        phase: str,
+        wake_reason: str,
+        decision: str,
+        route_reason: str,
+        cloud_called: bool,
+        confidence: float | None = None,
+        symbol: str = "",
+        setup: str = "",
+        latency_ms: float = 0.0,
+        max_abs_ev_bps: float = 0.0,
+    ) -> None:
+        target = self.screener_log_path or (self.journal.ram_dir / "screener_routing.jsonl")
+        rec = {
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "phase": str(phase),
+            "wake_reason": str(wake_reason),
+            "decision": str(decision),
+            "cloud_called": bool(cloud_called),
+            "confidence": round(float(confidence), 3) if isinstance(confidence, (int, float)) else None,
+            "route_reason": str(route_reason),
+            "symbol": str(symbol),
+            "setup": str(setup),
+            "latency_ms": round(float(latency_ms), 1),
+            "max_abs_ev_bps": round(float(max_abs_ev_bps), 2),
+        }
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    @staticmethod
+    def format_recon_dossier_wire(dossier: Mapping[str, Any]) -> str:
+        """Render compact LOCAL_RECON_DOSSIER wire block (<= ~220 tokens)."""
+        cands = dossier.get("recon_candidates") or []
+        crit_by_sym = {
+            str(c.get("symbol") or "").upper(): c
+            for c in (dossier.get("critic_prebrief") or [])
+            if isinstance(c, Mapping)
+        }
+        parts: list[str] = []
+        for c in cands[:4]:
+            if not isinstance(c, Mapping):
+                continue
+            sym = str(c.get("symbol") or "").upper()
+            bias = str(c.get("bias") or "WAIT").upper()
+            conf = c.get("confidence")
+            conf_s = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else "NA"
+            ez = str(c.get("entry_zone") or "-")[:20]
+            slz = str(c.get("sl_zone") or "-")[:16]
+            tpz = str(c.get("tp_zone") or "-")[:16]
+            crit = crit_by_sym.get(sym)
+            crit_tag = f"|crit={crit.get('verdict')}:{str(crit.get('risk_note') or '')[:28]}" if crit else ""
+            parts.append(f"{sym}:{bias}({conf_s})e={ez},sl={slz},tp={tpz}{crit_tag}")
+        mkt = str(dossier.get("market_summary") or "").replace("\n", " ")[:120]
+        body = ";".join(parts) if parts else "NONE"
+        return f"LOCAL_RECON_DOSSIER|mkt={mkt}|{body}"[:820]
+
+    def _write_runtime_phase_state(self, *, now_utc: float, kickoff_eta_sec: float = 0.0) -> Path:
+        target = self.journal.ram_dir / "runtime_phase_state.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        next_utc = (
+            datetime.fromtimestamp(self._next_candle_wake_ts, tz=timezone.utc).isoformat()
+            if self._next_candle_wake_ts > 0.0
+            else None
+        )
+        cands = self._last_recon_dossier.get("recon_candidates") or []
+        payload = {
+            "ts_utc": datetime.fromtimestamp(now_utc, tz=timezone.utc).isoformat(),
+            "phase": str(self._phase),
+            "kickoff_done": bool(self._kickoff_done),
+            "kickoff_eta_sec": round(max(0.0, float(kickoff_eta_sec)), 1),
+            "cloud_candle_tf": str(self.cloud_candle_tf),
+            "next_candle_wake_utc": next_utc,
+            "last_cloud_reason": str(self._last_cloud_reason),
+            "last_recon_candidates": [
+                {
+                    "symbol": str(c.get("symbol") or "").upper(),
+                    "bias": str(c.get("bias") or "WAIT").upper(),
+                    "confidence": c.get("confidence"),
+                }
+                for c in cands[:4]
+                if isinstance(c, Mapping)
+            ],
+        }
+        tmp = target.with_suffix(".tmp.json")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+        return target
+
+    @staticmethod
+    def _default_http_json_post(endpoint: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
+        from urllib.request import Request, urlopen
+
+        req = Request(
+            endpoint,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req, timeout=float(timeout)) as fh:
+            return json.loads(fh.read().decode("utf-8"))
+
+    def run_local_recon_pass(
+        self,
+        snapshot: Mapping[str, Any] | None,
+        *,
+        phase: str = "WARMUP_LOCAL_RECON",
+        wake_reason: str = "LOCAL_RECON",
+        deep_dive_fetcher: Callable[[str], dict[str, Any]] | None = None,
+        llm_poster: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Run local :8081 recon + optional :8082 Critic pre-audit (0 cloud tokens)."""
+        poster = llm_poster or self._default_http_json_post
+        wire = str((snapshot or {}).get("v45_p2_dynamic") or "")[:3500]
+        deep_wires: list[str] = []
+        dd_fetch = deep_dive_fetcher or (lambda sym: bridge_call(f"/v1/tier2/deep_dive/{sym}", timeout=self.bridge_timeout_sec))
+        for sym in list(self.owned_symbols)[:2]:
+            try:
+                dd = dd_fetch(sym)
+                if isinstance(dd, Mapping) and dd.get("ok") and dd.get("deep_dive_wire"):
+                    deep_wires.append(str(dd["deep_dive_wire"])[:320])
+            except Exception:
+                pass
+
+        recon_candidates: list[dict[str, Any]] = []
+        market_summary = ""
+        screener_endpoint = str(self.screener_url or "").strip().rstrip("/")
+        t0 = time.perf_counter()
+        if screener_endpoint:
+            if not screener_endpoint.endswith("/chat/completions"):
+                screener_endpoint += "/chat/completions"
+            recon_req: dict[str, Any] = {
+                "model": str(self.screener_model),
+                "temperature": 0.0,
+                "max_tokens": 220,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are Stage-1 QuantumEdge Local Recon (:8081). Scan all owned coins and return strict JSON only: "
+                            '{"market_summary":"<=20 words","recon_candidates":[{"symbol":"BNBUSDT|LINKUSDT|AAVEUSDT",'
+                            '"bias":"LONG|SHORT|WAIT","entry_zone":"str","sl_zone":"str","tp_zone":"str",'
+                            '"edge_summary":"<=12 words","confidence":0.0}]}.'
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"WAKE={wake_reason}\nOWNED={','.join(self.owned_symbols)}\n{wire}\n" + "\n".join(deep_wires),
+                    },
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "local_recon_dossier",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "market_summary": {"type": "string"},
+                                "recon_candidates": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "symbol": {"type": "string"},
+                                            "bias": {"type": "string", "enum": ["LONG", "SHORT", "WAIT"]},
+                                            "entry_zone": {"type": "string"},
+                                            "sl_zone": {"type": "string"},
+                                            "tp_zone": {"type": "string"},
+                                            "edge_summary": {"type": "string"},
+                                            "confidence": {"type": "number"},
+                                        },
+                                        "required": ["symbol", "bias", "confidence"],
+                                    },
+                                },
+                            },
+                            "required": ["market_summary", "recon_candidates"],
+                        },
+                    },
+                },
+            }
+            try:
+                resp = poster(screener_endpoint, recon_req, 8.0)
+                content = str((((resp.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
+                parsed = json.loads(content)
+                market_summary = str(parsed.get("market_summary") or "")[:160]
+                for item in parsed.get("recon_candidates") or []:
+                    if isinstance(item, Mapping):
+                        recon_candidates.append({
+                            "symbol": str(item.get("symbol") or "").upper(),
+                            "bias": str(item.get("bias") or "WAIT").upper(),
+                            "entry_zone": str(item.get("entry_zone") or "")[:32],
+                            "sl_zone": str(item.get("sl_zone") or "")[:32],
+                            "tp_zone": str(item.get("tp_zone") or "")[:32],
+                            "edge_summary": str(item.get("edge_summary") or "")[:80],
+                            "confidence": float(item.get("confidence") or 0.0),
+                        })
+            except Exception as exc:
+                market_summary = f"RECON_FAIL_OPEN:{type(exc).__name__}"
+        recon_lat_ms = (time.perf_counter() - t0) * 1000.0
+
+        # Critic pre-audit (:8082) for up to top 2 active LONG/SHORT candidates (fail-open)
+        actionable = [c for c in recon_candidates if c.get("bias") in ("LONG", "SHORT")][:2]
+        critic_prebrief: list[dict[str, Any]] = []
+        critic_endpoint = str(self.critic_prebrief_url or "").strip().rstrip("/")
+        if critic_endpoint and actionable:
+            if not critic_endpoint.endswith("/chat/completions"):
+                critic_endpoint += "/chat/completions"
+            crit_req: dict[str, Any] = {
+                "model": str(self.critic_prebrief_model),
+                "temperature": 0.0,
+                "max_tokens": 160,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are read-only QuantumEdge Risk Critic (:8082). Audit candidate traps and return strict JSON only: "
+                            '{"audits":[{"symbol":"...","verdict":"APPROVE|CAUTION|VETO_RISK","risk_note":"<=10 words"}]}.'
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps({"candidates": actionable, "market_summary": market_summary}, ensure_ascii=False),
+                    },
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "critic_prebrief",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "audits": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "symbol": {"type": "string"},
+                                            "verdict": {"type": "string", "enum": ["APPROVE", "CAUTION", "VETO_RISK"]},
+                                            "risk_note": {"type": "string"},
+                                        },
+                                        "required": ["symbol", "verdict", "risk_note"],
+                                    },
+                                }
+                            },
+                            "required": ["audits"],
+                        },
+                    },
+                },
+            }
+            try:
+                cresp = poster(critic_endpoint, crit_req, float(self.critic_prebrief_timeout_sec))
+                ccontent = str((((cresp.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
+                cparsed = json.loads(ccontent)
+                for a in cparsed.get("audits") or []:
+                    if isinstance(a, Mapping):
+                        critic_prebrief.append({
+                            "symbol": str(a.get("symbol") or "").upper(),
+                            "verdict": str(a.get("verdict") or "CAUTION").upper(),
+                            "risk_note": str(a.get("risk_note") or "")[:80],
+                        })
+            except Exception as exc:
+                critic_prebrief.append({
+                    "symbol": actionable[0]["symbol"],
+                    "verdict": "CAUTION",
+                    "risk_note": f"CRITIC_FAIL_OPEN:{type(exc).__name__}"[:60],
+                })
+
+        dossier: dict[str, Any] = {
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "phase": str(phase),
+            "wake_reason": str(wake_reason),
+            "market_summary": market_summary,
+            "recon_candidates": recon_candidates[:4],
+            "critic_prebrief": critic_prebrief[:2],
+            "latency_ms": round(recon_lat_ms, 1),
+        }
+        self._last_recon_dossier = dossier
+        self._last_recon_wire = self.format_recon_dossier_wire(dossier)
+
+        target = self.journal.ram_dir / "local_recon_dossier.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp.json")
+        tmp.write_text(json.dumps(dossier, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+
+        top_c = recon_candidates[0] if recon_candidates else {}
+        self._record_phase_event(
+            phase=phase,
+            wake_reason=wake_reason,
+            decision="LOCAL_RECON",
+            route_reason="RECON_COMPLETE",
+            cloud_called=False,
+            confidence=top_c.get("confidence") if isinstance(top_c.get("confidence"), (int, float)) else None,
+            symbol=str(top_c.get("symbol") or ""),
+            setup=str(top_c.get("bias") or ""),
+            latency_ms=recon_lat_ms,
+            max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+        )
+        return dossier
+
+    def _advance_next_candle_wake(self, now_utc: float, *, respect_kickoff_gap: bool = False) -> float:
+        tf = str(self.cloud_candle_tf or "none").strip().lower()
+        if tf not in ("15m", "30m"):
+            self._next_candle_wake_ts = 0.0
+            return 0.0
+        nxt = compute_next_candle_wake_ts(now_utc, tf, int(self.cloud_candle_buffer_sec))
+        if respect_kickoff_gap and (nxt - now_utc) < float(self.cloud_min_gap_after_kickoff_sec):
+            nxt = compute_next_candle_wake_ts(nxt + 1.0, tf, int(self.cloud_candle_buffer_sec))
+        self._next_candle_wake_ts = nxt
+        return nxt
+
+    def evaluate_3phase_action(
+        self,
+        *,
+        elapsed_sec: float,
+        now_utc: float,
+        wake_reason: str,
+        snapshot: Mapping[str, Any] | None,
+        deep_dive_fetcher: Callable[[str], dict[str, Any]] | None = None,
+        llm_poster: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+        screener_poster: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+    ) -> tuple[bool, str, float]:
+        """Determine next 3-phase action.
+
+        Returns ``(should_call_cloud, cloud_wake_reason, recommended_sleep_sec)``.
+        """
+        hard_alarm = self._is_hard_alarm_reason(wake_reason)
+        tf = str(self.cloud_candle_tf or "none").strip().lower()
+
+        # Phase 1: Warmup Local Recon (0..cloud_startup_delay_sec)
+        if not self._kickoff_done and int(self.cloud_startup_delay_sec) > 0 and elapsed_sec < float(self.cloud_startup_delay_sec):
+            self._phase = "WARMUP_LOCAL_RECON"
+            if hard_alarm:
+                self._write_runtime_phase_state(now_utc=now_utc, kickoff_eta_sec=float(self.cloud_startup_delay_sec) - elapsed_sec)
+                return True, wake_reason, 0.0
+            self.run_local_recon_pass(
+                snapshot,
+                phase="WARMUP_LOCAL_RECON",
+                wake_reason=wake_reason,
+                deep_dive_fetcher=deep_dive_fetcher,
+                llm_poster=llm_poster,
+            )
+            eta = max(0.0, float(self.cloud_startup_delay_sec) - elapsed_sec)
+            sleep_s = min(float(max(5, int(self.local_recon_interval_sec))), eta)
+            self._write_runtime_phase_state(now_utc=now_utc, kickoff_eta_sec=eta)
+            return False, "WARMUP_LOCAL_RECON", sleep_s
+
+        # Phase 2: Forced Cloud Startup Kickoff
+        if not self._kickoff_done:
+            self._phase = "CLOUD_STARTUP_KICKOFF"
+            if not self._last_recon_dossier:
+                self.run_local_recon_pass(
+                    snapshot,
+                    phase="WARMUP_LOCAL_RECON",
+                    wake_reason="PRE_KICKOFF_RECON",
+                    deep_dive_fetcher=deep_dive_fetcher,
+                    llm_poster=llm_poster,
+                )
+            self._kickoff_done = True
+            self._last_cloud_utc_ts = now_utc
+            self._last_cloud_call_mono = time.monotonic()
+            self._last_cloud_reason = "CLOUD_STARTUP_KICKOFF"
+            self._advance_next_candle_wake(now_utc, respect_kickoff_gap=True)
+            self._write_runtime_phase_state(now_utc=now_utc, kickoff_eta_sec=0.0)
+            self._record_phase_event(
+                phase="CLOUD_STARTUP_KICKOFF",
+                wake_reason="CLOUD_STARTUP_KICKOFF",
+                decision="ESCALATE_CLOUD",
+                route_reason="FORCED_KICKOFF",
+                cloud_called=True,
+                max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+            )
+            return True, "CLOUD_STARTUP_KICKOFF", 0.0
+
+        # Phase 3: Cloud Sleep + Candle-Close & Alarm Wakeups
+        self._phase = "CLOUD_SLEEP_LOOP"
+        if tf in ("15m", "30m") and self._next_candle_wake_ts <= 0.0:
+            self._advance_next_candle_wake(now_utc, respect_kickoff_gap=False)
+
+        # 3a) Hard exchange/position alarm bypasses cooldown & coalescing
+        if hard_alarm:
+            self._last_cloud_utc_ts = now_utc
+            self._last_cloud_call_mono = time.monotonic()
+            self._last_cloud_reason = wake_reason
+            self._write_runtime_phase_state(now_utc=now_utc)
+            self._record_phase_event(
+                phase="CLOUD_SLEEP_LOOP",
+                wake_reason=wake_reason,
+                decision="ESCALATE_CLOUD",
+                route_reason="HARD_ALARM",
+                cloud_called=True,
+                max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+            )
+            return True, wake_reason, 0.0
+
+        # 3b) Scheduled UTC candle close (+15s buffer)
+        if tf in ("15m", "30m") and self._next_candle_wake_ts > 0.0 and now_utc >= self._next_candle_wake_ts:
+            reason = "ALARM_AND_CANDLE_CLOSE" if self._pending_coalesced_alarm else f"CANDLE_CLOSE_{tf.upper()}"
+            self._pending_coalesced_alarm = False
+            self.run_local_recon_pass(
+                snapshot,
+                phase="CANDLE_PREBRIEF",
+                wake_reason=reason,
+                deep_dive_fetcher=deep_dive_fetcher,
+                llm_poster=llm_poster,
+            )
+            self._last_cloud_utc_ts = now_utc
+            self._last_cloud_call_mono = time.monotonic()
+            self._last_cloud_reason = reason
+            self._advance_next_candle_wake(now_utc, respect_kickoff_gap=False)
+            self._write_runtime_phase_state(now_utc=now_utc)
+            self._record_phase_event(
+                phase="CLOUD_SLEEP_LOOP",
+                wake_reason=reason,
+                decision="ESCALATE_CLOUD",
+                route_reason="CANDLE_CLOSE",
+                cloud_called=True,
+                max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+            )
+            return True, reason, 0.0
+
+        # 3c) Screener check / EV override
+        escalate, route_reason, hint = self.should_escalate_to_cloud(
+            wake_reason,
+            snapshot,
+            screener_poster=screener_poster,
+        )
+        self._last_screener_hint = hint
+        time_to_candle = (self._next_candle_wake_ts - now_utc) if self._next_candle_wake_ts > 0.0 else 1e9
+        poll_sleep = min(float(max(10, int(self.default_wake_sec))), max(1.0, time_to_candle))
+
+        if not escalate:
+            self._write_runtime_phase_state(now_utc=now_utc)
+            return False, "CLOUD_SLEEP_HOLD", poll_sleep
+
+        # Cooldown check for non-critical escalations
+        if (now_utc - self._last_cloud_utc_ts) < float(self.cloud_alarm_cooldown_sec):
+            self._record_phase_event(
+                phase="CLOUD_SLEEP_LOOP",
+                wake_reason=wake_reason,
+                decision="SKIP_HOLD",
+                route_reason="ALARM_COOLDOWN_SUPPRESSED",
+                cloud_called=False,
+                max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+            )
+            self._write_runtime_phase_state(now_utc=now_utc)
+            return False, "ALARM_COOLDOWN_SUPPRESSED", poll_sleep
+
+        # 60s candle-coalescing check
+        if tf in ("15m", "30m") and 0.0 < time_to_candle <= float(self.cloud_candle_coalesce_sec):
+            self._pending_coalesced_alarm = True
+            self._record_phase_event(
+                phase="CLOUD_SLEEP_LOOP",
+                wake_reason=wake_reason,
+                decision="SKIP_HOLD",
+                route_reason="COALESCED_WITH_CANDLE_CLOSE",
+                cloud_called=False,
+                max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+            )
+            self._write_runtime_phase_state(now_utc=now_utc)
+            return False, "COALESCED_WITH_CANDLE_CLOSE", max(1.0, time_to_candle)
+
+        # Immediate non-critical alarm escalation with Critic pre-brief
+        self.run_local_recon_pass(
+            snapshot,
+            phase="ALARM_PREBRIEF",
+            wake_reason=wake_reason,
+            deep_dive_fetcher=deep_dive_fetcher,
+            llm_poster=llm_poster,
+        )
+        self._last_cloud_utc_ts = now_utc
+        self._last_cloud_call_mono = time.monotonic()
+        self._last_cloud_reason = "LOCAL_ALARM_ESCALATION"
+        self._write_runtime_phase_state(now_utc=now_utc)
+        self._record_phase_event(
+            phase="CLOUD_SLEEP_LOOP",
+            wake_reason="LOCAL_ALARM_ESCALATION",
+            decision="ESCALATE_CLOUD",
+            route_reason=route_reason,
+            cloud_called=True,
+            max_abs_ev_bps=self._extract_max_abs_ev_bps(snapshot),
+        )
+        return True, "LOCAL_ALARM_ESCALATION", 0.0
+
     def _record_agy_usage(
         self,
         *,
@@ -880,11 +1437,18 @@ class HermesLiveDirectorOrchestrator:
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
         owned_csv = ", ".join(self.owned_symbols) if self.owned_symbols else "BNBUSDT, LINKUSDT, AAVEUSDT"
         anchor_csv = ", ".join(self.anchor_symbols) if self.anchor_symbols else "BTCUSDT"
+        recon_line = f"\n{self._last_recon_wire}" if self._last_recon_wire else ""
         if is_fresh_epoch:
             journal_md = self.journal.render_markdown()
             mission_line = f"\n[OPERATOR MISSION]: {self.mission_prompt.strip()}" if self.mission_prompt.strip() else ""
+            kickoff_note = (
+                "\n[FORCED STARTUP KICKOFF]: Review all available coins using LOCAL_RECON_DOSSIER below, "
+                "call qe_get_pair_deep_dive + qe_get_chart (WebP) on top candidates, and act on high-conviction entries now."
+                if wake_reason == "CLOUD_STARTUP_KICKOFF"
+                else ""
+            )
             return (
-                f"[AGY CLOUD DIRECTOR BOOTSTRAP | EPOCH #{self.epoch} | UTC={now_utc} | REASON={wake_reason}]{mission_line}\n"
+                f"[AGY CLOUD DIRECTOR BOOTSTRAP | EPOCH #{self.epoch} | UTC={now_utc} | REASON={wake_reason}]{mission_line}{kickoff_note}{recon_line}\n"
                 "You are the autonomous QuantumEdge portfolio director on BingX VST (REAL_TRADING=false).\n"
                 f"TRADING CONTOUR:\n"
                 f"- Owned tradable pairs: {owned_csv} ({anchor_csv} is read-only market anchor — NEVER trade, cancel, or close it).\n"
@@ -903,8 +1467,9 @@ class HermesLiveDirectorOrchestrator:
                 f"[ACTIVE TRADING JOURNAL]\n{journal_md}"
             )
         hint_line = f"\n{self._last_screener_hint}" if self._last_screener_hint else ""
+        recon_line = f"\n{self._last_recon_wire}" if self._last_recon_wire else ""
         return (
-            f"[5M CANDLE CLOSE WAKEUP #{self.total_wakeups + 1} | UTC={now_utc} | REASON={wake_reason}]{hint_line}\n"
+            f"[CLOUD WAKEUP #{self.total_wakeups + 1} | UTC={now_utc} | REASON={wake_reason}]{hint_line}{recon_line}\n"
             f"Call qe_get_snapshot, inspect trading_journal and provider_truth (positions & orders), "
             f"manage open positions/orders first, then evaluate {owned_csv} ({anchor_csv} read-only anchor) "
             "using S1/S2/S3 playbook and REF_BRACKETS passive LIMITs (max 2 concurrent, $24 1R). "
@@ -1329,7 +1894,8 @@ class HermesLiveDirectorOrchestrator:
         os.environ["QE_POLICY_BRIDGE_URL"] = f"http://127.0.0.1:{int(self.bridge_port)}"
         os.environ["QE_POLICY_BRIDGE_TOKEN_FILE"] = str(self.token_file)
 
-        deadline = time.monotonic() + max(0.0, float(duration_minutes) * 60.0)
+        loop_start_mono = time.monotonic()
+        deadline = loop_start_mono + max(0.0, float(duration_minutes) * 60.0)
         wake_reason = "INITIAL_SESSION_START"
 
         def _fetch_snap() -> dict[str, Any]:
@@ -1368,7 +1934,38 @@ class HermesLiveDirectorOrchestrator:
             except Exception:
                 pass
 
-            if self.director_cli == "agy" and str(self.screener_url or "").strip():
+            if self._is_hybrid_3phase_enabled():
+                snap_now = None
+                try:
+                    snap_now = _fetch_snap()
+                except Exception:
+                    pass
+                elapsed_s = max(0.0, time.monotonic() - loop_start_mono)
+                now_utc = time.time()
+                should_call, cloud_reason, sleep_s = self.evaluate_3phase_action(
+                    elapsed_sec=elapsed_s,
+                    now_utc=now_utc,
+                    wake_reason=wake_reason,
+                    snapshot=snap_now,
+                )
+                if not should_call:
+                    print(
+                        f"[HYBRID_3PHASE] phase={self._phase} reason={cloud_reason} "
+                        f"sleep={sleep_s:.0f}s kickoff_done={self._kickoff_done}",
+                        flush=True,
+                    )
+                    wait_cap = min(max(0.1, rem), max(1.0, sleep_s))
+                    try:
+                        wake_reason = self.wait_for_next_alarm(
+                            snapshot_fetcher=_fetch_snap,
+                            max_wait_sec=wait_cap,
+                        )
+                    except Exception as exc:
+                        time.sleep(min(5.0, wait_cap))
+                        wake_reason = f"BRIDGE_POLL_RETRY:{type(exc).__name__}"
+                    continue
+                wake_reason = cloud_reason
+            elif self.director_cli == "agy" and str(self.screener_url or "").strip():
                 snap_now = None
                 try:
                     snap_now = _fetch_snap()
@@ -1512,6 +2109,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cloud-heartbeat-sec", type=float, default=1800.0)
     p.add_argument("--quota-fallback-cooldown-sec", type=float, default=1800.0)
     p.add_argument("--tier2-max-charts-per-turn", type=int, default=2)
+    p.add_argument("--cloud-startup-delay-sec", type=int, default=0, help="2-minute local recon warmup before forced CLOUD_STARTUP_KICKOFF (0 disables)")
+    p.add_argument("--local-recon-interval-sec", type=int, default=60, help="Seconds between local recon passes during Phase 1 warmup")
+    p.add_argument("--default-wake-sec", type=int, default=180, help="Default Phase 3 local poll interval in seconds")
+    p.add_argument("--critic-prebrief-url", default="", help="Optional read-only local Critic URL (e.g. http://127.0.0.1:8082/v1) for pre-brief audits")
+    p.add_argument("--critic-prebrief-model", default="qwen3.5-4b")
+    p.add_argument("--cloud-candle-tf", choices=("none", "15m", "30m"), default="none", help="UTC candle-close cadence for Phase 3 Cloud wakeups")
+    p.add_argument("--cloud-candle-buffer-sec", type=int, default=15, help="Settlement buffer in seconds after UTC candle boundary")
+    p.add_argument("--cloud-min-gap-after-kickoff-sec", type=int, default=180, help="Min gap between kickoff and first routine candle wake")
+    p.add_argument("--cloud-alarm-cooldown-sec", type=int, default=300, help="Cooldown between non-critical local alarm escalations to Cloud")
+    p.add_argument("--cloud-candle-coalesce-sec", type=int, default=60, help="Coalesce non-critical alarm within N sec of next UTC candle close")
     return p
 
 
@@ -1595,6 +2202,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         cloud_heartbeat_sec=float(args.cloud_heartbeat_sec),
         quota_fallback_cooldown_sec=float(args.quota_fallback_cooldown_sec),
         tier2_max_charts_per_turn=int(args.tier2_max_charts_per_turn),
+        cloud_startup_delay_sec=int(args.cloud_startup_delay_sec),
+        local_recon_interval_sec=int(args.local_recon_interval_sec),
+        default_wake_sec=int(args.default_wake_sec),
+        critic_prebrief_url=str(args.critic_prebrief_url or ""),
+        critic_prebrief_model=str(args.critic_prebrief_model or "qwen3.5-4b"),
+        cloud_candle_tf=str(args.cloud_candle_tf or "none"),
+        cloud_candle_buffer_sec=int(args.cloud_candle_buffer_sec),
+        cloud_min_gap_after_kickoff_sec=int(args.cloud_min_gap_after_kickoff_sec),
+        cloud_alarm_cooldown_sec=int(args.cloud_alarm_cooldown_sec),
+        cloud_candle_coalesce_sec=int(args.cloud_candle_coalesce_sec),
     )
     summary = director.run_loop(duration_minutes=args.duration_minutes)
     print(json.dumps(summary, ensure_ascii=False), flush=True)

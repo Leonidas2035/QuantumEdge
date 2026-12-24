@@ -19,19 +19,23 @@ ALLOCATED_BUDGET_VST="10000"
 MAX_RISK_VST="50"
 ENTRY_MECHANICS="single"
 PORTFOLIO_HEAT_CAP_R="1.8"
+CLOUD_CANDLE_TF="30m"
+CLOUD_STARTUP_DELAY_SEC="120"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid|agy-cloud|hybrid-helium-webp] [--model gemini-helium-medium] [--duration-min 240] [--symbols BNBUSDT,LINKUSDT,AAVEUSDT] [--anchor-symbols BTCUSDT] [--allocated-budget-vst 10000] [--prompt "..."] [--no-critic]
+Usage: scripts/qe_start.sh [--mode hermes-local|local-3model|cloud-hybrid|agy-cloud|hybrid-helium-webp] [--model gemini-helium-medium] [--cloud-candle-tf 15m|30m] [--cloud-startup-delay-sec 120] [--duration-min 240] [--symbols BNBUSDT,LINKUSDT,AAVEUSDT] [--anchor-symbols BTCUSDT] [--allocated-budget-vst 10000] [--prompt "..."] [--no-critic]
 
 Modes:
   hermes-local       (Default, recommended) GPU :8081 Director + CPU :8082 Critic ONLY (no :8083 vision strategist; saves ~10 GiB RAM)
   local-3model       GPU :8081 Director + CPU :8082 Critic + CPU :8083 Vision Strategist (0% cloud quota)
   cloud-hybrid       GPU :8081 Director + CPU :8082 Critic + agy-cli gemini-4-hydrogen-high Strategist
   agy-cloud          Direct agy CLI (gemini-helium-medium) on 5m candle close (:00:05, :05:05, ... UTC); local LLMs off blocking path
-  hybrid-helium-webp 2-Local + 1-Cloud: :8081 Screener -> Cloud gemini-helium-medium WebP MCP -> :8082 CPU Critic (no :8083)
+  hybrid-helium-webp 2-Local + 1-Cloud 3-phase: 120s local recon -> forced kickoff -> sleep until ALARM or UTC candle close + 15s
 Options:
-  --model <ID>                 Model ID for agy-cloud mode (default: gemini-helium-medium)
+  --model <ID>                 Model ID for agy-cloud / hybrid-helium-webp (default: gemini-helium-medium)
+  --cloud-candle-tf <15m|30m>  UTC candle-close cadence for hybrid-helium-webp (default: 30m)
+  --cloud-startup-delay-sec N  Local recon warmup seconds before forced Cloud kickoff (default: 120)
   --symbols <CSV>              Owned tradable symbols (default: BNBUSDT,LINKUSDT,AAVEUSDT)
   --anchor-symbols <CSV>       Read-only anchor symbols (default: BTCUSDT; never tradable/cancelled/closed)
   --allocated-budget-vst <N>   Isolated virtual budget in VST for ACC_RISK/DD/CPPI (default: 10000)
@@ -75,6 +79,14 @@ while [ $# -gt 0 ]; do
       ;;
     --portfolio-heat-cap-r)
       PORTFOLIO_HEAT_CAP_R="${2:-1.8}"
+      shift 2
+      ;;
+    --cloud-candle-tf)
+      CLOUD_CANDLE_TF="${2:-30m}"
+      shift 2
+      ;;
+    --cloud-startup-delay-sec)
+      CLOUD_STARTUP_DELAY_SEC="${2:-120}"
       shift 2
       ;;
     --prompt)
@@ -286,6 +298,15 @@ if [ "$MODE" = "agy-cloud" ] || [ "$MODE" = "hybrid-helium-webp" ]; then
       --screener-model gemma-4-e4b-it-q4_k_m
       --cloud-heartbeat-sec 1800
       --tier2-max-charts-per-turn 2
+      --cloud-startup-delay-sec "$CLOUD_STARTUP_DELAY_SEC"
+      --local-recon-interval-sec 60
+      --default-wake-sec 180
+      --critic-prebrief-url http://127.0.0.1:8082/v1
+      --cloud-candle-tf "$CLOUD_CANDLE_TF"
+      --cloud-candle-buffer-sec 15
+      --cloud-min-gap-after-kickoff-sec 180
+      --cloud-alarm-cooldown-sec 300
+      --cloud-candle-coalesce-sec 60
     )
   fi
   setsid -f env REAL_TRADING=false QE_VENUE_ID=BINGX_VST PYTHONPATH=src:. \
@@ -353,6 +374,9 @@ echo "${DIRECTOR_PID:-}" > "$RUN_DIR/director.pid"
 
 echo ""
 echo "=== QuantumEdge Pilot STARTED (mode=${MODE}) ==="
+if [ "$MODE" = "hybrid-helium-webp" ]; then
+  echo "  Schedule:     Warmup=${CLOUD_STARTUP_DELAY_SEC}s (:8081+:8082) -> Forced Cloud Kickoff -> Sleep until ALARM or ${CLOUD_CANDLE_TF}+15s"
+fi
 echo "  DAEMON_PID:   ${DAEMON_PID}"
 echo "  DIRECTOR_PID: ${DIRECTOR_PID:-unknown}"
 echo "  Daemon log:   ${RUN_DIR}/daemon.log"
