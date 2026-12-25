@@ -124,13 +124,26 @@ qb_path = run_dir / "quota_burn_summary.json"
 qb = json.loads(qb_path.read_text(encoding="utf-8")) if qb_path.exists() else None
 ps_path = run_dir / "runtime_phase_state.json"
 ps = json.loads(ps_path.read_text(encoding="utf-8")) if ps_path.exists() else {}
+recon_cands = ps.get("last_recon_candidates") or []
+if not recon_cands:
+    dos_path = run_dir / "local_recon_dossier.json"
+    if dos_path.exists():
+        try:
+            dos = json.loads(dos_path.read_text(encoding="utf-8"))
+            recon_cands = [
+                {"symbol": c.get("symbol"), "bias": c.get("bias"), "confidence": c.get("confidence")}
+                for c in (dos.get("recon_candidates") or [])[:4]
+                if isinstance(c, dict)
+            ]
+        except Exception:
+            pass
 print(" ", json.dumps({
     "phase": ps.get("phase"),
     "kickoff_done": ps.get("kickoff_done"),
     "cloud_candle_tf": ps.get("cloud_candle_tf"),
     "next_candle_wake_utc": ps.get("next_candle_wake_utc"),
     "last_cloud_reason": ps.get("last_cloud_reason"),
-    "recon_candidates": ps.get("last_recon_candidates") or [],
+    "recon_candidates": recon_cands,
     "screener_decisions": len(scr),
     "screener_skipped_hold": skipped,
     "screener_escalated_cloud": escalated,

@@ -73,6 +73,90 @@ class PlannedLadderProtection:
     step_order_ids: tuple[str, ...] = ()
 
 
+def evaluate_vst_aware_partial_tp_and_be(
+    *,
+    side: str,
+    entry_price: float,
+    initial_sl_price: float | None,
+    bid_price: float | None,
+    ask_price: float | None,
+    mark_price: float,
+    qty: float,
+    qty_step: float = 0.001,
+    min_qty: float = 0.001,
+    partial_tp_done: bool = False,
+    be_moved: bool = False,
+    rt_fee_bps: float = 7.0,
+) -> dict[str, Any]:
+    """VST-aware 40% Partial TP at +0.85R & True Net-Positive BE+ with BBO breathing room.
+
+    Prevents premature +0.5R/+0.6R tight pseudo-BE moves under wide BingX VST spreads.
+    """
+    side_u = str(side or "").strip().upper()
+    is_long = side_u == "LONG"
+    if side_u not in ("LONG", "SHORT") or entry_price <= 0 or mark_price <= 0 or qty <= 0:
+        return {"action": "NONE"}
+
+    has_bbo = (
+        isinstance(bid_price, (int, float))
+        and isinstance(ask_price, (int, float))
+        and float(bid_price) > 0
+        and float(ask_price) >= float(bid_price)
+    )
+    mid = 0.5 * (float(bid_price) + float(ask_price)) if has_bbo else float(mark_price)
+    live_spread_bps = max(0.0, (float(ask_price) - float(bid_price)) / max(mid, 1e-12) * 1e4) if has_bbo else 0.0
+    exec_exit_px = (float(bid_price) if is_long else float(ask_price)) if has_bbo else float(mark_price)
+
+    if initial_sl_price is not None and initial_sl_price > 0 and abs(entry_price - initial_sl_price) > 1e-9:
+        init_sl_dist_bps = abs(entry_price - float(initial_sl_price)) / entry_price * 1e4
+    else:
+        init_sl_dist_bps = 60.0
+    r_dist = entry_price * (init_sl_dist_bps / 1e4)
+    exec_profit_bps = ((exec_exit_px - entry_price) if is_long else (entry_price - exec_exit_px)) / entry_price * 1e4
+    mfe_r = ((exec_exit_px - entry_price) if is_long else (entry_price - exec_exit_px)) / max(r_dist, 1e-12)
+
+    raw_be_offset_bps = max(12.0, 1.0 * live_spread_bps + float(rt_fee_bps) + 3.0)
+    cap_bps = 0.45 * init_sl_dist_bps
+    true_be_offset_bps = min(raw_be_offset_bps, cap_bps) if cap_bps >= 12.0 else raw_be_offset_bps
+    be_plus_price = (
+        entry_price * (1.0 + true_be_offset_bps / 1e4)
+        if is_long
+        else entry_price * (1.0 - true_be_offset_bps / 1e4)
+    )
+    breathing_bps = max(12.0, 0.75 * live_spread_bps + 8.0)
+
+    do_partial = False
+    close_qty = 0.0
+    if not partial_tp_done and mfe_r >= 0.85 and exec_profit_bps > true_be_offset_bps:
+        step = max(float(qty_step or 0.001), 1e-9)
+        raw_close = math.floor((0.40 * float(qty)) / step) * step
+        rem_qty = float(qty) - raw_close
+        if raw_close >= float(min_qty) and rem_qty >= float(min_qty):
+            do_partial = True
+            close_qty = round(raw_close, 8)
+
+    clearance_bps = ((exec_exit_px - be_plus_price) if is_long else (be_plus_price - exec_exit_px)) / entry_price * 1e4
+    do_be = (
+        not be_moved
+        and (partial_tp_done or do_partial or mfe_r >= 1.00)
+        and clearance_bps >= breathing_bps
+        and ((is_long and be_plus_price > entry_price) or (not is_long and be_plus_price < entry_price))
+    )
+
+    return {
+        "action": "PARTIAL_AND_BE" if (do_partial and do_be) else ("PARTIAL_TP_40PCT" if do_partial else ("BE_PLUS_MOVED" if do_be else "NONE")),
+        "do_partial_tp": do_partial,
+        "close_qty": close_qty,
+        "do_be_plus": do_be,
+        "be_plus_price": be_plus_price if do_be else None,
+        "mfe_r": round(mfe_r, 3),
+        "live_spread_bps": round(live_spread_bps, 2),
+        "true_be_offset_bps": round(true_be_offset_bps, 2),
+        "breathing_bps": round(breathing_bps, 2),
+        "clearance_bps": round(clearance_bps, 2),
+    }
+
+
 class PositionProtectionWatcher:
     """Always-on 5-second deterministic position safety loop (0 LLM tokens, single writer)."""
 
@@ -1993,16 +2077,83 @@ class PositionProtectionWatcher:
                 except Exception:
                     pass
 
+            # VST-aware 40% Partial TP at +0.85R & True Net-Positive BE+ (replaces premature +0.60R pseudo-BE)
+            md_snap = self._market_data_cache.get(sym) if isinstance(self._market_data_cache, Mapping) else {}
+            bid_px = md_snap.get("bid") if isinstance(md_snap, Mapping) else None
+            ask_px = md_snap.get("ask") if isinstance(md_snap, Mapping) else None
+            spec_be = self.venue_profile.get_spec(sym) if self.venue_profile is not None else None
+            q_step_be = float(getattr(spec_be, "qty_step", 0.001) or 0.001)
+            min_q_be = float(getattr(spec_be, "min_qty", 0.001) or 0.001)
+            ptp_key = (sym, pos_side)
+            vst_eval = evaluate_vst_aware_partial_tp_and_be(
+                side=pos_side,
+                entry_price=entry,
+                initial_sl_price=init_sl,
+                bid_price=bid_px,
+                ask_price=ask_px,
+                mark_price=mark,
+                qty=qty,
+                qty_step=q_step_be,
+                min_qty=min_q_be,
+                partial_tp_done=(self._partial_tp_done.get(ptp_key) == rounded_entry),
+                be_moved=(self._be_moved_positions.get(pos_key) == rounded_entry),
+            )
+            if vst_eval.get("do_partial_tp") and float(vst_eval.get("close_qty") or 0.0) > 0:
+                c_qty = float(vst_eval["close_qty"])
+                if self.dry_run:
+                    self._partial_tp_done[ptp_key] = rounded_entry
+                    actions_taken.append(
+                        f"PARTIAL_TP_40PCT:{sym}:{pos_side}:qty={c_qty}:mfe_r={vst_eval['mfe_r']}:spr={vst_eval['live_spread_bps']}bp"
+                    )
+                else:
+                    p_dec = TradeDecision.model_validate({
+                        "decision_id": f"prot-ptp40-{sym.lower()}-{uuid.uuid4().hex[:10]}",
+                        "symbol": sym,
+                        "action": f"CLOSE_{pos_side}",
+                        "order_type": "MARKET",
+                        "qty": c_qty,
+                        "reason": f"PARTIAL_TP_40PCT_{vst_eval['mfe_r']:.2f}R",
+                    })
+                    p_res = await asyncio.to_thread(
+                        self.bridge.submit_decision,
+                        p_dec,
+                        current_price=mark,
+                        open_positions_count=len(positions),
+                        position_qty=qty,
+                        open_positions=positions,
+                        open_orders=scoped_orders,
+                        protective_close=True,
+                    )
+                    if p_res.status in ("SUBMITTED", "FILLED", "UNKNOWN"):
+                        self._partial_tp_done[ptp_key] = rounded_entry
+                        qty = max(0.0, round(qty - c_qty, 8))
+                        actions_taken.append(
+                            f"PARTIAL_TP_40PCT:{sym}:{pos_side}:qty={c_qty}:mfe_r={vst_eval['mfe_r']}:spr={vst_eval['live_spread_bps']}bp"
+                        )
+                        if self.event_sink is not None:
+                            try:
+                                self.event_sink({
+                                    "event": "PARTIAL_TP_40PCT",
+                                    "symbol": sym,
+                                    "side": pos_side,
+                                    "close_qty": c_qty,
+                                    "mfe_r": vst_eval["mfe_r"],
+                                    "spread_bps": vst_eval["live_spread_bps"],
+                                    "be_offset_bps": vst_eval["true_be_offset_bps"],
+                                })
+                            except Exception:
+                                pass
+
             if r_dist > 0.0 and current_r >= 2.2:
                 tier_level, lock_r, step_tag = 3, 1.4, "TRAILED_SL_R22"
             elif r_dist > 0.0 and current_r >= 1.50:
                 tier_level, lock_r, step_tag = 2, 0.95, "TRAILED_SL_R15"
-            elif r_dist > 0.0 and current_r >= 1.00:
+            elif r_dist > 0.0 and current_r >= 1.00 and vst_eval.get("do_be_plus"):
                 tier_level, lock_r, step_tag = 1, 0.45, "TRAILED_SL_R1"
-            elif r_dist > 0.0 and current_r >= 0.60:
-                tier_level, lock_r, step_tag = 0, 0.08, "WATCHER_BE_R060"
-            elif r_dist <= 0.0 and (fav_move_pct >= self.breakeven_trigger_pct or orphan_profit):
-                tier_level, lock_r, step_tag = 0, None, "MOVED_BE_SL"
+            elif vst_eval.get("do_be_plus") and vst_eval.get("be_plus_price") is not None:
+                tier_level, lock_r, step_tag = 0, None, "BE_PLUS_MOVED"
+            elif r_dist <= 0.0 and (fav_move_pct >= self.breakeven_trigger_pct or orphan_profit) and vst_eval.get("do_be_plus"):
+                tier_level, lock_r, step_tag = 0, None, "BE_PLUS_MOVED"
             else:
                 continue
 
@@ -2014,6 +2165,8 @@ class PositionProtectionWatcher:
 
             if lock_r is not None:
                 raw_target_be = (entry + lock_r * r_dist) if is_long else (entry - lock_r * r_dist)
+            elif vst_eval.get("be_plus_price") is not None:
+                raw_target_be = float(vst_eval["be_plus_price"])
             else:
                 raw_target_be = (
                     entry * (1.0 + self.breakeven_offset_pct / 100.0)
@@ -2392,20 +2545,15 @@ def reconcile_fills_by_cursor(lock_ledger, order_ledger, symbol, fills, income_r
                 (price-float(entry))*qty*(1 if side=="LONG" else -1) if close else 0.)
             if close and entry is not None and math.isfinite(float(entry)) and float(entry) > 0:
                 expected_gross = (price - float(entry)) * qty * (1 if side == "LONG" else -1)
-                if abs(expected_gross) > 1.0 and abs(gross - expected_gross) > max(5.0, 0.50 * abs(expected_gross)):
-                    fallback_gross = expected_gross
-                    if fill_realized_raw not in (None, ""):
-                        try:
-                            fr = float(fill_realized_raw)
-                            if math.isfinite(fr) and abs(fr - expected_gross) <= max(5.0, 0.50 * abs(expected_gross)):
-                                fallback_gross = fr
-                        except (TypeError, ValueError):
-                            pass
+                # Guard against BingX realizedPNL already net-of-fee or multi-trade inflated income_by_order
+                if fee > 0 and abs(gross - (expected_gross - fee)) <= max(0.15, 0.05 * abs(expected_gross - fee)):
+                    gross = expected_gross
+                elif abs(gross - expected_gross) > max(1.5, 0.25 * abs(expected_gross)):
                     logger.warning(
                         "Sanity-corrected inflated realized PnL for %s %s oid=%s: raw=%.4f expected=%.4f -> %.4f",
-                        symbol, side, order_id, gross, expected_gross, fallback_gross,
+                        symbol, side, order_id, gross, expected_gross, expected_gross,
                     )
-                    gross = fallback_gross
+                    gross = expected_gross
             if min(qty, price, ts) <= 0 or not all(math.isfinite(v) for v in (qty,price,fee,gross)):
                 raise ValueError("INVALID_FILL_METRICS")
         except (ValueError, TypeError, OverflowError, OSError) as exc:

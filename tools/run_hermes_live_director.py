@@ -1023,6 +1023,36 @@ class HermesLiveDirectorOrchestrator:
                         })
             except Exception as exc:
                 market_summary = f"RECON_FAIL_OPEN:{type(exc).__name__}"
+        # Deterministic fallback from PAIR_V2 wire if :8081 emitted empty recon_candidates
+        if not recon_candidates and wire:
+            for ln in wire.splitlines():
+                if not ln.startswith("PAIR_V2|"):
+                    continue
+                parts = ln.split("|")
+                if len(parts) < 3:
+                    continue
+                sym_w = parts[1].strip().upper()
+                if self.owned_symbols and sym_w not in self.owned_symbols:
+                    continue
+                m_l = re.search(r"evL=([+-]?\d+(?:\.\d+)?)", ln)
+                m_s = re.search(r"evS=([+-]?\d+(?:\.\d+)?)", ln)
+                ev_l = float(m_l.group(1)) if m_l else -999.0
+                ev_s = float(m_s.group(1)) if m_s else -999.0
+                if ev_l >= ev_s and ev_l > 0:
+                    bias_w, conf_w = "LONG", round(min(0.85, 0.55 + ev_l / 100.0), 2)
+                elif ev_s > ev_l and ev_s > 0:
+                    bias_w, conf_w = "SHORT", round(min(0.85, 0.55 + ev_s / 100.0), 2)
+                else:
+                    bias_w, conf_w = "WAIT", 0.50
+                recon_candidates.append({
+                    "symbol": sym_w,
+                    "bias": bias_w,
+                    "entry_zone": "",
+                    "sl_zone": "",
+                    "tp_zone": "",
+                    "edge_summary": f"wire_fallback evL={ev_l:+.0f} evS={ev_s:+.0f}",
+                    "confidence": conf_w,
+                })
         recon_lat_ms = (time.perf_counter() - t0) * 1000.0
 
         # Critic pre-audit (:8082) for up to top 2 active LONG/SHORT candidates (fail-open)

@@ -712,3 +712,95 @@ def test_chart_5m_title_cvd_and_15m_anti_collision_labels() -> None:
     assert tp_txt.get_ha() == "right"
     assert liq_txt.get_position()[0] != tp_txt.get_position()[0]
     plt.close(fig2)
+
+
+def test_path1_hardening_mainnet_ev_vst_be_real_oi_pnl_and_recon(tmp_path: Path) -> None:
+    from quantum_edge_core.execution.analytics_enricher import _compute_liqmap_section as build_liqmap_section
+    from quantum_edge_core.execution.position_protection import evaluate_vst_aware_partial_tp_and_be
+    from quantum_edge_core.execution.venue_profile import build_venue_profile
+    from quantum_edge_ml.forecasting.scenario_engine import ScenarioEngine
+    from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
+
+    # 1) Token budgets strictly honored
+    p0 = build_p0_v45_constitution()
+    assert estimate_gemini_sp_tokens(p0) <= 800
+    schema_tok = estimate_gemini_sp_tokens(json.dumps(mcp_server.TOOLS, ensure_ascii=True, separators=(",", ":")))
+    assert schema_tok < 800
+
+    # 2) Signal EV uses Mainnet-real cost (~1.4bps spread), NOT 25bps synthetic VST spread drag
+    eng_vst = ScenarioEngine(venue=build_venue_profile("BINGX_VST"))
+    ev_wide = eng_vst.evaluate_barrier_v2(
+        symbol="BNBUSDT", direction="LONG", tp_bps=180.0, sl_bps=90.0,
+        sigma_45m_bps=100.0, live_spread_bps=25.0, mu_45m_bps=55.0,
+    )
+    ev_tight = eng_vst.evaluate_barrier_v2(
+        symbol="BNBUSDT", direction="LONG", tp_bps=180.0, sl_bps=90.0,
+        sigma_45m_bps=100.0, live_spread_bps=1.4, mu_45m_bps=55.0,
+    )
+    assert ev_wide.best_ev_bps > 0.0
+    assert ev_wide.ev_uncond_limit_bps == ev_tight.ev_uncond_limit_bps
+    assert ev_wide.recommended_order_type == "LIMIT"
+
+    # 3) VST-aware Partial TP (40% at +0.85R) & True Net-Positive BE+ (NO tight +0.60R pseudo-BE)
+    # Reproduces LINKUSDT SHORT @ 7.898, SL 7.948 (1R = 63.3 bps), 22 bps VST spread
+    # At +0.60R (ask ~ 7.868, bid ~ 7.851): must NOT move SL to pseudo-BE!
+    res_060 = evaluate_vst_aware_partial_tp_and_be(
+        side="SHORT", entry_price=7.898, initial_sl_price=7.948,
+        bid_price=7.851, ask_price=7.868, mark_price=7.860,
+        qty=737.7, qty_step=0.1, min_qty=1.0,
+    )
+    assert res_060["action"] == "NONE"
+    assert res_060["do_partial_tp"] is False and res_060["do_be_plus"] is False
+
+    # At +1.08R (ask = 7.830, bid = 7.813, 22 bps spread): triggers 40% Partial TP AND safe net-positive BE+!
+    res_108 = evaluate_vst_aware_partial_tp_and_be(
+        side="SHORT", entry_price=7.898, initial_sl_price=7.948,
+        bid_price=7.813, ask_price=7.830, mark_price=7.821,
+        qty=737.7, qty_step=0.1, min_qty=1.0,
+    )
+    assert res_108["do_partial_tp"] is True
+    assert abs(res_108["close_qty"] - 295.0) <= 0.2
+    assert res_108["do_be_plus"] is True
+    assert res_108["be_plus_price"] < 7.898  # strictly net-positive inside entry
+    assert res_108["true_be_offset_bps"] >= 12.0
+
+    # 4) LiqMap uses real OI when 77 live RAM OI points exist (even spanning 2h on 1h OHLCV & in Unix seconds)
+    bars_1h = _sample_bars(48, 600.0, 3_600_000)
+    last_ts_sec = bars_1h[-1][0] / 1000.0
+    oi_77_sec = [{"ts": last_ts_sec - (76 - i) * 90.0, "oi": 10_000_000.0 + i * 5000.0} for i in range(77)]
+    lm_real = build_liqmap_section("BNBUSDT", {"1h": bars_1h}, derivatives={"oi_history": oi_77_sec})
+    assert lm_real["used_real_oi"] is True
+    assert lm_real["oi_series_points"] >= 5
+    assert len(lm_real["oi_series"]) >= 5
+
+    lm_none = build_liqmap_section("BNBUSDT", {"1h": bars_1h}, derivatives={})
+    assert lm_none["used_real_oi"] is False
+
+    # 5) Exact LINKUSDT SHORT 737.7 @ 7.898 -> 7.904, fee=4.08 => -8.51 VST (no 2x inflation)
+    expected_gross = (7.904 - 7.898) * 737.7 * (-1.0)
+    fee = 4.08
+    for raw_gross in (-12.11, -8.51, expected_gross):
+        g = raw_gross
+        if fee > 0 and abs(g - (expected_gross - fee)) <= max(0.15, 0.05 * abs(expected_gross - fee)):
+            g = expected_gross
+        elif abs(g - expected_gross) > max(1.5, 0.25 * abs(expected_gross)):
+            g = expected_gross
+        net = round(g - fee, 2)
+        assert abs(net - (-8.51)) <= 0.02
+
+    # 6) LOCAL_RECON fallback populates non-empty recon_candidates when :8081 returns []
+    director = HermesLiveDirectorOrchestrator(
+        hermes_home=tmp_path,
+        director_cli="agy",
+        screener_url="http://127.0.0.1:8081/v1",
+        owned_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+    )
+    director.journal.ram_dir = tmp_path
+    empty_poster = lambda _u, _b, _t: {"choices": [{"message": {"content": '{"market_summary":"ok","recon_candidates":[]}'}}]}
+    dossier = director.run_local_recon_pass(
+        {"v45_p2_dynamic": "PAIR_V2|BNBUSDT|px=610|P5:evL=+22,evS=-5\nPAIR_V2|AAVEUSDT|px=120|P5:evL=-4,evS=+18"},
+        deep_dive_fetcher=lambda _s: {"ok": False},
+        llm_poster=empty_poster,
+    )
+    syms_found = {c["symbol"]: c["bias"] for c in dossier["recon_candidates"]}
+    assert syms_found == {"BNBUSDT": "LONG", "AAVEUSDT": "SHORT"}

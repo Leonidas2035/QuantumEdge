@@ -205,6 +205,9 @@ def _parse_oi_history_points(oi_history: Any) -> list[tuple[float, float]]:
             except (TypeError, ValueError):
                 continue
         if ts_val is not None and oi_val is not None and np.isfinite(ts_val) and np.isfinite(oi_val) and oi_val > 0:
+            # Normalize Unix seconds -> milliseconds so asof alignment matches ms OHLCV bars
+            if 1e9 <= ts_val < 1e12:
+                ts_val = ts_val * 1000.0
             by_ts[ts_val] = oi_val
     return sorted(by_ts.items(), key=lambda p: p[0])
 
@@ -215,7 +218,7 @@ def align_oi_series_to_ohlcv(
 ) -> list[float] | None:
     """Strictly causal asof (oi_ts <= bar_ts) alignment of OI to OHLCV bars.
 
-    Returns ``None`` when fewer than 10 OHLCV bars have a valid causal OI observation.
+    Returns ``None`` when fewer than 5 OHLCV bars have a valid causal OI observation.
     """
     norm_bars = _normalize_ohlcv_bars(ohlcv_rows)
     if len(norm_bars) < 10:
@@ -231,6 +234,8 @@ def align_oi_series_to_ohlcv(
     valid_count = 0
     for row in norm_bars:
         bar_t = float(row[0])
+        if 1e9 <= bar_t < 1e12:
+            bar_t = bar_t * 1000.0
         # searchsorted(..., side="right") - 1 gives largest index with oi_ts[idx] <= bar_t
         idx = int(np.searchsorted(oi_ts, bar_t, side="right")) - 1
         if idx >= 0:
@@ -397,8 +402,19 @@ def _compute_liqmap_section(
     if not tf_used or len(ohlcv_rows) < 10:
         raise ValueError("Insufficient OHLCV bars (need >= 10) for liqmap heatmap")
 
-    aligned_oi = align_oi_series_to_ohlcv(ohlcv_rows, (derivatives or {}).get("oi_history"))
+    oi_hist = (derivatives or {}).get("oi_history")
+    aligned_oi = align_oi_series_to_ohlcv(ohlcv_rows, oi_hist)
     paired_oi = _build_paired_oi_series(ohlcv_rows, aligned_oi)
+    if paired_oi is None:
+        # When live RAM OI buffer covers < 5 1h bars (e.g. 2h session with 77 90s samples),
+        # pass raw normalized ms OI series if >= 5 points overlap the OHLCV window so LiqMap uses real OI.
+        raw_pts = _parse_oi_history_points(oi_hist)
+        first_bar_ts = float(ohlcv_rows[0][0])
+        if 1e9 <= first_bar_ts < 1e12:
+            first_bar_ts *= 1000.0
+        overlapping = [(t, v) for (t, v) in raw_pts if t >= first_bar_ts]
+        if len(overlapping) >= 5:
+            paired_oi = overlapping
     used_real_oi = paired_oi is not None
 
     from quantum_edge_core.execution.venue_profile import build_venue_profile
@@ -454,6 +470,7 @@ def _compute_liqmap_section(
         "open_interest": (derivatives or {}).get("open_interest"),
         "used_real_oi": used_real_oi,
         "oi_series_points": len(paired_oi) if paired_oi is not None else 0,
+        "oi_series": [[t, v] for (t, v) in paired_oi] if paired_oi is not None else [],
         "zones": zones,
         "recent_sweeps_3h": hm["recent_sweeps_3h"],
         "nearest_long_liq": nearest_long,

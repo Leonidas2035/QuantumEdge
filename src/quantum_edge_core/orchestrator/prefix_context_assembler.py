@@ -1710,6 +1710,11 @@ def format_pair_v2_wire(
     htf_part = _format_htf_segment(ctx)
 
     p3_fields = [f"oiq={oi_quad_str}", f"fz={_v45_c(cs_fz, '+.1f')}"]
+    oi_1h = inst.get("oi_delta_1h_pct") if isinstance(inst, Mapping) else None
+    if oi_1h is None and isinstance(micro, Mapping):
+        oi_1h = micro.get("oi_delta_1h_pct")
+    if isinstance(oi_1h, (int, float)) and math.isfinite(float(oi_1h)):
+        p3_fields.append(f"oi1h={float(oi_1h):+.1f}%")
     if ps_div is not None:
         p3_fields.append(f"psd={_v45_f(ps_div, '+.0f')}")
     p3_fields.append(f"fw={fund_win_str}")

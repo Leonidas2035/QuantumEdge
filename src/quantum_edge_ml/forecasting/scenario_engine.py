@@ -338,12 +338,16 @@ class ScenarioEngine:
         )
 
         spr = max(0.0, float(live_spread_bps))
+        # Separate signal-evaluation EV from synthetic BingX VST demo spread drag:
+        # evaluate signal edge using realistic BINGX_MAINNET spread (~1.4 bps) and LIMIT_0.0bps passive pricing.
+        is_vst_venue = str(getattr(self.venue, "venue_id", "") or "").upper() == "BINGX_VST"
+        signal_spr = min(spr, 1.4) if is_vst_venue else spr
         f_maker = float(self.venue.maker_fee_bps)
         f_taker = float(self.venue.taker_fee_bps)
         slip = float(self.market_slippage_bps)
 
-        c_out_tp = f_maker if maker_tp_exit else (f_taker + 0.5 * spr + slip)
-        c_out_sl = f_taker + 0.5 * spr + slip
+        c_out_tp = f_maker if maker_tp_exit else (f_taker + 0.5 * signal_spr + slip)
+        c_out_sl = f_taker + 0.5 * signal_spr + slip
         c_out_bar = p_tp * c_out_tp + (1.0 - p_tp) * c_out_sl
 
         win_cost_bps = round(f_maker + c_out_tp, 4)
@@ -353,7 +357,7 @@ class ScenarioEngine:
         funding_cost = signed_funding * (max(0.0, e_tau_h) / 8.0)
 
         sig_1m = sig_1h / math.sqrt(60.0)
-        d_lim = max(0.0, float(limit_offset_bps)) if limit_offset_bps is not None else max(1.0, 0.25 * spr)
+        d_lim = max(0.0, float(limit_offset_bps)) if limit_offset_bps is not None else (0.0 if is_vst_venue else max(1.0, 0.25 * spr))
         p_fill = estimate_limit_fill_prob(d_lim, limit_ttl_min, -mu_per_min, sig_1m)
 
         ev_net_market = ev_gross - c_out_sl - c_out_bar - funding_cost

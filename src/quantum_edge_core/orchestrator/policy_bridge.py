@@ -3620,7 +3620,8 @@ class DaemonPolicyBridgeServer:
             if isinstance(ob, Mapping):
                 chart_ctx["orderbook"] = ob
         if not chart_ctx.get("oi_series"):
-            ois = micro.get("oi_series") or ctx.get("oi_series")
+            liq_sec = micro.get("liqmap") if isinstance(micro.get("liqmap"), Mapping) else {}
+            ois = micro.get("oi_series") or ctx.get("oi_series") or liq_sec.get("oi_series")
             if isinstance(ois, list) and ois:
                 chart_ctx["oi_series"] = ois
         if chart_ctx.get("oi_delta_1h_pct") is None:
