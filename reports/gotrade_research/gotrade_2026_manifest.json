@@ -1,0 +1,179 @@
+{
+  "channel_url": "https://www.youtube.com/@GoTrade/videos",
+  "date_range": "2026-01-05 -> 2026-12-24",
+  "failed_videos": [
+    {
+      "id": "5aka6jtFyuU",
+      "reason": "ERROR: Unable to download video subtitles for 'ru': HTTP Error 429: Too Many Requests",
+      "title": "❗️ВАЖНО, БИТКОИН ИДЕТ ВЫНОСИТЬ 50.000$!",
+      "upload_date": "2026-12-24"
+    }
+  ],
+  "fetched_videos": [
+    {
+      "chars": 4929,
+      "id": "1n4xooY-czs",
+      "title": "COSMOFOX - GameFi на базе TON! | Обзор проекта",
+      "upload_date": "2026-01-16"
+    },
+    {
+      "chars": 4931,
+      "id": "4nzASwWjPyQ",
+      "title": "🚨ВНИМАНИЕ, БИТКОИН! МНОГО ЛИКВИДНОСТИ СВЕРХУ!",
+      "upload_date": "2026-01-30"
+    },
+    {
+      "chars": 4929,
+      "id": "lMuKm05UCPo",
+      "title": "🚨БИТКОИН – СЛИВ ПО ПЛАНУ! НАДО ОТКУПАТЬ?",
+      "upload_date": "2026-02-03"
+    },
+    {
+      "chars": 4929,
+      "id": "PGndoYIoF4k",
+      "title": "🚨БИТКОИН – ОТСКОК УЖЕ РЯДОМ! НО ПОТОМ СЛИВ?",
+      "upload_date": "2026-02-04"
+    },
+    {
+      "chars": 4928,
+      "id": "MhakmHwwCTU",
+      "title": "🚨СРОЧНО, БИТКОИН – ПАДЕНИЕ НЕ ОСТАНОВИТЬ!",
+      "upload_date": "2026-03-09"
+    },
+    {
+      "chars": 4931,
+      "id": "pOOJ_plDF4Y",
+      "title": "🚨СРОЧНО, БИТКОИН! РАЗВОРОТ НАЧАЛСЯ?",
+      "upload_date": "2026-03-16"
+    },
+    {
+      "chars": 4925,
+      "id": "ulPiBVEzJZo",
+      "title": "🚨ВАЖНО, БИТКОИН – НЕ ПРОПУСТИ ЛОНГ!",
+      "upload_date": "2026-04-02"
+    },
+    {
+      "chars": 4929,
+      "id": "GrmPyV9K7m4",
+      "title": "❗️БИТКОИН НА ПОРОГЕ ОГРОМНОГО ИМПУЛЬСА!",
+      "upload_date": "2026-04-29"
+    },
+    {
+      "chars": 4932,
+      "id": "Gb-hRMeY5BU",
+      "title": "🚨 БИТКОИН — ОПАСНЫЙ МОМЕНТ ПРЯМО СЕЙЧАС!",
+      "upload_date": "2026-05-06"
+    },
+    {
+      "chars": 4928,
+      "id": "ZqAeQ5gQKZs",
+      "title": "❗️ВАЖНО, БИТКОИН — КОРРЕКЦИЯ ЕЩЕ НЕ ЗАКОНЧЕНА?!",
+      "upload_date": "2026-05-11"
+    },
+    {
+      "chars": 4929,
+      "id": "gO0BmcPi_7M",
+      "title": "❗️ ЭТОТ СИГНАЛ ПО BTC НЕЛЬЗЯ ПРОПУСТИТЬ!",
+      "upload_date": "2026-06-09"
+    },
+    {
+      "chars": 4929,
+      "id": "tAuhUEpj8X4",
+      "title": "❗️БИТКОИН – ЭТОТ СИГНАЛ УКАЖЕТ НА ДНО!",
+      "upload_date": "2026-06-30"
+    },
+    {
+      "chars": 4926,
+      "id": "wqR43dnFkAQ",
+      "title": "🚨БИТКОИН – ТРЕНД МЕНЯЕТСЯ ПРЯМО СЕЙЧАС!",
+      "upload_date": "2026-07-23"
+    },
+    {
+      "chars": 4930,
+      "id": "10z14JoSHI0",
+      "title": "❗️СРОЧНО, БИТКОИН НА ГРАНИ ОБВАЛА!",
+      "upload_date": "2026-07-31"
+    },
+    {
+      "chars": 4929,
+      "id": "ZHWyqHfBZ4I",
+      "title": "❗️БИТКОИН – ТРЕНД ДЛЯ ЛОНГА! ГДЕ ТОЧКА ВХОДА?",
+      "upload_date": "2026-08-06"
+    },
+    {
+      "chars": 4928,
+      "id": "Ahb3F-h1xPk",
+      "title": "❗️ БИТКОИН: ЗАВТРА МОЖЕТ НАЧАТЬСЯ ГЛАВНОЕ ДВИЖЕНИЕ!",
+      "upload_date": "2026-08-31"
+    },
+    {
+      "chars": 4930,
+      "id": "CyUAKtsWz50",
+      "title": "🚨 БИТКОИН: ЭТОТ СЕТАП МОЖЕТ ДАТЬ МОЩНЫЙ РОСТ!",
+      "upload_date": "2026-09-01"
+    },
+    {
+      "chars": 4932,
+      "id": "ZIl6D9Gq2nE",
+      "title": "❗️СРОЧНО, БИТКОИН – ГОТОВИМСЯ К ШОРТАМ?",
+      "upload_date": "2026-09-21"
+    },
+    {
+      "chars": 4924,
+      "id": "uKOnqLS35qU",
+      "title": "❗️СРОЧНО, БИТКОИН – ЛОНГ СЕТАП В РАБОТЕ!",
+      "upload_date": "2026-10-09"
+    },
+    {
+      "chars": 4932,
+      "id": "cMJJhDJZrog",
+      "title": "❗️СРОЧНО, БИТКОИН – ЛОНГИ В РАБОТЕ!",
+      "upload_date": "2026-10-20"
+    },
+    {
+      "chars": 4929,
+      "id": "ms5KxH5pi04",
+      "title": "❗️БИТКОИН – ТРЕНД СМЕНИЛСЯ? ОБВАЛ ПРОДОЛЖИТСЯ?",
+      "upload_date": "2026-11-09"
+    },
+    {
+      "chars": 4931,
+      "id": "j1h2eUFtj2g",
+      "title": "❗️БИТКОИН – СЕТАП НА РОСТ В РАБОТЕ!",
+      "upload_date": "2026-11-11"
+    },
+    {
+      "chars": 4929,
+      "id": "mO_6h04wlYo",
+      "title": "❗️ВАЖНО, БИТКОИН ГОТОВ СМЕНИТЬ ТРЕНД?",
+      "upload_date": "2026-12-01"
+    },
+    {
+      "chars": 4929,
+      "id": "UX7in5HnYO0",
+      "title": "❗️ВАЖНО, БИТКОИН – ОТКУДА ЖДАТЬ РАЗВОРОТ?",
+      "upload_date": "2026-12-11"
+    }
+  ],
+  "generated_utc": "2026-12-26T23:08:41.992470+00:00",
+  "monthly_counts": {
+    "2026-01": 9,
+    "2026-02": 10,
+    "2026-03": 11,
+    "2026-04": 13,
+    "2026-05": 8,
+    "2026-06": 11,
+    "2026-07": 9,
+    "2026-08": 11,
+    "2026-09": 14,
+    "2026-10": 16,
+    "2026-11": 14,
+    "2026-12": 12
+  },
+  "schema": "QE_GOTRADE_2026_PACK_V1",
+  "selected_for_transcripts": 25,
+  "total_2026_videos": 138,
+  "transcripts_failed": 1,
+  "transcripts_fetched": 24,
+  "transcripts_file_kb": 212.46
+}
