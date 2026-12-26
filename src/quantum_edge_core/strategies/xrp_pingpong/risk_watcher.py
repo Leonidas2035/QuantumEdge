@@ -15,6 +15,7 @@ class RiskMode(str, Enum):
     NORMAL = "NORMAL"
     WARNING = "WARNING"
     ENTRY_FREEZE = "ENTRY_FREEZE"
+    SOFT_DERISK = "SOFT_DERISK"
     GRID_FREEZE = "GRID_FREEZE"
     CRISIS_HANDOVER = "CRISIS_HANDOVER"
 
@@ -216,6 +217,28 @@ class DeterministicRiskWatcher:
                 trigger_reason=reason,
                 hedge_instruction=hedge,
                 crisis_snapshot=snap,
+            )
+
+        soft_dd = self.config.soft_derisk_drawdown_vst
+        if soft_dd is not None and float(pair_pnl_vst) <= -abs(float(soft_dd)):
+            self.mode = RiskMode.SOFT_DERISK
+            hedge = calculate_emergency_hedge(
+                long_open_qty,
+                short_open_qty,
+                hedge_ratio=self.config.hedge_ratio,
+                qty_step=self.config.qty_step,
+                live_emergency_hedge_enabled=self.config.live_emergency_hedge_enabled,
+                allow_simulation=allow_simulation_hedge,
+            )
+            return RiskEvaluation(
+                mode=RiskMode.SOFT_DERISK,
+                grid_level_15_breached=l15_breach,
+                atr_breakout=atr_breakout,
+                hard_dd_breached=False,
+                crisis_triggered=False,
+                trigger_reason=f"SOFT_DERISK_DD({pair_pnl_vst:.2f}<=-{abs(float(soft_dd)):.2f})",
+                hedge_instruction=hedge,
+                crisis_snapshot=None,
             )
 
         dd_frac = (max(0.0, -float(pair_pnl_vst)) / dd_limit) if dd_limit > 0 else 0.0

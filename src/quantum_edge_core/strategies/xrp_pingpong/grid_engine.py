@@ -13,6 +13,173 @@ from .math_model import quantize_price_ceil, quantize_price_floor, slot_qty_xrp
 
 
 DAY_MS = 86_400_000
+HOUR4_MS = 4 * 3_600_000
+
+
+def _compute_ema_series(values: np.ndarray, period: int) -> np.ndarray:
+    n = len(values)
+    out = np.zeros(n, dtype=np.float64)
+    if n == 0:
+        return out
+    alpha = 2.0 / (float(max(1, period)) + 1.0)
+    cur = float(values[0])
+    out[0] = cur
+    for i in range(1, n):
+        cur = cur + alpha * (float(values[i]) - cur)
+        out[i] = cur
+    return out
+
+
+def _compute_wilder_atr_series(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: int) -> np.ndarray:
+    n = len(close)
+    atr = np.zeros(n, dtype=np.float64)
+    if n == 0:
+        return atr
+    prev_c = np.empty_like(close)
+    prev_c[0] = close[0]
+    prev_c[1:] = close[:-1]
+    tr = np.maximum(high - low, np.maximum(np.abs(high - prev_c), np.abs(low - prev_c)))
+    p = max(1, int(period))
+    if n >= p:
+        cur = float(np.mean(tr[:p]))
+        atr[p - 1] = cur
+        alpha = 1.0 / float(p)
+        for i in range(p, n):
+            cur = cur + alpha * (float(tr[i]) - cur)
+            atr[i] = cur
+    return atr
+
+
+def precompute_closed_htf_regime_arrays(
+    xrp_4h_ts_open_ms: np.ndarray,
+    xrp_4h_high: np.ndarray,
+    xrp_4h_low: np.ndarray,
+    xrp_4h_close: np.ndarray,
+    *,
+    btc_4h_ts_open_ms: np.ndarray | None = None,
+    btc_4h_high: np.ndarray | None = None,
+    btc_4h_low: np.ndarray | None = None,
+    btc_4h_close: np.ndarray | None = None,
+    ema_fast: int = 8,
+    ema_slow: int = 21,
+    atr_period: int = 14,
+    k_trend: float = 1.0,
+    btc_breakout_k: float = 1.5,
+    bar_duration_ms: int = HOUR4_MS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return strictly causal `(close_ts_ms, regime_code)` arrays (`1=TREND_UP, -1=TREND_DOWN, 0=RANGE`).
+
+    Only CLOSED 4h bars (`ts_open + bar_duration_ms <= t0`) are ever visible at `t0`.
+    """
+    ts = np.asarray(xrp_4h_ts_open_ms, dtype=np.int64)
+    h = np.asarray(xrp_4h_high, dtype=np.float64)
+    l = np.asarray(xrp_4h_low, dtype=np.float64)
+    c = np.asarray(xrp_4h_close, dtype=np.float64)
+    n = len(ts)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int8)
+
+    close_ts = ts + int(bar_duration_ms)
+    ef = _compute_ema_series(c, ema_fast)
+    es = _compute_ema_series(c, ema_slow)
+    atr = _compute_wilder_atr_series(h, l, c, atr_period)
+    ret = np.zeros(n, dtype=np.float64)
+    if n > 1:
+        ret[1:] = c[1:] - c[:-1]
+
+    has_btc = (
+        btc_4h_ts_open_ms is not None
+        and btc_4h_high is not None
+        and btc_4h_low is not None
+        and btc_4h_close is not None
+        and len(btc_4h_ts_open_ms) > 1
+    )
+    if has_btc:
+        b_close_ts = np.asarray(btc_4h_ts_open_ms, dtype=np.int64) + int(bar_duration_ms)
+        b_h = np.asarray(btc_4h_high, dtype=np.float64)
+        b_l = np.asarray(btc_4h_low, dtype=np.float64)
+        b_c = np.asarray(btc_4h_close, dtype=np.float64)
+        b_atr = _compute_wilder_atr_series(b_h, b_l, b_c, atr_period)
+        b_ret = np.zeros(len(b_c), dtype=np.float64)
+        b_ret[1:] = b_c[1:] - b_c[:-1]
+    else:
+        b_close_ts = np.zeros(0, dtype=np.int64)
+        b_atr = np.zeros(0, dtype=np.float64)
+        b_ret = np.zeros(0, dtype=np.float64)
+
+    reg = np.zeros(n, dtype=np.int8)
+    warmup = max(int(ema_slow), int(atr_period))
+    b_idx = -1
+    b_len = len(b_close_ts)
+    for i in range(n):
+        t_cl = int(close_ts[i])
+        while b_idx + 1 < b_len and int(b_close_ts[b_idx + 1]) <= t_cl:
+            b_idx += 1
+        if i < warmup or atr[i] <= 0.0:
+            continue
+        x_up = ef[i] > es[i] and ret[i] > (float(k_trend) * atr[i])
+        x_dn = ef[i] < es[i] and ret[i] < (-float(k_trend) * atr[i])
+        btc_up = False
+        btc_dn = False
+        if b_idx >= atr_period and b_atr[b_idx] > 0.0:
+            btc_up = b_ret[b_idx] > (float(btc_breakout_k) * b_atr[b_idx]) and ret[i] > 0.0
+            btc_dn = b_ret[b_idx] < (-float(btc_breakout_k) * b_atr[b_idx]) and ret[i] < 0.0
+        if x_up or btc_up:
+            reg[i] = 1
+        elif x_dn or btc_dn:
+            reg[i] = -1
+    return close_ts, reg
+
+
+def compute_closed_htf_regime(
+    xrp_4h_ts_open_ms: Sequence[int] | np.ndarray,
+    xrp_4h_high: Sequence[float] | np.ndarray,
+    xrp_4h_low: Sequence[float] | np.ndarray,
+    xrp_4h_close: Sequence[float] | np.ndarray,
+    *,
+    as_of_ts_ms: int,
+    btc_4h_ts_open_ms: Sequence[int] | np.ndarray | None = None,
+    btc_4h_high: Sequence[float] | np.ndarray | None = None,
+    btc_4h_low: Sequence[float] | np.ndarray | None = None,
+    btc_4h_close: Sequence[float] | np.ndarray | None = None,
+    ema_fast: int = 8,
+    ema_slow: int = 21,
+    atr_period: int = 14,
+    k_trend: float = 1.0,
+    btc_breakout_k: float = 1.5,
+    bar_duration_ms: int = HOUR4_MS,
+) -> str:
+    """Point-in-time closed-candle HTF regime: `TREND_UP`, `TREND_DOWN`, or `RANGE`."""
+    ts = np.asarray(xrp_4h_ts_open_ms, dtype=np.int64)
+    mask = (ts + int(bar_duration_ms)) <= int(as_of_ts_ms)
+    if int(np.sum(mask)) == 0:
+        return "RANGE"
+    b_kw: dict[str, np.ndarray] = {}
+    if btc_4h_ts_open_ms is not None and btc_4h_high is not None and btc_4h_low is not None and btc_4h_close is not None:
+        bts = np.asarray(btc_4h_ts_open_ms, dtype=np.int64)
+        bm = (bts + int(bar_duration_ms)) <= int(as_of_ts_ms)
+        if int(np.sum(bm)) > 0:
+            b_kw = {
+                "btc_4h_ts_open_ms": bts[bm],
+                "btc_4h_high": np.asarray(btc_4h_high, dtype=np.float64)[bm],
+                "btc_4h_low": np.asarray(btc_4h_low, dtype=np.float64)[bm],
+                "btc_4h_close": np.asarray(btc_4h_close, dtype=np.float64)[bm],
+            }
+    _, reg = precompute_closed_htf_regime_arrays(
+        ts[mask],
+        np.asarray(xrp_4h_high, dtype=np.float64)[mask],
+        np.asarray(xrp_4h_low, dtype=np.float64)[mask],
+        np.asarray(xrp_4h_close, dtype=np.float64)[mask],
+        ema_fast=ema_fast,
+        ema_slow=ema_slow,
+        atr_period=atr_period,
+        k_trend=k_trend,
+        btc_breakout_k=btc_breakout_k,
+        bar_duration_ms=bar_duration_ms,
+        **b_kw,
+    )
+    code = int(reg[-1]) if len(reg) > 0 else 0
+    return "TREND_UP" if code == 1 else ("TREND_DOWN" if code == -1 else "RANGE")
 
 
 @dataclass(frozen=True)
@@ -173,11 +340,14 @@ def build_daily_atr_grid(
     step_bps = min(upper_bps, max(lower_bps, float(config.k_step) * atr_1d_bps))
     step_rate = Decimal(str(step_bps)) / Decimal("10000")
     step_abs = quantize_price_ceil(center * step_rate, config.tick_size)
+    geo = Decimal(str(config.grid_geo_growth))
 
     long_levels: list[GridLevel] = []
     seen_long: set[Decimal] = set()
+    cum_long_rate = Decimal("0")
     for i in range(1, config.long_slot_count + 1):
-        raw_px = center * (Decimal("1") - Decimal(i) * step_rate)
+        cum_long_rate += step_rate * (geo ** (i - 1))
+        raw_px = center * (Decimal("1") - cum_long_rate)
         if raw_px <= config.tick_size:
             break
         px = quantize_price_floor(raw_px, config.tick_size)
@@ -202,8 +372,10 @@ def build_daily_atr_grid(
 
     short_levels: list[GridLevel] = []
     seen_short: set[Decimal] = set()
+    cum_short_rate = Decimal("0")
     for i in range(1, config.short_slot_count + 1):
-        raw_px = center * (Decimal("1") + Decimal(i) * step_rate)
+        cum_short_rate += step_rate * (geo ** (i - 1))
+        raw_px = center * (Decimal("1") + cum_short_rate)
         px = quantize_price_ceil(raw_px, config.tick_size)
         if px <= center or px in seen_short:
             continue

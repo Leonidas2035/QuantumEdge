@@ -30,9 +30,13 @@ class ReserveEntry:
 
 @dataclass
 class ReserveLedger:
-    """Append-only profit vault protecting 100% of positive verified realized Ping-Pong cycles."""
+    """Append-only profit vault protecting immutable realized PnL and optional separate trim_bank_vst."""
 
     reserve_balance_vst: Decimal = Decimal("0")
+    trim_allocation_frac: Decimal = Decimal("0")
+    trim_bank_vst: Decimal = Decimal("0")
+    trim_debits_vst: Decimal = Decimal("0")
+    trim_closes_count: int = 0
     total_realized_cycles: int = 0
     total_fees_vst: Decimal = Decimal("0")
     total_funding_vst: Decimal = Decimal("0")
@@ -53,8 +57,9 @@ class ReserveLedger:
     ) -> bool:
         """Record a reconciled slot cycle close. Deduplicates `(cycle_id, slot_id)`.
 
-        Positive net PnL is credited 100% to `reserve_balance_vst`.
-        Negative net PnL is NEVER subtracted from `reserve_balance_vst`!
+        Positive net PnL is split between `trim_bank_vst` (`trim_allocation_frac`) and immutable
+        `reserve_balance_vst` (`1 - trim_allocation_frac`). Negative net PnL is NEVER subtracted
+        from `reserve_balance_vst`!
         """
         key = (int(cycle_id), str(slot_id))
         if key in self._seen_keys:
@@ -65,9 +70,14 @@ class ReserveLedger:
         fees = Decimal(str(fees_vst))
         fund = Decimal(str(funding_vst))
 
-        credited = net if net > 0 else Decimal("0")
-        if net < 0:
-            self.trading_losses_excluded_vst += net
+        if net > 0:
+            to_trim = net * Decimal(str(self.trim_allocation_frac))
+            credited = net - to_trim
+            self.trim_bank_vst += to_trim
+        else:
+            credited = Decimal("0")
+            if net < 0:
+                self.trading_losses_excluded_vst += net
         self.reserve_balance_vst += credited
         self.total_realized_cycles += 1
         self.total_fees_vst += fees
@@ -86,6 +96,25 @@ class ReserveLedger:
         )
         return True
 
+    def debit_trim_bank(
+        self,
+        amount: Decimal | float | str,
+        *,
+        slot_id: str,
+        cycle_id: int,
+        ts_ms: int = 0,
+    ) -> Decimal:
+        """Debit ONLY `trim_bank_vst` to fund closing a losing slot. NEVER touches `reserve_balance_vst`."""
+        amt = Decimal(str(amount))
+        if amt <= 0:
+            raise ValueError("Trim debit amount must be positive")
+        if amt > self.trim_bank_vst:
+            raise ValueError(f"Trim debit {amt} exceeds trim_bank_vst {self.trim_bank_vst}")
+        self.trim_bank_vst -= amt
+        self.trim_debits_vst += amt
+        self.trim_closes_count += 1
+        return amt
+
     def withdraw(self, amount: Decimal | float | str, auth: HermesAuthorization | None) -> Decimal:
         """Withdraw reserve balance ONLY with explicit valid HermesAuthorization."""
         if auth is None or not str(auth.token).strip():
@@ -103,6 +132,10 @@ class ReserveLedger:
     def to_dict(self) -> dict[str, Any]:
         return {
             "reserve_balance_vst": str(self.reserve_balance_vst),
+            "trim_allocation_frac": str(self.trim_allocation_frac),
+            "trim_bank_vst": str(self.trim_bank_vst),
+            "trim_debits_vst": str(self.trim_debits_vst),
+            "trim_closes_count": self.trim_closes_count,
             "total_realized_cycles": self.total_realized_cycles,
             "total_fees_vst": str(self.total_fees_vst),
             "total_funding_vst": str(self.total_funding_vst),
@@ -126,6 +159,10 @@ class ReserveLedger:
     def from_dict(cls, data: dict[str, Any]) -> ReserveLedger:
         ledger = cls(
             reserve_balance_vst=Decimal(str(data.get("reserve_balance_vst", "0"))),
+            trim_allocation_frac=Decimal(str(data.get("trim_allocation_frac", "0"))),
+            trim_bank_vst=Decimal(str(data.get("trim_bank_vst", "0"))),
+            trim_debits_vst=Decimal(str(data.get("trim_debits_vst", "0"))),
+            trim_closes_count=int(data.get("trim_closes_count", 0)),
             total_realized_cycles=int(data.get("total_realized_cycles", 0)),
             total_fees_vst=Decimal(str(data.get("total_fees_vst", "0"))),
             total_funding_vst=Decimal(str(data.get("total_funding_vst", "0"))),

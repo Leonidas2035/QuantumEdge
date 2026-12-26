@@ -293,3 +293,86 @@ def test_simulator_conservative_no_same_bar_fill_and_tp() -> None:
     assert res_next["completed_cycles"] == 1
     assert res_next["reserve_accumulated_vst"] >= 1.00
     assert abs(res_next["reconciliation_check_pnl_diff"]) < 1e-4
+
+
+def test_geometric_grid_monotonic_spacing_and_ticks() -> None:
+    cfg = XrpPingPongConfig.from_venue_profile(
+        "BINGX_MAINNET", min_step_bps=45.0, max_step_bps=180.0, grid_geo_growth=1.15
+    )
+    grid = build_daily_atr_grid(1.0000, 0.05, 1.4, cfg)
+    assert len(grid.long_levels) == 15
+    assert len(grid.short_levels) == 15
+    long_gaps = [
+        float(grid.long_levels[i - 1].entry_price - grid.long_levels[i].entry_price)
+        for i in range(1, len(grid.long_levels))
+    ]
+    short_gaps = [
+        float(grid.short_levels[i].entry_price - grid.short_levels[i - 1].entry_price)
+        for i in range(1, len(grid.short_levels))
+    ]
+    # Geometric gaps strictly grow outward (allowing 1 tick quantization noise)
+    assert long_gaps[-1] > long_gaps[0] * 3.0
+    assert short_gaps[-1] > short_gaps[0] * 3.0
+    assert max(l.entry_price for l in grid.long_levels) < min(s.entry_price for s in grid.short_levels)
+
+
+def test_htf_regime_zero_lookahead_and_counter_trend_cap() -> None:
+    from quantum_edge_core.strategies.xrp_pingpong.simulator import verify_htf_regime_zero_lookahead
+
+    n = 40
+    ts = np.arange(n, dtype=np.int64) * 4 * 3_600_000
+    close = np.linspace(0.70, 1.10, n)
+    high = close + 0.02
+    low = close - 0.02
+    as_of = int(ts[28]) + 2 * 3_600_000  # mid-bar
+    assert verify_htf_regime_zero_lookahead(ts, high, low, close, as_of_ts_ms=as_of, perturb_factor=1.40) == 0.0
+
+    # Simulator enforces counter_trend_max_open_slots=0 during sustained TREND_UP
+    cfg = XrpPingPongConfig.from_venue_profile("BINGX_MAINNET", counter_trend_max_open_slots=0, max_open_slots_per_side=8)
+    base_ts = int(ts[29]) + 4 * 3_600_000
+    d_ts = np.array([base_ts - (25 - k) * 86_400_000 for k in range(25)], dtype=np.int64)
+    d_c = np.full(25, 0.80)
+    t_1m = np.array([base_ts + i * 60_000 for i in range(5)], dtype=np.int64)
+    c_1m = np.full(5, 1.10)
+    h_1m = np.array([1.10, 1.20, 1.20, 1.20, 1.20])
+    l_1m = np.full(5, 1.09)
+    # Build sharply rising closed 4h bars ending before base_ts
+    c4 = np.linspace(0.70, 1.10, 30)
+    c4[-1] = 1.10
+    c4[-2] = 0.90  # massive bullish breakout bar (> 1.0 * ATR_4h)
+    ts4 = np.array([base_ts - (30 - k) * 4 * 3_600_000 for k in range(30)], dtype=np.int64)
+    res = simulate_pingpong_bars(
+        t_1m, h_1m, l_1m, c_1m,
+        daily_ts_open_ms=d_ts, daily_high=d_c + 0.04, daily_low=d_c - 0.04, daily_close=d_c,
+        xrp_4h_ts_open_ms=ts4, xrp_4h_high=c4 + 0.01, xrp_4h_low=c4 - 0.01, xrp_4h_close=c4,
+        config=cfg, bar_minutes=1,
+    )
+    assert res["max_loaded_short_slots"] == 0
+    assert res["trend_gate_blocks"] > 0
+
+
+def test_profit_funded_trim_bank_isolation_and_soft_derisk() -> None:
+    # ReserveLedger split: 60% immutable reserve, 40% trim_bank
+    ledger = ReserveLedger(trim_allocation_frac=Decimal("0.40"))
+    ledger.record_cycle_close(cycle_id=1, slot_id="XRP-LONG-01", trade_ids=("t1",), realized_net_pnl="10.00")
+    assert ledger.reserve_balance_vst == Decimal("6.00")
+    assert ledger.trim_bank_vst == Decimal("4.00")
+    ledger.debit_trim_bank("3.00", slot_id="XRP-SHORT-01", cycle_id=1)
+    assert ledger.trim_bank_vst == Decimal("1.00")
+    assert ledger.reserve_balance_vst == Decimal("6.00")  # immutable!
+    with pytest.raises(ValueError):
+        ledger.debit_trim_bank("2.00", slot_id="XRP-SHORT-02", cycle_id=1)
+
+    # RiskWatcher soft de-risk triggers BEFORE hard DD breach
+    cfg = XrpPingPongConfig.from_venue_profile(
+        "BINGX_MAINNET", soft_derisk_drawdown_vst=140.0, max_pair_drawdown_vst=350.0
+    )
+    w = DeterministicRiskWatcher(cfg)
+    ev = w.evaluate(
+        ts_ms=1000, current_price=0.79, grid_center=0.80, long_15_price=0.70, short_15_price=0.90,
+        daily_atr=0.05, long_open_qty=2000, short_open_qty=500, avg_entry_long=0.81, avg_entry_short=0.82,
+        pair_pnl_vst=-160.0, reserve_balance_vst=20.0, allow_simulation_hedge=True,
+    )
+    assert ev.mode == RiskMode.SOFT_DERISK
+    assert ev.crisis_triggered is False
+    assert ev.hedge_instruction is not None and ev.hedge_instruction.hedge_side == "SHORT"

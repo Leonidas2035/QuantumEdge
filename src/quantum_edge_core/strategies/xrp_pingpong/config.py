@@ -139,6 +139,7 @@ class XrpPingPongConfig:
     max_effective_leverage_side: float = 5.0
     max_margin_budget_frac: float = 0.35
     max_concurrent_open_per_side: int = 15
+    max_open_slots_per_side: int = 15
 
     # Exact profit target
     target_net_profit_usd: float = 1.00
@@ -150,8 +151,22 @@ class XrpPingPongConfig:
     min_step_bps: float = 38.0
     spread_step_mult: float = 1.5
     max_step_bps: float = 120.0
+    grid_geo_growth: float = 1.0
     k_recenter: float = 0.65
     recenter_cooldown_sec: float = 300.0
+
+    # Causal HTF regime-asymmetric counter-trend freeze
+    htf_ema_fast: int = 8
+    htf_ema_slow: int = 21
+    htf_atr_period: int = 14
+    htf_k_trend: float = 1.0
+    htf_btc_breakout_k: float = 1.5
+    counter_trend_max_open_slots: int = 15
+    freeze_counter_trend_on_net_imbalance: int = 0
+
+    # Profit-funded incremental trim bank (strictly separate from immutable reserve)
+    trim_allocation_frac: float = 0.0
+    trim_trigger_slots: int = 4
 
     # Wall-Aware L15 orderbook filter
     max_book_age_ms: int = 3000
@@ -167,6 +182,7 @@ class XrpPingPongConfig:
 
     # Deterministic risk watcher & crisis handover
     k_atr_crisis: float = 1.25
+    soft_derisk_drawdown_vst: float | None = None
     max_pair_drawdown_vst: float = 300.0
     warning_dd_frac: float = 0.50
     entry_freeze_dd_frac: float = 0.70
@@ -193,6 +209,18 @@ class XrpPingPongConfig:
             raise ValueError("tick_size and qty_step must be positive")
         if not (0.0 < self.hedge_ratio <= 1.0):
             raise ValueError("hedge_ratio must be in (0, 1]")
+        if self.grid_geo_growth < 1.0:
+            raise ValueError("grid_geo_growth must be >= 1.0")
+        if not (0.0 <= self.trim_allocation_frac < 1.0):
+            raise ValueError("trim_allocation_frac must be in [0, 1)")
+        if self.max_open_slots_per_side <= 0:
+            raise ValueError("max_open_slots_per_side must be positive")
+        if self.counter_trend_max_open_slots < 0:
+            raise ValueError("counter_trend_max_open_slots must be >= 0")
+
+    @property
+    def effective_max_open_per_side(self) -> int:
+        return min(int(self.max_concurrent_open_per_side), int(self.max_open_slots_per_side))
 
     @property
     def total_slot_count(self) -> int:
@@ -282,3 +310,91 @@ def build_historical_fixed_config(
         simulate_crisis_hedge=simulate_crisis_hedge,
         trend_gate_enabled=False,
     )
+
+
+def build_phase1b_candidate_configs(
+    venue_id: Literal["BINGX_VST", "BINGX_MAINNET"] = "BINGX_MAINNET",
+    *,
+    simulate_crisis_hedge: bool = True,
+) -> dict[str, XrpPingPongConfig]:
+    """Pre-registered Phase 1.5 structural tail-risk calibration matrix (C0 + C1..C6)."""
+    base = lambda **kw: XrpPingPongConfig.from_venue_profile(
+        venue_id, simulate_crisis_hedge=simulate_crisis_hedge, **kw
+    )
+    return {
+        "C0_OptionA_Baseline": build_option_a_baseline_config(
+            venue_id, simulate_crisis_hedge=simulate_crisis_hedge
+        ),
+        "C1_AsymRegime_Cap2": base(
+            slot_notional_usd=300.0,
+            target_net_profit_usd=1.00,
+            min_step_bps=45.0,
+            max_step_bps=180.0,
+            grid_geo_growth=1.15,
+            counter_trend_max_open_slots=2,
+            max_open_slots_per_side=8,
+            max_pair_drawdown_vst=300.0,
+        ),
+        "C2_WideGeo_SmallSlot": base(
+            slot_notional_usd=150.0,
+            target_net_profit_usd=0.60,
+            min_step_bps=65.0,
+            max_step_bps=220.0,
+            k_step=0.12,
+            grid_geo_growth=1.15,
+            counter_trend_max_open_slots=3,
+            max_open_slots_per_side=10,
+            max_pair_drawdown_vst=300.0,
+        ),
+        "C3_WideGeo_ProfitTrim": base(
+            slot_notional_usd=150.0,
+            target_net_profit_usd=0.60,
+            min_step_bps=65.0,
+            max_step_bps=220.0,
+            k_step=0.12,
+            grid_geo_growth=1.15,
+            counter_trend_max_open_slots=3,
+            max_open_slots_per_side=10,
+            trim_allocation_frac=0.40,
+            trim_trigger_slots=4,
+            max_pair_drawdown_vst=300.0,
+        ),
+        "C4_TrendOnly_BilateralRange": base(
+            slot_notional_usd=200.0,
+            target_net_profit_usd=0.80,
+            min_step_bps=60.0,
+            max_step_bps=200.0,
+            k_step=0.10,
+            grid_geo_growth=1.10,
+            counter_trend_max_open_slots=0,
+            max_open_slots_per_side=8,
+            trim_allocation_frac=0.30,
+            trim_trigger_slots=4,
+            max_pair_drawdown_vst=300.0,
+        ),
+        "C5_VST_WideSwing": base(
+            slot_notional_usd=200.0,
+            target_net_profit_usd=1.00,
+            min_step_bps=90.0,
+            max_step_bps=260.0,
+            k_step=0.18,
+            grid_geo_growth=1.15,
+            counter_trend_max_open_slots=1,
+            max_open_slots_per_side=6,
+            trim_allocation_frac=0.35,
+            trim_trigger_slots=3,
+            max_pair_drawdown_vst=300.0,
+        ),
+        "C6_SoftDerisk_SymHedge": base(
+            slot_notional_usd=200.0,
+            target_net_profit_usd=0.80,
+            min_step_bps=60.0,
+            max_step_bps=200.0,
+            k_step=0.10,
+            grid_geo_growth=1.12,
+            counter_trend_max_open_slots=2,
+            max_open_slots_per_side=8,
+            soft_derisk_drawdown_vst=140.0,
+            max_pair_drawdown_vst=350.0,
+        ),
+    }

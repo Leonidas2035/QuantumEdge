@@ -296,6 +296,34 @@ class SlotManager:
                 s.state = SlotState.FROZEN
                 s.last_error = reason
 
+    def close_slot_for_trim(
+        self,
+        slot_id: str,
+        *,
+        trade_id: str,
+        exit_price: Decimal | float | str,
+        fee_usd: Decimal | float | str = Decimal("0"),
+        closed_ts_sec: float = 0.0,
+    ) -> Decimal:
+        """Close a single worst losing open slot via profit-funded reduceOnly trim."""
+        s = self.slots[slot_id]
+        if s.state not in (SlotState.OPEN, SlotState.EXIT_PENDING):
+            raise ValueError(f"Cannot trim slot {slot_id} in state {s.state}")
+        if s.state == SlotState.OPEN:
+            self.submit_exit_order(slot_id, tp_price=exit_price)
+        applied, closed, net_pnl = self.apply_exit_fill(
+            slot_id,
+            trade_id=trade_id,
+            fill_qty=s.open_qty,
+            fill_price=exit_price,
+            fee_usd=fee_usd,
+            closed_ts_sec=closed_ts_sec,
+        )
+        if not applied or not closed:
+            raise ValueError(f"Trim fill did not close slot {slot_id}")
+        s.last_error = "PROFIT_FUNDED_TRIM"
+        return net_pnl
+
     def to_dict(self) -> dict[str, Any]:
         return {"slots": {sid: rec.to_dict() for sid, rec in self.slots.items()}}
 

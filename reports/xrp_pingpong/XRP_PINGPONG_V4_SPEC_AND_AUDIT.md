@@ -1,134 +1,171 @@
-# XRPUSDT Adaptive Daily-ATR 30-Slot Bilateral Ping-Pong v4 — Spec & Offline Audit
+# XRPUSDT Adaptive Daily-ATR Ping-Pong v4.1 — Phase 1.5 Tail-Risk Calibration Audit
 
-- **Generated (UTC):** `2026-12-26T20:23:05.325809+00:00`
-- **Phase 1 Verdict:** **`NO_EDGE_NEEDS_CALIBRATION`**
-- **Daily ATR Zero-Lookahead Diff (+40% future bar perturbation):** `0.00e+00`
+- **Generated (UTC):** `2026-12-26T20:31:56.889335+00:00`
+- **Phase 1B Verdict:** **`NO_EDGE_STOP_PINGPONG_KEEP_DYNDCA_V3`**
+- **DEV-Selected Winner (`DEV_65PCT` Mainnet 1.4 bps ONLY):** **`C2_WideGeo_SmallSlot`**
+- **Zero-Lookahead Max Diff (Daily ATR + HTF 4h Regime):** `0.00e+00` (`ATR=0.00e+00`, `HTF=0.00e+00`)
+- **Accounting Identity Max Diff:** `0.00000000`
 - **Safety Flags:** `REAL_TRADING=false`, `LIVE_EXECUTION_ENABLED=False`, `LIVE_EMERGENCY_HEDGE_ENABLED=False`
-- **L2 Backtest Source:** `HISTORICAL_PROXY` (offline L2 absent; wall gating neutralized honestly)
+- **Algebraic Check (`P=0.80, Q=375, f=2bps`):** LONG `0.8030` (`$1.00477500`), SHORT `0.7970` (`$1.00522500`)
 
-## 1. Parameter Provenance (Historical vs Option A vs Proposed Calibratable)
+## 1. Option A vs Historical Exposure Verification (`$0.50`–`$3.00`)
 
-| Parameter | Value | Category | Notes |
-| :--- | :--- | :--- | :--- |
-| `long_slot_count / short_slot_count` | 15 / 15 (30 total) | `HISTORICAL_BASELINE` | Bilateral 30-slot Ping-Pong topology (XRP-LONG-01..15, XRP-SHORT-01..15). |
-| `pair_budget_vst` | 1000.0 VST | `HISTORICAL_BASELINE` | Allocated strategy risk/margin budget on BingX VST. |
-| `target_net_profit_usd` | $1.00 net + fees + funding | `HISTORICAL_BASELINE` | Minimum algebraic net profit per completed Maker-Maker slot cycle. |
-| `reserve_credit_pct` | 100% of positive realized net PnL | `HISTORICAL_BASELINE` | Append-only ReserveLedger; never absorbs trading losses; withdrawal requires HermesAuthorization. |
-| `slot_notional_usd` | 300.0 USD (dynamic qty = floor(300 / P)) | `APPROVED_OPTION_A` | Replaces historical fixed 1,500 XRP slot so exposure stays constant across $0.50-$3.00. |
-| `max_effective_leverage_side` | 5.0x vs $1,000 budget | `APPROVED_OPTION_A` | 15 x $300 = $4,500 = 4.5x side notional; blocks expansion above 5.0x. |
-| `hedge_basis` | SYMMETRIC_NET_50PCT | `APPROVED_OPTION_A` | Replaces one-sided short-only hedge: hedges 50% of abs(long_open_qty - short_open_qty). |
-| `crisis_trigger_boundary` | grid_level_15_breached AND atr_breakout > 1.25 * ATR_1D | `APPROVED_OPTION_A` | Replaces orderbook tick-15 trigger with outer grid boundary + Daily ATR breakout. |
-| `max_pair_drawdown_vst` | 300.0 VST (-30% of $1,000 budget) | `APPROVED_OPTION_A` | Hard CROSS-margin drawdown circuit breaker excluding protected ReserveLedger. |
-| `atr_period` | 14 (closed Daily candles only) | `PROPOSED_OPTION_A` | Calibratable Wilder Daily ATR lookback period (strictly ts_close <= t0). |
-| `k_step` | 0.08 | `PROPOSED_OPTION_A` | Calibratable grid spacing factor; 15 levels cover 1.20 * ATR_1D per side. |
-| `min_step_bps / max_step_bps` | 38.0 / 120.0 bps | `PROPOSED_OPTION_A` | Min 38 bps guarantees Maker-Maker TP >= $1.00 net on $300 slot. |
-| `spread_step_mult` | 1.5 | `PROPOSED_OPTION_A` | Ensures step >= 1.5 * live_spread_bps (e.g. >= 42 bps on 28 bps VST spread). |
-| `k_recenter` | 0.65 | `PROPOSED_OPTION_A` | Safe auto-recenter trigger distance as fraction of Daily ATR. |
-| `rearm_cooldown_sec` | 60.0 s | `PROPOSED_OPTION_A` | Minimum cooldown after CLOSED reconciliation before a slot may re-arm. |
-| `wall_multiplier` | 3.0x median top-15 depth | `PROPOSED_OPTION_A` | Orderbook L15 wall detection threshold relative to median level size. |
+| XRP Price | Opt A Qty | Opt A Side (15) | Opt A Eff Lev | Within Cap | Hist Qty | Hist Side (15) | Hist Eff Lev | Within Cap |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `$0.50` | 600 | $4,500 | 4.50x | YES | 1500 | $11,250 | 11.25x | NO |
+| `$0.80` | 375 | $4,500 | 4.50x | YES | 1500 | $18,000 | 18.00x | NO |
+| `$1.00` | 300 | $4,500 | 4.50x | YES | 1500 | $22,500 | 22.50x | NO |
+| `$1.50` | 200 | $4,500 | 4.50x | YES | 1500 | $33,750 | 33.75x | NO |
+| `$2.00` | 150 | $4,500 | 4.50x | YES | 1500 | $45,000 | 45.00x | NO |
+| `$3.00` | 100 | $4,500 | 4.50x | YES | 1500 | $67,500 | 67.50x | NO |
 
-## 2. Exact Option A Exposure Verification (`$0.50` – `$3.00`)
+## 2. 355d Native 1m Calibration Matrix (`DEV 65% / 72h purge / BLIND OOS 35%`)
 
-| XRP Price | Opt A Qty | Opt A Side (15) | Opt A Gross (30) | Opt A Eff Lev | Opt A 50x Margin | Within Cap | Hist Qty (1500) | Hist Side (15) | Hist Eff Lev | Hist Within Cap |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `$0.50` | 600 | $4,500 | $9,000 | 4.50x | $180.00 | YES | 1500 | $11,250 | 11.25x | NO |
-| `$0.80` | 375 | $4,500 | $9,000 | 4.50x | $180.00 | YES | 1500 | $18,000 | 18.00x | NO |
-| `$1.00` | 300 | $4,500 | $9,000 | 4.50x | $180.00 | YES | 1500 | $22,500 | 22.50x | NO |
-| `$1.50` | 200 | $4,500 | $9,000 | 4.50x | $180.00 | YES | 1500 | $33,750 | 33.75x | NO |
-| `$2.00` | 150 | $4,500 | $9,000 | 4.50x | $180.00 | YES | 1500 | $45,000 | 45.00x | NO |
-| `$3.00` | 100 | $4,500 | $9,000 | 4.50x | $180.00 | YES | 1500 | $67,500 | 67.50x | NO |
+### BINGX_MAINNET (1.4 bps) — *Benchmark `DynDCA v3 P4`: Net `+617.0` | PF `1.04` | MaxDD `2227.4`*
 
-## 3. Exact Algebraic Maker TP Verification (`P=0.8000, Q=375, f=2 bps, T=$1.00`)
+| Config | Window | Net PnL | PF | MaxDD | MAE | Cycles | Fill->TP% | Hold (m) | Trim (N/Cost) | Crises (AvgLoss) | SoftDR | Esc | Immut.Reserve |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `C0_OptionA_Baseline` | `DEV_65PCT` | **-1316.51** | 0.736 | 1482.1 | -557.8 | 2911 | 95.5% | 1369 | 0/0.0 | 15 (-319.5) | 0 | 58 | 3665.6 |
+| `C0_OptionA_Baseline` | `BLIND_OOS_35PCT` | **-502.72** | 0.731 | 886.0 | -535.4 | 1046 | 94.5% | 911 | 0/0.0 | 6 (-289.7) | 0 | 57 | 1363.6 |
+| `C0_OptionA_Baseline` | `FULL_355D` | **-1594.18** | 0.763 | 1898.5 | -557.8 | 4030 | 95.6% | 1262 | 0/0.0 | 21 (-313.9) | 0 | 118 | 5132.1 |
+| `C1_AsymRegime_Cap2` | `DEV_65PCT` | **-884.62** | 0.698 | 998.1 | -514.2 | 1452 | 96.5% | 2028 | 0/0.0 | 9 (-318.6) | 0 | 2 | 2048.8 |
+| `C1_AsymRegime_Cap2` | `BLIND_OOS_35PCT` | **-380.18** | 0.647 | 573.6 | -427.6 | 505 | 95.8% | 1593 | 0/0.0 | 3 (-322.1) | 0 | 0 | 695.7 |
+| `C1_AsymRegime_Cap2` | `FULL_355D` | **-1422.11** | 0.663 | 1595.1 | -514.2 | 1993 | 96.4% | 1917 | 0/0.0 | 13 (-316.6) | 0 | 3 | 2800.6 |
+| `C2_WideGeo_SmallSlot` ⭐ | `DEV_65PCT` | **-42.24** | 0.920 | 188.8 | -306.2 | 450 | 97.4% | 5271 | 0/0.0 | 1 (-268.1) | 0 | 0 | 483.5 |
+| `C2_WideGeo_SmallSlot` ⭐ | `BLIND_OOS_35PCT` | **-80.23** | 0.757 | 172.1 | -321.5 | 233 | 95.5% | 2860 | 0/0.0 | 1 (-304.6) | 0 | 0 | 249.8 |
+| `C2_WideGeo_SmallSlot` ⭐ | `FULL_355D` | **-80.11** | 0.889 | 188.8 | -306.2 | 590 | 96.7% | 5500 | 0/0.0 | 2 (-279.9) | 0 | 0 | 644.5 |
+| `C3_WideGeo_ProfitTrim` | `DEV_65PCT` | **-217.74** | 0.695 | 290.4 | -306.2 | 461 | 94.7% | 5097 | 14/194.0 | 1 (-268.1) | 0 | 0 | 297.0 |
+| `C3_WideGeo_ProfitTrim` | `BLIND_OOS_35PCT` | **-176.55** | 0.589 | 231.6 | -320.9 | 236 | 89.7% | 2638 | 16/100.3 | 1 (-304.1) | 0 | 0 | 152.1 |
+| `C3_WideGeo_ProfitTrim` | `FULL_355D` | **-322.00** | 0.672 | 355.7 | -306.9 | 605 | 92.9% | 5159 | 26/263.7 | 2 (-279.6) | 0 | 0 | 396.5 |
+| `C4_TrendOnly_BilateralRange` | `DEV_65PCT` | **-462.80** | 0.707 | 546.6 | -333.5 | 897 | 92.3% | 2958 | 45/331.5 | 4 (-263.2) | 0 | 0 | 781.5 |
+| `C4_TrendOnly_BilateralRange` | `BLIND_OOS_35PCT` | **-267.01** | 0.649 | 368.9 | -327.1 | 400 | 89.5% | 1673 | 28/146.9 | 2 (-285.1) | 0 | 0 | 345.6 |
+| `C4_TrendOnly_BilateralRange` | `FULL_355D` | **-669.85** | 0.688 | 764.2 | -337.1 | 1176 | 91.9% | 3057 | 65/440.8 | 6 (-276.5) | 0 | 0 | 1033.0 |
+| `C5_VST_WideSwing` | `DEV_65PCT` | **-195.84** | 0.717 | 272.1 | -305.0 | 239 | 92.6% | 7093 | 10/171.2 | 1 (-266.9) | 0 | 0 | 322.3 |
+| `C5_VST_WideSwing` | `BLIND_OOS_35PCT` | **-191.95** | 0.562 | 228.6 | -320.3 | 118 | 86.1% | 3946 | 10/85.1 | 1 (-304.4) | 0 | 0 | 159.7 |
+| `C5_VST_WideSwing` | `FULL_355D` | **-249.61** | 0.734 | 274.5 | -305.9 | 326 | 90.3% | 6901 | 20/240.4 | 2 (-278.5) | 0 | 0 | 448.7 |
+| `C6_SoftDerisk_SymHedge` | `DEV_65PCT` | **-183.44** | 0.757 | 326.6 | -265.5 | 482 | 97.4% | 3822 | 0/0.0 | 3 (-197.4) | 5 | 14 | 562.6 |
+| `C6_SoftDerisk_SymHedge` | `BLIND_OOS_35PCT` | **-97.38** | 0.784 | 249.8 | -238.6 | 282 | 94.3% | 2104 | 0/0.0 | 2 (-206.1) | 2 | 5 | 354.2 |
+| `C6_SoftDerisk_SymHedge` | `FULL_355D` | **-194.35** | 0.795 | 326.6 | -265.5 | 615 | 96.8% | 3670 | 0/0.0 | 5 (-179.6) | 6 | 20 | 752.1 |
 
-- **LONG:** `P_x = 0.8030` (`ROUND_CEILING`) -> realized net = **`$1.00477500`** (>= `$1.00`)
-- **SHORT:** `P_x = 0.7970` (`ROUND_FLOOR`) -> realized net = **`$1.00522500`** (>= `$1.00`)
+### BINGX_VST (28 bps) — *Benchmark `DynDCA v3 P4`: Net `-346.6` | PF `0.98` | MaxDD `2488.3`*
 
-## 4. BingX Hedge Mode Virtual-Slot Accounting Note
+| Config | Window | Net PnL | PF | MaxDD | MAE | Cycles | Fill->TP% | Hold (m) | Trim (N/Cost) | Crises (AvgLoss) | SoftDR | Esc | Immut.Reserve |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `C0_OptionA_Baseline` | `DEV_65PCT` | **-2238.42** | 0.509 | 2346.0 | -533.8 | 1743 | 92.8% | 1950 | 0/0.0 | 14 (-312.5) | 0 | 90 | 2323.0 |
+| `C0_OptionA_Baseline` | `BLIND_OOS_35PCT` | **-799.38** | 0.522 | 992.5 | -496.4 | 639 | 93.0% | 1472 | 0/0.0 | 5 (-302.9) | 0 | 54 | 872.4 |
+| `C0_OptionA_Baseline` | `FULL_355D` | **-2828.73** | 0.537 | 2981.4 | -533.8 | 2443 | 93.6% | 1819 | 0/0.0 | 19 (-312.8) | 0 | 147 | 3277.0 |
+| `C1_AsymRegime_Cap2` | `DEV_65PCT` | **-980.24** | 0.610 | 1156.3 | -488.8 | 1108 | 95.8% | 2497 | 0/0.0 | 8 (-302.9) | 0 | 2 | 1531.6 |
+| `C1_AsymRegime_Cap2` | `BLIND_OOS_35PCT` | **-605.89** | 0.437 | 741.5 | -400.7 | 335 | 94.1% | 2362 | 0/0.0 | 3 (-320.1) | 0 | 0 | 469.4 |
+| `C1_AsymRegime_Cap2` | `FULL_355D` | **-1529.13** | 0.565 | 1672.0 | -488.8 | 1428 | 95.8% | 2547 | 0/0.0 | 11 (-310.2) | 0 | 2 | 1982.9 |
+| `C2_WideGeo_SmallSlot` | `DEV_65PCT` | **-170.72** | 0.695 | 273.4 | -320.6 | 358 | 95.7% | 6549 | 0/0.0 | 1 (-310.7) | 0 | 0 | 388.3 |
+| `C2_WideGeo_SmallSlot` | `BLIND_OOS_35PCT` | **-138.43** | 0.583 | 211.3 | -321.6 | 178 | 94.2% | 3713 | 0/0.0 | 1 (-305.4) | 0 | 0 | 193.7 |
+| `C2_WideGeo_SmallSlot` | `FULL_355D` | **-249.81** | 0.672 | 280.4 | -320.6 | 462 | 95.1% | 6842 | 0/0.0 | 2 (-302.0) | 0 | 0 | 510.7 |
+| `C3_WideGeo_ProfitTrim` | `DEV_65PCT` | **-315.37** | 0.559 | 365.1 | -320.6 | 369 | 92.5% | 6241 | 14/157.6 | 1 (-310.7) | 0 | 0 | 239.4 |
+| `C3_WideGeo_ProfitTrim` | `BLIND_OOS_35PCT` | **-212.70** | 0.481 | 248.6 | -321.5 | 181 | 88.3% | 3402 | 13/77.9 | 1 (-305.2) | 0 | 0 | 118.5 |
+| `C3_WideGeo_ProfitTrim` | `FULL_355D` | **-443.70** | 0.540 | 458.9 | -320.6 | 473 | 91.1% | 6432 | 22/208.1 | 2 (-302.0) | 0 | 0 | 313.0 |
+| `C4_TrendOnly_BilateralRange` | `DEV_65PCT` | **-475.78** | 0.648 | 547.3 | -387.4 | 701 | 92.1% | 3569 | 34/257.0 | 3 (-298.7) | 0 | 7 | 613.9 |
+| `C4_TrendOnly_BilateralRange` | `BLIND_OOS_35PCT` | **-376.47** | 0.489 | 455.2 | -327.6 | 288 | 88.3% | 2305 | 20/106.5 | 2 (-289.7) | 0 | 0 | 252.3 |
+| `C4_TrendOnly_BilateralRange` | `FULL_355D` | **-742.78** | 0.607 | 827.6 | -387.4 | 907 | 91.8% | 3772 | 47/338.2 | 5 (-301.3) | 0 | 7 | 802.7 |
+| `C5_VST_WideSwing` | `DEV_65PCT` | **-258.46** | 0.612 | 306.5 | -305.2 | 194 | 91.1% | 8657 | 10/141.3 | 1 (-267.8) | 0 | 0 | 265.0 |
+| `C5_VST_WideSwing` | `BLIND_OOS_35PCT` | **-248.00** | 0.402 | 271.9 | -321.5 | 78 | 82.1% | 5469 | 8/57.5 | 1 (-305.5) | 0 | 0 | 107.6 |
+| `C5_VST_WideSwing` | `FULL_355D` | **-342.50** | 0.617 | 379.0 | -306.7 | 255 | 89.5% | 8722 | 15/187.8 | 2 (-280.1) | 0 | 0 | 358.0 |
+| `C6_SoftDerisk_SymHedge` | `DEV_65PCT` | **-268.15** | 0.499 | 412.7 | -225.0 | 236 | 97.9% | 6572 | 0/0.0 | 3 (-158.6) | 5 | 46 | 267.5 |
+| `C6_SoftDerisk_SymHedge` | `BLIND_OOS_35PCT` | **-198.02** | 0.567 | 309.3 | -239.0 | 205 | 92.3% | 2820 | 0/0.0 | 2 (-207.9) | 2 | 5 | 259.3 |
+| `C6_SoftDerisk_SymHedge` | `FULL_355D` | **-609.75** | 0.417 | 745.3 | -344.6 | 362 | 94.5% | 5944 | 0/0.0 | 5 (-200.1) | 7 | 88 | 436.2 |
 
-BingX Perpetual Futures Hedge Mode exposes 2 aggregate position records (`LONG`, `SHORT`) per symbol. 
-This engine maps 30 persistent virtual slots (`XRP-LONG-01..15`, `XRP-SHORT-01..15`) onto those 2 aggregate sides via 
-`reconcile_virtual_slots_to_exchange()`, enforcing `sum(open slot filled_qty) == exchange_side_qty` per side.
-
-## 5. 355d Native 1m BingX Audit (`DEV 65% / 72h purge / BLIND OOS 35%`)
-
-### BINGX_MAINNET (1.4 bps)
-*Benchmark `DynDCA v3 P4`:* Total Net PnL `+617.0` | PF `1.04` | MaxDD `2227.4`
-
-| Config | Window | Realized Cycles PnL | Crisis/End Unwind | Total Net PnL | Gross | Fees | Funding | PF | MaxDD | Calmar | Cycles | Avg Dur (m) | Reserve | Recenters | Crises (DD/L15) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `option_a_baseline` | `FULL_355D` | +5125.41 | -6719.59 | **-1594.18** | -1048.53 | 545.37 | +0.28 | 0.763 | 1898.50 | -0.840 | 4030 | 804.9 | 5132.11 | 285 | 21 (21/0) |
-| `option_a_baseline` | `DEV_65PCT` | +3658.87 | -4975.39 | **-1316.51** | -926.55 | 395.01 | -5.04 | 0.736 | 1482.07 | -0.888 | 2911 | 881.3 | 3665.57 | 221 | 15 (15/0) |
-| `option_a_baseline` | `BLIND_OOS_35PCT` | +1363.60 | -1866.32 | **-502.72** | -352.92 | 143.99 | +5.80 | 0.731 | 886.03 | -0.567 | 1046 | 582.0 | 1363.60 | 59 | 6 (6/0) |
-| `option_a_conservative` | `FULL_355D` | +5042.03 | -6309.31 | **-1267.29** | -726.60 | 540.55 | +0.14 | 0.799 | 1650.29 | -0.768 | 4012 | 778.0 | 5048.92 | 290 | 20 (19/1) |
-| `option_a_conservative` | `DEV_65PCT` | +3524.33 | -4791.90 | **-1267.56** | -880.55 | 390.49 | -3.48 | 0.736 | 1332.60 | -0.951 | 2883 | 834.0 | 3531.22 | 226 | 15 (14/1) |
-| `option_a_conservative` | `BLIND_OOS_35PCT` | +1384.84 | -1782.31 | **-397.47** | -249.16 | 144.21 | +4.10 | 0.777 | 764.35 | -0.520 | 1049 | 538.6 | 1384.84 | 62 | 6 (6/0) |
-| `historical_fixed_1500` | `FULL_355D` | +11079.49 | -34017.03 | **-22937.54** | -13169.27 | 9794.92 | -26.65 | 0.367 | 22959.44 | -0.999 | 10228 | 52.7 | 11079.49 | 193 | 99 (99/0) |
-| `historical_fixed_1500` | `DEV_65PCT` | +8518.13 | -26276.45 | **-17758.32** | -10020.01 | 7778.81 | -40.50 | 0.376 | 19298.64 | -0.920 | 7801 | 54.5 | 8518.13 | 145 | 75 (75/0) |
-| `historical_fixed_1500` | `BLIND_OOS_35PCT` | +2364.66 | -7517.04 | **-5152.37** | -3338.62 | 1818.06 | -4.30 | 0.317 | 5450.25 | -0.945 | 2233 | 46.9 | 2364.66 | 47 | 23 (23/0) |
-
-### BINGX_VST (28 bps)
-*Benchmark `DynDCA v3 P4`:* Total Net PnL `-346.6` | PF `0.98` | MaxDD `2488.3`
-
-| Config | Window | Realized Cycles PnL | Crisis/End Unwind | Total Net PnL | Gross | Fees | Funding | PF | MaxDD | Calmar | Cycles | Avg Dur (m) | Reserve | Recenters | Crises (DD/L15) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `option_a_baseline` | `FULL_355D` | +3272.28 | -6101.00 | **-2828.73** | -2479.40 | 350.07 | -0.74 | 0.537 | 2981.38 | -0.949 | 2443 | 1189.3 | 3276.97 | 289 | 19 (18/1) |
-| `option_a_baseline` | `DEV_65PCT` | +2318.33 | -4556.75 | **-2238.42** | -1990.22 | 254.90 | -6.70 | 0.509 | 2345.99 | -0.954 | 1743 | 1306.5 | 2323.02 | 226 | 14 (13/1) |
-| `option_a_baseline` | `BLIND_OOS_35PCT` | +872.37 | -1671.75 | **-799.38** | -704.21 | 91.26 | +3.91 | 0.522 | 992.47 | -0.805 | 639 | 898.0 | 872.37 | 59 | 5 (5/0) |
-| `option_a_conservative` | `FULL_355D` | +2881.89 | -5634.16 | **-2752.27** | -2445.52 | 303.46 | +3.29 | 0.512 | 2942.25 | -0.935 | 2137 | 1468.7 | 2886.58 | 294 | 17 (16/1) |
-| `option_a_conservative` | `DEV_65PCT` | +2015.51 | -4232.20 | **-2216.68** | -1998.33 | 221.18 | -2.82 | 0.477 | 2256.70 | -0.982 | 1532 | 1591.7 | 2020.20 | 230 | 13 (12/1) |
-| `option_a_conservative` | `BLIND_OOS_35PCT` | +858.07 | -1595.54 | **-737.47** | -647.01 | 89.64 | +0.82 | 0.538 | 995.99 | -0.740 | 619 | 917.4 | 858.07 | 60 | 5 (5/0) |
-| `historical_fixed_1500` | `FULL_355D` | +3913.71 | -37473.26 | **-33559.55** | -29174.50 | 4398.43 | -13.37 | 0.131 | 33560.46 | -1.000 | 3623 | 169.1 | 3923.48 | 200 | 94 (94/0) |
-| `historical_fixed_1500` | `DEV_65PCT` | +2860.62 | -29907.17 | **-27046.55** | -23664.35 | 3405.35 | -23.15 | 0.129 | 27794.66 | -0.973 | 2632 | 182.3 | 2870.30 | 151 | 71 (71/0) |
-| `historical_fixed_1500` | `BLIND_OOS_35PCT` | +965.83 | -7182.69 | **-6216.86** | -5345.54 | 883.39 | -12.06 | 0.135 | 6440.05 | -0.965 | 900 | 136.2 | 965.83 | 49 | 22 (22/0) |
-
-## 6. 4-Year Multi-Cycle 1h Audit (`2022–2026` + Real 8h Funding)
+## 3. 4-Year Multi-Cycle 1h Evaluation (`FULL_4Y_TOTAL` & Epochs, 2022–2026)
 
 ### BINGX_MAINNET (1.4 bps)
-| Config | Epoch | Realized Cycles PnL | Crisis/End Unwind | Total Net PnL | Fees | Funding | PF | MaxDD | Cycles | Crises |
+| Config | Epoch | Net PnL | PF | MaxDD | Cycles | Trim (N/Cost) | Crises (AvgLoss) | Immut.Reserve | Fees | Funding |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `option_a_baseline` | `E1_2022_BEAR` | +7974.70 | -9370.63 | **-1395.93** | 704.21 | +2.00 | 0.856 | 2096.34 | 4820 | 29 |
-| `option_a_baseline` | `E2_2023_RECOVERY` | +6420.56 | -8046.09 | **-1625.53** | 721.03 | -43.38 | 0.798 | 2800.54 | 5020 | 24 |
-| `option_a_baseline` | `E3_2024_ETF_HALVING` | +6900.83 | -12690.28 | **-5789.45** | 727.65 | -46.30 | 0.544 | 6609.06 | 4736 | 34 |
-| `option_a_baseline` | `E4_2025_2026_INSTITUTIONAL` | +13049.30 | -18486.59 | **-5437.28** | 1324.25 | -51.32 | 0.706 | 5883.47 | 9186 | 55 |
-| `option_a_baseline` | `FULL_4Y_TOTAL` | +34277.72 | -48297.93 | **-14020.21** | 3462.38 | -137.97 | 0.712 | 14520.63 | 23681 | 142 |
-| `option_a_conservative` | `E1_2022_BEAR` | +6258.58 | -8167.67 | **-1909.09** | 546.41 | +12.52 | 0.766 | 2428.13 | 3894 | 26 |
-| `option_a_conservative` | `E2_2023_RECOVERY` | +5031.30 | -5091.62 | **-60.31** | 540.75 | -45.38 | 0.988 | 1236.04 | 3993 | 20 |
-| `option_a_conservative` | `E3_2024_ETF_HALVING` | +5929.54 | -8192.07 | **-2262.53** | 561.68 | -5.70 | 0.724 | 3245.53 | 4017 | 27 |
-| `option_a_conservative` | `E4_2025_2026_INSTITUTIONAL` | +11237.21 | -15562.41 | **-4325.20** | 1104.71 | -35.02 | 0.722 | 4828.97 | 7942 | 49 |
-| `option_a_conservative` | `FULL_4Y_TOTAL` | +28556.37 | -36588.42 | **-8032.06** | 2748.54 | -70.49 | 0.781 | 8507.90 | 19874 | 122 |
-| `historical_fixed_1500` | `E1_2022_BEAR` | +6013.93 | -22759.60 | **-16745.67** | 2314.86 | +30.66 | 0.284 | 16868.04 | 5558 | 67 |
-| `historical_fixed_1500` | `E2_2023_RECOVERY` | +6484.89 | -19645.51 | **-13160.63** | 2326.34 | -92.41 | 0.348 | 13406.47 | 5950 | 48 |
-| `historical_fixed_1500` | `E3_2024_ETF_HALVING` | +6311.74 | -37693.28 | **-31381.54** | 3378.11 | -217.61 | 0.248 | 33708.16 | 5917 | 67 |
-| `historical_fixed_1500` | `E4_2025_2026_INSTITUTIONAL` | +8555.20 | -121012.81 | **-112457.61** | 14583.98 | -400.47 | 0.117 | 112761.85 | 7888 | 218 |
-| `historical_fixed_1500` | `FULL_4Y_TOTAL` | +27331.15 | -201225.52 | **-173894.37** | 22606.58 | -672.06 | 0.183 | 174230.39 | 25302 | 400 |
+| `C0_OptionA_Baseline` | `E1_2022_BEAR` | **-1395.93** | 0.856 | 2096.3 | 4820 | 0/0.0 | 29 (-318.6) | 7974.7 | 704.2 | +2.0 |
+| `C0_OptionA_Baseline` | `E2_2023_RECOVERY` | **-1625.53** | 0.798 | 2800.5 | 5020 | 0/0.0 | 24 (-331.2) | 6420.8 | 721.0 | -43.4 |
+| `C0_OptionA_Baseline` | `E3_2024_ETF_HALVING` | **-5789.45** | 0.544 | 6609.1 | 4736 | 0/0.0 | 34 (-371.6) | 6909.0 | 727.6 | -46.3 |
+| `C0_OptionA_Baseline` | `E4_2025_2026_INSTITUTIONAL` | **-5437.28** | 0.706 | 5883.5 | 9186 | 0/0.0 | 55 (-335.2) | 13049.3 | 1324.2 | -51.3 |
+| `C0_OptionA_Baseline` | `FULL_4Y_TOTAL` | **-14020.21** | 0.712 | 14520.6 | 23681 | 0/0.0 | 142 (-339.8) | 34288.1 | 3462.4 | -138.0 |
+| `C1_AsymRegime_Cap2` | `E1_2022_BEAR` | **-1353.29** | 0.781 | 1650.5 | 2829 | 0/0.0 | 18 (-336.6) | 4822.0 | 386.8 | -0.1 |
+| `C1_AsymRegime_Cap2` | `E2_2023_RECOVERY` | **-992.66** | 0.782 | 1411.7 | 2539 | 0/0.0 | 12 (-366.6) | 3552.2 | 338.9 | +18.6 |
+| `C1_AsymRegime_Cap2` | `E3_2024_ETF_HALVING` | **-3300.11** | 0.558 | 3715.9 | 2629 | 0/0.0 | 20 (-370.0) | 4159.0 | 368.1 | -41.3 |
+| `C1_AsymRegime_Cap2` | `E4_2025_2026_INSTITUTIONAL` | **-2995.23** | 0.710 | 3296.4 | 4783 | 0/0.0 | 32 (-321.9) | 7344.6 | 651.1 | -21.7 |
+| `C1_AsymRegime_Cap2` | `FULL_4Y_TOTAL` | **-8407.37** | 0.703 | 8734.2 | 12756 | 0/0.0 | 82 (-344.1) | 19884.1 | 1737.9 | -43.0 |
+| `C2_WideGeo_SmallSlot` | `E1_2022_BEAR` | **-259.49** | 0.843 | 521.1 | 986 | 0/0.0 | 5 (-304.7) | 1396.5 | 65.5 | -4.8 |
+| `C2_WideGeo_SmallSlot` | `E2_2023_RECOVERY` | **-417.30** | 0.725 | 620.8 | 1034 | 0/0.0 | 4 (-349.3) | 1100.3 | 69.4 | +11.2 |
+| `C2_WideGeo_SmallSlot` | `E3_2024_ETF_HALVING` | **-796.93** | 0.669 | 1243.4 | 1360 | 0/0.0 | 7 (-320.2) | 1609.8 | 92.0 | -10.7 |
+| `C2_WideGeo_SmallSlot` | `E4_2025_2026_INSTITUTIONAL` | **-81.47** | 0.968 | 467.6 | 2158 | 0/0.0 | 8 (-304.7) | 2494.4 | 138.5 | -10.3 |
+| `C2_WideGeo_SmallSlot` | `FULL_4Y_TOTAL` | **-1420.69** | 0.819 | 1819.5 | 5348 | 0/0.0 | 24 (-318.1) | 6416.2 | 351.9 | -6.3 |
+| `C3_WideGeo_ProfitTrim` | `E1_2022_BEAR` | **-780.17** | 0.650 | 842.4 | 1034 | 56/573.6 | 5 (-304.6) | 868.4 | 74.0 | -5.0 |
+| `C3_WideGeo_ProfitTrim` | `E2_2023_RECOVERY` | **-830.59** | 0.572 | 995.7 | 1045 | 58/441.1 | 4 (-349.2) | 667.0 | 76.0 | +11.2 |
+| `C3_WideGeo_ProfitTrim` | `E3_2024_ETF_HALVING` | **-1287.69** | 0.569 | 1504.5 | 1430 | 68/652.5 | 7 (-311.0) | 1019.2 | 103.2 | -10.3 |
+| `C3_WideGeo_ProfitTrim` | `E4_2025_2026_INSTITUTIONAL` | **-973.27** | 0.720 | 1059.8 | 2182 | 99/979.8 | 8 (-294.7) | 1498.8 | 150.4 | -7.5 |
+| `C3_WideGeo_ProfitTrim` | `FULL_4Y_TOTAL` | **-3714.47** | 0.639 | 3809.0 | 5496 | 269/2612.3 | 24 (-313.2) | 3947.8 | 388.2 | -7.1 |
+| `C4_TrendOnly_BilateralRange` | `E1_2022_BEAR` | **-1004.93** | 0.744 | 1159.2 | 2016 | 88/855.7 | 9 (-319.3) | 2045.3 | 188.8 | -1.6 |
+| `C4_TrendOnly_BilateralRange` | `E2_2023_RECOVERY` | **-1201.27** | 0.648 | 1407.7 | 1774 | 81/653.2 | 8 (-325.4) | 1546.9 | 169.0 | +21.6 |
+| `C4_TrendOnly_BilateralRange` | `E3_2024_ETF_HALVING` | **-2203.02** | 0.549 | 2501.6 | 1906 | 70/787.9 | 11 (-362.5) | 1873.4 | 183.9 | -9.6 |
+| `C4_TrendOnly_BilateralRange` | `E4_2025_2026_INSTITUTIONAL` | **-2541.17** | 0.634 | 2677.1 | 3298 | 134/1306.2 | 17 (-318.3) | 3084.3 | 310.6 | -8.7 |
+| `C4_TrendOnly_BilateralRange` | `FULL_4Y_TOTAL` | **-6715.17** | 0.648 | 6866.4 | 9090 | 385/3688.1 | 46 (-328.9) | 8642.0 | 860.2 | -3.4 |
+| `C5_VST_WideSwing` | `E1_2022_BEAR` | **-651.10** | 0.706 | 724.4 | 563 | 51/532.0 | 5 (-311.5) | 1017.2 | 58.7 | -4.3 |
+| `C5_VST_WideSwing` | `E2_2023_RECOVERY` | **-590.39** | 0.684 | 784.8 | 628 | 51/432.2 | 4 (-338.1) | 831.9 | 64.2 | +14.9 |
+| `C5_VST_WideSwing` | `E3_2024_ETF_HALVING` | **-851.58** | 0.708 | 1175.9 | 878 | 74/719.9 | 7 (-298.6) | 1345.0 | 90.5 | -15.8 |
+| `C5_VST_WideSwing` | `E4_2025_2026_INSTITUTIONAL` | **-814.49** | 0.768 | 873.0 | 1188 | 90/930.6 | 8 (-305.5) | 1753.4 | 116.6 | -10.4 |
+| `C5_VST_WideSwing` | `FULL_4Y_TOTAL` | **-2820.32** | 0.724 | 2886.7 | 3131 | 253/2571.0 | 24 (-311.6) | 4799.7 | 316.1 | -5.2 |
+| `C6_SoftDerisk_SymHedge` | `E1_2022_BEAR` | **-130.76** | 0.831 | 416.0 | 348 | 0/0.0 | 3 (-178.4) | 519.5 | 34.1 | +8.6 |
+| `C6_SoftDerisk_SymHedge` | `E2_2023_RECOVERY` | **-387.62** | 0.684 | 541.8 | 625 | 0/0.0 | 4 (-281.7) | 818.6 | 57.9 | -17.6 |
+| `C6_SoftDerisk_SymHedge` | `E3_2024_ETF_HALVING` | **-682.36** | 0.673 | 1155.8 | 1016 | 0/0.0 | 7 (-270.3) | 1393.9 | 92.6 | -1.0 |
+| `C6_SoftDerisk_SymHedge` | `E4_2025_2026_INSTITUTIONAL` | **-212.88** | 0.904 | 451.9 | 1565 | 0/0.0 | 11 (-197.7) | 2014.8 | 138.5 | -8.3 |
+| `C6_SoftDerisk_SymHedge` | `FULL_4Y_TOTAL` | **-876.00** | 0.854 | 1389.0 | 3759 | 0/0.0 | 27 (-214.8) | 5001.1 | 337.3 | -4.7 |
 
 ### BINGX_VST (28 bps)
-| Config | Epoch | Realized Cycles PnL | Crisis/End Unwind | Total Net PnL | Fees | Funding | PF | MaxDD | Cycles | Crises |
+| Config | Epoch | Net PnL | PF | MaxDD | Cycles | Trim (N/Cost) | Crises (AvgLoss) | Immut.Reserve | Fees | Funding |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `option_a_baseline` | `E1_2022_BEAR` | +6341.51 | -11207.11 | **-4865.60** | 574.99 | +7.79 | 0.566 | 5183.79 | 3706 | 30 |
-| `option_a_baseline` | `E2_2023_RECOVERY` | +4950.96 | -7635.94 | **-2684.98** | 548.89 | -28.32 | 0.649 | 3557.04 | 3683 | 22 |
-| `option_a_baseline` | `E3_2024_ETF_HALVING` | +5677.06 | -12735.11 | **-7058.05** | 593.75 | -22.02 | 0.446 | 7542.02 | 3712 | 33 |
-| `option_a_baseline` | `E4_2025_2026_INSTITUTIONAL` | +9496.81 | -18102.54 | **-8605.73** | 976.57 | -45.78 | 0.525 | 8823.09 | 6401 | 52 |
-| `option_a_baseline` | `FULL_4Y_TOTAL` | +26406.94 | -49402.87 | **-22995.93** | 2681.55 | -87.17 | 0.535 | 23243.79 | 17437 | 137 |
-| `option_a_conservative` | `E1_2022_BEAR` | +5052.57 | -7903.67 | **-2851.10** | 434.64 | +14.17 | 0.639 | 3053.19 | 3021 | 25 |
-| `option_a_conservative` | `E2_2023_RECOVERY` | +3922.20 | -4565.56 | **-643.35** | 399.20 | -43.40 | 0.859 | 1398.71 | 2930 | 16 |
-| `option_a_conservative` | `E3_2024_ETF_HALVING` | +4736.19 | -8241.33 | **-3505.13** | 441.85 | +0.28 | 0.575 | 4120.09 | 3051 | 26 |
-| `option_a_conservative` | `E4_2025_2026_INSTITUTIONAL` | +8114.20 | -14637.62 | **-6523.43** | 784.70 | -37.13 | 0.554 | 6935.14 | 5445 | 45 |
-| `option_a_conservative` | `FULL_4Y_TOTAL` | +21880.37 | -34996.51 | **-13116.13** | 2054.22 | -62.52 | 0.625 | 13512.36 | 14457 | 112 |
-| `historical_fixed_1500` | `E1_2022_BEAR` | +4803.18 | -24553.60 | **-19750.42** | 1955.64 | +43.65 | 0.196 | 19867.99 | 4455 | 65 |
-| `historical_fixed_1500` | `E2_2023_RECOVERY` | +4599.02 | -19237.89 | **-14638.88** | 1768.71 | -124.87 | 0.258 | 14837.33 | 4210 | 47 |
-| `historical_fixed_1500` | `E3_2024_ETF_HALVING` | +4531.15 | -40881.67 | **-36350.52** | 2788.20 | -230.93 | 0.185 | 37811.65 | 4249 | 68 |
-| `historical_fixed_1500` | `E4_2025_2026_INSTITUTIONAL` | +6036.82 | -133889.89 | **-127853.07** | 11900.64 | -408.11 | 0.080 | 128008.94 | 5523 | 215 |
-| `historical_fixed_1500` | `FULL_4Y_TOTAL` | +19998.90 | -218376.44 | **-198377.55** | 18427.43 | -710.79 | 0.129 | 198543.02 | 18479 | 395 |
+| `C0_OptionA_Baseline` | `E1_2022_BEAR` | **-4865.60** | 0.566 | 5183.8 | 3706 | 0/0.0 | 30 (-369.2) | 6341.5 | 575.0 | +7.8 |
+| `C0_OptionA_Baseline` | `E2_2023_RECOVERY` | **-2684.98** | 0.649 | 3557.0 | 3683 | 0/0.0 | 22 (-342.7) | 4951.0 | 548.9 | -28.3 |
+| `C0_OptionA_Baseline` | `E3_2024_ETF_HALVING` | **-7058.05** | 0.446 | 7542.0 | 3712 | 0/0.0 | 33 (-384.1) | 5684.0 | 593.8 | -22.0 |
+| `C0_OptionA_Baseline` | `E4_2025_2026_INSTITUTIONAL` | **-8605.73** | 0.525 | 8823.1 | 6401 | 0/0.0 | 52 (-344.4) | 9496.8 | 976.6 | -45.8 |
+| `C0_OptionA_Baseline` | `FULL_4Y_TOTAL` | **-22995.93** | 0.535 | 23243.8 | 17437 | 0/0.0 | 137 (-359.2) | 26415.2 | 2681.6 | -87.2 |
+| `C1_AsymRegime_Cap2` | `E1_2022_BEAR` | **-2278.31** | 0.634 | 2428.5 | 2299 | 0/0.0 | 18 (-340.3) | 3950.7 | 323.0 | -0.2 |
+| `C1_AsymRegime_Cap2` | `E2_2023_RECOVERY` | **-1825.08** | 0.605 | 2029.7 | 1993 | 0/0.0 | 12 (-372.9) | 2800.8 | 273.1 | +23.7 |
+| `C1_AsymRegime_Cap2` | `E3_2024_ETF_HALVING` | **-4318.28** | 0.432 | 4532.2 | 2025 | 0/0.0 | 20 (-377.1) | 3287.5 | 295.6 | -26.5 |
+| `C1_AsymRegime_Cap2` | `E4_2025_2026_INSTITUTIONAL` | **-5080.99** | 0.519 | 5326.0 | 3567 | 0/0.0 | 32 (-329.1) | 5490.6 | 505.7 | -23.5 |
+| `C1_AsymRegime_Cap2` | `FULL_4Y_TOTAL` | **-13267.24** | 0.540 | 13527.4 | 9875 | 0/0.0 | 82 (-350.5) | 15554.9 | 1393.1 | -26.4 |
+| `C2_WideGeo_SmallSlot` | `E1_2022_BEAR` | **-470.66** | 0.717 | 591.9 | 832 | 0/0.0 | 5 (-307.2) | 1190.8 | 56.2 | -4.4 |
+| `C2_WideGeo_SmallSlot` | `E2_2023_RECOVERY` | **-613.80** | 0.601 | 795.2 | 866 | 0/0.0 | 4 (-353.1) | 922.6 | 59.5 | +11.9 |
+| `C2_WideGeo_SmallSlot` | `E3_2024_ETF_HALVING` | **-1087.65** | 0.558 | 1407.9 | 1172 | 0/0.0 | 7 (-328.1) | 1375.1 | 81.1 | -10.9 |
+| `C2_WideGeo_SmallSlot` | `E4_2025_2026_INSTITUTIONAL` | **-591.53** | 0.772 | 679.4 | 1700 | 0/0.0 | 8 (-306.1) | 2000.4 | 111.0 | -10.6 |
+| `C2_WideGeo_SmallSlot` | `FULL_4Y_TOTAL` | **-2509.21** | 0.680 | 2604.5 | 4392 | 0/0.0 | 24 (-318.4) | 5341.0 | 294.7 | -8.0 |
+| `C3_WideGeo_ProfitTrim` | `E1_2022_BEAR` | **-911.23** | 0.576 | 980.1 | 874 | 49/475.9 | 5 (-309.3) | 741.4 | 63.6 | -4.8 |
+| `C3_WideGeo_ProfitTrim` | `E2_2023_RECOVERY` | **-942.69** | 0.499 | 1111.7 | 881 | 48/363.2 | 4 (-353.0) | 562.3 | 65.3 | +11.7 |
+| `C3_WideGeo_ProfitTrim` | `E3_2024_ETF_HALVING` | **-1325.79** | 0.495 | 1526.4 | 1068 | 54/497.0 | 6 (-328.4) | 781.3 | 79.0 | -17.9 |
+| `C3_WideGeo_ProfitTrim` | `E4_2025_2026_INSTITUTIONAL` | **-1368.26** | 0.596 | 1440.5 | 1700 | 85/794.2 | 8 (-306.5) | 1210.5 | 120.0 | -9.6 |
+| `C3_WideGeo_ProfitTrim` | `FULL_4Y_TOTAL` | **-4473.80** | 0.550 | 4551.7 | 4498 | 232/2178.9 | 24 (-316.3) | 3286.5 | 325.1 | -6.6 |
+| `C4_TrendOnly_BilateralRange` | `E1_2022_BEAR` | **-1481.26** | 0.613 | 1585.5 | 1588 | 67/677.9 | 9 (-327.3) | 1639.0 | 151.6 | -2.2 |
+| `C4_TrendOnly_BilateralRange` | `E2_2023_RECOVERY` | **-1529.19** | 0.542 | 1688.0 | 1450 | 69/535.2 | 8 (-328.1) | 1267.3 | 141.4 | +26.5 |
+| `C4_TrendOnly_BilateralRange` | `E3_2024_ETF_HALVING` | **-2384.67** | 0.484 | 2618.7 | 1578 | 63/662.0 | 11 (-350.4) | 1566.2 | 156.4 | -8.1 |
+| `C4_TrendOnly_BilateralRange` | `E4_2025_2026_INSTITUTIONAL` | **-2945.17** | 0.546 | 3084.9 | 2637 | 121/1060.1 | 17 (-317.9) | 2481.5 | 256.2 | -10.5 |
+| `C4_TrendOnly_BilateralRange` | `FULL_4Y_TOTAL` | **-8246.89** | 0.548 | 8397.3 | 7288 | 329/2991.1 | 46 (-330.4) | 6987.2 | 708.2 | -2.9 |
+| `C5_VST_WideSwing` | `E1_2022_BEAR` | **-824.73** | 0.616 | 897.1 | 471 | 37/440.5 | 5 (-316.0) | 861.3 | 49.3 | -4.3 |
+| `C5_VST_WideSwing` | `E2_2023_RECOVERY` | **-832.90** | 0.560 | 970.3 | 517 | 43/364.2 | 4 (-353.8) | 688.4 | 54.3 | +13.6 |
+| `C5_VST_WideSwing` | `E3_2024_ETF_HALVING` | **-1257.24** | 0.579 | 1477.5 | 736 | 64/594.3 | 7 (-322.1) | 1125.7 | 77.9 | -14.1 |
+| `C5_VST_WideSwing` | `E4_2025_2026_INSTITUTIONAL` | **-988.28** | 0.705 | 1043.0 | 1037 | 87/818.5 | 8 (-299.0) | 1536.8 | 104.1 | -10.0 |
+| `C5_VST_WideSwing` | `FULL_4Y_TOTAL` | **-3759.14** | 0.627 | 3821.0 | 2667 | 222/2200.1 | 24 (-320.5) | 4103.3 | 275.2 | -5.6 |
+| `C6_SoftDerisk_SymHedge` | `E1_2022_BEAR` | **-142.73** | 0.813 | 453.4 | 322 | 0/0.0 | 3 (-182.8) | 504.1 | 31.8 | +2.9 |
+| `C6_SoftDerisk_SymHedge` | `E2_2023_RECOVERY` | **-525.90** | 0.575 | 663.0 | 528 | 0/0.0 | 4 (-283.8) | 691.3 | 50.1 | -17.0 |
+| `C6_SoftDerisk_SymHedge` | `E3_2024_ETF_HALVING` | **-949.89** | 0.568 | 1242.8 | 904 | 0/0.0 | 7 (-286.5) | 1241.2 | 83.3 | -3.4 |
+| `C6_SoftDerisk_SymHedge` | `E4_2025_2026_INSTITUTIONAL` | **-587.11** | 0.732 | 811.2 | 1205 | 0/0.0 | 11 (-194.0) | 1601.3 | 110.4 | -7.9 |
+| `C6_SoftDerisk_SymHedge` | `FULL_4Y_TOTAL` | **-1825.34** | 0.690 | 1911.1 | 2890 | 0/0.0 | 27 (-209.5) | 3902.3 | 268.2 | -9.7 |
 
-## 7. Phase 1 Go/No-Go Gate & Root-Cause Breakdown
+## 4. Phase 1.5 Go/No-Go Gate (Applied STRICTLY to DEV-Selected Winner)
 
-- **Gate Verdict:** **`NO_EDGE_NEEDS_CALIBRATION`**
-- `Option A Baseline (355d 1m Mainnet)`: Net=`-1594.18` (>617? `False`), PF=`0.763` (>=1.20? `False`), MaxDD=`1898.50` (<=1500? `False`), Blind OOS=`-502.72` (>0? `False`)
-- `Option A Conservative (355d 1m Mainnet)`: Net=`-1267.29` (>617? `False`), PF=`0.799` (>=1.20? `False`), MaxDD=`1650.29` (<=1500? `False`), Blind OOS=`-397.47` (>0? `False`)
+- **DEV Ranking:** `C2_WideGeo_SmallSlot > C6_SoftDerisk_SymHedge > C5_VST_WideSwing > C3_WideGeo_ProfitTrim > C4_TrendOnly_BilateralRange > C1_AsymRegime_Cap2 > C0_OptionA_Baseline`
+- **Winner:** `C2_WideGeo_SmallSlot` | **Verdict:** **`NO_EDGE_STOP_PINGPONG_KEEP_DYNDCA_V3`**
 
-### Root-Cause Decomposition (`Option A Baseline, 355d 1m Mainnet`)
-- Cycle realized PnL (gross-maker): **`+5125.41`** across `4030` completed cycles (`Reserve=5132.11`)
-- Crisis / End-of-window unwind cost: **`-6719.59`** across `21` crises (`DD=21`, `L15+ATR=0`)
-- Total Fees Paid: **`545.37`** | Total Funding Paid (+=cost): **`+0.28`**
-- Accounting Identity Check (`total - (gross - fees - funding)`): `0.000000`
+| Gate Check | Passed |
+| :--- | :---: |
+| `zero_lookahead_ok` | `PASS` |
+| `accounting_identity_ok` | `PASS` |
+| `full_355d_pnl_gt_617` | `FAIL` |
+| `full_355d_pf_ge_1_20` | `FAIL` |
+| `full_355d_dd_le_1500` | `PASS` |
+| `blind_oos_pnl_gt_0` | `FAIL` |
+| `blind_oos_pf_ge_1_10` | `FAIL` |
+| `full_4y_pnl_gt_0` | `FAIL` |
+| `full_4y_pf_ge_1_05` | `FAIL` |
