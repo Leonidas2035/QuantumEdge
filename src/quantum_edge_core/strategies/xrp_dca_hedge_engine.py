@@ -7,8 +7,30 @@ import os
 import sqlite3
 import tempfile
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
+
+
+def classify_cme_weekend_window(now_utc: datetime, flatten_lead_min: int = 60) -> str:
+    """Classify UTC timestamp against the 48h CME weekend window (Fri 21:00 -> Sun 21:00 UTC).
+
+    Returns:
+      - ``OPEN_TRADING``: inside ``[Fri 21:00 UTC, Sun (21:00 - flatten_lead_min) UTC)``
+      - ``PRE_MONDAY_FLATTEN``: inside ``[Sun (21:00 - flatten_lead_min) UTC, Sun 21:00 UTC)``
+      - ``WEEKDAY_PAUSED``: outside the CME weekend window
+    """
+    dt = now_utc.astimezone(timezone.utc) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+    minute_of_week = dt.weekday() * 1440 + dt.hour * 60 + dt.minute
+    fri_21 = 4 * 1440 + 21 * 60  # 6900
+    sun_21 = 6 * 1440 + 21 * 60  # 9900
+    lead = max(0, min(1440, int(flatten_lead_min)))
+    flat_start = sun_21 - lead
+    if fri_21 <= minute_of_week < flat_start:
+        return "OPEN_TRADING"
+    if flat_start <= minute_of_week < sun_21:
+        return "PRE_MONDAY_FLATTEN"
+    return "WEEKDAY_PAUSED"
 
 from quantum_edge_core.orchestrator.regime_director import RegimeDirectiveV1
 from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig

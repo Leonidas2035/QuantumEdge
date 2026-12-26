@@ -46,6 +46,8 @@ class DynDCAConfig:
     crisis_consecutive_sl_limit: int = 3
     crisis_atr_shock_bps: float = 350.0
     live_emergency_hedge_enabled: bool = False
+    weekend_only: bool = False
+    weekend_flatten_lead_min: int = 60
 
     def with_v3_preset(self, preset_name: str) -> "DynDCAConfig":
         """Return copy configured with one of the pre-registered DynDCA v3/v3.1 presets."""

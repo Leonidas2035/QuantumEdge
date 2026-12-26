@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,7 @@ from quantum_edge_core.strategies.microstructure_features import (
     compute_ofi_and_cvd_absorption,
     detect_liquidation_sweep_and_oi_drop,
 )
-from quantum_edge_core.strategies.xrp_dca_hedge_engine import BasketState, XrpDcaHedgePlanner
+from quantum_edge_core.strategies.xrp_dca_hedge_engine import BasketState, XrpDcaHedgePlanner, classify_cme_weekend_window
 from quantum_edge_core.strategies.xrp_pingpong.reserve_ledger import ReserveLedger
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,8 @@ class DynDCAService:
         self.total_fees_vst = float(self.planner.state.session_fees_vst or 0.0)
         self.orphan_orders_swept = 0
         self.reconciliations_count = 0
+        self._last_grid_reject_key: str | None = None
+        self._last_grid_reject_ts: float = -math.inf
         self.run_dir = Path(run_dir) if run_dir is not None else self.planner.state_path.parent
         self.reserve_ledger_path = Path(reserve_ledger_path) if reserve_ledger_path is not None else (self.run_dir / "xrp_reserve_ledger.jsonl")
         self.reserve_ledger = reserve_ledger if reserve_ledger is not None else ReserveLedger()
@@ -634,8 +637,8 @@ class DynDCAService:
             self.router.submit,
             dec,
             price=tick.price,
-            positions=tick.positions,
-            orders=tick.orders,
+            positions=self._symbol_positions(tick.positions),
+            orders=self._symbol_open_orders(tick.orders),
             immediate_or_cancel=False,
             protective_close=True,
         )
@@ -756,8 +759,137 @@ class DynDCAService:
                 reg = "TREND_DOWN"
         return reg, round(max(atr_bps, 5.0), 2)
 
-    async def _ensure_v3_protective_sl(self, tick: MarketTick) -> bool:
-        """Atomically resize/attach STOP_MARKET SL (create-first, cancel-second, NO reduceOnly)."""
+    def _symbol_positions(self, positions: list[dict]) -> list[dict]:
+        """Strictly isolate XRPUSDT positions — NEVER leak BNB/LINK/AAVE margin into XRP budget."""
+        sym = self.config.symbol.upper()
+        out: list[dict] = []
+        for p in positions:
+            raw_sym = str(p.get("symbol") or "").upper().split(":")[0].replace("/", "").replace("-", "")
+            if raw_sym == sym:
+                out.append(p)
+        return out
+
+    @staticmethod
+    def _is_closing_or_stop_order(order: dict) -> bool:
+        """True for reduceOnly, STOP/TAKE_PROFIT, and BingX Hedge-Mode closing LIMIT orders."""
+        if str(order.get("reduceOnly")).lower() == "true":
+            return True
+        raw_t = str(order.get("rawType") or order.get("type") or "").upper()
+        if "STOP" in raw_t or "TAKE" in raw_t:
+            return True
+        side = str(order.get("side") or "").lower()
+        ps = str(order.get("positionSide") or "").upper()
+        if (side == "sell" and ps == "LONG") or (side == "buy" and ps == "SHORT"):
+            return True
+        return False
+
+    @staticmethod
+    def _order_trigger_price(order: dict) -> float:
+        info = order.get("info") if isinstance(order.get("info"), dict) else {}
+        for cand in (order.get("stopPrice"), order.get("triggerPrice"), info.get("stopPrice"), info.get("triggerPrice"), order.get("price")):
+            if cand is not None:
+                try:
+                    val = float(cand)
+                    if math.isfinite(val) and val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+        return 0.0
+
+    def _find_matching_v3_stop_orders(self, open_orders: list[dict], symbol: str, position_side: str) -> list[dict]:
+        """Find ALL open STOP_MARKET/STOP protective orders for `(symbol, position_side)`, including null clientOrderId."""
+        sym_u = str(symbol).upper().split(":")[0].replace("/", "").replace("-", "")
+        side_u = str(position_side).upper()
+        found: list[dict] = []
+        for o in open_orders:
+            raw_sym = str(o.get("symbol") or "").upper().split(":")[0].replace("/", "").replace("-", "")
+            if raw_sym != sym_u:
+                continue
+            raw_t = str(o.get("rawType") or o.get("type") or "").upper()
+            if "STOP" not in raw_t or "TAKE" in raw_t:
+                continue
+            ps = str(o.get("positionSide") or "").upper()
+            if ps and ps != side_u:
+                continue
+            found.append(o)
+        return found
+
+    async def _deduplicate_v3_stop_orders(
+        self,
+        open_orders: list[dict],
+        *,
+        side: str,
+        target_qty: float,
+        target_sl: float,
+        tick_size: float,
+    ) -> dict | None:
+        """Keep at most ONE best STOP_MARKET for `(symbol, side)` and cancel any extra duplicate stops."""
+        matches = self._find_matching_v3_stop_orders(open_orders, self.config.symbol, side)
+        if not matches:
+            return None
+        if len(matches) == 1:
+            return matches[0]
+        # Rank: exact live qty first, closest target SL second, non-null clientOrderId third
+        def _rank(o: dict) -> tuple[float, float, int]:
+            qty_err = abs(float(o.get("amount") or o.get("contracts") or 0.0) - float(target_qty))
+            px_err = abs(self._order_trigger_price(o) - float(target_sl)) if target_sl > 0 else 0.0
+            has_coid = 0 if (o.get("clientOrderId") or o.get("client_id")) else 1
+            return (qty_err, px_err, has_coid)
+
+        matches_sorted = sorted(matches, key=_rank)
+        keeper = matches_sorted[0]
+        for dup in matches_sorted[1:]:
+            logger.warning(
+                "Sweeping duplicate XRPUSDT STOP_MARKET id=%s (keeping id=%s) side=%s",
+                dup.get("id"), keeper.get("id"), side,
+            )
+            if await self._cancel_exchange_order_raw(dup):
+                self.orphan_orders_swept += 1
+        return keeper
+
+    def compute_xrp_scoped_margin(self, tick: MarketTick) -> tuple[float, float, float]:
+        """Return `(xrp_pos_margin_vst, xrp_pending_entry_margin_vst, xrp_adverse_upnl_vst)` strictly for XRPUSDT."""
+        state = self.planner.state
+        sym_pos = self._symbol_positions(tick.positions)
+        if sym_pos:
+            pos_margin = 0.0
+            upnl_sum = 0.0
+            for p in sym_pos:
+                im = p.get("initialMargin") or p.get("margin")
+                if im is not None:
+                    try:
+                        pos_margin += max(0.0, float(im))
+                    except (TypeError, ValueError):
+                        pos_margin += float(p.get("contracts") or 0.0) * float(p.get("entry_price") or tick.price) / max(self.config.leverage, 1)
+                else:
+                    pos_margin += float(p.get("contracts") or 0.0) * float(p.get("entry_price") or tick.price) / max(self.config.leverage, 1)
+                upnl_sum += float(p.get("unrealized_pnl") or 0.0)
+        else:
+            pos_margin = float(state.basket_margin_used + state.hedge_margin_used)
+            upnl_sum = 0.0
+
+        pending_margin = 0.0
+        for o in self._symbol_open_orders(tick.orders):
+            if self._is_closing_or_stop_order(o):
+                continue
+            amt = float(o.get("amount") or 0.0) - float(o.get("filled") or 0.0)
+            px = float(o.get("price") or tick.price)
+            if amt > 0 and px > 0:
+                pending_margin += (amt * px) / max(self.config.leverage, 1)
+
+        adverse_upnl = abs(min(0.0, upnl_sum))
+        return pos_margin, pending_margin, adverse_upnl
+
+    def _log_grid_reject_rate_limited(self, level: int, error: str | None) -> None:
+        key = f"L{level}:{error}"
+        now_m = time.monotonic()
+        if key != self._last_grid_reject_key or (now_m - self._last_grid_reject_ts) >= 60.0:
+            logger.warning("V3 resting grid L%s rejected: %s", level, error)
+            self._last_grid_reject_key = key
+            self._last_grid_reject_ts = now_m
+
+    async def _ensure_v3_protective_sl(self, tick: MarketTick, *, refresh_orders: bool = False) -> bool:
+        """Strictly single protective STOP_MARKET per side: adopt matching exchange SL, deduplicate extras, replace cleanly."""
         state = self.planner.state
         if not state.basket_side or state.basket_qty <= 0 or state.basket_avg_entry <= 0:
             return False
@@ -772,10 +904,55 @@ class DynDCAService:
         sl_px = round(math.floor(raw_sl / tick_size) * tick_size, 8) if side == "LONG" else round(math.ceil(raw_sl / tick_size) * tick_size, 8)
         if sl_px <= 0:
             return False
-        qty_same = abs(qty - float(state.v3_sl_qty or 0.0)) < self.amount_step
-        px_same = abs(sl_px - float(state.v3_sl_price or 0.0)) < (self.config.tp_reprice_min_ticks * tick_size)
-        if state.v3_sl_order_id and qty_same and px_same:
-            return False
+
+        open_orders = tick.orders
+        if refresh_orders and callable(getattr(self.executor.exchange_client, "fetch_open_orders", None)):
+            try:
+                fetched = await asyncio.to_thread(self.executor.exchange_client.fetch_open_orders, "XRP/USDT:USDT")
+                if isinstance(fetched, list):
+                    open_orders = fetched
+            except Exception as exc:
+                logger.warning("Fresh open_orders fetch before V3 SL sync failed: %s", exc)
+
+        # Deduplicate any pre-existing multiple STOP_MARKET orders for (XRPUSDT, side) first
+        keeper = await self._deduplicate_v3_stop_orders(
+            open_orders, side=side, target_qty=qty, target_sl=sl_px, tick_size=tick_size
+        )
+        if keeper is not None:
+            k_qty = float(keeper.get("amount") or keeper.get("contracts") or 0.0)
+            k_px = self._order_trigger_price(keeper)
+            k_id = str(keeper.get("id") or "")
+            k_coid = keeper.get("clientOrderId") or keeper.get("client_id")
+            qty_ok = abs(k_qty - qty) <= max(self.amount_step, 1e-6)
+            px_ok = k_px > 0 and abs(k_px - sl_px) <= (2.0 * tick_size + 1e-9)
+            if qty_ok and px_ok:
+                changed = (
+                    state.v3_sl_order_id != k_id
+                    or abs(float(state.v3_sl_qty or 0.0) - k_qty) > 1e-6
+                    or abs(float(state.v3_sl_price or 0.0) - k_px) > 1e-9
+                )
+                state.v3_sl_order_id = k_id or state.v3_sl_order_id
+                state.v3_sl_client_id = str(k_coid) if k_coid else state.v3_sl_client_id
+                state.v3_sl_qty = k_qty
+                state.v3_sl_price = k_px
+                if changed:
+                    self.planner.save_state()
+                return False
+
+            # SL qty or trigger price must change -> cancel ALL existing XRPUSDT stops FIRST (no duplicate left!)
+            for old_stop in self._find_matching_v3_stop_orders(open_orders, self.config.symbol, side):
+                if await self._cancel_exchange_order_raw(old_stop):
+                    self.orphan_orders_swept += 1
+            open_orders = [
+                o for o in open_orders
+                if o not in self._find_matching_v3_stop_orders(open_orders, self.config.symbol, side)
+            ]
+        else:
+            qty_same = abs(qty - float(state.v3_sl_qty or 0.0)) < self.amount_step
+            px_same = abs(sl_px - float(state.v3_sl_price or 0.0)) < (self.config.tp_reprice_min_ticks * tick_size)
+            if state.v3_sl_order_id and qty_same and px_same:
+                return False
+
         self.watcher.register_planned_sl(self.config.symbol, side, sl_px)
         res = await asyncio.to_thread(
             self.watcher.sync_ladder_sl_create_first_cancel_second,
@@ -783,7 +960,7 @@ class DynDCAService:
             side=side,
             live_qty=qty,
             mark_price=tick.price,
-            open_orders=tick.orders,
+            open_orders=open_orders,
         )
         sl_res = res.get("sl_result") or {}
         new_id = sl_res.get("new_order_id") or sl_res.get("id")
@@ -837,8 +1014,8 @@ class DynDCAService:
             self.router.submit,
             dec,
             price=tick.price,
-            positions=tick.positions,
-            orders=tick.orders,
+            positions=self._symbol_positions(tick.positions),
+            orders=self._symbol_open_orders(tick.orders),
             immediate_or_cancel=False,
             protective_close=True,
         )
@@ -872,8 +1049,9 @@ class DynDCAService:
             step_bps=step_bps,
         )
         placed = 0
-        working_orders = list(tick.orders)
-        working_positions = list(tick.positions)
+        # Strictly XRPUSDT-scoped positions & entry orders (NEVER leak BNB/LINK/AAVE margin or closing TP!)
+        working_orders = [o for o in self._symbol_open_orders(tick.orders) if not self._is_closing_or_stop_order(o)]
+        working_positions = list(self._symbol_positions(tick.positions))
         if not any(
             str(p.get("symbol") or "").upper() == self.config.symbol
             and str(p.get("positionSide") or p.get("side") or "").upper() == state.basket_side
@@ -949,7 +1127,7 @@ class DynDCAService:
                 self.planner.save_state()
                 placed += 1
             else:
-                logger.warning("V3 resting grid L%s rejected: %s", level_plan["level"], result.error)
+                self._log_grid_reject_rate_limited(int(level_plan["level"]), result.error)
                 break
         return placed
 
@@ -1130,10 +1308,10 @@ class DynDCAService:
             summary["status"] = "PARTIAL_OR_SIGKILL_RECOVERED"
             self.actions.append("PARTIAL_OR_SIGKILL_RECOVERED")
 
-        # Always verify protective reduceOnly SL & TP match exact live_qty
+        # Always deduplicate & verify protective SL matches exact live_qty (XRPUSDT only!)
         if self.config.enable_v3_regime_mirror:
             await self._ensure_v3_resting_tp_order(tick)
-            await self._ensure_v3_protective_sl(tick)
+            await self._ensure_v3_protective_sl(tick, refresh_orders=False)
         return summary
 
     def _write_crisis_handover_artifact(self, *, tick: MarketTick, reason: str, pair_pnl_vst: float) -> Path:
@@ -1298,6 +1476,23 @@ class DynDCAService:
         self.last_features = {"v3_regime": regime, "atr_15m_bps": atr_15m_bps, "v3_step_bps": step_bps, "btc_4h_bps": tick.btc_4h_bps}
 
         self.watcher.touch_feed_heartbeat()
+        # Opt-in --weekend-only CME window gate (Fri 21:00 UTC -> Sun 21:00 UTC, flatten lead before open)
+        if getattr(self.config, "weekend_only", False):
+            wk_state = classify_cme_weekend_window(
+                datetime.now(timezone.utc),
+                flatten_lead_min=int(getattr(self.config, "weekend_flatten_lead_min", 60)),
+            )
+            if wk_state == "PRE_MONDAY_FLATTEN":
+                if self.planner.state.basket_side or self._positions(tick) or self._symbol_open_orders(tick.orders):
+                    await self.close_all_and_flatten(tick)
+                    self.actions.append("WEEKEND_PRE_MONDAY_FLATTEN")
+                    return "WEEKEND_PRE_MONDAY_FLATTEN"
+                self.actions.append("WEEKEND_PRE_MONDAY_PAUSED")
+                return "WEEKEND_PRE_MONDAY_PAUSED"
+            if wk_state == "WEEKDAY_PAUSED" and not self.planner.state.basket_side and not self._positions(tick):
+                self.actions.append("WEEKEND_WEEKDAY_PAUSED")
+                return "WEEKEND_WEEKDAY_PAUSED"
+
         pending_action = (self.planner.state.pending or {}).get("action")
         if await self._reconcile_pending(freeze_entries=False):
             if pending_action in ("OPEN_BASKET", "ADD_DCA") and self.planner.state.basket_side:
@@ -1338,12 +1533,11 @@ class DynDCAService:
 
         # Active open cycle: NEVER freeze L2-L3 on VOL_SHOCK or Hurst! Maintain L2-L3, PostOnly TP & atomic SL
         if state.basket_side and state.basket_qty > 0:
-            open_upnl = sum(float(p.get("unrealized_pnl") or 0.0) for p in positions.values())
-            pending_m = sum(float(g.get("margin_vst") or 0.0) for g in state.resting_grid_orders)
+            xrp_pos_m, xrp_pend_m, xrp_adv_upnl = self.compute_xrp_scoped_margin(tick)
             ok_bud, _ = self.planner.check_pair_budget_cap(
-                used_margin_vst=state.basket_margin_used + state.hedge_margin_used,
-                pending_order_margin_vst=pending_m,
-                unrealized_pnl_vst=open_upnl,
+                used_margin_vst=xrp_pos_m,
+                pending_order_margin_vst=xrp_pend_m,
+                unrealized_pnl_vst=-xrp_adv_upnl,
             )
             if ok_bud:
                 await self._ensure_v3_resting_grid_orders(tick, step_bps)
@@ -1395,11 +1589,11 @@ class DynDCAService:
         price = tick.ask if buy else tick.bid
         valuation = max(price, tick.ask)
         quantity = math.floor(min(proposal.qty, proposal.margin_vst * self.config.leverage / valuation) / self.amount_step) * self.amount_step
-        open_upnl = sum(float(p.get("unrealized_pnl") or 0.0) for p in positions.values())
+        xrp_pos_m, xrp_pend_m, xrp_adv_upnl = self.compute_xrp_scoped_margin(tick)
         bud_ok, bud_reason = self.planner.check_pair_budget_cap(
-            used_margin_vst=state.basket_margin_used + state.hedge_margin_used,
-            pending_order_margin_vst=sum(float(g.get("margin_vst") or 0.0) for g in state.resting_grid_orders),
-            unrealized_pnl_vst=open_upnl,
+            used_margin_vst=xrp_pos_m,
+            pending_order_margin_vst=xrp_pend_m,
+            unrealized_pnl_vst=-xrp_adv_upnl,
             additional_margin_vst=proposal.margin_vst,
         )
         if not bud_ok:
@@ -1425,15 +1619,18 @@ class DynDCAService:
         client_id = self.executor.ledger.make_client_order_id(dec.decision_id, dec.symbol, dec.action)
         state.pending = dict(client_id=client_id, action="OPEN_BASKET", side=side, funding=tick.funding_rate, submitted_at=time.time())
         self.planner.save_state()
+        xrp_orders_open = [o for o in self._symbol_open_orders(tick.orders) if not self._is_closing_or_stop_order(o)]
         result = await asyncio.to_thread(
-            self.router.submit, dec, price=price, positions=tick.positions, orders=tick.orders,
+            self.router.submit, dec, price=price,
+            positions=self._symbol_positions(tick.positions),
+            orders=xrp_orders_open,
             immediate_or_cancel=True,
         )
         if result.status == "FILLED" and result.filled_qty > 0 and result.avg_price:
             self._apply_fill(result.filled_qty, result.avg_price)
             await self._ensure_v3_resting_grid_orders(tick, step_bps)
             await self._ensure_v3_resting_tp_order(tick)
-            await self._ensure_v3_protective_sl(tick)
+            await self._ensure_v3_protective_sl(tick, refresh_orders=True)
         elif result.status == "REJECTED":
             state.pending = None
             self.planner.save_state()

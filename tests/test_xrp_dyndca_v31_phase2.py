@@ -300,3 +300,168 @@ def test_session_report_exit_flatten_pnl_and_rle(tmp_path: Path) -> None:
     assert "**Live Emergency Hedge Enabled:** `False`" in md
     svc.planner.close()
     svc.fsm.close()
+
+
+def test_no_duplicate_stop_market_adopts_exchange_attached_sl(tmp_path: Path) -> None:
+    cfg = _make_cfg(leverage=10, base_margin_vst=120.0)
+    ex = _MockExchange()
+    director = RegimeDirector(_MockTransport(), interval_sec=900)
+    svc = build_service(cfg, tmp_path, ex, director)
+    svc.planner.state.basket_side = "LONG"
+    svc.planner.state.basket_qty = 1488.0
+    svc.planner.state.basket_avg_entry = 0.8061
+    svc.planner.state.dca_levels_filled = 1
+    svc.planner.save_state()
+
+    # Exact target SL for 420 bps below 0.8061 -> ~0.7722
+    attached_sl = {
+        "id": "2136947286868582400",
+        "symbol": "XRPUSDT",
+        "type": "STOP_MARKET",
+        "rawType": "STOP_MARKET",
+        "side": "sell",
+        "positionSide": "LONG",
+        "reduceOnly": True,
+        "amount": 1488.0,
+        "triggerPrice": 0.7722,
+        "clientOrderId": None,
+    }
+    ex.positions = [{"symbol": "XRPUSDT", "positionSide": "LONG", "contracts": 1488.0, "entry_price": 0.8061, "unrealized_pnl": 0.0, "leverage": 10}]
+    ex.open_orders = [attached_sl]
+
+    placed_new = asyncio.run(svc._ensure_v3_protective_sl(ex.tick(0.8061), refresh_orders=True))
+    assert placed_new is False
+    assert svc.planner.state.v3_sl_order_id == "2136947286868582400"
+    assert svc.planner.state.v3_sl_qty == 1488.0
+    assert len(ex.created_orders) == 0
+    assert len(ex.open_orders) == 1
+    svc.planner.close()
+    svc.fsm.close()
+
+
+def test_duplicate_stop_market_sweep_keeps_one_and_preserves_bnb(tmp_path: Path) -> None:
+    cfg = _make_cfg(leverage=10, base_margin_vst=120.0)
+    ex = _MockExchange()
+    director = RegimeDirector(_MockTransport(), interval_sec=900)
+    svc = build_service(cfg, tmp_path, ex, director)
+    svc.planner.state.basket_side = "LONG"
+    svc.planner.state.basket_qty = 1488.0
+    svc.planner.state.basket_avg_entry = 0.8061
+    svc.planner.state.dca_levels_filled = 1
+    svc.planner.save_state()
+
+    ex.positions = [{"symbol": "XRPUSDT", "positionSide": "LONG", "contracts": 1488.0, "entry_price": 0.8061, "unrealized_pnl": 0.0, "leverage": 10}]
+    ex.open_orders = [
+        {"id": "2136947286868582400", "symbol": "XRPUSDT", "rawType": "STOP_MARKET", "type": "STOP_MARKET", "side": "sell", "positionSide": "LONG", "reduceOnly": True, "amount": 1488.0, "triggerPrice": 0.7722, "clientOrderId": None},
+        {"id": "2136947290479878144", "symbol": "XRPUSDT", "rawType": "STOP_MARKET", "type": "STOP_MARKET", "side": "sell", "positionSide": "LONG", "reduceOnly": True, "amount": 1488.0, "triggerPrice": 0.7722, "clientOrderId": "qe-be-xrpusdt-lad-1798322911"},
+        {"id": "bnb-sl-999", "symbol": "BNBUSDT", "rawType": "STOP_MARKET", "type": "STOP_MARKET", "side": "sell", "positionSide": "LONG", "reduceOnly": True, "amount": 2.0, "triggerPrice": 580.0, "clientOrderId": "qe-bnb-sl"},
+    ]
+
+    asyncio.run(svc.reconcile_on_startup_and_tick(ex.tick(0.8061), startup=False))
+    xrp_stops = [o for o in ex.open_orders if o["symbol"] == "XRPUSDT" and "STOP" in str(o["rawType"]).upper()]
+    assert len(xrp_stops) == 1
+    assert xrp_stops[0]["id"] == "2136947290479878144"  # prefers order with clientOrderId on tie
+    assert "2136947286868582400" in ex.cancelled_ids
+    assert "bnb-sl-999" not in ex.cancelled_ids
+    assert svc.orphan_orders_swept >= 1
+    svc.planner.close()
+    svc.fsm.close()
+
+
+def test_foreign_margin_isolation_allows_l3_and_blocks_xrp_over_1000(tmp_path: Path) -> None:
+    from quantum_edge_core.contracts.lean import TradeDecision
+
+    cfg = _make_cfg(capital_budget_vst=1000.0, leverage=10, base_margin_vst=120.0)
+    ex = _MockExchange()
+    director = RegimeDirector(_MockTransport(), interval_sec=900)
+    svc = build_service(cfg, tmp_path, ex, director)
+    # Seed L1 genuinely through LeanExecutor / FSM
+    l1_dec = TradeDecision(
+        decision_id="xrp-l1-seed", symbol="XRPUSDT", action="OPEN_LONG", order_type="MARKET",
+        entry_price=None, qty=1488.0, margin_vst=120.0, leverage=10, reason="V3_MIRROR_RANGE_CHOP", sl_price=0.7722,
+    )
+    r1 = svc.router.submit(l1_dec, price=0.8061, positions=[], orders=[], immediate_or_cancel=True)
+    assert r1.status == "FILLED"
+    svc.planner.state.basket_side = "LONG"
+    svc.planner.state.basket_qty = 1488.0
+    svc.planner.state.basket_avg_entry = 0.8061
+    svc.planner.state.basket_margin_used = 120.0
+    svc.planner.state.dca_levels_filled = 1
+    svc.planner.state.resting_grid_orders = [
+        {"level": 2, "side": "LONG", "client_id": "xrp-l2", "order_id": "oid-l2", "price": 0.7990, "qty": 1877.0, "margin_vst": 150.0}
+    ]
+    svc.planner.save_state()
+
+    # Heavy foreign margin on same VST account (>2,100 VST across AAVE/BNB/LINK!) + closing TP & SL on XRPUSDT
+    ex.positions = [
+        {"symbol": "AAVEUSDT", "positionSide": "LONG", "contracts": 30.0, "entry_price": 218.0, "initialMargin": 654.0, "unrealized_pnl": -12.0, "leverage": 10},
+        {"symbol": "BNBUSDT", "positionSide": "LONG", "contracts": 12.0, "entry_price": 616.0, "initialMargin": 740.0, "unrealized_pnl": -5.0, "leverage": 10},
+        {"symbol": "LINKUSDT", "positionSide": "SHORT", "contracts": 500.0, "entry_price": 14.74, "initialMargin": 737.0, "unrealized_pnl": 0.0, "leverage": 10},
+        {"symbol": "XRPUSDT", "positionSide": "LONG", "contracts": 1488.0, "entry_price": 0.8061, "initialMargin": 120.0, "unrealized_pnl": -5.8, "leverage": 10},
+    ]
+    ex.open_orders = [
+        {"id": "oid-l2", "symbol": "XRPUSDT", "positionSide": "LONG", "side": "buy", "type": "LIMIT", "rawType": "LIMIT", "reduceOnly": False, "amount": 1877.0, "price": 0.7990},
+        {"id": "oid-tp", "symbol": "XRPUSDT", "positionSide": "LONG", "side": "sell", "type": "LIMIT", "rawType": "LIMIT", "reduceOnly": False, "amount": 1488.0, "price": 0.8166},
+        {"id": "oid-sl", "symbol": "XRPUSDT", "positionSide": "LONG", "side": "sell", "type": "STOP_MARKET", "rawType": "STOP_MARKET", "reduceOnly": True, "amount": 1488.0, "price": 0.7722},
+    ]
+    tick = ex.tick(0.8022)
+    pos_m, pend_m, adv_u = svc.compute_xrp_scoped_margin(tick)
+    assert pos_m == pytest.approx(120.0, abs=0.5)
+    assert pend_m == pytest.approx(150.0, abs=1.0)  # excludes closing TP & SL!
+    assert adv_u == pytest.approx(5.8, abs=0.1)
+    ok_l3, _ = svc.planner.check_pair_budget_cap(
+        used_margin_vst=pos_m, pending_order_margin_vst=pend_m, unrealized_pnl_vst=-adv_u, additional_margin_vst=180.0
+    )
+    assert ok_l3 is True
+
+    # L3 actually passes through LeanExecutor without foreign-symbol CAPITAL_BUDGET_EXCEEDED!
+    placed = asyncio.run(svc._ensure_v3_resting_grid_orders(tick, 60.0))
+    assert placed == 1
+    assert any(int(g["level"]) == 3 for g in svc.planner.state.resting_grid_orders)
+
+    # Pushing XRP itself > 1,000 VST MUST still be blocked deterministically
+    bad_xrp, bad_reason = svc.planner.check_pair_budget_cap(
+        used_margin_vst=pos_m, pending_order_margin_vst=pend_m, unrealized_pnl_vst=-adv_u, additional_margin_vst=800.0
+    )
+    assert bad_xrp is False and "PAIR_BUDGET_CAP_EXCEEDED" in bad_reason
+    svc.planner.close()
+    svc.fsm.close()
+
+
+def test_weekend_only_cme_window_and_pre_monday_flatten(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+    from quantum_edge_core.strategies.xrp_dca_hedge_engine import classify_cme_weekend_window
+
+    assert classify_cme_weekend_window(datetime(2026, 12, 25, 20, 59, tzinfo=timezone.utc), 60) == "WEEKDAY_PAUSED"
+    assert classify_cme_weekend_window(datetime(2026, 12, 25, 21, 0, tzinfo=timezone.utc), 60) == "OPEN_TRADING"
+    assert classify_cme_weekend_window(datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc), 60) == "OPEN_TRADING"
+    assert classify_cme_weekend_window(datetime(2026, 12, 27, 20, 5, tzinfo=timezone.utc), 60) == "PRE_MONDAY_FLATTEN"
+    assert classify_cme_weekend_window(datetime(2026, 12, 28, 9, 0, tzinfo=timezone.utc), 60) == "WEEKDAY_PAUSED"
+
+    # End-to-end PRE_MONDAY_FLATTEN closes open XRP position + cancels resting grid orders
+    cfg = _make_cfg(weekend_only=True, weekend_flatten_lead_min=60)
+    ex = _MockExchange()
+    director = RegimeDirector(_MockTransport(), interval_sec=900)
+    svc = build_service(cfg, tmp_path, ex, director)
+    svc.planner.state.basket_side = "LONG"
+    svc.planner.state.basket_qty = 1000.0
+    svc.planner.state.basket_avg_entry = 0.8000
+    svc.planner.state.dca_levels_filled = 1
+    svc.planner.state.resting_grid_orders = [{"level": 2, "side": "LONG", "order_id": "wk-g2", "price": 0.79, "qty": 1000.0}]
+    svc.planner.save_state()
+    ex.positions = [{"symbol": "XRPUSDT", "positionSide": "LONG", "contracts": 1000.0, "entry_price": 0.8000, "unrealized_pnl": 2.0, "leverage": 10}]
+    ex.open_orders = [{"id": "wk-g2", "symbol": "XRPUSDT", "positionSide": "LONG", "side": "buy", "type": "LIMIT", "reduceOnly": False, "amount": 1000.0, "price": 0.79}]
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 27, 20, 5, tzinfo=timezone.utc)
+
+    with patch("quantum_edge_core.dyn_dca_bot.main.datetime", _FixedDatetime):
+        act = asyncio.run(svc.step(ex.tick(0.8020)))
+    assert act == "WEEKEND_PRE_MONDAY_FLATTEN"
+    assert svc.planner.state.basket_side is None
+    assert "wk-g2" in ex.cancelled_ids
+    svc.planner.close()
+    svc.fsm.close()

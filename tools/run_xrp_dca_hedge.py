@@ -251,6 +251,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pair-budget-vst", type=float, default=1000.0)
     parser.add_argument("--max-pair-drawdown-vst", type=float, default=300.0)
     parser.add_argument("--reserve-ledger-path", type=Path)
+    parser.add_argument("--weekend-only", action="store_true", help="Opt-in CME weekend-only trading (Fri 21:00 -> Sun 21:00 UTC)")
+    parser.add_argument("--weekend-flatten-lead-min", type=int, default=60, help="Pre-Monday flatten lead time in minutes before Sun 21:00 UTC")
     parser.add_argument("--keep-positions-on-exit", action=argparse.BooleanOptionalAction, default=True)
     return parser
 
@@ -299,6 +301,7 @@ def render_session_report(service: DynDCAService, config: DynDCAConfig, *, netwo
         f"- **Orphan Orders Swept:** `{orphans}`",
         f"- **Reconciliations:** `{recons}`",
         f"- **Crisis Handover Active:** `{bool(state.crisis_frozen)}`",
+        f"- **Weekend-Only Mode:** `{bool(getattr(config, 'weekend_only', False))}` (lead `{int(getattr(config, 'weekend_flatten_lead_min', 60))}m`)",
         f"- **Live Emergency Hedge Enabled:** `{bool(config.live_emergency_hedge_enabled)}`",
         f"- **Open Basket Levels:** `{state.dca_levels_filled}` | **Hedge Active:** `{state.hedge_active}` | **Pending Order:** `{bool(state.pending)}`",
         "",
@@ -340,6 +343,10 @@ async def run(args, path: Path) -> None:
         overrides["capital_budget_vst"] = float(args.pair_budget_vst)
     if getattr(args, "max_pair_drawdown_vst", None) is not None:
         overrides["max_pair_drawdown_vst"] = float(args.max_pair_drawdown_vst)
+    if getattr(args, "weekend_only", False):
+        overrides["weekend_only"] = True
+    if getattr(args, "weekend_flatten_lead_min", None) is not None:
+        overrides["weekend_flatten_lead_min"] = int(args.weekend_flatten_lead_min)
     config = replace(config, **overrides)
     if getattr(args, "v3_preset", None):
         config = config.with_v3_preset(args.v3_preset)
