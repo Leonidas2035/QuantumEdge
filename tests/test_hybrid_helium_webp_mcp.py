@@ -804,3 +804,144 @@ def test_path1_hardening_mainnet_ev_vst_be_real_oi_pnl_and_recon(tmp_path: Path)
     )
     syms_found = {c["symbol"]: c["bias"] for c in dossier["recon_candidates"]}
     assert syms_found == {"BNBUSDT": "LONG", "AAVEUSDT": "SHORT"}
+
+
+def test_path1_final_unblock_dispersion_ev_gate_and_adverse_early_cut(tmp_path: Path) -> None:
+    import asyncio
+    from quantum_edge_core.execution.harness_bridge import HarnessBridge, PaperExchangeClient
+    from quantum_edge_core.execution.lean_executor import LeanExecutor
+    from quantum_edge_core.execution.order_ledger import LockLedgerV1, OrderLedger, OrderThesisFSMStore
+    from quantum_edge_core.execution.position_protection import PositionProtectionWatcher
+    from quantum_edge_core.execution.risk_guard import LeanRiskGuard, RiskConfig
+    from quantum_edge_core.execution.venue_profile import build_venue_profile
+    from tools.benchmark_count_tokens import estimate_gemini_sp_tokens
+    from tools.run_hermes_live_director import evaluate_alarm_trigger_on_snapshot
+
+    # 1) P0_V45 & MCP_TOOLS budgets + prompt rules (zero directional coherence blocker)
+    p0 = build_p0_v45_constitution()
+    assert estimate_gemini_sp_tokens(p0) <= 800
+    assert estimate_gemini_sp_tokens(json.dumps(mcp_server.TOOLS, ensure_ascii=True, separators=(",", ":"))) < 800
+    assert "directional coherence" not in p0.lower()
+    assert "Cross-pair dispersion" in p0
+    assert "ev>=+8bp" in p0
+    assert "POSITION_ADVERSE_REVIEW" in p0
+
+    director = HermesLiveDirectorOrchestrator(
+        hermes_home=tmp_path,
+        director_cli="agy",
+        screener_url="http://127.0.0.1:8081/v1",
+        cloud_startup_delay_sec=0,
+        cloud_candle_tf="30m",
+        cloud_alarm_cooldown_sec=300,
+    )
+    director.journal.ram_dir = tmp_path
+    agy_p = director.build_agy_prompt("CLOUD_STARTUP_KICKOFF", is_fresh_epoch=True)
+    assert "directional coherence" not in agy_p.lower()
+    assert "Cross-Pair Portfolio Dispersion" in agy_p
+
+    # 2) PositionProtectionWatcher -0.50R POSITION_ADVERSE_REVIEW alarm + 300s cooldown + close prune
+    paper = PaperExchangeClient()
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    guard = LeanRiskGuard(RiskConfig(
+        allowed_symbols=["BNBUSDT", "LINKUSDT", "AAVEUSDT"],
+        max_margin_vst=800.0, max_leverage=25, max_notional_per_pair_vst=20_000.0,
+        max_open_positions=3, trading_style="standard",
+    ))
+    executor = LeanExecutor(exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm)
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper, bridge=bridge, allowed_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+        dry_run=True, enable_breakeven_sl=True, adverse_review_r_threshold=-0.50, adverse_review_cooldown_sec=300.0,
+    )
+    watcher.register_planned_sl("LINKUSDT", "LONG", 7.80)  # entry 8.00 -> 1R = 0.20
+    sl_ord = [{"id": "sl-1", "symbol": "LINKUSDT", "type": "STOP_MARKET", "stopPrice": 7.80, "reduceOnly": True, "positionSide": "LONG", "clientOrderId": "qe-sl-1"}]
+
+    # -0.25R (mark=7.95): must NOT emit POSITION_ADVERSE_REVIEW
+    r_small = asyncio.run(watcher.check_once({
+        "open_positions": [{"symbol": "LINKUSDT", "side": "LONG", "positionSide": "LONG", "qty": 100.0, "contracts": 100.0, "entry_price": 8.00, "mark_price": 7.95}],
+        "open_orders": sl_ord,
+    }))
+    assert not any(a.startswith("POSITION_ADVERSE_REVIEW:") for a in r_small["actions"])
+
+    # -0.55R (mark=7.89): emits POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R once
+    r_adv1 = asyncio.run(watcher.check_once({
+        "open_positions": [{"symbol": "LINKUSDT", "side": "LONG", "positionSide": "LONG", "qty": 100.0, "contracts": 100.0, "entry_price": 8.00, "mark_price": 7.89}],
+        "open_orders": sl_ord,
+    }))
+    assert "POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R" in r_adv1["actions"]
+
+    # Immediate repeat within 300s cooldown: suppressed
+    r_adv2 = asyncio.run(watcher.check_once({
+        "open_positions": [{"symbol": "LINKUSDT", "side": "LONG", "positionSide": "LONG", "qty": 100.0, "contracts": 100.0, "entry_price": 8.00, "mark_price": 7.89}],
+        "open_orders": sl_ord,
+    }))
+    assert not any(a.startswith("POSITION_ADVERSE_REVIEW:") for a in r_adv2["actions"])
+
+    # Position closes -> tracker pruned cleanly
+    asyncio.run(watcher.check_once({"open_positions": [], "open_orders": []}))
+    assert "LINKUSDT:LONG" not in watcher._last_adverse_review_ts
+
+    # 3) Director wakes immediately on POSITION_ADVERSE_REVIEW (alarm detector + Phase 3 hard alarm)
+    triggered, trig_reason = evaluate_alarm_trigger_on_snapshot(
+        {
+            "alarms": ["POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R"],
+            "provider_truth": {"open_positions": [], "open_orders": []},
+            "wakeup_schedule": {"wake_in_sec": 300},
+        },
+        baseline_positions={}, baseline_limit_ids=set(), elapsed_sleep_sec=5.0,
+    )
+    assert triggered is True and trig_reason == "POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R"
+
+    director._kickoff_done = True
+    director._last_cloud_utc_ts = _utc_ts(12, 20, 0)
+    director._next_candle_wake_ts = _utc_ts(12, 30, 15)
+    call_adv, r_adv, _ = director.evaluate_3phase_action(
+        elapsed_sec=300.0, now_utc=_utc_ts(12, 20, 30),
+        wake_reason="POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R",
+        snapshot={"provider_truth": {"open_positions": [], "open_orders": []}},
+    )
+    assert call_adv is True and r_adv == "POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R"
+
+    # 4) PolicyBridge accepts cross-pair OPEN_SHORT on LINKUSDT while AAVEUSDT LONG is active + CLOSE_LONG early cut
+    watcher.latest_vst_status = None
+    venue = build_venue_profile("BINGX_VST")
+    server = DaemonPolicyBridgeServer(
+        port=0, token_file=tmp_path / "tok", allowed_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+        bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue, watcher=watcher,
+        mode="external-tui", dry_run=True,
+    )
+    server._bundle = types.SimpleNamespace(
+        snapshot_id="snap-p1",
+        contexts_by_symbol={"LINKUSDT": _sample_ctx(15.0), "AAVEUSDT": _sample_ctx(120.0)},
+        scenarios_by_symbol={}, forecasts_by_symbol={},
+        vst_status={
+            "open_positions": [{"symbol": "AAVEUSDT", "side": "LONG", "positionSide": "LONG", "contracts": 2.0, "entry_price": 120.0, "mark_price": 118.0}],
+            "open_orders": [],
+        },
+    )
+    import time as _t
+    server._snapshot = {"snapshot_id": "snap-p1", "policy_seq_by_symbol": {}}
+    server._published_at = _t.monotonic()
+    server._recent_snapshots.append(("snap-p1", server._published_at))
+    st_s, res_s = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "idempotency_key": "xpair-short-1", "snapshot_id": "snap-p1", "symbol": "LINKUSDT",
+        "payload": {
+            "symbol": "LINKUSDT", "action": "OPEN_SHORT", "order_type": "LIMIT",
+            "entry_price": 15.0, "sl_price": 15.20, "tp_price": 14.60, "confidence": 0.8,
+            "regime_read": "Laggard short", "primary_edge": "S1_VWAP_PULLBACK", "counter_thesis": "Reclaim 15.20",
+        },
+        "rationale": "Cross-pair dispersion short",
+    })
+    assert st_s == 200 and res_s["ok"] is True, res_s
+
+    st_c, res_c = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "idempotency_key": "early-cut-1", "snapshot_id": "snap-p1", "symbol": "AAVEUSDT",
+        "payload": {
+            "symbol": "AAVEUSDT", "action": "CLOSE_LONG", "order_type": "MARKET",
+            "confidence": 0.85, "regime_read": "Broken 5m", "primary_edge": "EARLY_CUT", "counter_thesis": "Bounce",
+        },
+        "rationale": "Early cut on -0.50R adverse review",
+    })
+    assert st_c == 200 and res_c["ok"] is True, res_c

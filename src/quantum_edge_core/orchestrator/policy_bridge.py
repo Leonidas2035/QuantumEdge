@@ -223,7 +223,7 @@ class LocalCpuRiskCritic:
             "(c) LIMIT chases wrong side of mark (entry_vs_mark_bps > +15 for LONG or < -15 for SHORT), OR "
             "(d) direct triple-conflict (HTF + T5M + P4 all oppose the trade) or dominant opposing wall trap.\n"
             "2. DOWNSIZE (size_mult=0.5) if: ev_net is marginal (-5.0 .. +2.0 bps) with spread_bps >= 20.0, OR counter-HTF reversal (BTC trend is INFORMATIONAL context only; counter-trend reversal scalps are allowed when T5M/P4 confirm).\n"
-            "3. APPROVE (size_mult=1.0) ONLY when geometry + spread + at least 2 market pillars support the trade. NEVER VETO due to missing/NA optional fields.\n"
+            "3. APPROVE (size_mult=1.0) ONLY when geometry + spread + at least 2 market pillars support the trade. Note: ev_net ALREADY deducts Mainnet costs—NEVER penalize ev_net >= +8 bps against demo VST spread_bps, NEVER veto cross-pair opposite directions on different symbols, and NEVER VETO due to missing/NA optional fields.\n"
             f"FACTS_JSON: {json.dumps(payload_facts, separators=(',', ':'))}\n"
             f"ORDER: {symbol} {action} {order_type} ({side_dir}) entry={entry_price} mark={eff_mark} (d={eff_evm:+.1f}bps) "
             f"sl={sl_price} ({sl_bps:.1f}bps) tp={tp_price} ({tp_bps:.1f}bps) R:R={eff_rr:.2f} atr15m={atr_15m_bps:.1f}bps{risk_tag}\n"
@@ -259,7 +259,7 @@ class LocalCpuRiskCritic:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": "Strict adversarial JSON risk critic for perpetual futures. VETO if side ev_net<-5bps, spread>30bps, LIMIT chases mark (>+15bps LONG / <-15bps SHORT), or HTF+T5M+P4 triple-conflict. DOWNSIZE (0.5) if ev_net in [-5,+2]bps with spread>=20bps or counter-HTF reversal. APPROVE only when geometry+spread+>=2 pillars align. Never veto solely for NA optional fields. Output JSON only."},
+                {"role": "system", "content": "Strict adversarial JSON risk critic for perpetual futures. VETO if side ev_net<-5bps, spread>30bps, LIMIT chases mark (>+15bps LONG / <-15bps SHORT), or HTF+T5M+P4 triple-conflict. DOWNSIZE (0.5) if ev_net in [-5,+2]bps with spread>=20bps or counter-HTF reversal. APPROVE when geometry+spread+>=2 pillars align. ev_net is Mainnet-real: NEVER reject ev_net>=+8bps vs VST spread, NEVER veto cross-pair opposite directions across different symbols, NEVER veto solely for NA optional fields. Output JSON only."},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.0,
