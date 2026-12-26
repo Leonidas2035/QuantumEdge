@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
+import os
+import tempfile
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from quantum_edge_core.contracts.lean import TradeDecision
 from quantum_edge_core.dyn_dca_bot.execution.order_router import OrderRouter
@@ -23,8 +28,28 @@ from quantum_edge_core.strategies.microstructure_features import (
     detect_liquidation_sweep_and_oi_drop,
 )
 from quantum_edge_core.strategies.xrp_dca_hedge_engine import BasketState, XrpDcaHedgePlanner
+from quantum_edge_core.strategies.xrp_pingpong.reserve_ledger import ReserveLedger
 
 logger = logging.getLogger(__name__)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON via temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".xrp_json_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 @dataclass
@@ -55,7 +80,10 @@ class MarketTick:
 class DynDCAService:
     def __init__(self, planner: XrpDcaHedgePlanner, router: OrderRouter, director: RegimeDirector,
                  watcher: PositionProtectionWatcher, *, reporter: LocalPostTradeReporter | None = None,
-                 tick_size: float = .0001, amount_step: float = 1.0) -> None:
+                 tick_size: float = .0001, amount_step: float = 1.0,
+                 reserve_ledger: ReserveLedger | None = None,
+                 reserve_ledger_path: Path | None = None,
+                 run_dir: Path | None = None) -> None:
         self.planner = planner
         self.config = planner.config
         self.router, self.director, self.watcher, self.reporter = router, director, watcher, reporter
@@ -67,11 +95,85 @@ class DynDCAService:
         self.amount_step = amount_step
         self.actions: deque[str] = deque(maxlen=500)
         self.closed_cycle_pnl = 0.0
+        self.exit_flatten_pnl_vst = 0.0
+        self.exit_flatten_fees_vst = 0.0
+        self.total_fees_vst = float(self.planner.state.session_fees_vst or 0.0)
+        self.orphan_orders_swept = 0
+        self.reconciliations_count = 0
+        self.run_dir = Path(run_dir) if run_dir is not None else self.planner.state_path.parent
+        self.reserve_ledger_path = Path(reserve_ledger_path) if reserve_ledger_path is not None else (self.run_dir / "xrp_reserve_ledger.jsonl")
+        self.reserve_ledger = reserve_ledger if reserve_ledger is not None else ReserveLedger()
         self.last_watch = -math.inf
         self.last_features: dict = {}
         self.last_v3_regime: str = "RANGE_CHOP"
         self.last_v3_atr_15m_bps: float = 35.0
         self.last_v3_step_bps: float = 61.6
+
+    def _record_reserve_close(
+        self,
+        *,
+        cycle_id: int,
+        trade_ids: tuple[str, ...],
+        net_pnl_vst: float,
+        fees_vst: float,
+        funding_vst: float = 0.0,
+    ) -> bool:
+        """Credit 100% of verified positive cycle profit into ReserveLedger (append-only JSONL)."""
+        recorded = self.reserve_ledger.record_cycle_close(
+            cycle_id=int(cycle_id),
+            slot_id=self.config.symbol,
+            trade_ids=trade_ids,
+            realized_net_pnl=f"{float(net_pnl_vst):.8f}",
+            fees_vst=f"{float(fees_vst):.8f}",
+            funding_vst=f"{float(funding_vst):.8f}",
+            ts_ms=int(time.time() * 1000),
+        )
+        if recorded:
+            try:
+                self.reserve_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                rec = self.reserve_ledger.entries[-1]
+                line = json.dumps({
+                    "cycle_id": rec.cycle_id,
+                    "slot_id": rec.slot_id,
+                    "trade_ids": list(rec.trade_ids),
+                    "realized_net_pnl": str(rec.realized_net_pnl),
+                    "fees_vst": str(rec.fees_vst),
+                    "funding_vst": str(rec.funding_vst),
+                    "credited_vst": str(rec.credited_vst),
+                    "reserve_balance_vst": str(self.reserve_ledger.reserve_balance_vst),
+                    "ts_ms": rec.ts_ms,
+                }, sort_keys=True)
+                with self.reserve_ledger_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError as exc:
+                logger.warning("Failed to append reserve ledger JSONL: %s", exc)
+        return recorded
+
+    def _reset_basket_preserving_session(
+        self,
+        *,
+        sl_cooldown_until_ts: float | None = None,
+        add_sl_hit_ts: float | None = None,
+    ) -> None:
+        old = self.planner.state
+        sl_hist = list(old.consecutive_sl_timestamps)
+        if add_sl_hit_ts is not None:
+            cutoff = float(add_sl_hit_ts) - 86_400.0
+            sl_hist = [t for t in sl_hist if t >= cutoff] + [float(add_sl_hit_ts)]
+        self.planner.state = BasketState(
+            sl_cooldown_until_ts=old.sl_cooldown_until_ts if sl_cooldown_until_ts is None else sl_cooldown_until_ts,
+            cycle_id=int(old.cycle_id) + 1,
+            crisis_frozen=old.crisis_frozen,
+            crisis_reason=old.crisis_reason,
+            crisis_triggered_ts=old.crisis_triggered_ts,
+            session_realized_pnl_vst=old.session_realized_pnl_vst,
+            session_fees_vst=old.session_fees_vst,
+            consecutive_sl_timestamps=sl_hist,
+            seen_trade_ids=list(old.seen_trade_ids[-200:]),
+        )
+        self.planner.save_state()
 
     def _positions(self, tick: MarketTick) -> dict[str, dict]:
         return {str(pos.get("positionSide") or pos.get("side")).upper(): pos
@@ -163,13 +265,31 @@ class DynDCAService:
                 if fraction == 1:
                     state.hedge_active, state.hedge_side = False, None
             elif fraction == 1:
-                self.closed_cycle_pnl += state.realized_cycle_pnl_vst
-                cd_until = state.sl_cooldown_until_ts
-                self.planner.state = BasketState(sl_cooldown_until_ts=cd_until)
+                cycle_net = state.realized_cycle_pnl_vst
+                self.closed_cycle_pnl += cycle_net
+                state.session_realized_pnl_vst += cycle_net
+                state.session_fees_vst += fee
+                self.total_fees_vst += fee
+                self._record_reserve_close(
+                    cycle_id=state.cycle_id,
+                    trade_ids=(f"c{state.cycle_id}-{action}-{int(time.time() * 1000)}",),
+                    net_pnl_vst=cycle_net,
+                    fees_vst=state.entry_costs_vst + fee,
+                    funding_vst=fill_funding,
+                )
+                self._reset_basket_preserving_session()
+                if clear_pending:
+                    self.planner.state.pending = None
+                self.planner.save_state()
+                self.actions.append(action)
+                return
             else:
                 state.basket_qty *= 1 - fraction
                 state.basket_margin_used *= 1 - fraction
                 state.entry_costs_vst *= 1 - fraction
+        if action in ("OPEN_BASKET", "ADD_DCA", "OPEN_HEDGE"):
+            state.session_fees_vst += fee
+            self.total_fees_vst += fee
         if clear_pending:
             self.planner.state.pending = None
         self.planner.save_state()
@@ -833,8 +953,275 @@ class DynDCAService:
                 break
         return placed
 
-    async def close_all_and_flatten(self, tick: MarketTick) -> str:
-        """Clean exit to FLAT: cancel all resting grid/TP/SL orders and market-close open XRP position."""
+    def _symbol_open_orders(self, orders: list[dict]) -> list[dict]:
+        """Strictly isolate XRPUSDT open orders — NEVER touch BNB/LINK/AAVE orders."""
+        sym = self.config.symbol.upper()
+        out: list[dict] = []
+        for o in orders:
+            raw_sym = str(o.get("symbol") or "").upper().split(":")[0].replace("/", "").replace("-", "")
+            if raw_sym == sym:
+                out.append(o)
+        return out
+
+    async def _cancel_exchange_order_raw(self, order: dict) -> bool:
+        oid = order.get("id") or order.get("order_id")
+        if not oid:
+            return False
+        cid = order.get("clientOrderId") or order.get("client_id")
+        try:
+            if cid and self.fsm.dca_entry(str(cid)):
+                ok = bool(await asyncio.to_thread(self.executor.cancel_dca_entry, str(cid)))
+                if ok:
+                    return True
+            await asyncio.to_thread(self.executor.exchange_client.cancel_order, str(oid), "XRP/USDT:USDT")
+            return True
+        except Exception as exc:
+            logger.warning("Failed to cancel XRPUSDT order id=%s: %s", oid, exc)
+            return False
+
+    async def reconcile_on_startup_and_tick(self, tick: MarketTick, *, startup: bool = False) -> dict[str, Any]:
+        """Deterministic SIGKILL, partial-fill, exchange-close, and orphan-order reconciler.
+
+        Strictly scoped to XRPUSDT ONLY (never touches BNB/LINK/AAVE).
+        """
+        self.reconciliations_count += 1
+        positions = self._positions(tick)
+        sym_orders = self._symbol_open_orders(tick.orders)
+        state = self.planner.state
+        summary: dict[str, Any] = {
+            "status": "OK",
+            "orphans_swept": 0,
+            "adopted_qty": 0.0,
+            "closed_while_offline": False,
+        }
+
+        # Case 1: Exchange is FLAT for XRPUSDT
+        if not positions:
+            # 1a) Local state thought we were open -> TP or SL hit while process was dead/offline!
+            if state.basket_side and state.basket_qty > 0:
+                closed_side = state.basket_side
+                realized_net = 0.0
+                fees_total = 0.0
+                was_sl = False
+                seen_ids = set(state.seen_trade_ids)
+                new_tids: list[str] = []
+                client = self.executor.exchange_client
+                if callable(getattr(client, "fetch_my_trades", None)):
+                    try:
+                        trades = await asyncio.to_thread(client.fetch_my_trades, "XRP/USDT:USDT", None, 50)
+                        for tr in trades or []:
+                            tid = str(tr.get("id") or "")
+                            if not tid or tid in seen_ids:
+                                continue
+                            seen_ids.add(tid)
+                            new_tids.append(tid)
+                            fee_obj = tr.get("fee") if isinstance(tr.get("fee"), dict) else {}
+                            fee_cost = float(fee_obj.get("cost") or 0.0)
+                            t_qty = float(tr.get("amount") or 0.0)
+                            t_px = float(tr.get("price") or 0.0)
+                            if t_qty > 0 and t_px > 0:
+                                sign = 1.0 if closed_side == "LONG" else -1.0
+                                realized_net += sign * t_qty * (t_px - state.basket_avg_entry) - fee_cost
+                                fees_total += fee_cost
+                    except Exception as exc:
+                        logger.warning("fetch_my_trades failed during offline close reconciliation: %s", exc)
+                # Fallback to fetch_order on tracked TP if trades list unavailable
+                if not new_tids and state.resting_tp_order and state.resting_tp_order.get("order_id"):
+                    try:
+                        ord_row = await asyncio.to_thread(
+                            client.fetch_order, str(state.resting_tp_order["order_id"]), "XRP/USDT:USDT"
+                        )
+                        filled = float(ord_row.get("filled") or 0.0)
+                        avg = float(ord_row.get("average") or 0.0)
+                        if filled > 0 and avg > 0:
+                            sign = 1.0 if closed_side == "LONG" else -1.0
+                            fee_cost = self._cost(filled, avg, tick.funding_rate)
+                            realized_net = sign * filled * (avg - state.basket_avg_entry) - fee_cost - state.entry_costs_vst
+                            fees_total = fee_cost
+                            new_tids.append(f"tp-{ord_row.get('id')}")
+                    except Exception:
+                        pass
+                was_sl = (realized_net < 0.0) if new_tids else bool(self.config.enable_v3_regime_mirror)
+                if new_tids:
+                    dedup_key = tuple(sorted(new_tids))
+                    # Record in ReserveLedger ONLY if positive net PnL (never deduct losses!)
+                    self._record_reserve_close(
+                        cycle_id=state.cycle_id,
+                        trade_ids=dedup_key,
+                        net_pnl_vst=realized_net,
+                        fees_vst=fees_total + state.entry_costs_vst,
+                    )
+                    self.closed_cycle_pnl += realized_net
+                    state.session_realized_pnl_vst += realized_net
+                    state.session_fees_vst += fees_total
+                    self.total_fees_vst += fees_total
+                    state.seen_trade_ids = sorted(seen_ids)[-200:]
+                # Sweep ALL leftover XRPUSDT bracket/grid orders (0 orphans!)
+                for ord_row in sym_orders:
+                    if await self._cancel_exchange_order_raw(ord_row):
+                        summary["orphans_swept"] += 1
+                        self.orphan_orders_swept += 1
+                self.fsm.release_dca_leg(self.config.symbol, closed_side)
+                cd_until = state.sl_cooldown_until_ts
+                sl_ts = None
+                if was_sl:
+                    sl_ts = time.time()
+                    if self.config.enable_v3_regime_mirror and self.config.v3_cooldown_after_sl_minutes > 0:
+                        cd_until = max(cd_until, sl_ts + float(self.config.v3_cooldown_after_sl_minutes) * 60.0)
+                self._reset_basket_preserving_session(sl_cooldown_until_ts=cd_until, add_sl_hit_ts=sl_ts)
+                status_tag = "CLOSED_WHILE_OFFLINE_RECONCILED" if startup else "EXCHANGE_POSITION_CLOSED_RESET"
+                summary["status"] = status_tag
+                summary["closed_while_offline"] = True
+                self.actions.append(status_tag)
+                return summary
+
+            # 1b) Both local and exchange are FLAT -> sweep any orphan XRPUSDT orders (leave other symbols untouched!)
+            if sym_orders:
+                for ord_row in sym_orders:
+                    if await self._cancel_exchange_order_raw(ord_row):
+                        summary["orphans_swept"] += 1
+                        self.orphan_orders_swept += 1
+                state.resting_grid_orders = []
+                state.resting_tp_order = None
+                state.v3_sl_order_id = None
+                state.v3_sl_qty = 0.0
+                state.v3_sl_price = 0.0
+                self.planner.save_state()
+                summary["status"] = "ORPHAN_ORDERS_SWEPT"
+                self.actions.append("ORPHAN_ORDERS_SWEPT")
+            return summary
+
+        # Case 2: Exchange reports OPEN XRPUSDT position (partial fill / SIGKILL recovery!)
+        pos_side, pos = next(iter(positions.items()))
+        live_qty = float(pos.get("contracts") or 0.0)
+        live_entry = float(pos.get("entry_price") or tick.price)
+        qty_mismatch = (state.basket_side != pos_side) or (not math.isclose(state.basket_qty, live_qty, rel_tol=1e-6, abs_tol=1e-6))
+        if startup or qty_mismatch or state.pending:
+            state.basket_side = pos_side  # type: ignore[assignment]
+            state.basket_qty = live_qty
+            state.basket_avg_entry = live_entry
+            state.basket_margin_used = live_qty * live_entry / max(self.config.leverage, 1)
+            state.dca_levels_filled = max(1, state.dca_levels_filled)
+            state.last_entry = live_entry
+            if state.cycle_opened_ts <= 0.0:
+                state.cycle_opened_ts = time.time()
+            state.pending = None
+            # Cancel duplicate / stale non-reduceOnly entry orders on XRPUSDT on recovery
+            tracked_grid_ids = {str(g.get("order_id")) for g in state.resting_grid_orders if g.get("order_id")}
+            for ord_row in sym_orders:
+                is_reduce = str(ord_row.get("reduceOnly")).lower() == "true"
+                oid = str(ord_row.get("id") or "")
+                raw_t = str(ord_row.get("rawType") or ord_row.get("type") or "").upper()
+                if (not is_reduce) and "STOP" not in raw_t and (startup or oid not in tracked_grid_ids):
+                    if await self._cancel_exchange_order_raw(ord_row):
+                        summary["orphans_swept"] += 1
+                        self.orphan_orders_swept += 1
+            if startup:
+                state.resting_grid_orders = []
+            # Invalidate SL/TP tracking when qty changed so they are cleanly replaced for exact live_qty
+            if qty_mismatch:
+                if state.resting_tp_order:
+                    await self._cancel_resting_tp()
+                state.v3_sl_order_id = None
+                state.v3_sl_qty = 0.0
+                state.v3_sl_price = 0.0
+            self.planner.save_state()
+            summary["adopted_qty"] = live_qty
+            summary["status"] = "PARTIAL_OR_SIGKILL_RECOVERED"
+            self.actions.append("PARTIAL_OR_SIGKILL_RECOVERED")
+
+        # Always verify protective reduceOnly SL & TP match exact live_qty
+        if self.config.enable_v3_regime_mirror:
+            await self._ensure_v3_resting_tp_order(tick)
+            await self._ensure_v3_protective_sl(tick)
+        return summary
+
+    def _write_crisis_handover_artifact(self, *, tick: MarketTick, reason: str, pair_pnl_vst: float) -> Path:
+        out_path = self.run_dir / "xrp_crisis_handover.json"
+        state = self.planner.state
+        payload = {
+            "symbol": self.config.symbol,
+            "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "trigger_reason": reason,
+            "crisis_frozen": True,
+            "live_emergency_hedge_enabled": bool(self.config.live_emergency_hedge_enabled),
+            "basket_side": state.basket_side,
+            "basket_qty": float(state.basket_qty),
+            "basket_avg_entry": float(state.basket_avg_entry),
+            "mark_price": float(tick.price),
+            "session_pair_pnl_vst": round(float(pair_pnl_vst), 4),
+            "immutable_reserve_balance_vst": str(self.reserve_ledger.reserve_balance_vst),
+            "consecutive_sl_24h": len(state.consecutive_sl_timestamps),
+        }
+        _atomic_write_json(out_path, payload)
+        return out_path
+
+    async def evaluate_crisis_handover(self, tick: MarketTick, *, atr_15m_bps: float) -> bool:
+        """Deterministic HERMES_HANDOVER crisis freeze (NEVER submits live hedge when flag is False)."""
+        state = self.planner.state
+        if state.crisis_frozen:
+            return True
+        now_s = time.time()
+        positions = self._positions(tick)
+        open_upnl = sum(
+            float(p.get("unrealized_pnl") or 0.0)
+            for p in positions.values()
+        )
+        session_pair_pnl = float(state.session_realized_pnl_vst) + open_upnl
+        dd_limit = abs(float(self.config.max_pair_drawdown_vst))
+        recent_sl = [t for t in state.consecutive_sl_timestamps if t >= now_s - 86_400.0]
+        state.consecutive_sl_timestamps = recent_sl
+
+        reasons: list[str] = []
+        if session_pair_pnl <= -dd_limit:
+            reasons.append(f"PAIR_DD_BREACH({session_pair_pnl:.2f}<=-{dd_limit:.2f})")
+        if len(recent_sl) >= int(self.config.crisis_consecutive_sl_limit):
+            reasons.append(f"CONSECUTIVE_SL_24H({len(recent_sl)}>={self.config.crisis_consecutive_sl_limit})")
+        if positions and float(atr_15m_bps) >= float(self.config.crisis_atr_shock_bps):
+            reasons.append(f"ATR_SHOCK_WITH_INVENTORY({atr_15m_bps:.1f}>={self.config.crisis_atr_shock_bps:.1f})")
+
+        if not reasons:
+            return False
+
+        reason = "|".join(reasons)
+        state.crisis_frozen = True
+        state.crisis_reason = reason
+        state.crisis_triggered_ts = now_s
+        # Cancel ALL unfilled non-reduceOnly resting XRPUSDT grid orders (preserve protective SL/TP!)
+        await self._cancel_all_resting_grid()
+        for ord_row in self._symbol_open_orders(tick.orders):
+            is_reduce = str(ord_row.get("reduceOnly")).lower() == "true"
+            raw_t = str(ord_row.get("rawType") or ord_row.get("type") or "").upper()
+            if (not is_reduce) and "STOP" not in raw_t:
+                if await self._cancel_exchange_order_raw(ord_row):
+                    self.orphan_orders_swept += 1
+        self.planner.save_state()
+        self._write_crisis_handover_artifact(tick=tick, reason=reason, pair_pnl_vst=session_pair_pnl)
+        self.actions.append("CRISIS_HANDOVER_FROZEN")
+        return True
+
+    def try_clear_crisis_freeze(self, auth_path: Path) -> bool:
+        """Clear persisted crisis freeze ONLY if explicit HermesRestartAuthorization file has non-empty token."""
+        if not self.planner.state.crisis_frozen:
+            return True
+        if not auth_path.is_file():
+            return False
+        try:
+            obj = json.loads(auth_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not str(obj.get("token") or "").strip():
+            return False
+        self.planner.state.crisis_frozen = False
+        self.planner.state.crisis_reason = None
+        self.planner.state.crisis_triggered_ts = 0.0
+        self.planner.state.consecutive_sl_timestamps = []
+        self.planner.state.session_realized_pnl_vst = 0.0
+        self.planner.save_state()
+        return True
+
+    async def close_all_and_flatten(self, tick: MarketTick) -> dict[str, Any]:
+        """Clean exit to FLAT: cancel all resting orders, market-close XRP, and record realized flatten PnL."""
         await self._cancel_all_resting_grid()
         await self._cancel_resting_tp()
         state = self.planner.state
@@ -845,10 +1232,13 @@ class DynDCAService:
             state.v3_sl_price = 0.0
             self.planner.save_state()
         positions = self._positions(tick)
+        flatten_net = 0.0
+        flatten_fees = 0.0
         for p_side, pos in positions.items():
             qty = math.floor(float(pos.get("contracts") or 0.0) / self.amount_step) * self.amount_step
             if qty <= 0:
                 continue
+            entry_px = float(pos.get("entry_price") or state.basket_avg_entry or tick.price)
             dec = TradeDecision(
                 decision_id=f"xrp-flat-{uuid.uuid4().hex[:14]}",
                 symbol=self.config.symbol,
@@ -860,7 +1250,7 @@ class DynDCAService:
                 leverage=self.config.leverage,
                 reason="SESSION_END_FLATTEN",
             )
-            await asyncio.to_thread(
+            res = await asyncio.to_thread(
                 self.router.submit,
                 dec,
                 price=tick.price,
@@ -869,11 +1259,34 @@ class DynDCAService:
                 immediate_or_cancel=True,
                 protective_close=True,
             )
+            fill_q = float(res.filled_qty) if (res is not None and getattr(res, "filled_qty", 0) > 0) else qty
+            fill_px = float(res.avg_price) if (res is not None and getattr(res, "avg_price", None)) else float(tick.price)
+            exit_fee = self._cost(fill_q, fill_px, tick.funding_rate)
+            sign = 1.0 if p_side == "LONG" else -1.0
+            entry_cost_share = state.entry_costs_vst if p_side == state.basket_side else 0.0
+            leg_net = sign * fill_q * (fill_px - entry_px) - exit_fee - entry_cost_share
+            flatten_net += leg_net
+            flatten_fees += exit_fee
             self.fsm.release_dca_leg(self.config.symbol, p_side)
-        self.planner.state = BasketState(sl_cooldown_until_ts=state.sl_cooldown_until_ts)
-        self.planner.save_state()
+        self.exit_flatten_pnl_vst += flatten_net
+        self.exit_flatten_fees_vst += flatten_fees
+        self.total_fees_vst += flatten_fees
+        state.session_realized_pnl_vst += flatten_net
+        state.session_fees_vst += flatten_fees
+        if abs(flatten_net) > 0.0 or flatten_fees > 0.0:
+            self._record_reserve_close(
+                cycle_id=state.cycle_id,
+                trade_ids=(f"flatten-{state.cycle_id}-{int(time.time() * 1000)}",),
+                net_pnl_vst=flatten_net,
+                fees_vst=flatten_fees,
+            )
+        self._reset_basket_preserving_session()
         self.actions.append("SESSION_FLATTENED")
-        return "SESSION_FLATTENED"
+        return {
+            "status": "SESSION_FLATTENED",
+            "exit_flatten_pnl_vst": round(flatten_net, 6),
+            "exit_flatten_fees_vst": round(flatten_fees, 6),
+        }
 
     async def _step_v3_mirror(self, tick: MarketTick) -> str:
         """XRPUSDT DynDCA v3 Regime-Mirrored step loop (P4_sp22_tp130_sl420_cd120)."""
@@ -907,20 +1320,33 @@ class DynDCAService:
             await self._ensure_v3_protective_sl(tick)
 
         state = self.planner.state
+        # Deterministic HERMES_HANDOVER crisis freeze check (zero LLM dependency)
+        if await self.evaluate_crisis_handover(tick, atr_15m_bps=atr_15m_bps):
+            if state.basket_side and state.basket_qty > 0:
+                await self._ensure_v3_protective_sl(tick)
+            self.actions.append("V3_CRISIS_FROZEN")
+            return "V3_CRISIS_FROZEN"
+
         positions = self._positions(tick)
         expected = {state.basket_side: state.basket_qty} if (state.basket_side and state.basket_qty > 0) else {}
         if positions.keys() != expected.keys() or any(
             not math.isclose(float(positions[s]["contracts"]), q, rel_tol=1e-8)
             for s, q in expected.items()
         ):
-            reconciled = await self._reconcile_exchange_closes(tick)
-            if reconciled is not None:
-                return reconciled
-            return "POSITION_RECONCILIATION_REQUIRED"
+            rec = await self.reconcile_on_startup_and_tick(tick, startup=False)
+            return str(rec["status"])
 
         # Active open cycle: NEVER freeze L2-L3 on VOL_SHOCK or Hurst! Maintain L2-L3, PostOnly TP & atomic SL
         if state.basket_side and state.basket_qty > 0:
-            await self._ensure_v3_resting_grid_orders(tick, step_bps)
+            open_upnl = sum(float(p.get("unrealized_pnl") or 0.0) for p in positions.values())
+            pending_m = sum(float(g.get("margin_vst") or 0.0) for g in state.resting_grid_orders)
+            ok_bud, _ = self.planner.check_pair_budget_cap(
+                used_margin_vst=state.basket_margin_used + state.hedge_margin_used,
+                pending_order_margin_vst=pending_m,
+                unrealized_pnl_vst=open_upnl,
+            )
+            if ok_bud:
+                await self._ensure_v3_resting_grid_orders(tick, step_bps)
             await self._ensure_v3_resting_tp_order(tick)
             await self._ensure_v3_protective_sl(tick)
 
@@ -969,6 +1395,16 @@ class DynDCAService:
         price = tick.ask if buy else tick.bid
         valuation = max(price, tick.ask)
         quantity = math.floor(min(proposal.qty, proposal.margin_vst * self.config.leverage / valuation) / self.amount_step) * self.amount_step
+        open_upnl = sum(float(p.get("unrealized_pnl") or 0.0) for p in positions.values())
+        bud_ok, bud_reason = self.planner.check_pair_budget_cap(
+            used_margin_vst=state.basket_margin_used + state.hedge_margin_used,
+            pending_order_margin_vst=sum(float(g.get("margin_vst") or 0.0) for g in state.resting_grid_orders),
+            unrealized_pnl_vst=open_upnl,
+            additional_margin_vst=proposal.margin_vst,
+        )
+        if not bud_ok:
+            self.actions.append(bud_reason)
+            return bud_reason
         if quantity <= 0 or (tick.free_margin is not None and tick.free_margin < proposal.margin_vst):
             return "INSUFFICIENT_FREE_MARGIN"
         max_safe_sl = 0.95 * self.executor.risk_guard.config.liquidation_safety_factor / max(self.config.leverage, 1)

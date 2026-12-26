@@ -245,12 +245,72 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tick-interval-sec", type=float, default=2)
     parser.add_argument("--report-out", type=Path)
     parser.add_argument("--sync-gdrive", action="store_true")
-    parser.add_argument("--v3-mirror", action="store_true", help="Enable XRPUSDT DynDCA v3 Regime-Mirrored Grid (P4_sp22_tp130_sl420_cd120)")
+    parser.add_argument("--v3-mirror", action="store_true", help="Enable XRPUSDT DynDCA v3 Regime-Mirrored Grid")
+    parser.add_argument("--v3-preset", default="P4_baseline",
+                        choices=["P4_baseline", "V31_SoftStop_SL320", "V31_WideTP_TP160_SL360", "V31_SoftDerisk_50pct", "V31_CompactCap_2Lvl"])
+    parser.add_argument("--pair-budget-vst", type=float, default=1000.0)
+    parser.add_argument("--max-pair-drawdown-vst", type=float, default=300.0)
+    parser.add_argument("--reserve-ledger-path", type=Path)
     parser.add_argument("--keep-positions-on-exit", action=argparse.BooleanOptionalAction, default=True)
     return parser
 
 
-def build_service(config, path, venue, director, *, reporter=None, tick_size=.0001, amount_step=1.0):
+def _rle_actions(actions) -> list[str]:
+    """Run-length encode consecutive identical actions (e.g. V3_ACTIVE_CYCLE_RESTING (x32))."""
+    items = list(actions)
+    if not items:
+        return []
+    out: list[str] = []
+    cur = str(items[0])
+    count = 1
+    for a in items[1:]:
+        s = str(a)
+        if s == cur:
+            count += 1
+        else:
+            out.append(f"- {cur} (x{count})" if count > 1 else f"- {cur}")
+            cur = s
+            count = 1
+    out.append(f"- {cur} (x{count})" if count > 1 else f"- {cur}")
+    return out
+
+
+def render_session_report(service: DynDCAService, config: DynDCAConfig, *, network: bool) -> str:
+    """Render clean institutional markdown session report with exact flatten PnL & RLE actions."""
+    state = service.planner.state
+    closed_net = float(service.closed_cycle_pnl)
+    flatten_net = float(getattr(service, "exit_flatten_pnl_vst", 0.0))
+    total_session_net = closed_net + flatten_net
+    fees_vst = float(getattr(service, "total_fees_vst", 0.0))
+    reserve_bal = float(service.reserve_ledger.reserve_balance_vst) if getattr(service, "reserve_ledger", None) else 0.0
+    orphans = int(getattr(service, "orphan_orders_swept", 0))
+    recons = int(getattr(service, "reconciliations_count", 0))
+    lines = [
+        "# XRP DynDCA session",
+        "",
+        f"- **Preset:** `{config.v3_preset_name}`",
+        f"- **Mode:** `{'VST' if network else 'dry-run'}`",
+        f"- **Pair Budget Cap:** `{config.pair_margin_cap_vst:.2f} VST`",
+        f"- **Closed-Cycle Net VST:** `{closed_net:+.4f}`",
+        f"- **Exit-Flatten Net VST:** `{flatten_net:+.4f}`",
+        f"- **Total Session Net VST:** `{total_session_net:+.4f}`",
+        f"- **Total Fees VST:** `{fees_vst:.4f}`",
+        f"- **Reserve Ledger Balance VST:** `{reserve_bal:.4f}`",
+        f"- **Orphan Orders Swept:** `{orphans}`",
+        f"- **Reconciliations:** `{recons}`",
+        f"- **Crisis Handover Active:** `{bool(state.crisis_frozen)}`",
+        f"- **Live Emergency Hedge Enabled:** `{bool(config.live_emergency_hedge_enabled)}`",
+        f"- **Open Basket Levels:** `{state.dca_levels_filled}` | **Hedge Active:** `{state.hedge_active}` | **Pending Order:** `{bool(state.pending)}`",
+        "",
+        "## Actions (Run-Length Encoded)",
+        "",
+        *_rle_actions(service.actions),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_service(config, path, venue, director, *, reporter=None, tick_size=.0001, amount_step=1.0, reserve_ledger_path=None):
     planner = XrpDcaHedgePlanner(path / "xrp_dca_hedge_state.sqlite3", config=config)
     fsm = OrderThesisFSMStore(path / "orders.sqlite3")
     guard = LeanRiskGuard(RiskConfig.for_qe_isolated_50x(symbols=(config.symbol,),
@@ -265,7 +325,8 @@ def build_service(config, path, venue, director, *, reporter=None, tick_size=.00
         strict_prefix=True, order_fsm=fsm, allow_hedge=True, enable_breakeven_sl=False,
         enable_missing_sl_repair=False)
     return DynDCAService(planner, OrderRouter(bridge), director, watcher,
-                         reporter=reporter, tick_size=tick_size, amount_step=amount_step)
+                         reporter=reporter, tick_size=tick_size, amount_step=amount_step,
+                         reserve_ledger_path=reserve_ledger_path, run_dir=path)
 
 
 async def run(args, path: Path) -> None:
@@ -275,7 +336,13 @@ async def run(args, path: Path) -> None:
         if getattr(args, key) is not None}
     if getattr(args, "v3_mirror", False):
         overrides["enable_v3_regime_mirror"] = True
+    if getattr(args, "pair_budget_vst", None) is not None and getattr(args, "capital_budget_vst", None) is None:
+        overrides["capital_budget_vst"] = float(args.pair_budget_vst)
+    if getattr(args, "max_pair_drawdown_vst", None) is not None:
+        overrides["max_pair_drawdown_vst"] = float(args.max_pair_drawdown_vst)
     config = replace(config, **overrides)
+    if getattr(args, "v3_preset", None):
+        config = config.with_v3_preset(args.v3_preset)
     network = args.live_vst
     transport_name = args.transport or ("codex-direct" if network else "mock")
     if not network and (transport_name != "mock" or args.local_reporter_url):
@@ -303,7 +370,8 @@ async def run(args, path: Path) -> None:
     director = RegimeDirector(transport, interval_sec=args.director_interval_sec)
     reporter = LocalPostTradeReporter(args.local_reporter_url) if args.local_reporter_url else None
     service = build_service(config, path, venue, director, reporter=reporter,
-                            tick_size=tick_size, amount_step=amount_step)
+                            tick_size=tick_size, amount_step=amount_step,
+                            reserve_ledger_path=getattr(args, "reserve_ledger_path", None))
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -319,8 +387,10 @@ async def run(args, path: Path) -> None:
                 if stop.is_set():
                     break
                 if first:
-                    print(f"[START] XRPUSDT mode={'VST' if network else 'DRY_RUN'} "
+                    print(f"[START] XRPUSDT mode={'VST' if network else 'DRY_RUN'} preset={config.v3_preset_name} "
                           f"spread_bps={tick.spread_bps:.2f} budget_vst={config.capital_budget_vst}", flush=True)
+                    if config.enable_v3_regime_mirror:
+                        await service.reconcile_on_startup_and_tick(tick, startup=True)
                     first = False
                 action = await service.step(tick)
             except Exception as exc:
@@ -396,17 +466,10 @@ async def run(args, path: Path) -> None:
             await transport.close()
         if reporter:
             await reporter.close()
-        state = service.planner.state
         report = args.report_out or (Path("runtime/xrp_dca_session.md") if network or args.sync_gdrive else None)
         if report:
             report.parent.mkdir(parents=True, exist_ok=True)
-            report.write_text(
-                f"# XRP DynDCA session\n\nMode: {'VST' if network else 'dry-run'}\n\n"
-                f"Closed-cycle estimated net VST: {service.closed_cycle_pnl:.4f}\n\n"
-                f"Open basket levels: {state.dca_levels_filled}. Hedge active: {state.hedge_active}. "
-                f"Pending order: {bool(state.pending)}.\n\n"
-                + "\n".join(f"- {action}" for action in service.actions) + "\n", encoding="utf-8",
-            )
+            report.write_text(render_session_report(service, config, network=network), encoding="utf-8")
         service.planner.close()
         service.fsm.close()
         ledger.close()

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -44,6 +46,17 @@ class BasketState:
     v3_sl_order_id: str | None = None
     v3_sl_qty: float = 0.0
     v3_sl_price: float = 0.0
+    v3_sl_client_id: str | None = None
+    v3_tp_client_id: str | None = None
+    cycle_id: int = 1
+    soft_derisk_done: bool = False
+    crisis_frozen: bool = False
+    crisis_reason: str | None = None
+    crisis_triggered_ts: float = 0.0
+    session_realized_pnl_vst: float = 0.0
+    session_fees_vst: float = 0.0
+    consecutive_sl_timestamps: list[float] = field(default_factory=list)
+    seen_trade_ids: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,17 +120,62 @@ class XrpDcaHedgePlanner:
         self.max_allowed_spread_bps = max_allowed_spread_bps
         path = Path(state_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path = path
+        self.snapshot_json_path = path.with_suffix(".state.json")
         self._conn = sqlite3.connect(path)
         self._conn.execute('PRAGMA journal_mode=WAL')
         self._conn.execute('CREATE TABLE IF NOT EXISTS xrp_planner_state (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)')
         self._conn.commit()
         row = self._conn.execute('SELECT payload FROM xrp_planner_state WHERE id=1').fetchone()
-        self.state = BasketState(**json.loads(row[0])) if row else BasketState()
+        if row:
+            self.state = BasketState(**json.loads(row[0]))
+        elif self.snapshot_json_path.is_file():
+            self.state = BasketState(**json.loads(self.snapshot_json_path.read_text(encoding='utf-8')))
+        else:
+            self.state = BasketState()
 
     def save_state(self) -> None:
+        payload = json.dumps(asdict(self.state), sort_keys=True)
         self._conn.execute('INSERT INTO xrp_planner_state VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',
-                           (json.dumps(asdict(self.state)),))
+                           (payload,))
         self._conn.commit()
+        # Atomic JSON mirror (temp + fsync + os.replace) for SIGKILL crash safety
+        fd, tmp_name = tempfile.mkstemp(prefix='.xrp_state_', suffix='.tmp', dir=str(self.snapshot_json_path.parent))
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, self.snapshot_json_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def check_pair_budget_cap(
+        self,
+        *,
+        used_margin_vst: float,
+        pending_order_margin_vst: float,
+        unrealized_pnl_vst: float,
+        additional_margin_vst: float = 0.0,
+    ) -> tuple[bool, str]:
+        """Deterministic pre-order budget guard: used + pending + add + |min(0, uPnL)| <= pair_margin_cap_vst."""
+        cap = float(self.config.pair_margin_cap_vst)
+        dd_drag = abs(min(0.0, float(unrealized_pnl_vst)))
+        projected = float(used_margin_vst) + float(pending_order_margin_vst) + float(additional_margin_vst) + dd_drag
+        if projected > cap + 1e-9:
+            return False, f"PAIR_BUDGET_CAP_EXCEEDED({projected:.2f}>{cap:.2f})"
+        return True, "OK"
+
+    def refuse_live_emergency_hedge(self, reason: str = "CRISIS_HANDOVER") -> None:
+        """Fail-closed guard preventing live emergency hedge while LIVE_EMERGENCY_HEDGE_ENABLED=False."""
+        if not bool(self.config.live_emergency_hedge_enabled):
+            raise PermissionError(
+                f"Live emergency hedge blocked (LIVE_EMERGENCY_HEDGE_ENABLED=False, reason={reason})"
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -318,7 +376,9 @@ class XrpDcaHedgePlanner:
                 )
             return TradeProposal('HOLD', 'V3_ACTIVE_CYCLE_RESTING', grid_step_bps=step_bps)
 
-        # Flat: enforce post-SL cooldown and VOL_SHOCK new-cycle pause
+        # Flat: enforce crisis freeze, post-SL cooldown, and VOL_SHOCK new-cycle pause
+        if state.crisis_frozen:
+            return TradeProposal('HOLD', 'V3_CRISIS_FROZEN', grid_step_bps=step_bps)
         if state.sl_cooldown_until_ts > float(now_ts):
             return TradeProposal('HOLD', 'V3_SL_COOLDOWN', grid_step_bps=step_bps)
         if reg == 'VOL_SHOCK':

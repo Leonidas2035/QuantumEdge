@@ -39,6 +39,79 @@ class DynDCAConfig:
     v3_hard_sl_bps: float = 420.0
     v3_cycle_ttl_minutes: int = 2880
     v3_cooldown_after_sl_minutes: int = 120
+    v3_preset_name: str = "P4_baseline"
+    v3_soft_derisk_bps: float | None = None
+    v3_soft_derisk_frac: float = 0.50
+    max_pair_drawdown_vst: float = 300.0
+    crisis_consecutive_sl_limit: int = 3
+    crisis_atr_shock_bps: float = 350.0
+    live_emergency_hedge_enabled: bool = False
+
+    def with_v3_preset(self, preset_name: str) -> "DynDCAConfig":
+        """Return copy configured with one of the pre-registered DynDCA v3/v3.1 presets."""
+        from dataclasses import replace
+
+        presets: dict[str, dict] = {
+            "P4_baseline": dict(
+                v3_preset_name="P4_baseline",
+                v3_max_levels=3,
+                v3_step_atr_mult=1.05,
+                v3_step_spread_mult=2.2,
+                v3_tp_min_bps=130.0,
+                v3_tp_step_mult=1.05,
+                v3_hard_sl_bps=420.0,
+                v3_cooldown_after_sl_minutes=120,
+                v3_soft_derisk_bps=None,
+            ),
+            "V31_SoftStop_SL320": dict(
+                v3_preset_name="V31_SoftStop_SL320",
+                v3_max_levels=3,
+                v3_step_atr_mult=1.05,
+                v3_step_spread_mult=2.2,
+                v3_tp_min_bps=130.0,
+                v3_tp_step_mult=1.05,
+                v3_hard_sl_bps=320.0,
+                v3_cooldown_after_sl_minutes=180,
+                v3_soft_derisk_bps=None,
+            ),
+            "V31_WideTP_TP160_SL360": dict(
+                v3_preset_name="V31_WideTP_TP160_SL360",
+                v3_max_levels=3,
+                v3_step_atr_mult=1.05,
+                v3_step_spread_mult=2.2,
+                v3_tp_min_bps=160.0,
+                v3_tp_step_mult=1.05,
+                v3_hard_sl_bps=360.0,
+                v3_cooldown_after_sl_minutes=120,
+                v3_soft_derisk_bps=None,
+            ),
+            "V31_SoftDerisk_50pct": dict(
+                v3_preset_name="V31_SoftDerisk_50pct",
+                v3_max_levels=3,
+                v3_step_atr_mult=1.05,
+                v3_step_spread_mult=2.2,
+                v3_tp_min_bps=130.0,
+                v3_tp_step_mult=1.05,
+                v3_hard_sl_bps=380.0,
+                v3_cooldown_after_sl_minutes=120,
+                v3_soft_derisk_bps=220.0,
+                v3_soft_derisk_frac=0.50,
+            ),
+            "V31_CompactCap_2Lvl": dict(
+                v3_preset_name="V31_CompactCap_2Lvl",
+                v3_max_levels=2,
+                v3_step_atr_mult=1.05,
+                v3_step_spread_mult=2.2,
+                v3_tp_min_bps=145.0,
+                v3_tp_step_mult=1.05,
+                v3_hard_sl_bps=340.0,
+                v3_cooldown_after_sl_minutes=120,
+                v3_soft_derisk_bps=None,
+            ),
+        }
+        if preset_name not in presets:
+            raise ValueError(f"Unknown v3 preset {preset_name!r}; expected one of {sorted(presets)}")
+        return replace(self, **presets[preset_name])
 
     @property
     def pair_margin_cap_vst(self) -> float:
