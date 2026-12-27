@@ -865,12 +865,14 @@ def test_path1_final_unblock_dispersion_ev_gate_and_adverse_early_cut(tmp_path: 
     }))
     assert not any(a.startswith("POSITION_ADVERSE_REVIEW:") for a in r_small["actions"])
 
-    # -0.55R (mark=7.89): emits POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R once
+    # -0.55R (mark=7.89): emits POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R once & latches into active_watcher_alarms
     r_adv1 = asyncio.run(watcher.check_once({
         "open_positions": [{"symbol": "LINKUSDT", "side": "LONG", "positionSide": "LONG", "qty": 100.0, "contracts": 100.0, "entry_price": 8.00, "mark_price": 7.89}],
         "open_orders": sl_ord,
     }))
     assert "POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R" in r_adv1["actions"]
+    assert "POSITION_ADVERSE_REVIEW:LINKUSDT:LONG:-0.55R" in watcher.active_watcher_alarms
+    assert "shlf=TP magnet" in p0 and "EXIT_CAUTION_ONLY" in p0
 
     # Immediate repeat within 300s cooldown: suppressed
     r_adv2 = asyncio.run(watcher.check_once({

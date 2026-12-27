@@ -797,6 +797,7 @@ def compute_market_analytics(
     is_sandbox: bool = False,
     avwap_lock: float | None = None,
     now_ms: float | None = None,
+    btc_ohlcv_4h: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Compute untruncated liqmap, orderflow, composite_signal, and market_features with fail-soft isolation."""
     _ = ticker
@@ -929,11 +930,22 @@ def compute_market_analytics(
     except (ValueError, TypeError, KeyError) as exc:
         structural_levels = {"status": "UNAVAILABLE", "error": str(exc)}
 
+    try:
+        structural_v3 = compute_promoted_structural_v3(
+            symbol=symbol,
+            ohlcv_by_tf=ohlcv_by_tf,
+            btc_ohlcv_4h=btc_ohlcv_4h,
+            now_ms=now_ms,
+        )
+    except Exception:
+        structural_v3 = _empty_structural_v3()
+
     out_analytics: dict[str, Any] = {
         "liqmap": liqmap_section,
         "orderflow": orderflow_section,
         "market_features": market_features,
         "structural_levels": structural_levels,
+        "structural_v3": structural_v3,
         "_provider_gets": extra_provider_gets,
     }
     if enable_composite_signal and composite_section is not None:
@@ -950,7 +962,9 @@ __all__ = [
     "align_oi_series_to_ohlcv",
     "compute_btc_beta",
     "compute_market_analytics",
+    "compute_promoted_structural_v3",
     "enrich_vst_context",
+    "load_frozen_structural_params",
 ]
 
 
@@ -1129,3 +1143,333 @@ def compute_liqmap_orderflow_signals(liqmap, orderbook, derivatives):
         sweep_reclaim_signal=signal,
         liq_sweep_reclaim_confirmed=(signal != "NONE"),
     )
+
+
+_FROZEN_TUNED_PARAMS_CACHE: dict[str, Any] | None = None
+
+_FALLBACK_FROZEN_PARAMS: dict[str, dict[str, Any]] = {
+    "BTC": {
+        "asset_group": "BTC",
+        "shelf_left_bars": 8,
+        "shelf_right_bars": 5,
+        "shelf_gamma_atr": 0.22,
+        "shelf_merge_atr": 0.60,
+        "shelf_max_active_side": 20,
+        "weekend_mode": "CME",
+        "weekend_track_days": 2,
+        "weekend_sweep_min_bps": 10.0,
+        "swing_fast_len": 12,
+        "swing_mid_len": 30,
+        "swing_atr_len": 14,
+        "swing_inner_mult": 1.05,
+        "swing_outer_mult": 2.60,
+        "div_piv_left": 4,
+        "div_piv_right": 3,
+    },
+    "ALTS": {
+        "asset_group": "ALTS",
+        "shelf_left_bars": 8,
+        "shelf_right_bars": 5,
+        "shelf_gamma_atr": 0.22,
+        "shelf_merge_atr": 0.60,
+        "shelf_max_active_side": 20,
+        "weekend_mode": "CME",
+        "weekend_track_days": 2,
+        "weekend_sweep_min_bps": 10.0,
+        "swing_fast_len": 10,
+        "swing_mid_len": 21,
+        "swing_atr_len": 14,
+        "swing_inner_mult": 0.85,
+        "swing_outer_mult": 2.40,
+        "div_piv_left": 4,
+        "div_piv_right": 3,
+    },
+}
+
+_WK_COMPACT_MAP: dict[str, str] = {
+    "INACTIVE": "INACTIVE",
+    "WEEKEND": "WEEKEND",
+    "ARMED": "ARMED",
+    "SWEPT_HIGH": "SWEPT_HI",
+    "SWEPT_LOW": "SWEPT_LO",
+    "RECLAIMED_LONG": "RECL_L",
+    "RECLAIMED_SHORT": "RECL_S",
+    "BREAKOUT_UP": "BRK_UP",
+    "BREAKOUT_DOWN": "BRK_DN",
+}
+
+
+def _empty_structural_v3() -> dict[str, Any]:
+    return {
+        "shlf_s_px": None,
+        "shlf_s_dist_bps": None,
+        "shlf_s_tch": None,
+        "shlf_l_px": None,
+        "shlf_l_dist_bps": None,
+        "shlf_l_tch": None,
+        "wk_hi": None,
+        "wk_lo": None,
+        "wk_mid": None,
+        "wk_state": None,
+        "btc_swing_4h": None,
+        "exit_caution": "NONE",
+        "exit_caution_role": "EXIT_CAUTION_ONLY",
+        "active_short_shelves": [],
+        "active_long_shelves": [],
+    }
+
+
+def load_frozen_structural_params(asset_group: str = "ALTS") -> Any:
+    """Load frozen Phase 1-2 tuned parameters from JSON with inline fallback (commit 6a1929e)."""
+    global _FROZEN_TUNED_PARAMS_CACHE
+    import json as _json
+    from quantum_edge_core.market_data.structural_indicators import StructuralIndicatorParams
+
+    grp = "BTC" if str(asset_group or "").strip().upper() in ("BTC", "BTCUSDT") else "ALTS"
+    if _FROZEN_TUNED_PARAMS_CACHE is None:
+        json_path = REPO_ROOT / "reports" / "structural_indicators" / "STRUCTURAL_INDICATORS_TUNED_PARAMS.json"
+        loaded: dict[str, Any] = {}
+        if json_path.is_file():
+            try:
+                raw = _json.loads(json_path.read_text(encoding="utf-8"))
+                if isinstance(raw, Mapping):
+                    loaded = dict(raw)
+            except Exception:
+                loaded = {}
+        _FROZEN_TUNED_PARAMS_CACHE = loaded
+
+    sec = (_FROZEN_TUNED_PARAMS_CACHE or {}).get(grp)
+    p_dict = sec.get("params") if isinstance(sec, Mapping) and isinstance(sec.get("params"), Mapping) else _FALLBACK_FROZEN_PARAMS[grp]
+    return StructuralIndicatorParams.from_dict(dict(p_dict))
+
+
+def _rows_to_ohlcv_df(rows: Sequence[Sequence[Any]]) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+    norm: list[tuple[int, float, float, float, float, float]] = []
+    for idx, r in enumerate(rows):
+        t_raw = r[0]
+        if t_raw is None:
+            ts_ms = idx * 3_600_000
+        else:
+            tf = float(t_raw)
+            ts_ms = int(tf * 1000.0) if 1e9 <= tf < 1e12 else int(tf)
+        norm.append((ts_ms, float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])))
+    df = pd.DataFrame(norm, columns=["ts", "open", "high", "low", "close", "volume"])
+    return df.drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+
+
+def _aggregate_1h_to_4h_df(df_1h: pd.DataFrame) -> pd.DataFrame:
+    if len(df_1h) < 8:
+        return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+    b_ts = (df_1h["ts"].to_numpy(dtype=np.int64) // 14_400_000) * 14_400_000
+    tmp = df_1h.copy()
+    tmp["_b4"] = b_ts
+    grouped = (
+        tmp.groupby("_b4", sort=True)
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            volume=("volume", "sum"),
+            cnt=("close", "count"),
+        )
+        .reset_index()
+        .rename(columns={"_b4": "ts"})
+    )
+    # Keep completed 4h buckets (or all if synthetic test timestamps aren't aligned to 4h epoch)
+    full = grouped[grouped["cnt"] >= 4]
+    use = full if len(full) >= 12 else grouped
+    return use[["ts", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
+
+
+def compute_promoted_structural_v3(
+    symbol: str,
+    ohlcv_by_tf: Mapping[str, Any] | None,
+    *,
+    btc_ohlcv_4h: Sequence[Any] | None = None,
+    now_ms: float | None = None,
+) -> dict[str, Any]:
+    """Compute ONLY the 4 Phase 1-2 promoted structural modules with frozen tuned parameters.
+
+    Enforces commit 6a1929e promotion matrix:
+      - M1 UnmitigatedLiquidityShelves (BTC + ALTS: 8/5, merge=0.60) -> TP magnet & liquidity target
+      - M2 CmeWeekendRangeTracker (BTC + ALTS: CME Fri 21:00..Sun 21:00 UTC, track_days=2)
+      - M5 GlobalSwingChannel_Regime (STRICTLY BTCUSDT 4h ONLY: 12/30, 1.05/2.60)
+      - M5 GlobalSwingExhaustion + M6 OscillatorDivergences (lag-confirmed divs ONLY) -> EXIT_CAUTION_ONLY
+    Strictly omits pruned M3 Wick50, M4 CausalFVG, M6 GoTrendRibbon, raw M_fast, and ALT Swing Regime.
+    """
+    from quantum_edge_core.market_data.structural_indicators import (
+        WK_STATE_NAMES,
+        compute_global_swing_channel,
+        compute_gotrend_ribbon_and_osc,
+        compute_unmitigated_shelves,
+        compute_weekend_range_fsm,
+        compute_wilder_atr,
+        compute_wilder_rsi,
+    )
+
+    out = _empty_structural_v3()
+    if not isinstance(ohlcv_by_tf, Mapping):
+        return out
+
+    sym_u = str(symbol or "").strip().upper()
+    is_btc = sym_u == "BTCUSDT"
+    params = load_frozen_structural_params("BTC" if is_btc else "ALTS")
+    btc_params = params if is_btc else load_frozen_structural_params("BTC")
+
+    raw_1h = ohlcv_by_tf.get("1h") or []
+    rows_1h = closed_analytics_bars(raw_1h, 3_600_000, now_ms=now_ms) if raw_1h else []
+    df_1h = _rows_to_ohlcv_df(rows_1h)
+
+    raw_4h = ohlcv_by_tf.get("4h") or []
+    rows_4h = closed_analytics_bars(raw_4h, 14_400_000, now_ms=now_ms) if raw_4h else []
+    df_4h = _rows_to_ohlcv_df(rows_4h) if len(rows_4h) >= 12 else _aggregate_1h_to_4h_df(df_1h)
+
+    # 1) BTC 4h Macro Regime Anchor (`btc_swing_4h`: BULL | BEAR | NEUT) — strictly from BTCUSDT 4h!
+    df_btc_4h = pd.DataFrame()
+    if is_btc:
+        df_btc_4h = df_4h
+    elif btc_ohlcv_4h:
+        btc_rows_4h = closed_analytics_bars(btc_ohlcv_4h, 14_400_000, now_ms=now_ms)
+        df_btc_4h = _rows_to_ohlcv_df(btc_rows_4h)
+
+    if len(df_btc_4h) >= 15:
+        btc_sw = compute_global_swing_channel(
+            df_btc_4h,
+            fast_len=btc_params.swing_fast_len,
+            mid_len=btc_params.swing_mid_len,
+            atr_len=btc_params.swing_atr_len,
+            inner_mult=btc_params.swing_inner_mult,
+            outer_mult=btc_params.swing_outer_mult,
+        )
+        reg_i = int(btc_sw["swing_regime"].iloc[-1])
+        out["btc_swing_4h"] = "BULL" if reg_i > 0 else ("BEAR" if reg_i < 0 else "NEUT")
+
+    if len(df_1h) < 15:
+        return out
+
+    h1 = df_1h["high"].to_numpy(dtype=np.float64)
+    l1 = df_1h["low"].to_numpy(dtype=np.float64)
+    c1 = df_1h["close"].to_numpy(dtype=np.float64)
+    last_c = float(c1[-1])
+    if last_c <= 0.0:
+        return out
+    atr_1h = compute_wilder_atr(h1, l1, c1, 14)
+    rsi_1h = compute_wilder_rsi(c1, 14)
+
+    # 2) M1 Unmitigated Liquidity Shelves (1h)
+    m1_df, active_sh = compute_unmitigated_shelves(
+        df_1h,
+        left_bars=params.shelf_left_bars,
+        right_bars=params.shelf_right_bars,
+        gamma=params.shelf_gamma_atr,
+        merge_atr=params.shelf_merge_atr,
+        max_active_side=params.shelf_max_active_side,
+        atr_14=atr_1h,
+        return_active=True,
+    )  # type: ignore[misc]
+    r1 = m1_df.iloc[-1]
+
+    def _fin(v: Any, nd: int = 6) -> float | None:
+        try:
+            f = float(v)
+            return round(f, nd) if math.isfinite(f) else None
+        except (TypeError, ValueError):
+            return None
+
+    out["shlf_s_px"] = _fin(r1["near_short_shelf_px"], 6)
+    out["shlf_s_dist_bps"] = _fin(r1["near_short_dist_bps"], 1)
+    out["shlf_s_tch"] = int(r1["near_short_touches"]) if out["shlf_s_px"] is not None else None
+    out["shlf_l_px"] = _fin(r1["near_long_shelf_px"], 6)
+    out["shlf_l_dist_bps"] = _fin(r1["near_long_dist_bps"], 1)
+    out["shlf_l_tch"] = int(r1["near_long_touches"]) if out["shlf_l_px"] is not None else None
+
+    short_list: list[dict[str, Any]] = []
+    for sh in active_sh.get("short_shelves") or ():
+        anc = float(sh.get("anchor") or 0.0)
+        if anc > last_c:
+            short_list.append({
+                "price": round(anc, 6),
+                "dist_bps": round((anc - last_c) / last_c * 10_000.0, 1),
+                "touches": int(sh.get("touches") or 1),
+                "thickness": round(float(sh.get("thickness") or 0.0), 6),
+            })
+    short_list.sort(key=lambda x: float(x["dist_bps"]))
+    out["active_short_shelves"] = short_list[:3]
+
+    long_list: list[dict[str, Any]] = []
+    for sh in active_sh.get("long_shelves") or ():
+        anc = float(sh.get("anchor") or 0.0)
+        if 0.0 < anc < last_c:
+            long_list.append({
+                "price": round(anc, 6),
+                "dist_bps": round((last_c - anc) / last_c * 10_000.0, 1),
+                "touches": int(sh.get("touches") or 1),
+                "thickness": round(float(sh.get("thickness") or 0.0), 6),
+            })
+    long_list.sort(key=lambda x: float(x["dist_bps"]))
+    out["active_long_shelves"] = long_list[:3]
+
+    # 3) M2 CME Weekend Range Tracker (1h, track_days=2)
+    m2_df = compute_weekend_range_fsm(
+        df_1h,
+        mode=params.weekend_mode,
+        track_days=params.weekend_track_days,
+        sweep_min_bps=params.weekend_sweep_min_bps,
+    )
+    r2 = m2_df.iloc[-1]
+    raw_wk_name = WK_STATE_NAMES.get(int(r2["wk_state_code"]), "INACTIVE")
+    wk_compact = _WK_COMPACT_MAP.get(raw_wk_name, "INACTIVE")
+    out["wk_state"] = wk_compact
+    if wk_compact != "INACTIVE":
+        out["wk_hi"] = _fin(r2["wk_hi"], 6)
+        out["wk_lo"] = _fin(r2["wk_lo"], 6)
+        out["wk_mid"] = _fin(r2["wk_mid"], 6)
+
+    # 4) M5 Exhaustion + M6 Lag-Confirmed Pivot Divergences -> strictly EXIT_CAUTION_ONLY
+    exh_code = 0
+    if len(df_4h) >= 15:
+        sw_self_4h = compute_global_swing_channel(
+            df_4h,
+            fast_len=params.swing_fast_len,
+            mid_len=params.swing_mid_len,
+            atr_len=params.swing_atr_len,
+            inner_mult=params.swing_inner_mult,
+            outer_mult=params.swing_outer_mult,
+        )
+        exh_code = int(sw_self_4h["swing_exh_caution"].iloc[-1])
+    if exh_code == 0:
+        sw_self_1h = compute_global_swing_channel(
+            df_1h,
+            fast_len=params.swing_fast_len,
+            mid_len=params.swing_mid_len,
+            atr_len=params.swing_atr_len,
+            inner_mult=params.swing_inner_mult,
+            outer_mult=params.swing_outer_mult,
+            rsi_override=rsi_1h,
+        )
+        exh_code = int(sw_self_1h["swing_exh_caution"].iloc[-1])
+
+    m6_df = compute_gotrend_ribbon_and_osc(
+        df_1h,
+        flat_mult=params.ribbon_flat_mult,
+        piv_left=params.div_piv_left,
+        piv_right=params.div_piv_right,
+        atr_14=atr_1h,
+        rsi_14=rsi_1h,
+    )
+    r6 = m6_df.iloc[-1]
+    if exh_code > 0:
+        out["exit_caution"] = "EXH_TOP"
+    elif exh_code < 0:
+        out["exit_caution"] = "EXH_BOT"
+    elif bool(r6["osc_bear_div_caution"]):
+        out["exit_caution"] = "S_DIV"
+    elif bool(r6["osc_bull_div_caution"]):
+        out["exit_caution"] = "B_DIV"
+    else:
+        out["exit_caution"] = "NONE"
+
+    return out

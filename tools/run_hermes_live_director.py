@@ -293,16 +293,17 @@ def evaluate_alarm_trigger_on_snapshot(
             oid = sorted(disappeared_limits)[0]
             return True, f"LIMIT_FILLED:{oid}"
 
-    # 1b) Adverse position drawdown alarm (-0.50R early-cut review)
+    # 1b) Adverse position drawdown alarm (-0.50R early-cut review) & EXIT_CAUTION_REVIEW (+0.50R winner caution)
     for alm in snapshot.get("alarms") or []:
         s_alm = str(alm or "").strip()
-        if s_alm.startswith("POSITION_ADVERSE_REVIEW:"):
+        if s_alm.startswith(("POSITION_ADVERSE_REVIEW:", "EXIT_CAUTION_REVIEW:")):
             return True, s_alm
     for ln in str(snapshot.get("v45_p2_dynamic") or "").splitlines():
-        if ln.startswith("ALARMS_5S|") and "POSITION_ADVERSE_REVIEW:" in ln:
+        if ln.startswith("ALARMS_5S|") and ("POSITION_ADVERSE_REVIEW:" in ln or "EXIT_CAUTION_REVIEW:" in ln):
             for tok in re.split(r"[;|,]", ln.split("|", 1)[1]):
-                if tok.strip().startswith("POSITION_ADVERSE_REVIEW:"):
-                    return True, tok.strip()
+                ts_tok = tok.strip()
+                if ts_tok.startswith(("POSITION_ADVERSE_REVIEW:", "EXIT_CAUTION_REVIEW:")):
+                    return True, ts_tok
 
     # 2) Limit Runaway (>= limit_runaway_bps without fill)
     for esc in snapshot.get("limit_escalations") or []:
@@ -655,7 +656,7 @@ class HermesLiveDirectorOrchestrator:
         max_ev = self._extract_max_abs_ev_bps(snapshot)
 
         # Deterministic safety/alpha bypasses
-        if wr.startswith(("INITIAL_SESSION_START", "FRESH_EPOCH", "FILL_DETECTED", "POSITION_CLOSED", "LIMIT_FILLED", "LIMIT_RUNAWAY", "PRICE_TRIGGER", "STOP_HIT", "POSITION_ADVERSE_REVIEW")):
+        if wr.startswith(("INITIAL_SESSION_START", "FRESH_EPOCH", "FILL_DETECTED", "POSITION_CLOSED", "LIMIT_FILLED", "LIMIT_RUNAWAY", "PRICE_TRIGGER", "STOP_HIT", "POSITION_ADVERSE_REVIEW", "EXIT_CAUTION_REVIEW")):
             self._screener_escalated_count += 1
             if log_decision:
                 self._record_screener_decision(wake_reason=wake_reason, decision="ESCALATE_CLOUD", confidence=1.0, route_reason="BYPASS_EVENT", max_abs_ev_bps=max_ev)
@@ -813,6 +814,7 @@ class HermesLiveDirectorOrchestrator:
                 "POSITION_CLOSED",
                 "LIMIT_FILLED",
                 "POSITION_ADVERSE_REVIEW",
+                "EXIT_CAUTION_REVIEW",
             )
         )
 
@@ -1645,6 +1647,7 @@ class HermesLiveDirectorOrchestrator:
                 "- Cross-Pair Portfolio Dispersion: simultaneous LONG on relative leaders (ra>0) and SHORT on relative laggards (ra<0) across DIFFERENT owned pairs is ALLOWED and ENCOURAGED as natural portfolio hedging.\n"
                 "- Mainnet-Real EV Gate: evL/evS ALREADY deducts Mainnet fees+spread. NEVER reject ev>=+8bp by comparing ev to demo VST spr (20-28bp)! Use REF_BRACKETS top-of-book LIMIT (0bps edge).\n"
                 "- Active Early-Cut Downside Rule: on POSITION_ADVERSE_REVIEW (~-0.50R) or 5m structure+CVD break against thesis, cut early via CLOSE_LONG/CLOSE_SHORT unless L2/support clearly absorbs.\n"
+                "- Promoted Structural v3 Playbook: btcSw4h=BTC 4h anchor (no counter-trend impulse alt LONG when BEAR except sweep-reclaim); ST shlf=TP magnet (place TP slightly ahead of nearest shelf when dist>=3x cost, NEVER blind support); wk=Mon-Tue CME range (trade RECL_L/RECL_S to WMid or 2-bar BRK, never front-run WH/WL); xc (EXH_TOP/BOT, B_DIV/S_DIV)=EXIT_CAUTION_ONLY (partial trim/BE+ tighten on winners, NEVER open reversal entries).\n"
                 "- 3-Setup Playbook: S1_VWAP_PULLBACK, S2_SWEEP_REVERSAL, S3_RANGE_EXTREME (or WAIT if no clean setup).\n"
                 "- Entries: passive LIMIT using valid non-inverted SL/TP from REF_BRACKETS (no margin_vst/leverage overrides). Inverted brackets are rejected with INVALID_BRACKET_GEOMETRY.\n"
                 "- Allowed MCP tools ONLY: qe_get_snapshot, qe_get_pair_deep_dive, qe_get_chart, qe_submit_policy, qe_journal_update, qe_schedule_wakeup (never touch repo files).\n"

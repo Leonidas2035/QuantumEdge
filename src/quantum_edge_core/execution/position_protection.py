@@ -210,6 +210,9 @@ class PositionProtectionWatcher:
         limit_review_cooldown_sec: float = 300.0,
         adverse_review_r_threshold: float = -0.50,
         adverse_review_cooldown_sec: float = 300.0,
+        min_live_notional_dust_vst: float = 25.0,
+        exit_caution_min_r: float = 0.50,
+        exit_caution_cooldown_sec: float = 300.0,
     ) -> None:
         self.event_sink = event_sink
         self.on_exchange_close = on_exchange_close
@@ -286,6 +289,13 @@ class PositionProtectionWatcher:
         self._last_adverse_review_ts: dict[str, float] = {}
         self.adverse_review_r_threshold: float = float(adverse_review_r_threshold)
         self.adverse_review_cooldown_sec: float = max(0.0, float(adverse_review_cooldown_sec))
+        self.min_live_notional_dust_vst: float = max(0.0, float(min_live_notional_dust_vst))
+        self.exit_caution_min_r: float = float(exit_caution_min_r)
+        self.exit_caution_cooldown_sec: float = max(0.0, float(exit_caution_cooldown_sec))
+        self._last_exit_caution_ts: dict[str, float] = {}
+        self._peak_qty_by_pos: dict[tuple[str, str], float] = {}
+        self._active_alarm_latch: dict[str, tuple[float, str]] = {}
+        self.active_watcher_alarms: list[str] = []
         self._open_orders_cache: tuple[float, list[dict[str, Any]]] | None = None
         self.open_orders_cache_ttl_sec: float = 3.0
         self._last_director_activity_ts = time.time()
@@ -727,6 +737,8 @@ class PositionProtectionWatcher:
                             str(rec.get("exit_reason") or "RECONCILED_FLAT"),
                             closed_ts,
                             close_id=str(rec.get("trade_id") or ""),
+                            order_id=str(rec.get("exit_order_id") or ""),
+                            close_qty=float(rec.get("qty") or 0.0),
                         )
 
                 results[symbol] = reconcile_fills_by_cursor(
@@ -1245,6 +1257,15 @@ class PositionProtectionWatcher:
             del self._position_first_seen_ts[stale_seen]
         for stale_rep in [k for k in self._sl_repair_attempts if k not in active_pos_keys]:
             del self._sl_repair_attempts[stale_rep]
+        for stale_pk in [k for k in self._peak_qty_by_pos if k not in active_pos_keys]:
+            del self._peak_qty_by_pos[stale_pk]
+        active_colon_keys = {f"{s}:{sd}" for s, sd in active_pos_keys}
+        for stale_adv in [k for k in self._last_adverse_review_ts if k not in active_colon_keys]:
+            del self._last_adverse_review_ts[stale_adv]
+        for stale_xc in [k for k in self._last_exit_caution_ts if k not in active_colon_keys]:
+            del self._last_exit_caution_ts[stale_xc]
+        for stale_lk in [k for k in self._active_alarm_latch if k.split("|", 1)[0] not in active_colon_keys]:
+            del self._active_alarm_latch[stale_lk]
         # Preserve _planned_sl_by_pos while a pending pre-fill ladder/order is active within TTL (prevents fill-race deletion!)
         now_pl_ms = time.time() * 1000.0
         for stale_pl in list(self._planned_sl_by_pos.keys()):
@@ -2085,16 +2106,102 @@ class PositionProtectionWatcher:
                 except Exception:
                     pass
 
+            # Track peak live contracts & auto-close dust tail (< min_live_notional_dust_vst, e.g. 0.1 AAVE = $9.44 < $25) after partial exit
+            prev_peak_q = self._peak_qty_by_pos.get(pos_key, 0.0)
+            if qty > prev_peak_q:
+                self._peak_qty_by_pos[pos_key] = qty
+            after_partial = (
+                bool(pos.get("after_partial_exit"))
+                or (pos_key in self._partial_tp_done)
+                or (prev_peak_q > 0.0 and qty < prev_peak_q - 1e-9)
+            )
+            live_notional_vst = abs(qty) * mark
+            if (
+                self.min_live_notional_dust_vst > 0.0
+                and after_partial
+                and 0.0 < live_notional_vst < self.min_live_notional_dust_vst
+                and not pending_close
+            ):
+                if self.dry_run:
+                    actions_taken.append(
+                        f"DUST_TAIL_AUTO_CLOSE:{sym}:{pos_side}:qty={qty}:notional={live_notional_vst:.2f}"
+                    )
+                else:
+                    dust_dec = TradeDecision.model_validate({
+                        "decision_id": f"prot-dust-{sym.lower()}-{uuid.uuid4().hex[:10]}",
+                        "symbol": sym,
+                        "action": f"CLOSE_{pos_side}",
+                        "order_type": "MARKET",
+                        "qty": qty,
+                        "reason": f"DUST_TAIL_AUTO_CLOSE_{live_notional_vst:.2f}VST",
+                    })
+                    d_res = await asyncio.to_thread(
+                        self.bridge.submit_decision,
+                        dust_dec,
+                        current_price=mark,
+                        open_positions_count=len(positions),
+                        position_qty=qty,
+                        open_positions=positions,
+                        open_orders=scoped_orders,
+                        protective_close=True,
+                    )
+                    if d_res.status in ("SUBMITTED", "FILLED", "UNKNOWN"):
+                        for rem_o in sym_orders:
+                            o_ps = str(rem_o.get("positionSide") or "").upper()
+                            if o_ps and o_ps != pos_side:
+                                continue
+                            if self._is_managed_order(rem_o) and rem_o.get("id"):
+                                if rem_o.get("reduceOnly") is True or self._order_effective_type(rem_o) in (
+                                    "STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TRAILING_STOP_MARKET", "TRIGGER_MARKET"
+                                ):
+                                    try:
+                                        await asyncio.to_thread(cancel_vst_order_by_id, self.client, sym, str(rem_o["id"]))
+                                    except Exception:
+                                        pass
+                        invalidate_vst_status_cache(self.client)
+                        actions_taken.append(
+                            f"DUST_TAIL_AUTO_CLOSE:{sym}:{pos_side}:qty={qty}:notional={live_notional_vst:.2f}"
+                        )
+                continue
+
             # Active -0.50R adverse drawdown wakeup alarm (mark-based so VST spread noise never false-triggers)
             if r_dist > 0.0 and current_r <= self.adverse_review_r_threshold:
                 adv_key = f"{sym}:{pos_side}"
                 last_adv = self._last_adverse_review_ts.get(adv_key, -1e9)
                 if (now_ts - last_adv) >= self.adverse_review_cooldown_sec:
                     self._last_adverse_review_ts[adv_key] = now_ts
-                    actions_taken.append(f"POSITION_ADVERSE_REVIEW:{sym}:{pos_side}:{current_r:.2f}R")
+                    alm_adv = f"POSITION_ADVERSE_REVIEW:{sym}:{pos_side}:{current_r:.2f}R"
+                    actions_taken.append(alm_adv)
+                    self._active_alarm_latch[f"{adv_key}|ADV"] = (now_ts, alm_adv)
+            else:
+                self._active_alarm_latch.pop(f"{sym}:{pos_side}|ADV", None)
+
+            # Optional Structural v3 EXIT_CAUTION_ONLY wake alarm when uPnL >= +0.50R aligns against position
+            md_snap = self._market_data_cache.get(sym) if isinstance(self._market_data_cache, Mapping) else {}
+            sv3_pos = (
+                pos.get("structural_v3")
+                or (md_snap.get("structural_v3") if isinstance(md_snap, Mapping) else None)
+                or {}
+            )
+            xc_raw = str(
+                pos.get("exit_caution")
+                or (md_snap.get("exit_caution") if isinstance(md_snap, Mapping) else None)
+                or (sv3_pos.get("exit_caution") if isinstance(sv3_pos, Mapping) else "")
+                or "NONE"
+            ).strip().upper()
+            xc_against = (is_long and xc_raw in ("EXH_TOP", "S_DIV")) or (is_short and xc_raw in ("EXH_BOT", "B_DIV"))
+            if r_dist > 0.0 and current_r >= self.exit_caution_min_r and xc_against:
+                xc_key = f"{sym}:{pos_side}"
+                last_xc = self._last_exit_caution_ts.get(xc_key, -1e9)
+                if (now_ts - last_xc) >= self.exit_caution_cooldown_sec:
+                    self._last_exit_caution_ts[xc_key] = now_ts
+                    alm_xc = f"EXIT_CAUTION_REVIEW:{sym}:{pos_side}:{xc_raw}"
+                    actions_taken.append(alm_xc)
+                    self._active_alarm_latch[f"{xc_key}|XC"] = (now_ts, alm_xc)
+            else:
+                self._active_alarm_latch.pop(f"{sym}:{pos_side}|XC", None)
 
             # VST-aware 40% Partial TP at +0.85R & True Net-Positive BE+ (replaces premature +0.60R pseudo-BE)
-            md_snap = self._market_data_cache.get(sym) if isinstance(self._market_data_cache, Mapping) else {}
             bid_px = md_snap.get("bid") if isinstance(md_snap, Mapping) else None
             ask_px = md_snap.get("ask") if isinstance(md_snap, Mapping) else None
             spec_be = self.venue_profile.get_spec(sym) if self.venue_profile is not None else None
@@ -2116,19 +2223,35 @@ class PositionProtectionWatcher:
             )
             if vst_eval.get("do_partial_tp") and float(vst_eval.get("close_qty") or 0.0) > 0:
                 c_qty = float(vst_eval["close_qty"])
+                rem_after_ptp = max(0.0, round(qty - c_qty, 8))
+                # If 40% partial TP would leave a < $25 dust tail (e.g. 0.1 AAVE = $9.44), auto-close dust tail too
+                auto_dust_fold = (
+                    self.min_live_notional_dust_vst > 0.0
+                    and 0.0 < (rem_after_ptp * mark) < self.min_live_notional_dust_vst
+                )
+                exec_close_qty = qty if auto_dust_fold else c_qty
                 if self.dry_run:
                     self._partial_tp_done[ptp_key] = rounded_entry
                     actions_taken.append(
                         f"PARTIAL_TP_40PCT:{sym}:{pos_side}:qty={c_qty}:mfe_r={vst_eval['mfe_r']}:spr={vst_eval['live_spread_bps']}bp"
                     )
+                    if auto_dust_fold:
+                        actions_taken.append(
+                            f"DUST_TAIL_AUTO_CLOSE:{sym}:{pos_side}:qty={rem_after_ptp}:notional={rem_after_ptp * mark:.2f}"
+                        )
+                        continue
                 else:
                     p_dec = TradeDecision.model_validate({
                         "decision_id": f"prot-ptp40-{sym.lower()}-{uuid.uuid4().hex[:10]}",
                         "symbol": sym,
                         "action": f"CLOSE_{pos_side}",
                         "order_type": "MARKET",
-                        "qty": c_qty,
-                        "reason": f"PARTIAL_TP_40PCT_{vst_eval['mfe_r']:.2f}R",
+                        "qty": exec_close_qty,
+                        "reason": (
+                            f"PARTIAL_TP_40PCT_PLUS_DUST_{vst_eval['mfe_r']:.2f}R"
+                            if auto_dust_fold
+                            else f"PARTIAL_TP_40PCT_{vst_eval['mfe_r']:.2f}R"
+                        ),
                     })
                     p_res = await asyncio.to_thread(
                         self.bridge.submit_decision,
@@ -2142,10 +2265,28 @@ class PositionProtectionWatcher:
                     )
                     if p_res.status in ("SUBMITTED", "FILLED", "UNKNOWN"):
                         self._partial_tp_done[ptp_key] = rounded_entry
-                        qty = max(0.0, round(qty - c_qty, 8))
+                        qty = max(0.0, round(qty - exec_close_qty, 8))
                         actions_taken.append(
                             f"PARTIAL_TP_40PCT:{sym}:{pos_side}:qty={c_qty}:mfe_r={vst_eval['mfe_r']}:spr={vst_eval['live_spread_bps']}bp"
                         )
+                        if auto_dust_fold:
+                            for rem_o in sym_orders:
+                                o_ps = str(rem_o.get("positionSide") or "").upper()
+                                if o_ps and o_ps != pos_side:
+                                    continue
+                                if self._is_managed_order(rem_o) and rem_o.get("id"):
+                                    if rem_o.get("reduceOnly") is True or self._order_effective_type(rem_o) in (
+                                        "STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TRAILING_STOP_MARKET", "TRIGGER_MARKET"
+                                    ):
+                                        try:
+                                            await asyncio.to_thread(cancel_vst_order_by_id, self.client, sym, str(rem_o["id"]))
+                                        except Exception:
+                                            pass
+                            invalidate_vst_status_cache(self.client)
+                            actions_taken.append(
+                                f"DUST_TAIL_AUTO_CLOSE:{sym}:{pos_side}:qty={rem_after_ptp}:notional={rem_after_ptp * mark:.2f}"
+                            )
+                            continue
                         if self.event_sink is not None:
                             try:
                                 self.event_sink({
@@ -2300,6 +2441,12 @@ class PositionProtectionWatcher:
                         )
                     except Exception:
                         pass
+
+        # Refresh active_watcher_alarms latch (45s visibility window so director snapshot polling never misses 1-tick alarms)
+        for lk, (l_ts, _l_msg) in list(self._active_alarm_latch.items()):
+            if (now_ts - l_ts) > 45.0:
+                self._active_alarm_latch.pop(lk, None)
+        self.active_watcher_alarms = [msg for (_ts, msg) in self._active_alarm_latch.values()]
 
         remaining_orders_list = [
             o

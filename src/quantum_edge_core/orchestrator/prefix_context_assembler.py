@@ -914,6 +914,7 @@ def format_macro_global_v45(
     external_advisory: Any = None,
     deribit_vol: Mapping[str, Any] | None = None,
     session: str = "US",
+    btc_swing_4h: str | None = None,
 ) -> str:
     """Render compact P1 MACRO_GLOBAL line for Hermes v4.5 (updated 1x/hour)."""
     ml = market_leader if isinstance(market_leader, Mapping) else {}
@@ -945,10 +946,14 @@ def format_macro_global_v45(
     else:
         cg_str = "NA"
 
+    sw_raw = str(btc_swing_4h or ml.get("btc_swing_4h") or "").strip().upper()
+    sw_part = f"|btcSw4h={sw_raw}" if sw_raw in ("BULL", "BEAR", "NEUT") else ""
+
     return (
         f"MACRO_GLOBAL|btc4h_c={_v45_f(btc_4h_closed, '+.0f')}bp"
         f"|btc4h_l={_v45_f(btc_4h_live, '+.0f')}bp"
         f"|CONFLICT={conflict_flag}"
+        f"{sw_part}"
         f"|dvol={dvol}|rr25={rr25}|term={term}"
         f"|cg={cg_str}|sess={str(session or 'US').upper()}"
     )
@@ -1737,6 +1742,7 @@ def format_pair_v2_wire(
         if (pym_state == "OFF" and be_state == "OFF")
         else f",pym={pym_state},be={be_state}"
     )
+    st_v3_part = _format_structural_v3_segment(sym_u, ctx)
 
     return (
         f"PAIR_V2|{sym_u}|px={_v45_px(last_px)}"
@@ -1745,9 +1751,66 @@ def format_pair_v2_wire(
         f"|P3:{','.join(p3_fields)}"
         f"|P4:{p4_body}"
         f"|P5:spr={_v45_c(spr_bps, '.1f')},msl={_v45_f(min_sl, '.0f')},atr={_v45_f(atr_15m, '.0f')},sqz={_v45_c(sqz, '.1f')},bns={_v45_c(bns, '.1f')},kl={_v45_c(kl, '.1f')},cus={_v45_c(cus, '+.1f')},vz={_v45_f(vwap_z, '+.2f')},evL={_v45_f(ev_l, '+.0f')},evS={_v45_f(ev_s, '+.0f')},tb={tb_str}{comp_part}"
-        f"{t5m_part}{htf_part}"
+        f"{t5m_part}{htf_part}{st_v3_part}"
         f"|EX:div=EXIT_CAUTION_ONLY({div_state}){ex_tail}"
     )
+
+
+def _resolve_structural_v3_from_ctx(
+    symbol: str,
+    ctx: Mapping[str, Any] | None,
+    *,
+    btc_ctx: Mapping[str, Any] | None = None,
+    allow_compute: bool = False,
+) -> dict[str, Any]:
+    """Return pre-attached `structural_v3` (or fail-soft compute when `allow_compute=True`)."""
+    if not isinstance(ctx, Mapping):
+        return {}
+    micro = ctx.get("microstructure_and_liquidity") or {}
+    sv3 = ctx.get("structural_v3") or (micro.get("structural_v3") if isinstance(micro, Mapping) else None)
+    if isinstance(sv3, Mapping) and sv3:
+        return dict(sv3)
+    if not allow_compute:
+        return {}
+    ohlcv = ctx.get("ohlcv_by_tf")
+    if not isinstance(ohlcv, Mapping) or not (ohlcv.get("1h") or ohlcv.get("4h")):
+        return {}
+    try:
+        from quantum_edge_core.execution.analytics_enricher import compute_promoted_structural_v3
+
+        btc_4h = ((btc_ctx.get("ohlcv_by_tf") or {}).get("4h") if isinstance(btc_ctx, Mapping) else None)
+        return compute_promoted_structural_v3(symbol, ohlcv, btc_ohlcv_4h=btc_4h)
+    except Exception:
+        return {}
+
+
+def _format_structural_v3_segment(symbol: str, ctx: Mapping[str, Any]) -> str:
+    """Render ultra-compact promoted structural token tail (`<= 18` SP tokens) ONLY when available."""
+    sv3 = _resolve_structural_v3_from_ctx(symbol, ctx, allow_compute=False)
+    if not sv3:
+        return ""
+    tokens: list[str] = []
+
+    sd = sv3.get("shlf_s_dist_bps")
+    ld = sv3.get("shlf_l_dist_bps")
+    has_s = isinstance(sd, (int, float)) and math.isfinite(float(sd)) and float(sd) > 0
+    has_l = isinstance(ld, (int, float)) and math.isfinite(float(ld)) and float(ld) > 0
+    if has_s and has_l:
+        tokens.append(f"shlf={int(round(float(sd)))}/{int(round(float(ld)))}")
+    elif has_s:
+        tokens.append(f"shlf=+{int(round(float(sd)))}")
+    elif has_l:
+        tokens.append(f"shlf=-{int(round(float(ld)))}")
+
+    wk_st = str(sv3.get("wk_state") or "").strip().upper()
+    if wk_st and wk_st not in ("INACTIVE", "NONE"):
+        tokens.append(f"wk={wk_st}")
+
+    xc = str(sv3.get("exit_caution") or "NONE").strip().upper()
+    if xc and xc != "NONE":
+        tokens.append(f"xc={xc}")
+
+    return f"|{' '.join(tokens)}" if tokens else ""
 
 
 @dataclass(slots=True)
@@ -2014,12 +2077,15 @@ class PrefixContextAssembler:
         )
         hour_bucket = int(ts_val // 3600)
         if mode == ResyncMode.RESYNC or self._v45_macro_bucket != hour_bucket or not self._v45_p1_text:
+            btc_ctx_p1 = (bundle.contexts_by_symbol or {}).get("BTCUSDT")
+            btc_sv3_p1 = _resolve_structural_v3_from_ctx("BTCUSDT", btc_ctx_p1, allow_compute=True)
             p1_lines = [
                 format_macro_global_v45(
                     market_leader=getattr(bundle, "market_leader", None),
                     external_advisory=getattr(bundle, "external_advisory", None),
                     deribit_vol=deribit_vol,
                     session=session,
+                    btc_swing_4h=btc_sv3_p1.get("btc_swing_4h"),
                 )
             ]
             cutoff_ms = float(hour_bucket * 3_600_000)

@@ -259,7 +259,7 @@ class LocalCpuRiskCritic:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": "Strict adversarial JSON risk critic for perpetual futures. VETO if side ev_net<-5bps, spread>30bps, LIMIT chases mark (>+15bps LONG / <-15bps SHORT), or HTF+T5M+P4 triple-conflict. DOWNSIZE (0.5) if ev_net in [-5,+2]bps with spread>=20bps or counter-HTF reversal. APPROVE when geometry+spread+>=2 pillars align. ev_net is Mainnet-real: NEVER reject ev_net>=+8bps vs VST spread, NEVER veto cross-pair opposite directions across different symbols, NEVER veto solely for NA optional fields. Output JSON only."},
+                {"role": "system", "content": "Strict adversarial JSON risk critic for perpetual futures. VETO if side ev_net<-5bps, spread>30bps, LIMIT chases mark (>+15bps LONG / <-15bps SHORT), or HTF+T5M+P4 triple-conflict. DOWNSIZE (0.5) if ev_net in [-5,+2]bps with spread>=20bps or counter-HTF impulse when btcSw4h opposes without sweep-reclaim. APPROVE when geometry+spread+>=2 pillars align. Structural v3 rules: ST shlf is a TP magnet (NOT blind support), wk RECL_L/RECL_S targets WMid, btcSw4h is BTC 4h macro anchor, xc (EXH_TOP/BOT, B_DIV/S_DIV) is EXIT_CAUTION_ONLY (never an entry signal). ev_net is Mainnet-real: NEVER reject ev_net>=+8bps vs VST spread, NEVER veto cross-pair opposite directions across different symbols, NEVER veto solely for NA optional fields. Output JSON only."},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.0,
@@ -820,6 +820,8 @@ class DaemonPolicyBridgeServer:
         self._last_close_side_by_symbol = self._symbol_last_close_side
         self._consecutive_losses_by_symbol = self._symbol_consec_losses
         self._recorded_close_ids: set[str] = set()
+        self._recorded_close_order_ids: set[str] = set()
+        self._plan_close_ledger: dict[str, dict[str, Any]] = {}
         self._recent_exchange_closes: dict[str, tuple[float, float, int, str]] = {}
         self._now_utc_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
         if hasattr(watcher, "on_exchange_close") and getattr(watcher, "on_exchange_close", None) is None:
@@ -984,81 +986,188 @@ class DaemonPolicyBridgeServer:
         closed_at_ts: float | None = None,
         *,
         close_id: str | None = None,
+        order_id: str | None = None,
+        close_qty: float | None = None,
     ) -> None:
         """Unified hook for exchange-reconciled position closures (`RECONCILED_FLAT` / cursor fills).
 
-        Updates virtual budget `agent_realized_pnl_vst` (`ACC_RISK` `eq`/`dd%`), `30m` cooldown,
-        `45m` `FLIP_FLOP_COOLDOWN_ACTIVE`, `2`-loss `90m` brake, and marks matching `trading_journal`
-        plan `CLOSED` with `close_reason` + `realized_pnl_vst`.
+        Deduplicates close fills by `close_id` / `order_id` and scopes realized PnL strictly
+        to the active plan's opened time window and opened quantity so overlapping `CLOSE_LONG` +
+        `SL_HIT` fills can never double-count `realized_pnl_vst`.
         """
         sym_u = str(symbol or "").strip().upper()
         if not sym_u or sym_u not in self.allowed_symbols:
             return
-        if close_id and str(close_id).strip():
-            cid = str(close_id).strip()
+        cid = str(close_id).strip() if (close_id and str(close_id).strip()) else ""
+        oid = str(order_id).strip() if (order_id and str(order_id).strip()) else ""
+        if cid:
             if cid in self._recorded_close_ids:
                 return
-            self._recorded_close_ids.add(cid)
 
         ts = time.time() if closed_at_ts is None else float(closed_at_ts)
         pnl = float(realized_pnl_vst or 0.0)
+        c_qty = float(close_qty) if (close_qty is not None and float(close_qty) > 0.0) else None
         side_u = str(side or "").strip().upper() if side and str(side).strip().upper() in ("LONG", "SHORT") else None
         reason_u = str(close_reason or "RECONCILED_FLAT").strip() or "RECONCILED_FLAT"
 
-        # If a fast position-disappearance RECONCILED_FLAT close fired within the last 90s and an exact cursor fill
-        # now arrives for that same close, reconcile only the PnL delta and avoid double-counting consecutive losses.
-        prev_rec = self._recent_exchange_closes.get(sym_u)
-        if (
-            prev_rec is not None
-            and abs(ts - prev_rec[0]) <= 90.0
-            and close_id
-            and prev_rec[3] == "RECONCILED_FLAT"
-            and reason_u != "RECONCILED_FLAT"
-        ):
-            prev_ts, prev_pnl, prev_losses_before, _ = prev_rec
-            self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst - prev_pnl + pnl, 6)
-            base_losses = prev_losses_before
-        else:
-            base_losses = self._symbol_consec_losses.get(sym_u, 0)
-            self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst + pnl, 6)
-
-        self._symbol_last_close_ts[sym_u] = ts
-        if side_u:
-            self._symbol_last_close_side[sym_u] = side_u
-
-        if pnl < 0.0:
-            losses = base_losses + 1
-            self._symbol_consec_losses[sym_u] = losses
-            if losses >= self.symbol_loss_brake_count:
-                self._symbol_loss_pause_until[sym_u] = ts + self.symbol_loss_pause_sec
-        elif pnl > 0.0:
-            self._symbol_consec_losses[sym_u] = 0
-            self._symbol_loss_pause_until.pop(sym_u, None)
-
-        self._recent_exchange_closes[sym_u] = (ts, pnl, base_losses, reason_u)
-
-        # Mark matching filled journal plan CLOSED (not CANCELLED) with close_reason & realized_pnl_vst
+        # Locate matching journal plan FIRST to enforce opened time-window & opened-qty scoping
         target = self.journal.find_latest_active(sym_u, side=side_u)
         if target is None or target.status == "PENDING_LIMIT":
-            # Also check most recently reconciled CLOSED/CANCELLED non-pending plan for this symbol
+            target = None
             for cand in self.journal.list_all_entries():
                 if cand.symbol.upper() == sym_u and (side_u is None or cand.side == side_u):
                     if cand.status in ("ACTIVE", "PYRAMIDED", "CLOSED") and "RECONCILED_FLAT_PENDING" not in cand.outcome_notes:
                         target = cand
                         break
+
+        # Guard 1: Reject stale historical exchange fills executed BEFORE this plan opened
+        if target is not None and target.opened_utc and closed_at_ts is not None:
+            try:
+                opened_ts = datetime.fromisoformat(str(target.opened_utc).replace("Z", "+00:00")).timestamp()
+                if ts < (opened_ts - 5.0):
+                    return
+            except Exception:
+                pass
+
+        eff_pnl = pnl
+        is_verified_fill = bool(cid or oid) and reason_u not in ("RECONCILED_FLAT", "DIRECTOR_CLOSE")
+
+        if target is not None and target.status != "PENDING_LIMIT":
+            pledger = self._plan_close_ledger.setdefault(
+                target.plan_id,
+                {
+                    "seen_close_ids": set(),
+                    "seen_order_ids": set(),
+                    "closed_qty": 0.0,
+                    "realized_pnl_vst": 0.0,
+                    "unverified_est_pnl": 0.0,
+                    "has_verified_fill": False,
+                    "full_close_attributed": False,
+                    "exit_cause": "",
+                },
+            )
+            if cid and cid in pledger["seen_close_ids"]:
+                return
+            if oid and c_qty is None and oid in pledger["seen_order_ids"]:
+                return
+
+            # Zero-PnL placeholder from synchronous DIRECTOR_CLOSE or duplicate RECONCILED_FLAT must not overwrite verified fill PnL
+            if not is_verified_fill and pledger["has_verified_fill"]:
+                if cid:
+                    self._recorded_close_ids.add(cid)
+                self._symbol_last_close_ts[sym_u] = ts
+                if side_u:
+                    self._symbol_last_close_side[sym_u] = side_u
+                return
+
+            plan_qty = float(target.qty or 0.0)
+            if is_verified_fill:
+                # Remove any prior unverified RECONCILED_FLAT placeholder PnL before applying verified fill(s)
+                unver = float(pledger.get("unverified_est_pnl") or 0.0)
+                if unver != 0.0:
+                    self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst - unver, 6)
+                    pledger["realized_pnl_vst"] = round(float(pledger["realized_pnl_vst"]) - unver, 6)
+                    pledger["unverified_est_pnl"] = 0.0
+
+                if plan_qty > 0.0 and c_qty is not None:
+                    rem_qty = max(0.0, plan_qty - float(pledger["closed_qty"]))
+                    if rem_qty <= max(1e-8, plan_qty * 0.005):
+                        if cid:
+                            self._recorded_close_ids.add(cid)
+                        return
+                    if c_qty > rem_qty:
+                        eff_pnl = round(pnl * (rem_qty / c_qty), 6)
+                        eff_qty = rem_qty
+                    else:
+                        eff_pnl = pnl
+                        eff_qty = c_qty
+                    pledger["closed_qty"] = float(pledger["closed_qty"]) + eff_qty
+                elif pledger["full_close_attributed"]:
+                    # Overlapping CLOSE_LONG + SL_HIT without per-fill qty: block double attribution
+                    if cid:
+                        self._recorded_close_ids.add(cid)
+                    return
+                else:
+                    pledger["full_close_attributed"] = True
+
+                pledger["has_verified_fill"] = True
+                pledger["realized_pnl_vst"] = round(float(pledger["realized_pnl_vst"]) + eff_pnl, 6)
+                pledger["exit_cause"] = reason_u
+            else:
+                # Unverified estimate (RECONCILED_FLAT or DIRECTOR_CLOSE 0.0)
+                prev_unver = float(pledger.get("unverified_est_pnl") or 0.0)
+                eff_pnl = round(pnl - prev_unver, 6)
+                pledger["unverified_est_pnl"] = pnl
+                pledger["realized_pnl_vst"] = round(float(pledger["realized_pnl_vst"]) + eff_pnl, 6)
+                if not pledger["exit_cause"] or reason_u != "DIRECTOR_CLOSE":
+                    pledger["exit_cause"] = reason_u
+
+            if cid:
+                pledger["seen_close_ids"].add(cid)
+                self._recorded_close_ids.add(cid)
+            if oid:
+                pledger["seen_order_ids"].add(oid)
+                self._recorded_close_order_ids.add(oid)
+
+            self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst + eff_pnl, 6)
+            total_plan_pnl = round(float(pledger["realized_pnl_vst"]), 2)
+            eff_cause = str(pledger["exit_cause"] or reason_u)
+        else:
+            if cid:
+                self._recorded_close_ids.add(cid)
+            if oid:
+                self._recorded_close_order_ids.add(oid)
+            prev_rec = self._recent_exchange_closes.get(sym_u)
+            if (
+                prev_rec is not None
+                and abs(ts - prev_rec[0]) <= 90.0
+                and cid
+                and prev_rec[3] == "RECONCILED_FLAT"
+                and reason_u != "RECONCILED_FLAT"
+            ):
+                _, prev_pnl, prev_losses_before, _ = prev_rec
+                self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst - prev_pnl + pnl, 6)
+                base_losses = prev_losses_before
+            else:
+                base_losses = self._symbol_consec_losses.get(sym_u, 0)
+                self._agent_realized_pnl_vst = round(self._agent_realized_pnl_vst + pnl, 6)
+            total_plan_pnl = round(pnl, 2)
+            eff_cause = reason_u
+
+        prev_rec_loss = self._recent_exchange_closes.get(sym_u)
+        if prev_rec_loss is not None and abs(ts - prev_rec_loss[0]) <= 90.0 and prev_rec_loss[3] in ("RECONCILED_FLAT", "DIRECTOR_CLOSE") and is_verified_fill:
+            base_losses = prev_rec_loss[2]
+        else:
+            base_losses = self._symbol_consec_losses.get(sym_u, 0)
+
+        self._symbol_last_close_ts[sym_u] = ts
+        if side_u:
+            self._symbol_last_close_side[sym_u] = side_u
+
+        if total_plan_pnl < 0.0:
+            losses = base_losses + 1
+            self._symbol_consec_losses[sym_u] = losses
+            if losses >= self.symbol_loss_brake_count:
+                self._symbol_loss_pause_until[sym_u] = ts + self.symbol_loss_pause_sec
+        elif total_plan_pnl > 0.0:
+            self._symbol_consec_losses[sym_u] = 0
+            self._symbol_loss_pause_until.pop(sym_u, None)
+
+        self._recent_exchange_closes[sym_u] = (ts, total_plan_pnl, base_losses, eff_cause)
+
         if target is not None and target.status != "PENDING_LIMIT":
             if not side_u and target.side in ("LONG", "SHORT"):
                 self._symbol_last_close_side[sym_u] = target.side
             res_r: float | None = None
             if target.risk_1r_vst and float(target.risk_1r_vst) > 0:
-                res_r = round(pnl / float(target.risk_1r_vst), 2)
-            note = f"{reason_u} | realized_pnl_vst={pnl:+.2f}"
+                res_r = round(total_plan_pnl / float(target.risk_1r_vst), 2)
+            note = f"{eff_cause} | realized_pnl_vst={total_plan_pnl:+.2f}"
             try:
                 self.journal.update_entry(
                     target.plan_id,
                     owner="system",
                     status="CLOSED",
-                    exit_cause=reason_u,
+                    exit_cause=eff_cause,
                     outcome_notes=note,
                     **({"result_r": res_r} if res_r is not None else {}),
                 )
@@ -1542,6 +1651,9 @@ class DaemonPolicyBridgeServer:
             for d_alm in list(getattr(self.watcher, "active_decay_alarms", []) or [])[:4]:
                 if d_alm not in alarms_5s:
                     alarms_5s.append(str(d_alm))
+            for w_alm in list(getattr(self.watcher, "active_watcher_alarms", []) or [])[:4]:
+                if w_alm not in alarms_5s:
+                    alarms_5s.append(str(w_alm))
             j_cards = [
                 {
                     "symbol": e.symbol,
@@ -1603,6 +1715,7 @@ class DaemonPolicyBridgeServer:
             entry_cutoff_reason=cutoff_reason,
             wake_reason=eff_wake_reason,
             wakeup_schedule=dict(self.wakeup_schedule),
+            alarms=list(getattr(self.watcher, "active_watcher_alarms", []) or []),
             limit_escalations=escalations,
             provider_truth=provider_truth,
             trading_journal=self.journal.compact_for_snapshot(max_active=4, max_recent_closed=2),
@@ -1642,15 +1755,17 @@ class DaemonPolicyBridgeServer:
                 else self.journal.find_latest_active(symbol, side=side)
             )
             if target is not None:
-                self.journal.update_entry(
-                    target.plan_id,
-                    owner="system",
-                    status=default_status,
-                    order_type=default_order_type,
-                    order_id=order_id or target.order_id,
-                    exit_cause=str(exec_t.get("exit_cause") or "DIRECTOR_CLOSE"),
-                    outcome_notes=payload.get("outcome_notes") or f"Closed via PolicyBridge ({default_status})",
-                )
+                existing_pledger = self._plan_close_ledger.get(target.plan_id) or {}
+                if not existing_pledger.get("has_verified_fill"):
+                    self.journal.update_entry(
+                        target.plan_id,
+                        owner="system",
+                        status=default_status,
+                        order_type=default_order_type,
+                        order_id=order_id or target.order_id,
+                        exit_cause=str(exec_t.get("exit_cause") or "DIRECTOR_CLOSE"),
+                        outcome_notes=payload.get("outcome_notes") or f"Closed via PolicyBridge ({default_status})",
+                    )
                 return target.plan_id
             return None
 

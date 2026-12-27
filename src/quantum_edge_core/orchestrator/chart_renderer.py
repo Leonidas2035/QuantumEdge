@@ -301,6 +301,117 @@ def _overlay_l2_depth_profile(
     return len(levels)
 
 
+def _resolve_chart_structural_v3(symbol: str, ctx: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract or fail-soft compute promoted structural_v3 overlays (zero pruned modules)."""
+    micro = ctx.get("microstructure_and_liquidity") or {}
+    sv3 = ctx.get("structural_v3") or (micro.get("structural_v3") if isinstance(micro, Mapping) else None)
+    if isinstance(sv3, Mapping) and sv3:
+        return dict(sv3)
+    ohlcv = ctx.get("ohlcv_by_tf")
+    if isinstance(ohlcv, Mapping) and (ohlcv.get("1h") or ohlcv.get("4h")):
+        try:
+            from quantum_edge_core.execution.analytics_enricher import compute_promoted_structural_v3
+
+            return compute_promoted_structural_v3(symbol, ohlcv)
+        except Exception:
+            return {}
+    return {}
+
+
+def _overlay_promoted_structural_v3(
+    ax_price: Any,
+    structural_v3: Mapping[str, Any] | None,
+    *,
+    n_bars: int,
+    y_lo: float,
+    y_hi: float,
+    last_close: float,
+    highs: Sequence[float],
+    lows: Sequence[float],
+    tag_bbox: Mapping[str, Any],
+    min_label_sep: float,
+    left_occupied_y: list[float],
+    right_occupied_y: list[float],
+    draw_caution_badge: bool = False,
+) -> None:
+    """Overlay ONLY the promoted Phase 1-2 structural layers: Shelves, CME Weekend Box, and Exit-Caution badge."""
+    if not isinstance(structural_v3, Mapping) or not structural_v3:
+        return
+    y_span = max(y_hi - y_lo, 1e-8)
+    default_thick = y_span * 0.012
+
+    # 1) Top 2-3 nearest unmitigated SHORT_LIQ (red above) & LONG_LIQ (green below) shelves
+    for side_tag, key, col in (
+        ("SHLF-S", "active_short_shelves", "#ff7b72"),
+        ("SHLF-L", "active_long_shelves", "#3fb950"),
+    ):
+        shelves = structural_v3.get(key) or ()
+        for sh in list(shelves)[:3]:
+            if not isinstance(sh, Mapping):
+                continue
+            px = sh.get("price")
+            if not isinstance(px, (int, float)) or not (y_lo <= float(px) <= y_hi):
+                continue
+            py = float(px)
+            th = float(sh.get("thickness") or 0.0)
+            if th <= 0.0 or th > y_span * 0.08:
+                th = default_thick
+            band_lo = py if side_tag == "SHLF-S" else max(y_lo, py - th)
+            band_hi = min(y_hi, py + th) if side_tag == "SHLF-S" else py
+            ax_price.axhspan(band_lo, band_hi, color=col, alpha=0.13, zorder=2)
+            ax_price.axhline(py, color=col, linewidth=0.75, linestyle="--", alpha=0.75, zorder=5)
+            dist_bp = sh.get("dist_bps")
+            if not isinstance(dist_bp, (int, float)) and last_close > 0:
+                dist_bp = abs(py - last_close) / last_close * 10_000.0
+            sign_c = "+" if side_tag == "SHLF-S" else "-"
+            tch = int(sh.get("touches") or 1)
+            lbl = f"{side_tag} {sign_c}{float(dist_bp or 0.0):.0f}bp(x{tch})"
+            if all(abs(py - oy) >= min_label_sep for oy in left_occupied_y):
+                left_occupied_y.append(py)
+                ax_price.text(0.35, py, lbl, color=col, fontsize=5.3, ha="left", va="center", bbox=tag_bbox, clip_on=True, zorder=7)
+            elif all(abs(py - oy) >= min_label_sep for oy in right_occupied_y):
+                right_occupied_y.append(py)
+                ax_price.text(n_bars - 0.5, py, lbl, color=col, fontsize=5.3, ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=7)
+
+    # 2) Active CME Weekend Range (WH, WL, dashed WMid) in clean blue during Mon-Tue
+    wk_st = str(structural_v3.get("wk_state") or "").upper()
+    if wk_st and wk_st not in ("INACTIVE", "NONE"):
+        wk_col = "#58a6ff"
+        for lvl, lbl, ls, lw in (
+            (structural_v3.get("wk_hi"), f"WH({wk_st})", "-", 0.85),
+            (structural_v3.get("wk_lo"), "WL", "-", 0.85),
+            (structural_v3.get("wk_mid"), "WMid", "--", 0.70),
+        ):
+            if isinstance(lvl, (int, float)) and y_lo <= float(lvl) <= y_hi:
+                ly = float(lvl)
+                ax_price.axhline(ly, color=wk_col, linewidth=lw, linestyle=ls, alpha=0.82, zorder=5)
+                if all(abs(ly - oy) >= min_label_sep for oy in left_occupied_y):
+                    left_occupied_y.append(ly)
+                    ax_price.text(0.35, ly, f"{lbl} {ly:.5g}", color=wk_col, fontsize=5.3, ha="left", va="center", bbox=tag_bbox, clip_on=True, zorder=7)
+
+    # 3) Yellow EXIT_CAUTION_ONLY triangle & badge when active
+    xc = str(structural_v3.get("exit_caution") or "NONE").upper()
+    if draw_caution_badge and xc and xc != "NONE" and n_bars > 0:
+        caut_col = "#f2cc60"
+        is_top = xc in ("EXH_TOP", "S_DIV")
+        y_mark = float(highs[-1]) + y_span * 0.025 if is_top else float(lows[-1]) - y_span * 0.025
+        y_mark = min(y_hi - y_span * 0.02, max(y_lo + y_span * 0.02, y_mark))
+        ax_price.scatter([n_bars - 1], [y_mark], marker=("v" if is_top else "^"), s=38, color=caut_col, edgecolors="#0d1117", linewidths=0.5, zorder=9)
+        ax_price.text(
+            0.985,
+            0.94,
+            f"EXIT CAUTION: {xc}",
+            color="#0d1117",
+            fontsize=5.8,
+            fontweight="bold",
+            ha="right",
+            va="top",
+            transform=ax_price.transAxes,
+            bbox=dict(facecolor=caut_col, alpha=0.92, edgecolor="none", boxstyle="round,pad=0.22"),
+            zorder=10,
+        )
+
+
 def _draw_tf_panel(
     ax_price: Any,
     ax_vol: Any,
@@ -316,6 +427,8 @@ def _draw_tf_panel(
     orderbook: Mapping[str, Any] | None = None,
     use_cvd_subpanel: bool = False,
     orderflow: Mapping[str, Any] | None = None,
+    structural_v3: Mapping[str, Any] | None = None,
+    draw_caution_badge: bool = False,
 ) -> int:
     l2_plotted = 0
     for ax in (ax_price, ax_vol, ax_osc):
@@ -462,6 +575,24 @@ def _draw_tf_panel(
                     ha="right", va="center", bbox=tag_bbox, clip_on=True, zorder=7,
                 )
 
+    # Promoted Structural v3 Overlays (Shelves, CME Weekend Range, Yellow EXIT_CAUTION badge)
+    if structural_v3:
+        _overlay_promoted_structural_v3(
+            ax_price,
+            structural_v3,
+            n_bars=n,
+            y_lo=y_lo,
+            y_hi=y_hi,
+            last_close=last_c,
+            highs=highs,
+            lows=lows,
+            tag_bbox=tag_bbox,
+            min_label_sep=min_label_sep,
+            left_occupied_y=left_occupied_y,
+            right_occupied_y=right_occupied_y,
+            draw_caution_badge=draw_caution_badge,
+        )
+
     # L2 Orderbook depth profile on 5m panel (rightmost 10% + 12% padding)
     x_right = n + 0.6
     if orderbook is not None:
@@ -600,6 +731,7 @@ def render_symbol_multitf_chart(
     width, height, dpi = (896, 672, 100) if local_jpeg else (1280, 864, 120)
     fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor=_BG_FIG)
     outer = fig.add_gridspec(2, 2, wspace=0.16, hspace=0.23, left=0.03, right=0.94, top=0.90, bottom=0.05)
+    sv3_multi = _resolve_chart_structural_v3(sym_u, ctx)
 
     panels = [("4h", bars_4h, (0, 0)), ("1h", bars_1h, (0, 1)), ("15m", bars_15m, (1, 0)), ("5m", bars_5m, (1, 1))]
     for tf_lbl, bars, (r, c) in panels:
@@ -610,6 +742,8 @@ def render_symbol_multitf_chart(
         _draw_tf_panel(
             ax_p, ax_v, ax_o, tf_lbl, bars,
             d1_lo=d1_lo, d1_hi=d1_hi, liq_magnets=liq_magnets, position=position,
+            structural_v3=(sv3_multi if tf_lbl in ("1h", "5m") else None),
+            draw_caution_badge=(tf_lbl in ("1h", "5m")),
         )
 
     snap = ctx.get("market_snapshot") or {}
@@ -904,6 +1038,13 @@ def render_tactical_pair_chart_webp(
     hm_15m, liq_src_15m = _compute_2d_liq_heatmap(sym, bars_15m, oi_series=oi_series, price_bins=96)
     heatmap_active = bool(hm_1h is not None or hm_15m is not None)
     liq_source = liq_src_15m if hm_15m is not None else liq_src_1h
+    sv3_tact = _resolve_chart_structural_v3(sym, ctx)
+    if sv3_tact:
+        for sk in ("shlf_s_px", "shlf_l_px", "wk_hi", "wk_lo", "wk_mid"):
+            if isinstance(sv3_tact.get(sk), (int, float)):
+                visible_levels[sk] = round(float(sv3_tact[sk]), 6)
+        if sv3_tact.get("exit_caution") and sv3_tact.get("exit_caution") != "NONE":
+            visible_levels["exit_caution"] = str(sv3_tact["exit_caution"])
 
     dpi = 100
     w = max(320, int(width))
@@ -911,14 +1052,14 @@ def render_tactical_pair_chart_webp(
     fig = plt.figure(figsize=(w / dpi, h / dpi), dpi=dpi, facecolor=_BG_FIG)
     outer = fig.add_gridspec(2, 2, wspace=0.14, hspace=0.22, left=0.03, right=0.94, top=0.86, bottom=0.05)
 
-    # Top-left: 1h (with 2D heatmap), Top-right: 15m (with 2D heatmap + active_trade), Bottom: 5m (L2 depth + CVD + active_trade)
+    # Top-left: 1h (with 2D heatmap + structural_v3), Top-right: 15m (with 2D heatmap + active_trade), Bottom: 5m (L2 depth + CVD + active_trade + structural_v3)
     panel_specs = (
-        (outer[0, 0], f"{sym} 1h", bars_1h, hm_1h, None, None, False),
-        (outer[0, 1], f"{sym} 15m", bars_15m, hm_15m, None, active_trade, False),
-        (outer[1, :], f"{sym} 5m (Tactical)", bars_5m, None, orderbook, active_trade, True),
+        (outer[0, 0], f"{sym} 1h", bars_1h, hm_1h, None, None, False, True),
+        (outer[0, 1], f"{sym} 15m", bars_15m, hm_15m, None, active_trade, False, False),
+        (outer[1, :], f"{sym} 5m (Tactical)", bars_5m, None, orderbook, active_trade, True, True),
     )
     l2_walls_plotted = 0
-    for gs_slot, title_lbl, bars, hm_obj, ob_obj, pos_obj, use_cvd in panel_specs:
+    for gs_slot, title_lbl, bars, hm_obj, ob_obj, pos_obj, use_cvd, show_sv3 in panel_specs:
         inner = gs_slot.subgridspec(3, 1, height_ratios=[4.6, 0.9, 1.3], hspace=0.05)
         ax_p = fig.add_subplot(inner[0])
         ax_v = fig.add_subplot(inner[1], sharex=ax_p)
@@ -937,6 +1078,8 @@ def render_tactical_pair_chart_webp(
             orderbook=ob_obj,
             use_cvd_subpanel=use_cvd,
             orderflow=orderflow if use_cvd else None,
+            structural_v3=(sv3_tact if show_sv3 else None),
+            draw_caution_badge=show_sv3,
         )
         l2_walls_plotted += int(plotted or 0)
 
@@ -973,9 +1116,9 @@ def render_tactical_pair_chart_webp(
     fig.text(
         0.5,
         0.906,
-        "EMA9/20/50 VWAP BB20 | Heatmap=LiqPools | RightBars=L2Depth",
+        "EMA9/20/50 VWAP BB20 | Heatmap=LiqPools | SHLF-S/L=Shelves | WH/WL/WMid=Wknd | RightBars=L2Depth",
         color=_MUTED,
-        fontsize=6.8,
+        fontsize=6.6,
         ha="center",
     )
 
