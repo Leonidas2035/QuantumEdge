@@ -178,6 +178,8 @@ class PositionProtectionWatcher:
         enable_breakeven_sl: bool = True,
         breakeven_trigger_pct: float = 0.50,
         breakeven_offset_pct: float = 0.20,
+        breakeven_trigger_r: float = 0.60,
+        breakeven_cost_buffer_bps: float = 12.0,
         venue_profile: VenueProfile | None = None,
         order_fsm: OrderThesisFSMStore | None = None,
         thesis_store: Any | None = None,
@@ -308,6 +310,8 @@ class PositionProtectionWatcher:
         self.sl_repair_max_attempts: int = 2
         self.breakeven_trigger_pct = float(breakeven_trigger_pct)
         self.breakeven_offset_pct = float(breakeven_offset_pct)
+        self.breakeven_trigger_r = max(0.10, float(breakeven_trigger_r))
+        self.breakeven_cost_buffer_bps = max(5.0, float(breakeven_cost_buffer_bps))
         self.venue_profile = venue_profile or build_venue_profile("BINGX_VST")
         self.order_fsm = order_fsm
         self.thesis_store = thesis_store
@@ -2305,8 +2309,10 @@ class PositionProtectionWatcher:
                 tier_level, lock_r, step_tag = 3, 1.4, "TRAILED_SL_R22"
             elif r_dist > 0.0 and current_r >= 1.50:
                 tier_level, lock_r, step_tag = 2, 0.95, "TRAILED_SL_R15"
-            elif r_dist > 0.0 and current_r >= 1.00 and vst_eval.get("do_be_plus"):
+            elif r_dist > 0.0 and current_r >= 1.00:
                 tier_level, lock_r, step_tag = 1, 0.45, "TRAILED_SL_R1"
+            elif self.enable_breakeven_sl and r_dist > 0.0 and current_r >= self.breakeven_trigger_r:
+                tier_level, lock_r, step_tag = 0, None, "BE_PLUS_MOVED"
             elif vst_eval.get("do_be_plus") and vst_eval.get("be_plus_price") is not None:
                 tier_level, lock_r, step_tag = 0, None, "BE_PLUS_MOVED"
             elif r_dist <= 0.0 and (fav_move_pct >= self.breakeven_trigger_pct or orphan_profit) and vst_eval.get("do_be_plus"):
@@ -2324,6 +2330,12 @@ class PositionProtectionWatcher:
                 raw_target_be = (entry + lock_r * r_dist) if is_long else (entry - lock_r * r_dist)
             elif vst_eval.get("be_plus_price") is not None:
                 raw_target_be = float(vst_eval["be_plus_price"])
+            elif r_dist > 0.0:
+                # Mark-based +0.60R BE+ cost buffer: round-trip maker/taker fees + minimal profit lock, capped <= 0.35R
+                fee_buf_px = entry * (self.breakeven_cost_buffer_bps / 10_000.0)
+                min_r_buf_px = 0.08 * r_dist
+                eff_buf_px = min(max(fee_buf_px, min_r_buf_px), 0.35 * r_dist)
+                raw_target_be = (entry + eff_buf_px) if is_long else (entry - eff_buf_px)
             else:
                 raw_target_be = (
                     entry * (1.0 + self.breakeven_offset_pct / 100.0)

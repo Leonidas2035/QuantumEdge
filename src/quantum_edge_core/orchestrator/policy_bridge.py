@@ -259,7 +259,7 @@ class LocalCpuRiskCritic:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": "Strict adversarial JSON risk critic for perpetual futures. VETO if side ev_net<-5bps, spread>30bps, LIMIT chases mark (>+15bps LONG / <-15bps SHORT), or HTF+T5M+P4 triple-conflict. DOWNSIZE (0.5) if ev_net in [-5,+2]bps with spread>=20bps or counter-HTF impulse when btcSw4h opposes without sweep-reclaim. APPROVE when geometry+spread+>=2 pillars align. Structural v3 rules: ST shlf is a TP magnet (NOT blind support), wk RECL_L/RECL_S targets WMid, btcSw4h is BTC 4h macro anchor, xc (EXH_TOP/BOT, B_DIV/S_DIV) is EXIT_CAUTION_ONLY (never an entry signal). ev_net is Mainnet-real: NEVER reject ev_net>=+8bps vs VST spread, NEVER veto cross-pair opposite directions across different symbols, NEVER veto solely for NA optional fields. Output JSON only."},
+                {"role": "system", "content": "Strict adversarial JSON risk critic for perpetual futures (up to 3/3 concurrent owned slots, 1 per symbol). VETO if side ev_net<-5bps, spread>30bps, LIMIT chases mark (>+15bps LONG / <-15bps SHORT), HTF+T5M+P4 triple-conflict, or counter-BTC entry during BTC IMPULSE (|btc_4h|>=40bps or btcSw4h in {BULL,BEAR}) without verified wk=RECL_L/RECL_S sweep-reclaim. DOWNSIZE (0.5) if ev_net in [-5,+2]bps with spread>=20bps. APPROVE when geometry+spread+>=2 pillars align. BTC-gated dispersion: in BTC RANGE (|btc_4h|<40bps & btcSw4h==NEUT) cross-pair opposite directions (LONG ra4h>0 + SHORT ra4h<0 across different symbols) are ALLOWED; in BTC IMPULSE require BTC alignment unless wk=RECL_L/RECL_S. Structural v3 rules: shlf is a TP magnet (NOT blind support), wk RECL_L/RECL_S targets WMid, btcSw4h is BTC 4h macro anchor, xc (EXH_TOP/BOT, B_DIV/S_DIV) is EXIT_CAUTION_ONLY (never an entry signal). ev_net is Mainnet-real: NEVER reject ev_net>=+8bps vs VST spread, NEVER veto solely for NA optional fields. Output JSON only."},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.0,
@@ -527,10 +527,10 @@ def apply_directional_portfolio_heat_cap(
     base_r_vst: float,
     open_same_side_risk_vst: float,
     min_risk_vst: float = 12.0,
-    heat_cap_r: float = 1.8,
+    heat_cap_r: float = 3.0,
 ) -> dict[str, Any]:
     """Enforce correlated Net Directional Portfolio Heat Cap across same-side positions & resting entries."""
-    cap_r = max(0.5, min(2.0, float(heat_cap_r)))
+    cap_r = max(0.5, min(5.0, float(heat_cap_r)))
     max_heat_vst = cap_r * max(0.0, float(base_r_vst))
     used_vst = max(0.0, float(open_same_side_risk_vst))
     remaining_heat = max(0.0, max_heat_vst - used_vst)
@@ -753,11 +753,12 @@ class DaemonPolicyBridgeServer:
         symbol_loss_pause_sec: float = 5400.0,
         entry_mechanics: str = "single",
         cli_max_risk_vst: float | None = None,
-        portfolio_heat_cap_r: float = 1.8,
+        portfolio_heat_cap_r: float = 3.0,
         cli_limit_runaway_bps: float | None = None,
         anchor_symbols: tuple[str, ...] = ("BTCUSDT",),
         tier2_max_charts_per_turn: int = 2,
         tier2_chart_ram_dir: str | Path = "/dev/shm/quantumedge/charts",
+        max_concurrent_positions: int | None = None,
     ):
         self.port = port
         self.token_file = Path(token_file)
@@ -828,7 +829,12 @@ class DaemonPolicyBridgeServer:
             watcher.on_exchange_close = self.record_exchange_close
         self._last_norm_notes: list[str] = []
         self._last_chart_meta: dict[str, Any] = {}
-        self.max_concurrent_positions: int = 3
+        owned_count = len(self.allowed_symbols)
+        self.max_concurrent_positions: int = (
+            max(1, int(max_concurrent_positions))
+            if max_concurrent_positions is not None
+            else (owned_count if 1 <= owned_count <= 5 else 3)
+        )
         self.anchor_symbols: frozenset[str] = frozenset(str(s).strip().upper() for s in (anchor_symbols or ()) if str(s).strip())
         self.tier2_max_charts_per_turn: int = max(0, int(tier2_max_charts_per_turn))
         self.tier2_chart_ram_dir: Path = Path(tier2_chart_ram_dir)
@@ -845,7 +851,10 @@ class DaemonPolicyBridgeServer:
         self.cli_max_risk_vst: float | None = (
             float(cli_max_risk_vst) if (cli_max_risk_vst is not None and float(cli_max_risk_vst) > 0.0) else None
         )
-        self.portfolio_heat_cap_r: float = max(0.5, min(2.0, float(portfolio_heat_cap_r)))
+        self.portfolio_heat_cap_r: float = max(
+            0.5,
+            min(float(max(3, self.max_concurrent_positions)), float(portfolio_heat_cap_r)),
+        )
         self.cli_limit_runaway_bps: float = float(
             cli_limit_runaway_bps
             if cli_limit_runaway_bps is not None

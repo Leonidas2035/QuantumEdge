@@ -21,7 +21,12 @@ if str(SRC_DIR) not in sys.path:
 
 from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig
 from quantum_edge_core.dyn_dca_bot.execution.order_router import OrderRouter
-from quantum_edge_core.dyn_dca_bot.main import DynDCAService, MarketTick
+from quantum_edge_core.dyn_dca_bot.main import (
+    DynDCAService,
+    MarketTick,
+    compute_transient_backoff_sec,
+    is_transient_network_error,
+)
 from quantum_edge_core.execution.bingx_vst_adapter import (
     BingXRestRateLimiter, OhlcvRamTtlCache, OiRamHistoryBuffer, create_bingx_vst_client,
     extract_instrument_specs, fetch_full_vst_context, fetch_vst_status, is_vst_sandbox_client,
@@ -252,7 +257,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-pair-drawdown-vst", type=float, default=300.0)
     parser.add_argument("--reserve-ledger-path", type=Path)
     parser.add_argument("--weekend-only", action="store_true", help="Opt-in CME weekend-only trading (Fri 21:00 -> Sun 21:00 UTC)")
-    parser.add_argument("--weekend-flatten-lead-min", type=int, default=60, help="Pre-Monday flatten lead time in minutes before Sun 21:00 UTC")
+    parser.add_argument("--weekend-flatten-lead-min", type=int, default=15, help="Pre-Monday flatten lead time in minutes before Sun 21:00 UTC")
+    parser.add_argument("--flatten-limit-sec", type=float, default=20.0, help="Seconds to work passive top-of-book reduceOnly LIMIT close before MARKET fallback (0 = immediate MARKET)")
     parser.add_argument("--keep-positions-on-exit", action=argparse.BooleanOptionalAction, default=True)
     return parser
 
@@ -287,6 +293,7 @@ def render_session_report(service: DynDCAService, config: DynDCAConfig, *, netwo
     reserve_bal = float(service.reserve_ledger.reserve_balance_vst) if getattr(service, "reserve_ledger", None) else 0.0
     orphans = int(getattr(service, "orphan_orders_swept", 0))
     recons = int(getattr(service, "reconciliations_count", 0))
+    net_recov = int(getattr(service, "network_error_recoveries", 0))
     lines = [
         "# XRP DynDCA session",
         "",
@@ -300,8 +307,9 @@ def render_session_report(service: DynDCAService, config: DynDCAConfig, *, netwo
         f"- **Reserve Ledger Balance VST:** `{reserve_bal:.4f}`",
         f"- **Orphan Orders Swept:** `{orphans}`",
         f"- **Reconciliations:** `{recons}`",
+        f"- **Network Error Recoveries:** `{net_recov}`",
         f"- **Crisis Handover Active:** `{bool(state.crisis_frozen)}`",
-        f"- **Weekend-Only Mode:** `{bool(getattr(config, 'weekend_only', False))}` (lead `{int(getattr(config, 'weekend_flatten_lead_min', 60))}m`)",
+        f"- **Weekend-Only Mode:** `{bool(getattr(config, 'weekend_only', False))}` (lead `{int(getattr(config, 'weekend_flatten_lead_min', 15))}m`)",
         f"- **Live Emergency Hedge Enabled:** `{bool(config.live_emergency_hedge_enabled)}`",
         f"- **Open Basket Levels:** `{state.dca_levels_filled}` | **Hedge Active:** `{state.hedge_active}` | **Pending Order:** `{bool(state.pending)}`",
         "",
@@ -313,7 +321,7 @@ def render_session_report(service: DynDCAService, config: DynDCAConfig, *, netwo
     return "\n".join(lines)
 
 
-def build_service(config, path, venue, director, *, reporter=None, tick_size=.0001, amount_step=1.0, reserve_ledger_path=None):
+def build_service(config, path, venue, director, *, reporter=None, tick_size=.0001, amount_step=1.0, reserve_ledger_path=None, flatten_limit_sec: float = 0.0):
     planner = XrpDcaHedgePlanner(path / "xrp_dca_hedge_state.sqlite3", config=config)
     fsm = OrderThesisFSMStore(path / "orders.sqlite3")
     guard = LeanRiskGuard(RiskConfig.for_qe_isolated_50x(symbols=(config.symbol,),
@@ -329,7 +337,137 @@ def build_service(config, path, venue, director, *, reporter=None, tick_size=.00
         enable_missing_sl_repair=False)
     return DynDCAService(planner, OrderRouter(bridge), director, watcher,
                          reporter=reporter, tick_size=tick_size, amount_step=amount_step,
-                         reserve_ledger_path=reserve_ledger_path, run_dir=path)
+                         reserve_ledger_path=reserve_ledger_path, run_dir=path,
+                         flatten_limit_sec=flatten_limit_sec)
+
+
+async def run_resilient_tick_loop(
+    service: DynDCAService,
+    config: DynDCAConfig,
+    snapshot,
+    *,
+    stop: asyncio.Event,
+    deadline: float,
+    tick_interval_sec: float,
+    network: bool,
+    max_ticks: int | None = None,
+    backoff_sleep_fn=None,
+) -> None:
+    """Resilient XRP DynDCA live polling loop surviving ccxt.NetworkError / timeouts with bounded backoff & reconciliation."""
+    log = logging.getLogger(__name__)
+    loop = asyncio.get_running_loop()
+    first = True
+    last_action = None
+    last_heartbeat_ts = -math.inf
+    transient_streak = 0
+    ticks_done = 0
+
+    async def _sleep_cancellable(delay_s: float) -> None:
+        rem = max(0.0, deadline - loop.time())
+        eff = min(float(delay_s), rem)
+        if eff <= 0.0:
+            return
+        if backoff_sleep_fn is not None:
+            await backoff_sleep_fn(eff)
+            return
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=eff)
+        except TimeoutError:
+            pass
+
+    while not stop.is_set() and loop.time() < deadline:
+        if max_ticks is not None and ticks_done >= max_ticks:
+            break
+        try:
+            tick = await asyncio.to_thread(snapshot)
+            if stop.is_set():
+                break
+            recovered_from_error = transient_streak > 0
+            if first:
+                print(
+                    f"[START] XRPUSDT mode={'VST' if network else 'DRY_RUN'} preset={config.v3_preset_name} "
+                    f"spread_bps={tick.spread_bps:.2f} budget_vst={config.capital_budget_vst}",
+                    flush=True,
+                )
+                if config.enable_v3_regime_mirror or recovered_from_error:
+                    await service.reconcile_on_startup_and_tick(tick, startup=True)
+                first = False
+                transient_streak = 0
+            elif recovered_from_error:
+                log.warning(
+                    "XRP DynDCA recovered after %d transient network error(s); reconciling exchange state.",
+                    transient_streak,
+                )
+                await service.reconcile_on_startup_and_tick(tick, startup=False)
+                transient_streak = 0
+            action = await service.step(tick)
+            ticks_done += 1
+        except Exception as exc:
+            backoff_s = parse_rate_limit_backoff_sec(exc)
+            if backoff_s is not None:
+                print(f"[XRP] RATE_LIMIT_BACKOFF code=100410 sleep={int(round(backoff_s))}s", flush=True)
+                await _sleep_cancellable(backoff_s)
+                continue
+            if is_transient_network_error(exc):
+                transient_streak += 1
+                service.network_error_recoveries += 1
+                delay_s = compute_transient_backoff_sec(transient_streak)
+                log.warning(
+                    "[XRP] TRANSIENT_NETWORK_ERROR attempt=%d backoff=%.1fs recoveries=%d err=%s: %s",
+                    transient_streak,
+                    delay_s,
+                    service.network_error_recoveries,
+                    type(exc).__name__,
+                    exc,
+                )
+                await _sleep_cancellable(delay_s)
+                continue
+            raise
+
+        now_mono = loop.time()
+        if action != last_action or (now_mono - last_heartbeat_ts) >= 60.0:
+            feats = getattr(service, "last_features", None) or {}
+            hurst_val = float(feats.get("hurst", 0.5))
+            ofi_val = float(feats.get("ofi", 0.0))
+            st = service.planner.state
+            if st.basket_side and st.basket_qty > 0:
+                pos_tag = f"{st.basket_side}:L{st.dca_levels_filled}:q={st.basket_qty:.1f}"
+                if st.hedge_active:
+                    pos_tag += f"+HEDGE({st.hedge_side})"
+            else:
+                pos_tag = "FLAT"
+            tp_tag = f"{st.resting_tp_order['price']:.4f}" if st.resting_tp_order and st.resting_tp_order.get("price") else "NONE"
+            upnl_val = sum(
+                float(p.get("unrealized_pnl") or 0.0)
+                for p in tick.positions
+                if p.get("symbol") == config.symbol and float(p.get("contracts") or 0.0) > 0
+            )
+            if config.enable_v3_regime_mirror:
+                sl_tag = f"{st.v3_sl_price:.4f}" if st.v3_sl_price and st.v3_sl_price > 0 else "NONE"
+                cd_rem = max(0, int(st.sl_cooldown_until_ts - time.time()))
+                print(
+                    f"[XRP] mode=V3_MIRROR action={action} px={tick.price:.4f} spread_bps={tick.spread_bps:.2f} "
+                    f"regime={service.last_v3_regime} btc_4h={tick.btc_4h_bps:+.1f}bps "
+                    f"step_bps={service.last_v3_step_bps:.1f} pos={pos_tag} "
+                    f"grid_ords={len(st.resting_grid_orders)} tp={tp_tag} sl={sl_tag} "
+                    f"cooldown_rem={cd_rem}s uPnL={upnl_val:+.2f}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[XRP] action={action} px={tick.price:.4f} spread_bps={tick.spread_bps:.2f} "
+                    f"hurst={hurst_val:.3f} (max={config.hurst_entry_max:.2f}) ofi={ofi_val:+.2f} "
+                    f"pos={pos_tag} grid_ords={len(st.resting_grid_orders)} tp={tp_tag} uPnL={upnl_val:+.2f}",
+                    flush=True,
+                )
+            last_action = action
+            last_heartbeat_ts = now_mono
+        if max_ticks is not None and ticks_done >= max_ticks:
+            break
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=min(tick_interval_sec, max(0.0, deadline - loop.time())))
+        except TimeoutError:
+            pass
 
 
 async def run(args, path: Path) -> None:
@@ -378,96 +516,48 @@ async def run(args, path: Path) -> None:
     reporter = LocalPostTradeReporter(args.local_reporter_url) if args.local_reporter_url else None
     service = build_service(config, path, venue, director, reporter=reporter,
                             tick_size=tick_size, amount_step=amount_step,
-                            reserve_ledger_path=getattr(args, "reserve_ledger_path", None))
+                            reserve_ledger_path=getattr(args, "reserve_ledger_path", None),
+                            flatten_limit_sec=float(getattr(args, "flatten_limit_sec", 20.0) or 0.0))
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
     deadline = loop.time() + 60 * args.duration_minutes
-    first = True
-    last_action = None
-    last_heartbeat_ts = -math.inf
     try:
-        while not stop.is_set() and loop.time() < deadline:
-            try:
-                tick = await asyncio.to_thread(snapshot)
-                if stop.is_set():
-                    break
-                if first:
-                    print(f"[START] XRPUSDT mode={'VST' if network else 'DRY_RUN'} preset={config.v3_preset_name} "
-                          f"spread_bps={tick.spread_bps:.2f} budget_vst={config.capital_budget_vst}", flush=True)
-                    if config.enable_v3_regime_mirror:
-                        await service.reconcile_on_startup_and_tick(tick, startup=True)
-                    first = False
-                action = await service.step(tick)
-            except Exception as exc:
-                backoff_s = parse_rate_limit_backoff_sec(exc)
-                if backoff_s is None:
-                    raise
-                print(
-                    f"[XRP] RATE_LIMIT_BACKOFF code=100410 sleep={int(round(backoff_s))}s",
-                    flush=True,
-                )
-                try:
-                    await asyncio.wait_for(
-                        stop.wait(),
-                        timeout=min(backoff_s, max(0.0, deadline - loop.time())),
-                    )
-                except TimeoutError:
-                    pass
-                continue
-            now_mono = loop.time()
-            if action != last_action or (now_mono - last_heartbeat_ts) >= 60.0:
-                feats = getattr(service, "last_features", None) or {}
-                hurst_val = float(feats.get("hurst", 0.5))
-                ofi_val = float(feats.get("ofi", 0.0))
-                st = service.planner.state
-                if st.basket_side and st.basket_qty > 0:
-                    pos_tag = f"{st.basket_side}:L{st.dca_levels_filled}:q={st.basket_qty:.1f}"
-                    if st.hedge_active:
-                        pos_tag += f"+HEDGE({st.hedge_side})"
-                else:
-                    pos_tag = "FLAT"
-                tp_tag = f"{st.resting_tp_order['price']:.4f}" if st.resting_tp_order and st.resting_tp_order.get("price") else "NONE"
-                upnl_val = sum(
-                    float(p.get("unrealized_pnl") or 0.0)
-                    for p in tick.positions
-                    if p.get("symbol") == config.symbol and float(p.get("contracts") or 0.0) > 0
-                )
-                if config.enable_v3_regime_mirror:
-                    sl_tag = f"{st.v3_sl_price:.4f}" if st.v3_sl_price and st.v3_sl_price > 0 else "NONE"
-                    cd_rem = max(0, int(st.sl_cooldown_until_ts - time.time()))
-                    print(
-                        f"[XRP] mode=V3_MIRROR action={action} px={tick.price:.4f} spread_bps={tick.spread_bps:.2f} "
-                        f"regime={service.last_v3_regime} btc_4h={tick.btc_4h_bps:+.1f}bps "
-                        f"step_bps={service.last_v3_step_bps:.1f} pos={pos_tag} "
-                        f"grid_ords={len(st.resting_grid_orders)} tp={tp_tag} sl={sl_tag} "
-                        f"cooldown_rem={cd_rem}s uPnL={upnl_val:+.2f}",
-                        flush=True,
-                    )
-                else:
-                    print(
-                        f"[XRP] action={action} px={tick.price:.4f} spread_bps={tick.spread_bps:.2f} "
-                        f"hurst={hurst_val:.3f} (max={config.hurst_entry_max:.2f}) ofi={ofi_val:+.2f} "
-                        f"pos={pos_tag} grid_ords={len(st.resting_grid_orders)} tp={tp_tag} uPnL={upnl_val:+.2f}",
-                        flush=True,
-                    )
-                last_action = action
-                last_heartbeat_ts = now_mono
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=min(args.tick_interval_sec,
-                                                               max(0, deadline - loop.time())))
-            except TimeoutError:
-                pass
+        await run_resilient_tick_loop(
+            service,
+            config,
+            snapshot,
+            stop=stop,
+            deadline=deadline,
+            tick_interval_sec=args.tick_interval_sec,
+            network=network,
+        )
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
         if not getattr(args, "keep_positions_on_exit", True):
-            try:
-                exit_tick = await asyncio.to_thread(snapshot)
-                await service.close_all_and_flatten(exit_tick)
-            except Exception as exc:
-                logging.getLogger(__name__).warning("Clean flatten on exit failed: %s", exc)
+            exit_tick = None
+            for att in range(1, 4):
+                try:
+                    exit_tick = await asyncio.to_thread(snapshot)
+                    break
+                except Exception as exc:
+                    if is_transient_network_error(exc) and att < 3:
+                        service.network_error_recoveries += 1
+                        delay_s = compute_transient_backoff_sec(att)
+                        logging.getLogger(__name__).warning(
+                            "Exit flatten snapshot transient error (attempt=%d, backoff=%.1fs): %s", att, delay_s, exc
+                        )
+                        await asyncio.sleep(delay_s)
+                        continue
+                    logging.getLogger(__name__).warning("Clean flatten snapshot failed: %s", exc)
+                    break
+            if exit_tick is not None:
+                try:
+                    await service.close_all_and_flatten(exit_tick)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Clean flatten on exit failed: %s", exc)
         await director.close()
         if transport_name == "codex-direct":
             await transport.close()

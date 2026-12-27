@@ -18,7 +18,7 @@ ANCHOR_SYMBOLS="BTCUSDT"
 ALLOCATED_BUDGET_VST="10000"
 MAX_RISK_VST="50"
 ENTRY_MECHANICS="single"
-PORTFOLIO_HEAT_CAP_R="1.8"
+PORTFOLIO_HEAT_CAP_R="3.0"
 CLOUD_CANDLE_TF="30m"
 CLOUD_STARTUP_DELAY_SEC="120"
 NO_NEW_ENTRIES_CUTOFF_MIN=""
@@ -79,7 +79,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --portfolio-heat-cap-r)
-      PORTFOLIO_HEAT_CAP_R="${2:-1.8}"
+      PORTFOLIO_HEAT_CAP_R="${2:-3.0}"
       shift 2
       ;;
     --cloud-candle-tf)
@@ -297,6 +297,8 @@ done
 DIR_EXTRA=()
 if [ -n "$MISSION_PROMPT" ]; then
   DIR_EXTRA=(--mission-prompt "$MISSION_PROMPT")
+elif [ "$MODE" = "agy-cloud" ] || [ "$MODE" = "hybrid-helium-webp" ]; then
+  DIR_EXTRA=(--mission-prompt "Up to ${SYM_COUNT}/${SYM_COUNT} concurrent owned slots permitted (1 per owned symbol when ev>=+8bp). BTC RANGE (|btc_4h|<40bp & btcSw4h=NEUT): cross-pair LONG+SHORT allowed; BTC IMPULSE (|btc_4h|>=40bp or btcSw4h=BULL/BEAR): align entries with BTC direction unless verified wk=RECL_L/RECL_S sweep-reclaim.")
 fi
 
 if [ "$MODE" = "agy-cloud" ] || [ "$MODE" = "hybrid-helium-webp" ]; then

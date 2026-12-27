@@ -2221,11 +2221,13 @@ class PrefixContextAssembler:
         if allowed_set is not None:
             n_pos = sum(1 for p in raw_open_pos if isinstance(p, Mapping) and str(p.get("symbol") or "").upper() in allowed_set and float(p.get("contracts") or p.get("qty") or 0.0) > 0)
             n_ord = sum(1 for o in raw_open_ord if isinstance(o, Mapping) and str(o.get("symbol") or "").upper() in allowed_set)
+            max_slots = max(1, len(allowed_set))
         else:
             n_pos = len(raw_open_pos)
             n_ord = int(vst_st.get("open_orders_count", len(raw_open_ord)))
+            max_slots = 3
         p2_lines.append(
-            f"ACC_RISK|eq={_fmt_equity_compact(eq_val)}|pair_cap={_v45_f(pair_cap, '.0f')}|cppi={_v45_f(cppi_cush, '.1f')}%|core={_v45_f(core_used, '.0f')}%|dd={_v45_f(dd_pct, '.1f')}%|pos={n_pos}|ord={n_ord}"
+            f"ACC_RISK|eq={_fmt_equity_compact(eq_val)}|pair_cap={_v45_f(pair_cap, '.0f')}|cppi={_v45_f(cppi_cush, '.1f')}%|core={_v45_f(core_used, '.0f')}%|dd={_v45_f(dd_pct, '.1f')}%|pos={n_pos}|ord={n_ord}|slots={n_pos}/{max_slots}"
         )
         p2_lines.append("OUT:JSON_ONLY")
 

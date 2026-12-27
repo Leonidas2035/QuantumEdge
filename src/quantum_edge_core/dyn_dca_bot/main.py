@@ -33,6 +33,30 @@ from quantum_edge_core.strategies.xrp_pingpong.reserve_ledger import ReserveLedg
 
 logger = logging.getLogger(__name__)
 
+TRANSIENT_BACKOFF_SCHEDULE_SEC: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 30.0)
+_TRANSIENT_CCXT_CLASS_NAMES: frozenset[str] = frozenset({
+    "NetworkError",
+    "RequestTimeout",
+    "ExchangeNotAvailable",
+    "DDoSProtection",
+})
+
+
+def is_transient_network_error(exc: BaseException) -> bool:
+    """Return True for transient exchange/HTTP/socket failures that must retry without crashing."""
+    if isinstance(exc, (PermissionError, FileNotFoundError, IsADirectoryError, NotADirectoryError)):
+        return False
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    if mro_names & _TRANSIENT_CCXT_CLASS_NAMES:
+        return True
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError))
+
+
+def compute_transient_backoff_sec(attempt: int) -> float:
+    """Bounded exponential backoff schedule: 2s -> 5s -> 10s -> 20s -> 30s cap."""
+    idx = min(max(0, int(attempt) - 1), len(TRANSIENT_BACKOFF_SCHEDULE_SEC) - 1)
+    return float(TRANSIENT_BACKOFF_SCHEDULE_SEC[idx])
+
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Atomically write JSON via temp file + fsync + os.replace."""
@@ -84,7 +108,8 @@ class DynDCAService:
                  tick_size: float = .0001, amount_step: float = 1.0,
                  reserve_ledger: ReserveLedger | None = None,
                  reserve_ledger_path: Path | None = None,
-                 run_dir: Path | None = None) -> None:
+                 run_dir: Path | None = None,
+                 flatten_limit_sec: float = 0.0) -> None:
         self.planner = planner
         self.config = planner.config
         self.router, self.director, self.watcher, self.reporter = router, director, watcher, reporter
@@ -101,6 +126,8 @@ class DynDCAService:
         self.total_fees_vst = float(self.planner.state.session_fees_vst or 0.0)
         self.orphan_orders_swept = 0
         self.reconciliations_count = 0
+        self.network_error_recoveries = 0
+        self.flatten_limit_sec = max(0.0, float(flatten_limit_sec))
         self._last_grid_reject_key: str | None = None
         self._last_grid_reject_ts: float = -math.inf
         self.run_dir = Path(run_dir) if run_dir is not None else self.planner.state_path.parent
@@ -208,6 +235,10 @@ class DynDCAService:
     def _cost(self, qty: float, price: float, funding: float) -> float:
         # Reserve one funding period and taker execution costs in estimates.
         return qty * price * (self.watcher.venue_profile.taker_fee_bps / 10000 + abs(funding))
+
+    def _maker_close_cost(self, qty: float, price: float, funding: float) -> float:
+        """Maker execution fee + one funding period for passive LIMIT close fills."""
+        return qty * price * (self.watcher.venue_profile.maker_fee_bps / 10000 + abs(funding))
 
     def _apply_fill(
         self,
@@ -1398,54 +1429,192 @@ class DynDCAService:
         self.planner.save_state()
         return True
 
-    async def close_all_and_flatten(self, tick: MarketTick) -> dict[str, Any]:
-        """Clean exit to FLAT: cancel all resting orders, market-close XRP, and record realized flatten PnL."""
+    async def close_all_and_flatten(
+        self,
+        tick: MarketTick,
+        *,
+        flatten_limit_sec: float | None = None,
+        poll_interval_sec: float = 1.0,
+    ) -> dict[str, Any]:
+        """Clean exit to FLAT: cancel L2/L3 + TP first, work passive top-of-book LIMIT close (keeping SL alive), then MARKET fallback."""
         await self._cancel_all_resting_grid()
         await self._cancel_resting_tp()
         state = self.planner.state
+        # Cancel any untracked non-STOP open XRPUSDT orders first while keeping protective SL alive
+        for ord_row in self._symbol_open_orders(tick.orders):
+            raw_t = str(ord_row.get("rawType") or ord_row.get("type") or "").upper()
+            if "STOP" not in raw_t:
+                await self._cancel_exchange_order_raw(ord_row)
+
+        eff_limit_sec = max(0.0, float(self.flatten_limit_sec if flatten_limit_sec is None else flatten_limit_sec))
+        poll_s = max(0.01, float(poll_interval_sec))
+        client = self.executor.exchange_client
+
+        positions = self._positions(tick)
+        flatten_net = 0.0
+        flatten_fees = 0.0
+        limit_filled_any = False
+        used_market_fallback = False
+
+        for p_side, pos in positions.items():
+            qty = math.floor(float(pos.get("contracts") or 0.0) / self.amount_step) * self.amount_step
+            if qty <= 0:
+                continue
+            entry_px = float(pos.get("entry_price") or state.basket_avg_entry or tick.price)
+            sign = 1.0 if p_side == "LONG" else -1.0
+            rem_qty = qty
+            leg_gross = 0.0
+            leg_fees = 0.0
+
+            # 1) Optional gentle passive top-of-book reduceOnly LIMIT close (protective SL remains alive while polling!)
+            if eff_limit_sec > 0.0:
+                tick_sz = max(float(self.planner.dca.tick_size or 0.0001), 1e-8)
+                raw_quote = float(tick.ask if p_side == "LONG" else tick.bid)
+                if not (math.isfinite(raw_quote) and raw_quote > 0.0):
+                    raw_quote = float(tick.price)
+                lim_px = (
+                    round(math.ceil(raw_quote / tick_sz) * tick_sz, 8)
+                    if p_side == "LONG"
+                    else round(math.floor(raw_quote / tick_sz) * tick_sz, 8)
+                )
+                lim_dec = TradeDecision(
+                    decision_id=f"xrp-flatlim-{uuid.uuid4().hex[:14]}",
+                    symbol=self.config.symbol,
+                    action=f"CLOSE_{p_side}",
+                    order_type="LIMIT",
+                    entry_price=lim_px,
+                    qty=rem_qty,
+                    margin_vst=0.0,
+                    leverage=self.config.leverage,
+                    reason="SESSION_END_PASSIVE_FLATTEN",
+                )
+                lim_res = await asyncio.to_thread(
+                    self.router.submit,
+                    lim_dec,
+                    price=tick.price,
+                    positions=self._symbol_positions(tick.positions),
+                    orders=self._symbol_open_orders(tick.orders),
+                    immediate_or_cancel=False,
+                    protective_close=True,
+                )
+                if lim_res is not None and lim_res.status == "FILLED" and float(lim_res.filled_qty or 0.0) > 0.0:
+                    fq = min(rem_qty, float(lim_res.filled_qty))
+                    fpx = float(lim_res.avg_price or lim_px)
+                    fee_m = self._maker_close_cost(fq, fpx, tick.funding_rate)
+                    leg_gross += sign * fq * (fpx - entry_px)
+                    leg_fees += fee_m
+                    rem_qty = max(0.0, math.floor((rem_qty - fq + 1e-9) / self.amount_step) * self.amount_step)
+                    limit_filled_any = True
+                elif lim_res is not None and lim_res.status == "SUBMITTED" and lim_res.exchange_order_id:
+                    lim_oid = str(lim_res.exchange_order_id)
+                    lim_cid = lim_res.client_order_id
+                    wait_deadline = time.monotonic() + eff_limit_sec
+                    accounted_filled = 0.0
+                    last_avg = lim_px
+                    while time.monotonic() < wait_deadline and rem_qty > 1e-8:
+                        await asyncio.sleep(min(poll_s, max(0.005, wait_deadline - time.monotonic())))
+                        try:
+                            ord_st = await asyncio.to_thread(client.fetch_order, lim_oid, "XRP/USDT:USDT")
+                        except Exception as exc:
+                            logger.warning("Passive flatten poll fetch_order(%s) failed: %s", lim_oid, exc)
+                            continue
+                        f_now = float(ord_st.get("filled") or 0.0)
+                        if ord_st.get("average") is not None and float(ord_st["average"]) > 0.0:
+                            last_avg = float(ord_st["average"])
+                        st_low = str(ord_st.get("status") or "").lower()
+                        if f_now >= qty - 1e-8 or st_low in ("closed", "filled"):
+                            accounted_filled = min(qty, f_now if f_now > 0.0 else qty)
+                            break
+                        if st_low in ("canceled", "cancelled", "expired", "rejected"):
+                            accounted_filled = min(qty, max(0.0, f_now))
+                            break
+                    if accounted_filled < qty - 1e-8:
+                        await self._cancel_resting_order({"order_id": lim_oid, "client_id": lim_cid}, is_dca=False)
+                        try:
+                            ord_after = await asyncio.to_thread(client.fetch_order, lim_oid, "XRP/USDT:USDT")
+                            f_after = float(ord_after.get("filled") or 0.0)
+                            if ord_after.get("average") is not None and float(ord_after["average"]) > 0.0:
+                                last_avg = float(ord_after["average"])
+                            accounted_filled = max(accounted_filled, min(qty, max(0.0, f_after)))
+                        except Exception:
+                            pass
+                    if accounted_filled > 0.0:
+                        fee_m = self._maker_close_cost(accounted_filled, last_avg, tick.funding_rate)
+                        leg_gross += sign * accounted_filled * (last_avg - entry_px)
+                        leg_fees += fee_m
+                        rem_qty = max(0.0, math.floor((qty - accounted_filled + 1e-9) / self.amount_step) * self.amount_step)
+                        limit_filled_any = True
+                    if lim_cid:
+                        try:
+                            self.executor.ledger.update_status(
+                                lim_cid,
+                                "FILLED" if rem_qty <= 0.0 else "REJECTED",
+                                lim_oid,
+                                filled_qty=accounted_filled,
+                                avg_price=last_avg if accounted_filled > 0.0 else None,
+                            )
+                        except Exception:
+                            pass
+
+            # 2) Cancel protective SL before MARKET fallback (or immediately after LIMIT fill)
+            if state.v3_sl_order_id:
+                await self._cancel_resting_order({"order_id": state.v3_sl_order_id}, is_dca=False)
+                state.v3_sl_order_id = None
+                state.v3_sl_qty = 0.0
+                state.v3_sl_price = 0.0
+                self.planner.save_state()
+
+            # 3) Immediate / timeout reduceOnly MARKET fallback for any remaining open contracts
+            if rem_qty > 0.0:
+                used_market_fallback = True
+                live_orders_for_mkt = [o for o in self._symbol_open_orders(tick.orders) if "STOP" not in str(o.get("rawType") or o.get("type") or "").upper()]
+                dec = TradeDecision(
+                    decision_id=f"xrp-flat-{uuid.uuid4().hex[:14]}",
+                    symbol=self.config.symbol,
+                    action=f"CLOSE_{p_side}",
+                    order_type="MARKET",
+                    entry_price=tick.price,
+                    qty=rem_qty,
+                    margin_vst=0.0,
+                    leverage=self.config.leverage,
+                    reason="SESSION_END_FLATTEN",
+                )
+                res = await asyncio.to_thread(
+                    self.router.submit,
+                    dec,
+                    price=tick.price,
+                    positions=self._symbol_positions(tick.positions),
+                    orders=live_orders_for_mkt,
+                    immediate_or_cancel=True,
+                    protective_close=True,
+                )
+                fill_q = float(res.filled_qty) if (res is not None and getattr(res, "filled_qty", 0) > 0) else rem_qty
+                fill_px = float(res.avg_price) if (res is not None and getattr(res, "avg_price", None)) else float(tick.price)
+                exit_fee = self._cost(fill_q, fill_px, tick.funding_rate)
+                leg_gross += sign * fill_q * (fill_px - entry_px)
+                leg_fees += exit_fee
+
+            entry_cost_share = state.entry_costs_vst if p_side == state.basket_side else 0.0
+            flatten_net += (leg_gross - leg_fees - entry_cost_share)
+            flatten_fees += leg_fees
+            self.fsm.release_dca_leg(self.config.symbol, p_side)
+
+        # 4) Final XRPUSDT-scoped orphan SL / working order sweep (0 orphans guaranteed!)
         if state.v3_sl_order_id:
             await self._cancel_resting_order({"order_id": state.v3_sl_order_id}, is_dca=False)
             state.v3_sl_order_id = None
             state.v3_sl_qty = 0.0
             state.v3_sl_price = 0.0
             self.planner.save_state()
-        positions = self._positions(tick)
-        flatten_net = 0.0
-        flatten_fees = 0.0
-        for p_side, pos in positions.items():
-            qty = math.floor(float(pos.get("contracts") or 0.0) / self.amount_step) * self.amount_step
-            if qty <= 0:
-                continue
-            entry_px = float(pos.get("entry_price") or state.basket_avg_entry or tick.price)
-            dec = TradeDecision(
-                decision_id=f"xrp-flat-{uuid.uuid4().hex[:14]}",
-                symbol=self.config.symbol,
-                action=f"CLOSE_{p_side}",
-                order_type="MARKET",
-                entry_price=tick.price,
-                qty=qty,
-                margin_vst=0.0,
-                leverage=self.config.leverage,
-                reason="SESSION_END_FLATTEN",
-            )
-            res = await asyncio.to_thread(
-                self.router.submit,
-                dec,
-                price=tick.price,
-                positions=tick.positions,
-                orders=tick.orders,
-                immediate_or_cancel=True,
-                protective_close=True,
-            )
-            fill_q = float(res.filled_qty) if (res is not None and getattr(res, "filled_qty", 0) > 0) else qty
-            fill_px = float(res.avg_price) if (res is not None and getattr(res, "avg_price", None)) else float(tick.price)
-            exit_fee = self._cost(fill_q, fill_px, tick.funding_rate)
-            sign = 1.0 if p_side == "LONG" else -1.0
-            entry_cost_share = state.entry_costs_vst if p_side == state.basket_side else 0.0
-            leg_net = sign * fill_q * (fill_px - entry_px) - exit_fee - entry_cost_share
-            flatten_net += leg_net
-            flatten_fees += exit_fee
-            self.fsm.release_dca_leg(self.config.symbol, p_side)
+        live_open_after = tick.orders
+        if callable(getattr(client, "fetch_open_orders", None)):
+            try:
+                live_open_after = await asyncio.to_thread(client.fetch_open_orders)
+            except Exception:
+                live_open_after = tick.orders
+        for rem_ord in self._symbol_open_orders(list(live_open_after or [])):
+            await self._cancel_exchange_order_raw(rem_ord)
+
         self.exit_flatten_pnl_vst += flatten_net
         self.exit_flatten_fees_vst += flatten_fees
         self.total_fees_vst += flatten_fees
@@ -1460,8 +1629,10 @@ class DynDCAService:
             )
         self._reset_basket_preserving_session()
         self.actions.append("SESSION_FLATTENED")
+        close_mode = "PASSIVE_LIMIT" if (limit_filled_any and not used_market_fallback) else ("PARTIAL_LIMIT_THEN_MARKET" if (limit_filled_any and used_market_fallback) else "MARKET")
         return {
             "status": "SESSION_FLATTENED",
+            "close_mode": close_mode,
             "exit_flatten_pnl_vst": round(flatten_net, 6),
             "exit_flatten_fees_vst": round(flatten_fees, 6),
         }
@@ -1480,7 +1651,7 @@ class DynDCAService:
         if getattr(self.config, "weekend_only", False):
             wk_state = classify_cme_weekend_window(
                 datetime.now(timezone.utc),
-                flatten_lead_min=int(getattr(self.config, "weekend_flatten_lead_min", 60)),
+                flatten_lead_min=int(getattr(self.config, "weekend_flatten_lead_min", 15)),
             )
             if wk_state == "PRE_MONDAY_FLATTEN":
                 if self.planner.state.basket_side or self._positions(tick) or self._symbol_open_orders(tick.orders):

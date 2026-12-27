@@ -465,3 +465,156 @@ def test_weekend_only_cme_window_and_pre_monday_flatten(tmp_path: Path) -> None:
     assert "wk-g2" in ex.cancelled_ids
     svc.planner.close()
     svc.fsm.close()
+
+
+def test_resilient_network_error_backoff_recovery_and_reconcile(tmp_path: Path) -> None:
+    import ccxt
+    from tools.run_xrp_dca_hedge import build_parser, run_resilient_tick_loop
+
+    # Verify CLI defaults: --flatten-limit-sec == 20.0, --weekend-flatten-lead-min == 15
+    parsed = build_parser().parse_args(["--dry-run"])
+    assert parsed.flatten_limit_sec == pytest.approx(20.0)
+    assert parsed.weekend_flatten_lead_min == 15
+
+    cfg = _make_cfg()
+    ex = _MockExchange()
+    director = RegimeDirector(_MockTransport(), interval_sec=900)
+    svc = build_service(cfg, tmp_path, ex, director)
+
+    # Seed an orphan XRPUSDT order on exchange to prove post-error recovery triggers reconcile_on_startup_and_tick
+    ex.open_orders = [
+        {"id": "xrp-net-orphan-1", "symbol": "XRPUSDT", "positionSide": "LONG", "type": "LIMIT", "rawType": "LIMIT", "reduceOnly": False, "amount": 500.0, "price": 0.78}
+    ]
+
+    attempts = {"n": 0}
+    slept_backoffs: list[float] = []
+
+    def _flaky_snapshot() -> MarketTick:
+        attempts["n"] += 1
+        if 2 <= attempts["n"] <= 4:
+            # 3 consecutive ccxt.NetworkError("GET .../user/balance") mid-session (ticks after startup)!
+            raise ccxt.NetworkError("bingx GET https://open-api-vst.bingx.com/openApi/swap/v2/user/balance")
+        if attempts["n"] == 5:
+            # Inject an orphan order that appeared during the 3-error outage so recovery must sweep it
+            ex.open_orders.append(
+                {"id": "xrp-outage-orphan-2", "symbol": "XRPUSDT", "positionSide": "SHORT", "type": "LIMIT", "rawType": "LIMIT", "reduceOnly": False, "amount": 400.0, "price": 0.83}
+            )
+        return ex.tick(0.8000)
+
+    async def _fast_backoff_sleep(sec: float) -> None:
+        slept_backoffs.append(round(float(sec), 2))
+
+    async def _drive() -> None:
+        stop = asyncio.Event()
+        deadline = asyncio.get_running_loop().time() + 120.0
+        await run_resilient_tick_loop(
+            svc,
+            cfg,
+            _flaky_snapshot,
+            stop=stop,
+            deadline=deadline,
+            tick_interval_sec=0.001,
+            network=True,
+            max_ticks=2,
+            backoff_sleep_fn=_fast_backoff_sleep,
+        )
+
+    asyncio.run(_drive())
+    assert attempts["n"] == 5  # Tick 1 OK, Attempts 2..4 NetworkError, Attempt 5 recovered cleanly!
+    assert svc.network_error_recoveries == 3
+    assert slept_backoffs == [2.0, 5.0, 10.0]
+    assert "xrp-net-orphan-1" in ex.cancelled_ids
+    assert "xrp-outage-orphan-2" in ex.cancelled_ids
+    assert svc.reconciliations_count >= 2
+
+    md = render_session_report(svc, cfg, network=True)
+    assert "**Network Error Recoveries:** `3`" in md
+    svc.planner.close()
+    svc.fsm.close()
+
+
+def test_gentle_passive_limit_first_flatten_fill_and_timeout_market_fallback(tmp_path: Path) -> None:
+    # --- Path A: Passive top-of-book LIMIT close fills (maker fee 2 bps, protective SL stays alive until filled, 0 orphans) ---
+    dir_a = tmp_path / "limit_fill"
+    dir_a.mkdir()
+    cfg = _make_cfg()
+    ex_a = _MockExchange()
+    director_a = RegimeDirector(_MockTransport(), interval_sec=900)
+    svc_a = build_service(cfg, dir_a, ex_a, director_a, flatten_limit_sec=0.30)
+    svc_a.planner.state.basket_side = "LONG"
+    svc_a.planner.state.basket_qty = 1000.0
+    svc_a.planner.state.basket_avg_entry = 0.8000
+    svc_a.planner.state.dca_levels_filled = 1
+    svc_a.planner.state.resting_grid_orders = [{"level": 2, "side": "LONG", "order_id": "g2-a", "price": 0.7900, "qty": 1000.0}]
+    svc_a.planner.state.resting_tp_order = {"order_id": "tp-a", "price": 0.8120, "qty": 1000.0, "side": "LONG"}
+    svc_a.planner.state.v3_sl_order_id = "sl-a"
+    svc_a.planner.save_state()
+
+    ex_a.positions = [{"symbol": "XRPUSDT", "positionSide": "LONG", "contracts": 1000.0, "entry_price": 0.8000, "unrealized_pnl": 6.0, "leverage": 10}]
+    ex_a.open_orders = [
+        {"id": "g2-a", "symbol": "XRPUSDT", "positionSide": "LONG", "side": "buy", "type": "LIMIT", "rawType": "LIMIT", "reduceOnly": False, "amount": 1000.0, "price": 0.7900},
+        {"id": "tp-a", "symbol": "XRPUSDT", "positionSide": "LONG", "side": "sell", "type": "LIMIT", "rawType": "LIMIT", "reduceOnly": False, "amount": 1000.0, "price": 0.8120},
+        {"id": "sl-a", "symbol": "XRPUSDT", "positionSide": "LONG", "side": "sell", "type": "STOP_MARKET", "rawType": "STOP_MARKET", "reduceOnly": True, "amount": 1000.0, "triggerPrice": 0.7664},
+    ]
+
+    sl_alive_during_limit_poll = {"alive": False}
+    orig_fetch_a = ex_a.fetch_order
+
+    def _fill_passive_limit_on_poll(order_id, symbol=None):
+        # Verify protective SL is STILL open on exchange while passive LIMIT close is working!
+        if any(str(o.get("id")) == "sl-a" for o in ex_a.open_orders):
+            sl_alive_during_limit_poll["alive"] = True
+        for o in ex_a.created_orders:
+            if str(o.get("id")) == str(order_id) and str(o.get("type")).lower() == "limit":
+                o["status"] = "closed"
+                o["filled"] = float(o["amount"])
+                o["average"] = float(o["price"])
+                ex_a.open_orders = [x for x in ex_a.open_orders if str(x.get("id")) != str(order_id)]
+        return orig_fetch_a(order_id, symbol)
+
+    ex_a.fetch_order = _fill_passive_limit_on_poll  # type: ignore[method-assign]
+    tick_a = ex_a.tick(0.8060)  # ask = 0.8061 -> gross = 1000 * (0.8061 - 0.8000) = +6.10, maker fee 2bps = 0.1612 -> net ~ +5.9388
+    res_a = asyncio.run(svc_a.close_all_and_flatten(tick_a, flatten_limit_sec=0.25, poll_interval_sec=0.02))
+    assert res_a["close_mode"] == "PASSIVE_LIMIT"
+    assert sl_alive_during_limit_poll["alive"] is True
+    assert not any(str(o.get("type")).lower() == "market" for o in ex_a.created_orders)
+    assert len(ex_a.open_orders) == 0  # 0 orphan orders!
+    assert "sl-a" in ex_a.cancelled_ids
+    expected_maker_net = 1000.0 * (0.8061 - 0.8000) - 1000.0 * 0.8061 * 0.0002
+    assert res_a["exit_flatten_pnl_vst"] == pytest.approx(expected_maker_net, abs=0.02)
+    svc_a.planner.close()
+    svc_a.fsm.close()
+
+    # --- Path B: Passive LIMIT times out -> cancels unfilled LIMIT & executes reduceOnly MARKET fallback cleanly (0 orphans) ---
+    dir_b = tmp_path / "market_fallback"
+    dir_b.mkdir()
+    ex_b = _MockExchange()
+    director_b = RegimeDirector(_MockTransport(), interval_sec=900)
+    svc_b = build_service(cfg, dir_b, ex_b, director_b, flatten_limit_sec=0.08)
+    svc_b.planner.state.basket_side = "SHORT"
+    svc_b.planner.state.basket_qty = 1000.0
+    svc_b.planner.state.basket_avg_entry = 0.8000
+    svc_b.planner.state.dca_levels_filled = 1
+    svc_b.planner.state.resting_grid_orders = [{"level": 2, "side": "SHORT", "order_id": "g2-b", "price": 0.8100, "qty": 1000.0}]
+    svc_b.planner.state.v3_sl_order_id = "sl-b"
+    svc_b.planner.save_state()
+
+    ex_b.positions = [{"symbol": "XRPUSDT", "positionSide": "SHORT", "contracts": 1000.0, "entry_price": 0.8000, "unrealized_pnl": 5.0, "leverage": 10}]
+    ex_b.open_orders = [
+        {"id": "g2-b", "symbol": "XRPUSDT", "positionSide": "SHORT", "side": "sell", "type": "LIMIT", "rawType": "LIMIT", "reduceOnly": False, "amount": 1000.0, "price": 0.8100},
+        {"id": "sl-b", "symbol": "XRPUSDT", "positionSide": "SHORT", "side": "buy", "type": "STOP_MARKET", "rawType": "STOP_MARKET", "reduceOnly": True, "amount": 1000.0, "triggerPrice": 0.8336},
+    ]
+
+    tick_b = ex_b.tick(0.7950)  # SHORT closed at market 0.7950 -> gross +5.00 - taker fee 5bps (0.3975) = +4.6025
+    res_b = asyncio.run(svc_b.close_all_and_flatten(tick_b, flatten_limit_sec=0.06, poll_interval_sec=0.02))
+    assert res_b["close_mode"] == "MARKET"
+    lim_orders_b = [o for o in ex_b.created_orders if str(o.get("type")).lower() == "limit"]
+    mkt_orders_b = [o for o in ex_b.created_orders if str(o.get("type")).lower() == "market"]
+    assert len(lim_orders_b) == 1 and str(lim_orders_b[0]["id"]) in ex_b.cancelled_ids
+    assert len(mkt_orders_b) == 1
+    assert len(ex_b.open_orders) == 0  # 0 orphan orders!
+    assert "sl-b" in ex_b.cancelled_ids
+    expected_taker_net = 1000.0 * (0.8000 - 0.7950) - 1000.0 * 0.7950 * 0.0005
+    assert res_b["exit_flatten_pnl_vst"] == pytest.approx(expected_taker_net, abs=0.02)
+    svc_b.planner.close()
+    svc_b.fsm.close()

@@ -107,9 +107,11 @@ def test_token_budgets_and_agent_structural_playbook_prompts() -> None:
     assert p0_tokens <= 785, f"P0_V45 exceeded target 785 SP tokens: {p0_tokens}"
     assert mcp_tokens < 800, f"MCP TOOLS exceeded 800 SP tokens: {mcp_tokens}"
 
-    # Verify all 5 operational rules & 4 promoted structural modules in P0_V45
+    # Verify all 5 operational rules, 3/3 owned slots, BTC-gated dispersion & 4 promoted structural modules in P0_V45
     assert "directional coherence" not in p0.lower()
-    assert "Cross-pair dispersion ALLOWED" in p0
+    assert "3/3 owned slots" in p0
+    assert "Cross-pair dispersion ALLOWED in BTC RANGE" in p0
+    assert "|btc_4h|<40bp" in p0 and "|btc_4h|>=40bp" in p0
     assert "ev>=+8bp" in p0
     assert "btcSw4h" in p0
     assert "shlf" in p0 and "TP magnet" in p0
@@ -135,11 +137,13 @@ def test_token_budgets_and_agent_structural_playbook_prompts() -> None:
         )
     assert res["verdict"] == "APPROVE"
     sys_msg = captured[0]["messages"][0]["content"]
+    assert "3/3 concurrent owned slots" in sys_msg
     assert "shlf is a TP magnet" in sys_msg
     assert "btcSw4h" in sys_msg
     assert "EXIT_CAUTION_ONLY" in sys_msg
     assert "NEVER reject ev_net>=+8bps vs VST spread" in sys_msg
-    assert "NEVER veto cross-pair opposite directions" in sys_msg
+    assert "BTC RANGE (|btc_4h|<40bps & btcSw4h==NEUT) cross-pair opposite directions" in sys_msg
+    assert "BTC IMPULSE (|btc_4h|>=40bps or btcSw4h in {BULL,BEAR})" in sys_msg
 
 
 def test_enricher_to_pair_v2_wire_to_webp_chart_roundtrip(tmp_path: Path) -> None:
@@ -355,16 +359,23 @@ def test_watcher_adverse_review_dust_tail_autoclose_and_exit_caution_wake(tmp_pa
     assert any(a.startswith("DUST_TAIL_AUTO_CLOSE:AAVEUSDT:LONG:qty=0.1:notional=9.44") for a in r_dust["actions"]), r_dust["actions"]
     assert "sl-aave-1" in cancelled_ids
 
-    # 2) EXIT_CAUTION_REVIEW at +0.60R when structural_v3.exit_caution == EXH_TOP + Director hard wakeup
+    # 2) EXIT_CAUTION_REVIEW + earlier +0.60R BE+ lock at +0.65R mark profit (mark=8.13 on entry=8.00, sl=7.80 -> 1R=0.20)
     watcher.register_planned_sl("LINKUSDT", "LONG", 7.80)  # entry 8.00 -> 1R = 0.20
     link_sl = [{"id": "sl-link-1", "symbol": "LINKUSDT", "type": "STOP_MARKET", "stopPrice": 7.80, "reduceOnly": True, "positionSide": "LONG", "clientOrderId": "qe-sl-link"}]
     watcher.update_market_data("LINKUSDT", {"timestamp_ms": 1_800_000_000_000, "structural_v3": {"exit_caution": "EXH_TOP"}})
-    r_xc = asyncio.run(watcher.check_once({
-        "open_positions": [{"symbol": "LINKUSDT", "side": "LONG", "positionSide": "LONG", "qty": 50.0, "contracts": 50.0, "entry_price": 8.00, "mark_price": 8.12}],
-        "open_orders": link_sl,
-    }))
+    moved_be_prices: list[float] = []
+    with patch(
+        "quantum_edge_core.execution.position_protection.move_vst_stop_loss",
+        side_effect=lambda _c, *, new_stop_price, **kw: moved_be_prices.append(float(new_stop_price)) or {"id": "sl-be-1"},
+    ), patch("quantum_edge_core.execution.position_protection.get_symbol_tick_size", return_value=0.001):
+        r_xc = asyncio.run(watcher.check_once({
+            "open_positions": [{"symbol": "LINKUSDT", "side": "LONG", "positionSide": "LONG", "qty": 50.0, "contracts": 50.0, "entry_price": 8.00, "mark_price": 8.13}],
+            "open_orders": link_sl,
+        }))
     assert "EXIT_CAUTION_REVIEW:LINKUSDT:LONG:EXH_TOP" in r_xc["actions"]
     assert "EXIT_CAUTION_REVIEW:LINKUSDT:LONG:EXH_TOP" in watcher.active_watcher_alarms
+    assert any(a.startswith("BE_PLUS_MOVED:LINKUSDT->") for a in r_xc["actions"]), r_xc["actions"]
+    assert len(moved_be_prices) == 1 and 8.008 <= moved_be_prices[0] < 8.13
 
     trig_xc, reason_xc = evaluate_alarm_trigger_on_snapshot(
         {
@@ -381,3 +392,74 @@ def test_watcher_adverse_review_dust_tail_autoclose_and_exit_caution_wake(tmp_pa
     director = HermesLiveDirectorOrchestrator(hermes_home=tmp_path, director_cli="agy", screener_url="http://127.0.0.1:8081/v1")
     esc, route, _ = director.should_escalate_to_cloud(reason_xc, {})
     assert esc is True and route == "BYPASS_EVENT"
+
+
+def test_3_of_3_owned_slots_unblocked_and_acc_risk_slots_tag(tmp_path: Path) -> None:
+    from quantum_edge_core.orchestrator.prefix_context_assembler import PrefixContextAssembler
+
+    paper = PaperExchangeClient()
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    guard = LeanRiskGuard(RiskConfig(
+        allowed_symbols=["BNBUSDT", "LINKUSDT", "AAVEUSDT"],
+        max_margin_vst=800.0, max_leverage=25, max_notional_per_pair_vst=20_000.0,
+        max_open_positions=3, trading_style="standard",
+    ))
+    executor = LeanExecutor(exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm)
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper, bridge=bridge, allowed_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"), dry_run=True,
+    )
+    venue = build_venue_profile("BINGX_VST")
+    server = DaemonPolicyBridgeServer(
+        port=0, token_file=tmp_path / "tok", allowed_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+        bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue, watcher=watcher,
+        mode="external-tui", dry_run=True, allocated_budget_vst=10_000.0, cli_max_risk_vst=50.0,
+    )
+    assert server.max_concurrent_positions == 3
+    assert server.portfolio_heat_cap_r == 3.0
+
+    # 2 same-side SHORT positions already open (AAVEUSDT + LINKUSDT, $50 1R each -> $100 open directional heat)
+    bundle = types.SimpleNamespace(
+        snapshot_id="snap-3slots",
+        contexts_by_symbol={
+            "BNBUSDT": {"market_snapshot": {"last_price": 600.0, "spread_bps": 4.0}, "ohlcv_by_tf": _build_synthetic_weekend_and_shelf_bars(600.0)},
+            "LINKUSDT": {"market_snapshot": {"last_price": 15.0, "spread_bps": 20.0}, "ohlcv_by_tf": _build_synthetic_weekend_and_shelf_bars(15.0)},
+            "AAVEUSDT": {"market_snapshot": {"last_price": 120.0, "spread_bps": 22.0}, "ohlcv_by_tf": _build_synthetic_weekend_and_shelf_bars(120.0)},
+        },
+        scenarios_by_symbol={},
+        forecasts_by_symbol={},
+        vst_status={
+            "open_positions": [
+                {"symbol": "AAVEUSDT", "side": "SHORT", "positionSide": "SHORT", "contracts": 20.0, "entry_price": 120.0, "mark_price": 119.5},
+                {"symbol": "LINKUSDT", "side": "SHORT", "positionSide": "SHORT", "contracts": 160.0, "entry_price": 15.0, "mark_price": 14.9},
+            ],
+            "open_orders": [],
+        },
+    )
+    asm = PrefixContextAssembler(snapshot_format="v45")
+    assembled = asm.assemble_v45_snapshot(
+        bundle=bundle,
+        allowed_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+        trigger_summary="TEST_3SLOTS",
+    )
+    assert "|slots=2/3" in assembled.p2_dynamic
+
+    import time as _t
+    server._bundle = bundle
+    server._snapshot = {"snapshot_id": "snap-3slots", "policy_seq_by_symbol": {}}
+    server._published_at = _t.monotonic()
+    server._recent_snapshots.append(("snap-3slots", server._published_at))
+
+    # 3rd owned pair (BNBUSDT SHORT) MUST be accepted cleanly (3/3 slots filled, zero PORTFOLIO_HEAT_CAP_EXCEEDED!)
+    st_3rd, res_3rd = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "idempotency_key": "slot3-bnb-short", "snapshot_id": "snap-3slots", "symbol": "BNBUSDT",
+        "payload": {
+            "symbol": "BNBUSDT", "action": "OPEN_SHORT", "order_type": "LIMIT",
+            "entry_price": 600.0, "sl_price": 606.0, "tp_price": 588.0, "confidence": 0.82,
+            "regime_read": "BTC impulse BEAR", "primary_edge": "S1_VWAP_PULLBACK", "counter_thesis": "Reclaim 606",
+        },
+        "rationale": "3rd owned slot aligned with BTC BEAR impulse",
+    })
+    assert st_3rd == 200 and res_3rd["ok"] is True, res_3rd
