@@ -1,0 +1,80 @@
+{
+  "ALTS": {
+    "params": {
+      "asset_group": "ALTS",
+      "div_piv_left": 4,
+      "div_piv_right": 3,
+      "fvg_atr_mult": 0.45,
+      "fvg_max_active": 16,
+      "ribbon_flat_mult": 0.4,
+      "shelf_gamma_atr": 0.22,
+      "shelf_left_bars": 8,
+      "shelf_max_active_side": 20,
+      "shelf_merge_atr": 0.6,
+      "shelf_right_bars": 5,
+      "swing_atr_len": 14,
+      "swing_fast_len": 10,
+      "swing_inner_mult": 0.85,
+      "swing_mid_len": 21,
+      "swing_outer_mult": 2.4,
+      "weekend_mode": "CME",
+      "weekend_sweep_min_bps": 10.0,
+      "weekend_track_days": 2,
+      "wick_atr_mult": 1.4,
+      "wick_dom_min": 0.42,
+      "wick_max_active": 12
+    },
+    "promotion": {
+      "M1_UnmitigatedLiquidityShelves": "PROMOTE_ENTRY_AND_TP",
+      "M2_CmeWeekendRangeTracker": "PROMOTE_ENTRY_AND_TP",
+      "M3_AnomalousWick50Levels": "PRUNE_COLLINEAR_OR_NO_OOS_EDGE",
+      "M4_CausalFvgZones": "PRUNE_COLLINEAR_OR_NO_OOS_EDGE",
+      "M5_GlobalSwingChannel_Regime": "PRUNE_COLLINEAR_OR_NO_OOS_EDGE",
+      "M5_GlobalSwingExhaustion": "PROMOTE_EXIT_CAUTION_ONLY",
+      "M6_GoTrendRibbon": "PRUNE_COLLINEAR_OR_NO_OOS_EDGE",
+      "M6_OscillatorDivergences": "PROMOTE_EXIT_CAUTION_ONLY"
+    },
+    "selected_playbook": "Playbook_C_Weekend_Sweep_Tactical"
+  },
+  "BTC": {
+    "params": {
+      "asset_group": "BTC",
+      "div_piv_left": 4,
+      "div_piv_right": 3,
+      "fvg_atr_mult": 0.45,
+      "fvg_max_active": 16,
+      "ribbon_flat_mult": 0.35,
+      "shelf_gamma_atr": 0.22,
+      "shelf_left_bars": 8,
+      "shelf_max_active_side": 20,
+      "shelf_merge_atr": 0.6,
+      "shelf_right_bars": 5,
+      "swing_atr_len": 14,
+      "swing_fast_len": 12,
+      "swing_inner_mult": 1.05,
+      "swing_mid_len": 30,
+      "swing_outer_mult": 2.6,
+      "weekend_mode": "CME",
+      "weekend_sweep_min_bps": 10.0,
+      "weekend_track_days": 2,
+      "wick_atr_mult": 1.4,
+      "wick_dom_min": 0.42,
+      "wick_max_active": 12
+    },
+    "promotion": {
+      "M1_UnmitigatedLiquidityShelves": "PROMOTE_ENTRY_AND_TP",
+      "M2_CmeWeekendRangeTracker": "PROMOTE_ENTRY_AND_TP",
+      "M3_AnomalousWick50Levels": "PRUNE_COLLINEAR_OR_NO_OOS_EDGE",
+      "M4_CausalFvgZones": "PRUNE_COLLINEAR_OR_NO_OOS_EDGE",
+      "M5_GlobalSwingChannel_Regime": "PROMOTE_REGIME_GATE",
+      "M5_GlobalSwingExhaustion": "PROMOTE_EXIT_CAUTION_ONLY",
+      "M6_GoTrendRibbon": "PRUNE_COLLINEAR_OR_NO_OOS_EDGE",
+      "M6_OscillatorDivergences": "PROMOTE_EXIT_CAUTION_ONLY"
+    },
+    "selected_playbook": "Playbook_C_Weekend_Sweep_Tactical"
+  },
+  "generated_utc": "2026-12-27T19:58:25.103049+00:00",
+  "phase1_2_verdict": "PARTIAL_PROMOTE_ONLY",
+  "schema": "QE_STRUCTURAL_INDICATORS_TUNED_PARAMS_V1",
+  "zero_lookahead_max_diff": 0.0
+}
