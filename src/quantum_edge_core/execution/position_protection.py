@@ -210,11 +210,13 @@ class PositionProtectionWatcher:
         on_exchange_close: Callable[..., None] | None = None,
         enable_missing_sl_repair: bool = True,
         limit_review_cooldown_sec: float = 300.0,
-        adverse_review_r_threshold: float = -0.50,
+        adverse_review_r_threshold: float = -0.65,
         adverse_review_cooldown_sec: float = 300.0,
         min_live_notional_dust_vst: float = 25.0,
         exit_caution_min_r: float = 0.50,
         exit_caution_cooldown_sec: float = 300.0,
+        limit_auto_cancel_runaway_bps: float = 65.0,
+        limit_auto_cancel_age_min: float = 20.0,
     ) -> None:
         self.event_sink = event_sink
         self.on_exchange_close = on_exchange_close
@@ -280,6 +282,9 @@ class PositionProtectionWatcher:
         self.flat_time_stop_min = max(0.0, float(flat_time_stop_min))
         self.flat_time_stop_max_abs_r = max(0.0, float(flat_time_stop_max_abs_r))
         self._pos_first_seen_ts: dict[tuple[str, str], float] = {}
+        self._pos_age_meta: dict[tuple[str, str], dict[str, Any]] = {}
+        self.limit_auto_cancel_runaway_bps: float = max(0.0, float(limit_auto_cancel_runaway_bps))
+        self.limit_auto_cancel_age_min: float = max(0.0, float(limit_auto_cancel_age_min))
         self._partial_tp_done: dict[tuple[str, str], float] = {}
         self._planned_sl_by_pos: dict[tuple[str, str], float] = {}
         self._planned_ladders: dict[tuple[str, str], PlannedLadderProtection] = {}
@@ -1095,6 +1100,129 @@ class PositionProtectionWatcher:
     def note_director_activity(self, ts_sec: float | None = None) -> None:
         self._last_director_activity_ts = time.time() if ts_sec is None else float(ts_sec)
 
+    def _resolve_live_position_opened_ts(
+        self,
+        *,
+        sym: str,
+        pos_side: str,
+        entry_price: float,
+        now_ts: float,
+    ) -> float:
+        """Resolve true position open timestamp, resetting on new plan/side/>5bps entry change and preferring journal opened_utc."""
+        pos_key = (sym, pos_side)
+        plan_id = ""
+        j_opened_ts: float | None = None
+        if self.trading_journal is not None and hasattr(self.trading_journal, "list_active_entries"):
+            try:
+                for ent in self.trading_journal.list_active_entries():
+                    if str(getattr(ent, "symbol", "") or "").upper() != sym:
+                        continue
+                    ent_side = str(getattr(ent, "side", "") or "").upper()
+                    if ent_side and ent_side != pos_side:
+                        continue
+                    if str(getattr(ent, "status", "") or "").upper() not in ("ACTIVE", "PYRAMIDED"):
+                        continue
+                    plan_id = str(getattr(ent, "plan_id", "") or "")
+                    raw_open = getattr(ent, "opened_utc", None)
+                    if raw_open:
+                        parsed_ts = datetime.fromisoformat(str(raw_open).replace("Z", "+00:00")).timestamp()
+                        if math.isfinite(parsed_ts) and 0.0 < parsed_ts <= (now_ts + 60.0):
+                            j_opened_ts = float(parsed_ts)
+                    break
+            except Exception:
+                pass
+
+        meta = self._pos_age_meta.get(pos_key)
+        replaced = False
+        if meta is None:
+            replaced = True
+        else:
+            prev_entry = float(meta.get("entry_price") or 0.0)
+            prev_plan = str(meta.get("plan_id") or "")
+            if str(meta.get("side") or "") != pos_side:
+                replaced = True
+            elif plan_id and prev_plan and plan_id != prev_plan:
+                replaced = True
+            elif entry_price > 0.0 and prev_entry > 0.0 and (abs(entry_price - prev_entry) / prev_entry * 10_000.0) > 5.0:
+                replaced = True
+
+        if replaced:
+            if meta is not None:
+                # Position replaced between watcher ticks without an observed flat tick -> clear stale cooldowns
+                colon_k = f"{sym}:{pos_side}"
+                self._last_adverse_review_ts.pop(colon_k, None)
+                self._last_exit_caution_ts.pop(colon_k, None)
+                self._active_alarm_latch.pop(f"{colon_k}|ADV", None)
+                self._active_alarm_latch.pop(f"{colon_k}|XC", None)
+                self._position_first_seen_ts[pos_key] = now_ts
+            opened_ts = j_opened_ts if (j_opened_ts is not None and j_opened_ts > 0.0) else (
+                float(self._pos_first_seen_ts[pos_key]) if (meta is None and pos_key in self._pos_first_seen_ts) else now_ts
+            )
+        else:
+            # Prefer active journal plan's opened_utc over any stale cached first_seen_ts
+            if j_opened_ts is not None and j_opened_ts > 0.0:
+                opened_ts = j_opened_ts
+            else:
+                opened_ts = float(self._pos_first_seen_ts.get(pos_key, meta.get("opened_ts", now_ts)))
+
+        self._pos_first_seen_ts[pos_key] = opened_ts
+        self._pos_age_meta[pos_key] = {
+            "opened_ts": opened_ts,
+            "entry_price": round(float(entry_price), 6),
+            "plan_id": plan_id,
+            "side": pos_side,
+        }
+        return opened_ts
+
+    def _release_cancelled_limit_slot_and_journal(
+        self,
+        *,
+        sym_o: str,
+        oid: str,
+        ord_obj: Mapping[str, Any],
+        active_pos_keys: set[tuple[str, str]],
+        active_pos_symbols: set[str],
+        reason: str,
+    ) -> None:
+        """Mark PENDING_LIMIT journal entry CANCELLED and reset OrderThesisFSM / ThesisStore slot cleanly."""
+        if self.trading_journal is not None and hasattr(self.trading_journal, "list_active_entries"):
+            try:
+                for ent in list(self.trading_journal.list_active_entries()):
+                    if str(getattr(ent, "symbol", "") or "").upper() != sym_o:
+                        continue
+                    if str(getattr(ent, "status", "") or "").upper() != "PENDING_LIMIT":
+                        continue
+                    ent_oid = str(getattr(ent, "order_id", "") or "").strip()
+                    if ent_oid and ent_oid != oid:
+                        continue
+                    self.trading_journal.update_entry(
+                        ent.plan_id,
+                        owner="system",
+                        status="CANCELLED",
+                        exit_cause=reason.split(":", 1)[0],
+                        outcome_notes=reason,
+                    )
+            except Exception:
+                pass
+        order_side = str(ord_obj.get("positionSide") or "").upper()
+        active_same_leg = (sym_o, order_side) in active_pos_keys if self.allow_hedge else (sym_o in active_pos_symbols)
+        if self.order_fsm is not None and not active_same_leg and (not self.allow_hedge or order_side in ("LONG", "SHORT")):
+            try:
+                if self.order_fsm.get_state(sym_o, order_side if self.allow_hedge else None) != OrderThesisState.FLAT:
+                    self.order_fsm.transition(
+                        sym_o,
+                        OrderThesisState.FLAT,
+                        reason=reason,
+                        **({"side": order_side} if self.allow_hedge else {}),
+                    )
+            except Exception:
+                pass
+        if not self.allow_hedge and self.thesis_store is not None and hasattr(self.thesis_store, "mark_expired_by_symbol"):
+            try:
+                self.thesis_store.mark_expired_by_symbol(sym_o, new_state="EXPIRED")
+            except Exception:
+                pass
+
     async def run_forever(self) -> None:
         while not self._stop.is_set():
             try:
@@ -1259,6 +1387,10 @@ class PositionProtectionWatcher:
             del self._partial_tp_done[stale_ptp]
         for stale_seen in [k for k in self._position_first_seen_ts if k not in active_pos_keys]:
             del self._position_first_seen_ts[stale_seen]
+        for stale_fts in [k for k in self._pos_first_seen_ts if k not in active_pos_keys]:
+            del self._pos_first_seen_ts[stale_fts]
+        for stale_meta in [k for k in self._pos_age_meta if k not in active_pos_keys]:
+            del self._pos_age_meta[stale_meta]
         for stale_rep in [k for k in self._sl_repair_attempts if k not in active_pos_keys]:
             del self._sl_repair_attempts[stale_rep]
         for stale_pk in [k for k in self._peak_qty_by_pos if k not in active_pos_keys]:
@@ -1396,6 +1528,7 @@ class PositionProtectionWatcher:
                 except (TypeError, ValueError):
                     ts_sec = 0.0
             age_sec = max(0.0, now_ts - ts_sec) if ts_sec > 0 else 0.0
+            age_min = age_sec / 60.0
 
             ord_px = float(ord_obj.get("price") or 0.0)
             pos_side_o = str(ord_obj.get("positionSide") or "").upper()
@@ -1422,6 +1555,12 @@ class PositionProtectionWatcher:
             )
             if mark_o <= 0.0 and md_sym.get("best_bid") and md_sym.get("best_ask"):
                 mark_o = (float(md_sym["best_bid"]) + float(md_sym["best_ask"])) / 2.0
+
+            auto_cancel_action: str | None = None
+            lim_verdict = None
+            adaptive_review_ttl_min = 12.0
+            kyle_lambda_z = 0.0
+            eff_runaway_bps = float(self.limit_runaway_bps)
 
             if ord_px > 0.0 and mark_o > 0.0 and self.limit_runaway_bps > 0.0:
                 lim_offset_bps = abs(mark_o - ord_px) / max(mark_o, 1e-9) * 10_000.0
@@ -1455,6 +1594,51 @@ class PositionProtectionWatcher:
                     stale_limit_hard_ttl_sec=eff_hard_ttl_sec,
                     limit_runaway_bps=eff_runaway_bps,
                 )
+                if (
+                    self.limit_auto_cancel_runaway_bps > 0.0
+                    and float(lim_verdict.runaway_bps) > self.limit_auto_cancel_runaway_bps
+                ):
+                    auto_cancel_action = f"AUTO_CANCELLED_RUNAWAY_LIMIT:{sym_o}:{oid}:{float(lim_verdict.runaway_bps):.1f}bp"
+
+            if (
+                auto_cancel_action is None
+                and self.limit_auto_cancel_age_min > 0.0
+                and ts_sec > 0.0
+                and age_min > self.limit_auto_cancel_age_min
+            ):
+                auto_cancel_action = f"AUTO_CANCELLED_STALE_LIMIT:{sym_o}:{oid}:{age_min:.1f}m"
+
+            if auto_cancel_action is not None:
+                cancel_ok = True
+                if not self.dry_run:
+                    try:
+                        res_ac = await asyncio.to_thread(cancel_vst_order_by_id, self.client, sym_o, oid)
+                        cancel_ok = bool(res_ac.get("cancelled", True))
+                    except Exception as exc_ac:
+                        logger.warning("Auto-cancel limit %s (%s) failed: %s", oid, sym_o, exc_ac)
+                        cancel_ok = False
+                if cancel_ok:
+                    active_limit_ids.discard(oid)
+                    expired_limit_ids.add(oid)
+                    self.pending_limit_escalations.pop(oid, None)
+                    self._limit_runaway_last_emitted.pop(oid, None)
+                    self._last_limit_review_ts.pop(f"{sym_o}:{oid}", None)
+                    actions_taken.append(auto_cancel_action)
+                    if eff_hard_ttl_sec > 0 and ts_sec > 0 and age_sec > eff_hard_ttl_sec:
+                        actions_taken.append(
+                            f"DRY_WOULD_EXPIRE_LIMIT:{sym_o}:{oid}" if self.dry_run else f"EXPIRED_STALE_LIMIT:{sym_o}:{oid}"
+                        )
+                    self._release_cancelled_limit_slot_and_journal(
+                        sym_o=sym_o,
+                        oid=oid,
+                        ord_obj=ord_obj,
+                        active_pos_keys=active_pos_keys,
+                        active_pos_symbols=active_pos_symbols,
+                        reason=auto_cancel_action,
+                    )
+                    continue
+
+            if lim_verdict is not None:
                 if lim_verdict.status == "LIMIT_RUNAWAY_ESCALATION":
                     esc_payload = lim_verdict.to_dict()
                     esc_payload["kyle_lambda_z"] = round(kyle_lambda_z, 3)
@@ -1474,6 +1658,7 @@ class PositionProtectionWatcher:
                         )
                 elif (
                     age_sec >= adaptive_review_ttl_min * 60.0
+                    and (self.limit_auto_cancel_age_min <= 0.0 or adaptive_review_ttl_min < self.limit_auto_cancel_age_min)
                     and lim_verdict.status == "ACTIVE_WAITING"
                 ):
                     esc_payload = lim_verdict.to_dict()
@@ -1491,7 +1676,7 @@ class PositionProtectionWatcher:
                 elif oid in self.pending_limit_escalations and lim_verdict.status == "ACTIVE_WAITING":
                     del self.pending_limit_escalations[oid]
 
-            if eff_hard_ttl_sec > 0 and ts_sec > 0 and age_sec > eff_hard_ttl_sec:
+            if oid not in expired_limit_ids and eff_hard_ttl_sec > 0 and ts_sec > 0 and age_sec > eff_hard_ttl_sec:
                 if not self.dry_run:
                     res_c = await asyncio.to_thread(
                         cancel_vst_order_by_id, self.client, sym_o, oid
@@ -1724,8 +1909,13 @@ class PositionProtectionWatcher:
             if self.flat_time_stop_min > 0 and qty > 0 and mark > 0 and entry > 0 and (is_long or is_short) and not pending_close:
                 pos_side_ts = "LONG" if is_long else "SHORT"
                 pos_key_ts = (sym, pos_side_ts)
-                first_seen = self._pos_first_seen_ts.setdefault(pos_key_ts, now_ts)
-                age_min = (now_ts - first_seen) / 60.0
+                first_seen = self._resolve_live_position_opened_ts(
+                    sym=sym,
+                    pos_side=pos_side_ts,
+                    entry_price=entry,
+                    now_ts=now_ts,
+                )
+                age_min = max(0.0, (now_ts - first_seen) / 60.0)
                 if age_min >= self.flat_time_stop_min:
                     ref_sl = self._planned_sl_by_pos.get(pos_key_ts) or (entry * (0.992 if is_long else 1.008))
                     risk_dist = max(abs(entry - ref_sl), entry * 0.0025)
@@ -1752,6 +1942,7 @@ class PositionProtectionWatcher:
                             open_orders=scoped_orders,
                         )
                         self._pos_first_seen_ts.pop(pos_key_ts, None)
+                        self._pos_age_meta.pop(pos_key_ts, None)
                         actions_taken.append(f"FLAT_TIME_STOP_CLOSE:{sym}:{pos_side_ts}:{age_min:.0f}m:{cur_r:+.2f}R")
                         invalidate_vst_status_cache(self.client)
                         continue
@@ -2000,7 +2191,8 @@ class PositionProtectionWatcher:
                             "count": rep_count + 1,
                             "sig": pos_sig_rep,
                         }
-                        self._planned_sl_by_pos.setdefault(pos_key_rep, float(repaired_sl))
+                        if rep_source != "emergency_1_2pct":
+                            self._planned_sl_by_pos.setdefault(pos_key_rep, float(repaired_sl))
                         actions_taken.append(f"WATCHER_REPAIRED_MISSING_SL:{sym}:{pos_side_rep}->{repaired_sl}({rep_source})")
                         logger.warning(
                             "WATCHER_REPAIRED_MISSING_SL symbol=%s side=%s repaired_sl_price=%s source=%s",
@@ -2358,8 +2550,18 @@ class PositionProtectionWatcher:
                     or str(o.get("positionSide") or "").upper() == pos_side
                 )
             ]
+            has_unmanaged_sl = any(
+                "STOP" in self._order_effective_type(o)
+                and "PROFIT" not in self._order_effective_type(o)
+                and not self._is_managed_order(o)
+                and (
+                    not str(o.get("positionSide") or "").strip()
+                    or str(o.get("positionSide") or "").upper() == pos_side
+                )
+                for o in sym_orders
+            )
             # If foreign/unmanaged SL exists without any managed SL, do not overwrite foreign orders
-            if has_sl and not managed_sl_orders:
+            if has_unmanaged_sl and not managed_sl_orders:
                 continue
 
             # If a qe-be-* SL order already exists on exchange for BE tier, mark idempotent and skip

@@ -22,6 +22,7 @@ if str(SRC_DIR) not in sys.path:
 from quantum_edge_core.dyn_dca_bot.core.config import DynDCAConfig
 from quantum_edge_core.dyn_dca_bot.execution.order_router import OrderRouter
 from quantum_edge_core.dyn_dca_bot.main import (
+    FLATTEN_RETRY_BACKOFF_SEC,
     DynDCAService,
     MarketTick,
     compute_transient_backoff_sec,
@@ -538,16 +539,16 @@ async def run(args, path: Path) -> None:
             loop.remove_signal_handler(sig)
         if not getattr(args, "keep_positions_on_exit", True):
             exit_tick = None
-            for att in range(1, 4):
+            for att in range(1, 6):
                 try:
                     exit_tick = await asyncio.to_thread(snapshot)
                     break
                 except Exception as exc:
-                    if is_transient_network_error(exc) and att < 3:
+                    if is_transient_network_error(exc) and att < 5:
                         service.network_error_recoveries += 1
-                        delay_s = compute_transient_backoff_sec(att)
+                        delay_s = float(FLATTEN_RETRY_BACKOFF_SEC[min(att - 1, len(FLATTEN_RETRY_BACKOFF_SEC) - 1)])
                         logging.getLogger(__name__).warning(
-                            "Exit flatten snapshot transient error (attempt=%d, backoff=%.1fs): %s", att, delay_s, exc
+                            "Exit flatten snapshot transient error (attempt=%d/5, backoff=%.1fs): %s", att, delay_s, exc
                         )
                         await asyncio.sleep(delay_s)
                         continue

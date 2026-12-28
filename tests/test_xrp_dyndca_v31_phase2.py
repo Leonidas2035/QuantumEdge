@@ -618,3 +618,109 @@ def test_gentle_passive_limit_first_flatten_fill_and_timeout_market_fallback(tmp
     assert res_b["exit_flatten_pnl_vst"] == pytest.approx(expected_taker_net, abs=0.02)
     svc_b.planner.close()
     svc_b.fsm.close()
+
+
+def test_bingx_109500_transient_retry_in_loop_and_flatten_plus_109201_cancel_debounce(tmp_path: Path) -> None:
+    import ccxt
+    from quantum_edge_core.dyn_dca_bot.main import is_transient_network_error
+    from tools.run_xrp_dca_hedge import run_resilient_tick_loop
+
+    err_net_issue = ccxt.ExchangeError('bingx {"code":109500,"msg":"network issue, please retry later","data":{}}')
+    err_sys_busy = ccxt.ExchangeError('bingx {"code":109500,"msg":"The current system is busy, please try again later"}')
+    err_dup_1s = ccxt.ExchangeError('bingx {"code":109201,"msg":"The same order number is only allowed to be submitted once within 1 second."}')
+    assert is_transient_network_error(err_net_issue) is True
+    assert is_transient_network_error(err_sys_busy) is True
+    assert is_transient_network_error(err_dup_1s) is True
+    assert is_transient_network_error(ccxt.ExchangeError('bingx {"code":101204,"msg":"Insufficient margin"}')) is False
+
+    # 1) Main tick loop survives ccxt.ExchangeError 109500 (both "network issue" and "system is busy")
+    cfg = _make_cfg()
+    ex = _MockExchange()
+    director = RegimeDirector(_MockTransport(), interval_sec=900)
+    svc = build_service(cfg, tmp_path, ex, director)
+    snap_calls = {"n": 0}
+    loop_sleeps: list[float] = []
+
+    def _bingx_109500_snapshot() -> MarketTick:
+        snap_calls["n"] += 1
+        if snap_calls["n"] == 1:
+            raise err_net_issue
+        if snap_calls["n"] == 2:
+            raise err_sys_busy
+        return ex.tick(0.8000)
+
+    async def _fast_sleep(sec: float) -> None:
+        loop_sleeps.append(round(float(sec), 2))
+
+    async def _run_loop() -> None:
+        stop = asyncio.Event()
+        await run_resilient_tick_loop(
+            svc, cfg, _bingx_109500_snapshot,
+            stop=stop, deadline=asyncio.get_running_loop().time() + 60.0,
+            tick_interval_sec=0.001, network=True, max_ticks=1, backoff_sleep_fn=_fast_sleep,
+        )
+
+    asyncio.run(_run_loop())
+    assert snap_calls["n"] == 3
+    assert svc.network_error_recoveries == 2
+    assert loop_sleeps == [2.0, 5.0]
+
+    # 2) 1.2s per-order-id cancel debounce prevents duplicate cancel_order(oid) within 1 second (zero 109201!)
+    ex.open_orders = [
+        {"id": "dup-oid-777", "symbol": "XRPUSDT", "positionSide": "LONG", "type": "LIMIT", "rawType": "LIMIT", "reduceOnly": False, "amount": 500.0, "price": 0.79}
+    ]
+    c1 = asyncio.run(svc._cancel_exchange_order_raw({"id": "dup-oid-777"}))
+    c2 = asyncio.run(svc._cancel_resting_order({"order_id": "dup-oid-777"}, is_dca=False))
+    c3 = asyncio.run(svc._cancel_exchange_order_raw({"id": "dup-oid-777"}))
+    assert c1 is True and c2 is True and c3 is True
+    assert ex.cancelled_ids.count("dup-oid-777") == 1  # sent to exchange strictly ONCE within 1.2s!
+
+    # 3) close_all_and_flatten retries transient BingX 109500 on BOTH cancel_order AND create_order (backoff 1.5->3.0s)
+    svc._reset_basket_preserving_session()
+    svc.planner.state.basket_side = "LONG"
+    svc.planner.state.basket_qty = 1000.0
+    svc.planner.state.basket_avg_entry = 0.8000
+    svc.planner.state.dca_levels_filled = 1
+    svc.planner.state.resting_tp_order = {"order_id": "tp-109500", "price": 0.8120, "qty": 1000.0, "side": "LONG"}
+    svc.planner.state.v3_sl_order_id = "sl-109500"
+    svc.planner.save_state()
+    ex.positions = [{"symbol": "XRPUSDT", "positionSide": "LONG", "contracts": 1000.0, "entry_price": 0.8000, "unrealized_pnl": 4.0, "leverage": 10}]
+    ex.open_orders = [
+        {"id": "tp-109500", "symbol": "XRPUSDT", "positionSide": "LONG", "side": "sell", "type": "LIMIT", "rawType": "LIMIT", "reduceOnly": False, "amount": 1000.0, "price": 0.8120},
+        {"id": "sl-109500", "symbol": "XRPUSDT", "positionSide": "LONG", "side": "sell", "type": "STOP_MARKET", "rawType": "STOP_MARKET", "reduceOnly": True, "amount": 1000.0, "triggerPrice": 0.7664},
+    ]
+
+    orig_cancel = ex.cancel_order
+    orig_create = ex.create_order
+    cancel_flaky_count = {"n": 0}
+    create_flaky_count = {"n": 0}
+    flatten_sleeps: list[float] = []
+
+    def _flaky_cancel(order_id, symbol=None):
+        cancel_flaky_count["n"] += 1
+        if cancel_flaky_count["n"] == 1:
+            raise err_net_issue
+        return orig_cancel(order_id, symbol)
+
+    def _flaky_create(*args, **kwargs):
+        create_flaky_count["n"] += 1
+        if create_flaky_count["n"] <= 2:
+            raise err_sys_busy
+        return orig_create(*args, **kwargs)
+
+    ex.cancel_order = _flaky_cancel  # type: ignore[method-assign]
+    ex.create_order = _flaky_create  # type: ignore[method-assign]
+
+    async def _fast_flatten_sleep(sec: float) -> None:
+        flatten_sleeps.append(round(float(sec), 2))
+
+    res_flat = asyncio.run(svc.close_all_and_flatten(ex.tick(0.8040), flatten_limit_sec=0.0, retry_sleep_fn=_fast_flatten_sleep))
+    assert res_flat["status"] == "SESSION_FLATTENED"
+    assert res_flat["exit_flatten_pnl_vst"] > 3.5
+    assert flatten_sleeps == [1.5, 1.5, 3.0]  # 1 cancel retry (1.5s) + 2 close-submit retries (1.5s, 3.0s)
+    assert svc.network_error_recoveries == 5
+    assert len(ex.open_orders) == 0  # 0 orphans!
+    # Notice tp-109500 was also present in tick.orders after _cancel_resting_tp, and 1.2s debounce prevented double cancel!
+    assert ex.cancelled_ids.count("tp-109500") == 1
+    svc.planner.close()
+    svc.fsm.close()

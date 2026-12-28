@@ -259,7 +259,7 @@ class LocalCpuRiskCritic:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": "Strict adversarial JSON risk critic for perpetual futures (up to 3/3 concurrent owned slots, 1 per symbol). VETO if side ev_net<-5bps, spread>30bps, LIMIT chases mark (>+15bps LONG / <-15bps SHORT), HTF+T5M+P4 triple-conflict, or counter-BTC entry during BTC IMPULSE (|btc_4h|>=40bps or btcSw4h in {BULL,BEAR}) without verified wk=RECL_L/RECL_S sweep-reclaim. DOWNSIZE (0.5) if ev_net in [-5,+2]bps with spread>=20bps. APPROVE when geometry+spread+>=2 pillars align. BTC-gated dispersion: in BTC RANGE (|btc_4h|<40bps & btcSw4h==NEUT) cross-pair opposite directions (LONG ra4h>0 + SHORT ra4h<0 across different symbols) are ALLOWED; in BTC IMPULSE require BTC alignment unless wk=RECL_L/RECL_S. Structural v3 rules: shlf is a TP magnet (NOT blind support), wk RECL_L/RECL_S targets WMid, btcSw4h is BTC 4h macro anchor, xc (EXH_TOP/BOT, B_DIV/S_DIV) is EXIT_CAUTION_ONLY (never an entry signal). ev_net is Mainnet-real: NEVER reject ev_net>=+8bps vs VST spread, NEVER veto solely for NA optional fields. Output JSON only."},
+                {"role": "system", "content": "Strict adversarial JSON risk critic for perpetual futures (up to 3/3 concurrent owned slots, 1 per symbol). VETO if side ev_net<-5bps, spread>30bps, LIMIT chases mark (>+15bps LONG / <-15bps SHORT), HTF+T5M+P4 triple-conflict, counter-BTC entry during BTC IMPULSE (|btc_4h|>=40bps or btcSw4h in {BULL,BEAR}) without verified wk=RECL_L/RECL_S sweep-reclaim, OPEN_SHORT on a relative leader (resid_alpha_4h_bps>+50bps unless wk=RECL_S), or OPEN_LONG on a relative laggard (resid_alpha_4h_bps<-50bps unless wk=RECL_L). DOWNSIZE (0.5) if ev_net in [-5,+2]bps with spread>=20bps. APPROVE when geometry+spread+>=2 pillars align (prefer SHORT when ra4h<=+20bps, LONG when ra4h>=-20bps). BTC-gated dispersion: in BTC RANGE (|btc_4h|<40bps & btcSw4h==NEUT) cross-pair opposite directions (LONG ra4h>0 + SHORT ra4h<0 across different symbols) are ALLOWED; in BTC IMPULSE require BTC alignment unless wk=RECL_L/RECL_S. Structural v3 rules: shlf is a TP magnet (NOT blind support), wk RECL_L/RECL_S targets WMid, btcSw4h is BTC 4h macro anchor, xc (EXH_TOP/BOT, B_DIV/S_DIV) is EXIT_CAUTION_ONLY (never an entry signal). ev_net is Mainnet-real: NEVER reject ev_net>=+8bps vs VST spread, NEVER veto solely for NA optional fields. Output JSON only."},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.0,
@@ -981,6 +981,50 @@ class DaemonPolicyBridgeServer:
                 notional += leg_qty * float(pos.get("entry_price") or pos.get("entryPrice") or 0)
             legs[side] = (qty, notional / qty if qty else 0.0)
         return self.ledger.compute_snapshot(symbol, mark, *legs["LONG"], *legs["SHORT"], spread or 0)
+
+    def _extract_resid_alpha_4h_and_wk_state(
+        self,
+        symbol: str,
+        ctx: Mapping[str, Any] | None,
+        trade_payload: Mapping[str, Any] | None = None,
+    ) -> tuple[float | None, str]:
+        """Extract causal resid_alpha_4h_bps & weekend reclaim state (fail-soft None when absent)."""
+        sym_u = str(symbol or "").strip().upper()
+        tp = trade_payload if isinstance(trade_payload, Mapping) else {}
+        ctx_m = ctx if isinstance(ctx, Mapping) else {}
+        micro = ctx_m.get("microstructure_and_liquidity") if isinstance(ctx_m.get("microstructure_and_liquidity"), Mapping) else {}
+
+        ra_candidates: list[Any] = [
+            tp.get("resid_alpha_4h_bps"),
+            (ctx_m.get("institutional_features") or {}).get("resid_alpha_4h_bps") if isinstance(ctx_m.get("institutional_features"), Mapping) else None,
+            (micro.get("institutional_features") or {}).get("resid_alpha_4h_bps") if isinstance(micro.get("institutional_features"), Mapping) else None,
+            (ctx_m.get("market_features") or {}).get("resid_alpha_4h_bps") if isinstance(ctx_m.get("market_features"), Mapping) else None,
+            (micro.get("market_features") or {}).get("resid_alpha_4h_bps") if isinstance(micro.get("market_features"), Mapping) else None,
+        ]
+        if self._bundle is not None:
+            f_obj = (getattr(self._bundle, "features_by_symbol", None) or {}).get(sym_u)
+            if f_obj is not None:
+                ra_candidates.append(f_obj.get("resid_alpha_4h_bps") if isinstance(f_obj, Mapping) else getattr(f_obj, "resid_alpha_4h_bps", None))
+            i_obj = (getattr(self._bundle, "institutional_by_symbol", None) or {}).get(sym_u)
+            if isinstance(i_obj, Mapping):
+                ra_candidates.append(i_obj.get("resid_alpha_4h_bps"))
+        if isinstance(self._snapshot, Mapping):
+            ps = (self._snapshot.get("pairs_summary") or {}).get(sym_u)
+            if isinstance(ps, Mapping):
+                ra_candidates.append(ps.get("resid_alpha_4h_bps"))
+
+        ra_val: float | None = None
+        for cand in ra_candidates:
+            num = _number(cand)
+            if num is not None and math.isfinite(float(num)):
+                ra_val = float(num)
+                break
+
+        sv3 = ctx_m.get("structural_v3") if isinstance(ctx_m.get("structural_v3"), Mapping) else (
+            micro.get("structural_v3") if isinstance(micro.get("structural_v3"), Mapping) else {}
+        )
+        wk_raw = tp.get("wk_state") or (sv3.get("wk_state") if isinstance(sv3, Mapping) else "") or ""
+        return ra_val, str(wk_raw).strip().upper()
 
     @property
     def agent_realized_pnl_vst(self) -> float:
@@ -2111,6 +2155,32 @@ class DaemonPolicyBridgeServer:
                     "INVALID_ENTRY_BRACKET",
                     detail=f"Invalid {side} bracket around entry={entry}: sl_price={intent.sl_price}, tp_price={intent.tp_price}",
                 )
+            # Deterministic resid_alpha_4h leader/laggard guard (fail-soft when resid_alpha_4h_bps is None)
+            if dca_level_limit is None:
+                ra4h_val, wk_st_u = self._extract_resid_alpha_4h_and_wk_state(req.symbol, ctx, trade_payload)
+                if ra4h_val is not None:
+                    if side == "SHORT" and ra4h_val > 50.0 and wk_st_u not in ("RECL_S", "RECLAIMED_SHORT"):
+                        self.deterministic_pre_vetos += 1
+                        return result(
+                            False,
+                            "CONTRA_RESID_ALPHA_LEADER_LAGGARD",
+                            detail=(
+                                f"CONTRA_RESID_ALPHA_LEADER_LAGGARD: refusing OPEN_SHORT on relative leader "
+                                f"{req.symbol} (resid_alpha_4h_bps={ra4h_val:+.1f} > +50.0 bps; wk={wk_st_u or 'NONE'})"
+                            ),
+                            details={"resid_alpha_4h_bps": round(ra4h_val, 2), "side": side, "wk_state": wk_st_u or "NONE"},
+                        )
+                    if side == "LONG" and ra4h_val < -50.0 and wk_st_u not in ("RECL_L", "RECLAIMED_LONG"):
+                        self.deterministic_pre_vetos += 1
+                        return result(
+                            False,
+                            "CONTRA_RESID_ALPHA_LEADER_LAGGARD",
+                            detail=(
+                                f"CONTRA_RESID_ALPHA_LEADER_LAGGARD: refusing OPEN_LONG on relative laggard "
+                                f"{req.symbol} (resid_alpha_4h_bps={ra4h_val:+.1f} < -50.0 bps; wk={wk_st_u or 'NONE'})"
+                            ),
+                            details={"resid_alpha_4h_bps": round(ra4h_val, 2), "side": side, "wk_state": wk_st_u or "NONE"},
+                        )
             # Deterministic AUTO_CLAMP_SL_TP & tight-spread MARKET promotion
             live_spread_bps = (
                 float(spread)

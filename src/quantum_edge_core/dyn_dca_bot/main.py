@@ -34,22 +34,42 @@ from quantum_edge_core.strategies.xrp_pingpong.reserve_ledger import ReserveLedg
 logger = logging.getLogger(__name__)
 
 TRANSIENT_BACKOFF_SCHEDULE_SEC: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 30.0)
+FLATTEN_RETRY_BACKOFF_SEC: tuple[float, ...] = (1.5, 3.0, 5.0, 8.0)
 _TRANSIENT_CCXT_CLASS_NAMES: frozenset[str] = frozenset({
     "NetworkError",
     "RequestTimeout",
     "ExchangeNotAvailable",
     "DDoSProtection",
 })
+_TRANSIENT_BINGX_MSG_TOKENS: tuple[str, ...] = (
+    "109500",
+    "109201",
+    "system is busy",
+    "network issue",
+    "please retry later",
+    "please try again later",
+    "within 1 second",
+    "too many requests",
+    "rate limit",
+    "502",
+    "503",
+    "504",
+)
 
 
 def is_transient_network_error(exc: BaseException) -> bool:
-    """Return True for transient exchange/HTTP/socket failures that must retry without crashing."""
+    """Return True for transient exchange/HTTP/socket/BingX 109500/109201 failures that must retry without crashing."""
     if isinstance(exc, (PermissionError, FileNotFoundError, IsADirectoryError, NotADirectoryError)):
         return False
     mro_names = {cls.__name__ for cls in type(exc).__mro__}
     if mro_names & _TRANSIENT_CCXT_CLASS_NAMES:
         return True
-    return isinstance(exc, (TimeoutError, ConnectionError, OSError))
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    msg_low = str(exc or "").lower()
+    if msg_low and any(tok in msg_low for tok in _TRANSIENT_BINGX_MSG_TOKENS):
+        return True
+    return False
 
 
 def compute_transient_backoff_sec(attempt: int) -> float:
@@ -128,6 +148,8 @@ class DynDCAService:
         self.reconciliations_count = 0
         self.network_error_recoveries = 0
         self.flatten_limit_sec = max(0.0, float(flatten_limit_sec))
+        self.cancel_debounce_sec: float = 1.2
+        self._last_cancel_ts_by_oid: dict[str, float] = {}
         self._last_grid_reject_key: str | None = None
         self._last_grid_reject_ts: float = -math.inf
         self.run_dir = Path(run_dir) if run_dir is not None else self.planner.state_path.parent
@@ -329,17 +351,87 @@ class DynDCAService:
         self.planner.save_state()
         self.actions.append(action)
 
-    async def _cancel_resting_order(self, order_info: dict, *, is_dca: bool = False) -> bool:
+    def _is_cancel_debounced(self, order_id: Any) -> bool:
+        """Return True if cancel_order(order_id) was already sent within cancel_debounce_sec (1.2s) to prevent BingX 109201."""
+        if not order_id:
+            return False
+        oid = str(order_id).strip()
+        if not oid:
+            return False
+        prev_ts = self._last_cancel_ts_by_oid.get(oid)
+        now_m = time.monotonic()
+        if prev_ts is not None and (now_m - prev_ts) < self.cancel_debounce_sec:
+            logger.debug("Debounced duplicate cancel for oid=%s (%.2fs < %.1fs)", oid, now_m - prev_ts, self.cancel_debounce_sec)
+            return True
+        return False
+
+    def _record_cancel_dispatched(self, order_id: Any) -> None:
+        if not order_id:
+            return
+        oid = str(order_id).strip()
+        if oid:
+            self._last_cancel_ts_by_oid[oid] = time.monotonic()
+            if len(self._last_cancel_ts_by_oid) > 256:
+                cutoff = time.monotonic() - 30.0
+                self._last_cancel_ts_by_oid = {k: v for k, v in self._last_cancel_ts_by_oid.items() if v >= cutoff}
+
+    async def _call_exchange_with_flatten_retry(
+        self,
+        op_label: str,
+        fn,
+        *args,
+        max_attempts: int = 5,
+        retry_sleep_fn=None,
+        **kwargs,
+    ):
+        """Execute exchange call with bounded transient retry (max_attempts=5, backoff 1.5s->3s->5s->8s)."""
+        attempts = max(1, int(max_attempts))
+        for att in range(1, attempts + 1):
+            try:
+                return await asyncio.to_thread(fn, *args, **kwargs)
+            except Exception as exc:
+                if is_transient_network_error(exc) and att < attempts:
+                    self.network_error_recoveries += 1
+                    delay_s = float(FLATTEN_RETRY_BACKOFF_SEC[min(att - 1, len(FLATTEN_RETRY_BACKOFF_SEC) - 1)])
+                    logger.warning(
+                        "[XRP] Transient error during %s (attempt %d/%d, backoff %.1fs): %s",
+                        op_label, att, attempts, delay_s, exc,
+                    )
+                    if retry_sleep_fn is not None:
+                        await retry_sleep_fn(delay_s)
+                    else:
+                        await asyncio.sleep(delay_s)
+                    continue
+                raise
+
+    async def _cancel_resting_order(self, order_info: dict, *, is_dca: bool = False, retry_on_transient: bool = False, retry_sleep_fn=None) -> bool:
         client_id = order_info.get("client_id")
         order_id = order_info.get("order_id")
+        if order_id and self._is_cancel_debounced(order_id):
+            return True
         cancelled = False
         try:
-            if is_dca and client_id and self.fsm.dca_entry(client_id):
+            if is_dca and client_id and self.fsm.dca_entry(client_id) and not retry_on_transient:
                 cancelled = bool(await asyncio.to_thread(self.executor.cancel_dca_entry, client_id))
-            elif order_id:
-                await asyncio.to_thread(self.executor.exchange_client.cancel_order, str(order_id), "XRP/USDT:USDT")
+                if cancelled and order_id:
+                    self._record_cancel_dispatched(order_id)
+            if not cancelled and order_id:
+                if retry_on_transient:
+                    await self._call_exchange_with_flatten_retry(
+                        f"cancel_order({order_id})", self.executor.exchange_client.cancel_order, str(order_id), "XRP/USDT:USDT",
+                        retry_sleep_fn=retry_sleep_fn,
+                    )
+                else:
+                    await asyncio.to_thread(self.executor.exchange_client.cancel_order, str(order_id), "XRP/USDT:USDT")
+                self._record_cancel_dispatched(order_id)
                 cancelled = True
+            elif not cancelled and is_dca and client_id and self.fsm.dca_entry(client_id):
+                cancelled = bool(await self._call_exchange_with_flatten_retry(
+                    f"cancel_dca_entry({client_id})", self.executor.cancel_dca_entry, client_id, retry_sleep_fn=retry_sleep_fn
+                ))
         except Exception as exc:
+            if "109201" in str(exc or "") or "within 1 second" in str(exc or "").lower():
+                self._record_cancel_dispatched(order_id)
             logger.warning("Failed to cancel resting order id=%s cid=%s: %s", order_id, client_id, exc)
         if is_dca and client_id and cancelled:
             try:
@@ -352,24 +444,24 @@ class DynDCAService:
                 pass
         return cancelled
 
-    async def _cancel_all_resting_grid(self) -> int:
+    async def _cancel_all_resting_grid(self, *, retry_on_transient: bool = False, retry_sleep_fn=None) -> int:
         state = self.planner.state
         if not state.resting_grid_orders:
             return 0
         cancelled = 0
         for item in list(state.resting_grid_orders):
-            await self._cancel_resting_order(item, is_dca=True)
+            await self._cancel_resting_order(item, is_dca=True, retry_on_transient=retry_on_transient, retry_sleep_fn=retry_sleep_fn)
             cancelled += 1
         state.resting_grid_orders = []
         self.planner.save_state()
         return cancelled
 
-    async def _cancel_resting_tp(self) -> bool:
+    async def _cancel_resting_tp(self, *, retry_on_transient: bool = False, retry_sleep_fn=None) -> bool:
         state = self.planner.state
         tp = state.resting_tp_order
         if not tp:
             return False
-        await self._cancel_resting_order(tp, is_dca=False)
+        await self._cancel_resting_order(tp, is_dca=False, retry_on_transient=retry_on_transient, retry_sleep_fn=retry_sleep_fn)
         state.resting_tp_order = None
         self.planner.save_state()
         return True
@@ -1172,19 +1264,36 @@ class DynDCAService:
                 out.append(o)
         return out
 
-    async def _cancel_exchange_order_raw(self, order: dict) -> bool:
+    async def _cancel_exchange_order_raw(self, order: dict, *, retry_on_transient: bool = False, retry_sleep_fn=None) -> bool:
         oid = order.get("id") or order.get("order_id")
         if not oid:
             return False
+        if self._is_cancel_debounced(oid):
+            return True
         cid = order.get("clientOrderId") or order.get("client_id")
         try:
-            if cid and self.fsm.dca_entry(str(cid)):
+            if cid and self.fsm.dca_entry(str(cid)) and not retry_on_transient:
                 ok = bool(await asyncio.to_thread(self.executor.cancel_dca_entry, str(cid)))
                 if ok:
+                    self._record_cancel_dispatched(oid)
                     return True
-            await asyncio.to_thread(self.executor.exchange_client.cancel_order, str(oid), "XRP/USDT:USDT")
+            if retry_on_transient:
+                await self._call_exchange_with_flatten_retry(
+                    f"cancel_order({oid})", self.executor.exchange_client.cancel_order, str(oid), "XRP/USDT:USDT",
+                    retry_sleep_fn=retry_sleep_fn,
+                )
+            else:
+                await asyncio.to_thread(self.executor.exchange_client.cancel_order, str(oid), "XRP/USDT:USDT")
+            self._record_cancel_dispatched(oid)
+            if cid and self.fsm.dca_entry(str(cid)):
+                try:
+                    self.fsm.settle_dca_entry(str(cid), order_id=str(oid), filled_qty=0, terminal=True)
+                except Exception:
+                    pass
             return True
         except Exception as exc:
+            if "109201" in str(exc or "") or "within 1 second" in str(exc or "").lower():
+                self._record_cancel_dispatched(oid)
             logger.warning("Failed to cancel XRPUSDT order id=%s: %s", oid, exc)
             return False
 
@@ -1429,22 +1538,74 @@ class DynDCAService:
         self.planner.save_state()
         return True
 
+    async def _submit_close_with_flatten_retry(
+        self,
+        decision: TradeDecision,
+        *,
+        price: float,
+        positions: list[dict],
+        orders: list[dict],
+        immediate_or_cancel: bool,
+        retry_sleep_fn=None,
+    ):
+        """Submit reduceOnly close order during shutdown flatten with 5-attempt transient retry (incl. router REJECTED on 109500)."""
+        attempts = 5
+        last_res = None
+        for att in range(1, attempts + 1):
+            try:
+                res = await asyncio.to_thread(
+                    self.router.submit,
+                    decision,
+                    price=price,
+                    positions=positions,
+                    orders=orders,
+                    immediate_or_cancel=immediate_or_cancel,
+                    protective_close=True,
+                )
+            except Exception as exc:
+                if is_transient_network_error(exc) and att < attempts:
+                    self.network_error_recoveries += 1
+                    delay_s = float(FLATTEN_RETRY_BACKOFF_SEC[min(att - 1, len(FLATTEN_RETRY_BACKOFF_SEC) - 1)])
+                    logger.warning("[XRP] Flatten close submit transient error (attempt %d/%d, backoff %.1fs): %s", att, attempts, delay_s, exc)
+                    if retry_sleep_fn is not None:
+                        await retry_sleep_fn(delay_s)
+                    else:
+                        await asyncio.sleep(delay_s)
+                    decision = TradeDecision.model_validate({**decision.model_dump(), "decision_id": f"xrp-flatr{att}-{uuid.uuid4().hex[:12]}"})
+                    continue
+                raise
+            last_res = res
+            err_txt = str(getattr(res, "error", "") or "")
+            if getattr(res, "status", "") in ("REJECTED", "UNKNOWN", "FAILED") and err_txt and is_transient_network_error(RuntimeError(err_txt)) and att < attempts:
+                self.network_error_recoveries += 1
+                delay_s = float(FLATTEN_RETRY_BACKOFF_SEC[min(att - 1, len(FLATTEN_RETRY_BACKOFF_SEC) - 1)])
+                logger.warning("[XRP] Flatten close router transient error (attempt %d/%d, backoff %.1fs): %s", att, attempts, delay_s, err_txt)
+                if retry_sleep_fn is not None:
+                    await retry_sleep_fn(delay_s)
+                else:
+                    await asyncio.sleep(delay_s)
+                decision = TradeDecision.model_validate({**decision.model_dump(), "decision_id": f"xrp-flatr{att}-{uuid.uuid4().hex[:12]}"})
+                continue
+            return res
+        return last_res
+
     async def close_all_and_flatten(
         self,
         tick: MarketTick,
         *,
         flatten_limit_sec: float | None = None,
         poll_interval_sec: float = 1.0,
+        retry_sleep_fn=None,
     ) -> dict[str, Any]:
         """Clean exit to FLAT: cancel L2/L3 + TP first, work passive top-of-book LIMIT close (keeping SL alive), then MARKET fallback."""
-        await self._cancel_all_resting_grid()
-        await self._cancel_resting_tp()
+        await self._cancel_all_resting_grid(retry_on_transient=True, retry_sleep_fn=retry_sleep_fn)
+        await self._cancel_resting_tp(retry_on_transient=True, retry_sleep_fn=retry_sleep_fn)
         state = self.planner.state
         # Cancel any untracked non-STOP open XRPUSDT orders first while keeping protective SL alive
         for ord_row in self._symbol_open_orders(tick.orders):
             raw_t = str(ord_row.get("rawType") or ord_row.get("type") or "").upper()
             if "STOP" not in raw_t:
-                await self._cancel_exchange_order_raw(ord_row)
+                await self._cancel_exchange_order_raw(ord_row, retry_on_transient=True, retry_sleep_fn=retry_sleep_fn)
 
         eff_limit_sec = max(0.0, float(self.flatten_limit_sec if flatten_limit_sec is None else flatten_limit_sec))
         poll_s = max(0.01, float(poll_interval_sec))
@@ -1488,14 +1649,13 @@ class DynDCAService:
                     leverage=self.config.leverage,
                     reason="SESSION_END_PASSIVE_FLATTEN",
                 )
-                lim_res = await asyncio.to_thread(
-                    self.router.submit,
+                lim_res = await self._submit_close_with_flatten_retry(
                     lim_dec,
                     price=tick.price,
                     positions=self._symbol_positions(tick.positions),
                     orders=self._symbol_open_orders(tick.orders),
                     immediate_or_cancel=False,
-                    protective_close=True,
+                    retry_sleep_fn=retry_sleep_fn,
                 )
                 if lim_res is not None and lim_res.status == "FILLED" and float(lim_res.filled_qty or 0.0) > 0.0:
                     fq = min(rem_qty, float(lim_res.filled_qty))
@@ -1514,7 +1674,10 @@ class DynDCAService:
                     while time.monotonic() < wait_deadline and rem_qty > 1e-8:
                         await asyncio.sleep(min(poll_s, max(0.005, wait_deadline - time.monotonic())))
                         try:
-                            ord_st = await asyncio.to_thread(client.fetch_order, lim_oid, "XRP/USDT:USDT")
+                            ord_st = await self._call_exchange_with_flatten_retry(
+                                f"fetch_order({lim_oid})", client.fetch_order, lim_oid, "XRP/USDT:USDT",
+                                max_attempts=3, retry_sleep_fn=retry_sleep_fn,
+                            )
                         except Exception as exc:
                             logger.warning("Passive flatten poll fetch_order(%s) failed: %s", lim_oid, exc)
                             continue
@@ -1529,9 +1692,15 @@ class DynDCAService:
                             accounted_filled = min(qty, max(0.0, f_now))
                             break
                     if accounted_filled < qty - 1e-8:
-                        await self._cancel_resting_order({"order_id": lim_oid, "client_id": lim_cid}, is_dca=False)
+                        await self._cancel_resting_order(
+                            {"order_id": lim_oid, "client_id": lim_cid},
+                            is_dca=False, retry_on_transient=True, retry_sleep_fn=retry_sleep_fn,
+                        )
                         try:
-                            ord_after = await asyncio.to_thread(client.fetch_order, lim_oid, "XRP/USDT:USDT")
+                            ord_after = await self._call_exchange_with_flatten_retry(
+                                f"fetch_order({lim_oid})", client.fetch_order, lim_oid, "XRP/USDT:USDT",
+                                max_attempts=3, retry_sleep_fn=retry_sleep_fn,
+                            )
                             f_after = float(ord_after.get("filled") or 0.0)
                             if ord_after.get("average") is not None and float(ord_after["average"]) > 0.0:
                                 last_avg = float(ord_after["average"])
@@ -1558,7 +1727,10 @@ class DynDCAService:
 
             # 2) Cancel protective SL before MARKET fallback (or immediately after LIMIT fill)
             if state.v3_sl_order_id:
-                await self._cancel_resting_order({"order_id": state.v3_sl_order_id}, is_dca=False)
+                await self._cancel_resting_order(
+                    {"order_id": state.v3_sl_order_id},
+                    is_dca=False, retry_on_transient=True, retry_sleep_fn=retry_sleep_fn,
+                )
                 state.v3_sl_order_id = None
                 state.v3_sl_qty = 0.0
                 state.v3_sl_price = 0.0
@@ -1579,14 +1751,13 @@ class DynDCAService:
                     leverage=self.config.leverage,
                     reason="SESSION_END_FLATTEN",
                 )
-                res = await asyncio.to_thread(
-                    self.router.submit,
+                res = await self._submit_close_with_flatten_retry(
                     dec,
                     price=tick.price,
                     positions=self._symbol_positions(tick.positions),
                     orders=live_orders_for_mkt,
                     immediate_or_cancel=True,
-                    protective_close=True,
+                    retry_sleep_fn=retry_sleep_fn,
                 )
                 fill_q = float(res.filled_qty) if (res is not None and getattr(res, "filled_qty", 0) > 0) else rem_qty
                 fill_px = float(res.avg_price) if (res is not None and getattr(res, "avg_price", None)) else float(tick.price)
@@ -1601,7 +1772,10 @@ class DynDCAService:
 
         # 4) Final XRPUSDT-scoped orphan SL / working order sweep (0 orphans guaranteed!)
         if state.v3_sl_order_id:
-            await self._cancel_resting_order({"order_id": state.v3_sl_order_id}, is_dca=False)
+            await self._cancel_resting_order(
+                {"order_id": state.v3_sl_order_id},
+                is_dca=False, retry_on_transient=True, retry_sleep_fn=retry_sleep_fn,
+            )
             state.v3_sl_order_id = None
             state.v3_sl_qty = 0.0
             state.v3_sl_price = 0.0
@@ -1609,11 +1783,13 @@ class DynDCAService:
         live_open_after = tick.orders
         if callable(getattr(client, "fetch_open_orders", None)):
             try:
-                live_open_after = await asyncio.to_thread(client.fetch_open_orders)
+                live_open_after = await self._call_exchange_with_flatten_retry(
+                    "fetch_open_orders", client.fetch_open_orders, max_attempts=5, retry_sleep_fn=retry_sleep_fn
+                )
             except Exception:
                 live_open_after = tick.orders
         for rem_ord in self._symbol_open_orders(list(live_open_after or [])):
-            await self._cancel_exchange_order_raw(rem_ord)
+            await self._cancel_exchange_order_raw(rem_ord, retry_on_transient=True, retry_sleep_fn=retry_sleep_fn)
 
         self.exit_flatten_pnl_vst += flatten_net
         self.exit_flatten_fees_vst += flatten_fees

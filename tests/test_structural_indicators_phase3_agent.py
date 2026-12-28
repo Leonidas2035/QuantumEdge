@@ -117,7 +117,8 @@ def test_token_budgets_and_agent_structural_playbook_prompts() -> None:
     assert "shlf" in p0 and "TP magnet" in p0
     assert "wk" in p0 and "RECL_L/RECL_S" in p0 and "WMid" in p0
     assert "xc" in p0 and "EXIT_CAUTION_ONLY" in p0
-    assert "POSITION_ADVERSE_REVIEW" in p0
+    assert "POSITION_ADVERSE_REVIEW (-0.65R mark)" in p0
+    assert "ra4h>+50bp" in p0 and "ra4h<-50bp" in p0
 
     # Verify Local CPU Critic (:8082) system prompt understands structural_v3 & unblocks cross-pair/EV
     captured: list[dict] = []
@@ -144,6 +145,7 @@ def test_token_budgets_and_agent_structural_playbook_prompts() -> None:
     assert "NEVER reject ev_net>=+8bps vs VST spread" in sys_msg
     assert "BTC RANGE (|btc_4h|<40bps & btcSw4h==NEUT) cross-pair opposite directions" in sys_msg
     assert "BTC IMPULSE (|btc_4h|>=40bps or btcSw4h in {BULL,BEAR})" in sys_msg
+    assert "resid_alpha_4h_bps>+50bps" in sys_msg and "resid_alpha_4h_bps<-50bps" in sys_msg
 
 
 def test_enricher_to_pair_v2_wire_to_webp_chart_roundtrip(tmp_path: Path) -> None:
@@ -463,3 +465,190 @@ def test_3_of_3_owned_slots_unblocked_and_acc_risk_slots_tag(tmp_path: Path) -> 
         "rationale": "3rd owned slot aligned with BTC BEAR impulse",
     })
     assert st_3rd == 200 and res_3rd["ok"] is True, res_3rd
+
+
+def test_post_overnight_flat_timer_reset_r065_adverse_ra4h_guard_and_limit_autocancel(tmp_path: Path) -> None:
+    from quantum_edge_core.orchestrator.trading_journal import TradingJournal
+
+    paper = PaperExchangeClient()
+    paper._qe_sandbox_verified = True
+    ledger = OrderLedger(tmp_path / "orders.sqlite3")
+    lock_ledger = LockLedgerV1(ledger)
+    fsm = OrderThesisFSMStore(tmp_path / "fsm.sqlite3")
+    guard = LeanRiskGuard(RiskConfig(
+        allowed_symbols=["BNBUSDT", "LINKUSDT", "AAVEUSDT"],
+        max_margin_vst=800.0, max_leverage=25, max_notional_per_pair_vst=20_000.0,
+        max_open_positions=3, trading_style="standard",
+    ))
+    executor = LeanExecutor(exchange_client=paper, risk_guard=guard, ledger=ledger, order_fsm=fsm)
+    bridge = HarnessBridge(executor=executor)
+    watcher = PositionProtectionWatcher(
+        exchange_client=paper,
+        bridge=bridge,
+        allowed_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+        dry_run=False,
+        flat_time_stop_min=180.0,
+        flat_time_stop_max_abs_r=0.25,
+    )
+    journal = TradingJournal(ram_dir=tmp_path / "journal")
+    watcher.trading_journal = journal
+
+    # --- Fix 2a: Default adverse_review_r_threshold == -0.65 (no trigger at -0.55R, triggers at -0.68R) ---
+    assert watcher.adverse_review_r_threshold == -0.65
+    fake_now = {"t": 1_800_000_000.0}
+    watcher.register_planned_sl("AAVEUSDT", "SHORT", 102.0)  # entry 100.0 -> 1R = 2.0
+    aave_sl = [{"id": "sl-a1", "symbol": "AAVEUSDT", "type": "STOP_MARKET", "stopPrice": 102.0, "reduceOnly": True, "positionSide": "SHORT", "clientOrderId": "qe-sl-a1"}]
+
+    with patch("quantum_edge_core.execution.position_protection.time.time", side_effect=lambda: fake_now["t"]):
+        # -0.55R (mark=101.10): MUST NOT emit POSITION_ADVERSE_REVIEW
+        r_55 = asyncio.run(watcher.check_once({
+            "open_positions": [{"symbol": "AAVEUSDT", "side": "SHORT", "positionSide": "SHORT", "qty": 1.0, "contracts": 1.0, "entry_price": 100.0, "mark_price": 101.10}],
+            "open_orders": aave_sl,
+        }))
+        assert not any(a.startswith("POSITION_ADVERSE_REVIEW:") for a in r_55["actions"])
+
+        # -0.68R (mark=101.36): MUST emit POSITION_ADVERSE_REVIEW:AAVEUSDT:SHORT:-0.68R
+        r_68 = asyncio.run(watcher.check_once({
+            "open_positions": [{"symbol": "AAVEUSDT", "side": "SHORT", "positionSide": "SHORT", "qty": 1.0, "contracts": 1.0, "entry_price": 100.0, "mark_price": 101.36}],
+            "open_orders": aave_sl,
+        }))
+        assert "POSITION_ADVERSE_REVIEW:AAVEUSDT:SHORT:-0.68R" in r_68["actions"]
+
+        # --- Fix 1: Open -> close to flat -> open new position on same symbol 300m later -> timer resets to 0m! ---
+        fake_now["t"] += 1200.0  # +20m: close to flat
+        asyncio.run(watcher.check_once({"open_positions": [], "open_orders": []}))
+        assert ("AAVEUSDT", "SHORT") not in watcher._pos_first_seen_ts
+        assert ("AAVEUSDT", "SHORT") not in watcher._pos_age_meta
+
+        # +300m later: fresh AAVEUSDT SHORT opened (< 1m old, -0.07R within |uPnL| < 0.25R) -> MUST NOT fire FLAT_TIME_STOP_CLOSE!
+        fake_now["t"] += 300.0 * 60.0
+        watcher.register_planned_sl("AAVEUSDT", "SHORT", 102.0)
+        r_fresh = asyncio.run(watcher.check_once({
+            "open_positions": [{"symbol": "AAVEUSDT", "side": "SHORT", "positionSide": "SHORT", "qty": 1.0, "contracts": 1.0, "entry_price": 100.0, "mark_price": 100.14}],
+            "open_orders": aave_sl,
+        }))
+        assert not any("FLAT_TIME_STOP" in a for a in r_fresh["actions"]), r_fresh["actions"]
+
+        # Also test position replacement WITHOUT an observed flat tick (new entry_price > 5 bps + journal opened_utc)
+        fake_now["t"] += 200.0 * 60.0
+        new_open_iso = datetime.fromtimestamp(fake_now["t"] - 30.0, tz=timezone.utc).isoformat()
+        journal.upsert_entry({
+            "plan_id": "plan-aave-fresh2", "symbol": "AAVEUSDT", "side": "SHORT",
+            "tactic": "S1_VWAP_PULLBACK", "status": "ACTIVE", "opened_utc": new_open_iso,
+        }, owner="system")
+        r_rep = asyncio.run(watcher.check_once({
+            "open_positions": [{"symbol": "AAVEUSDT", "side": "SHORT", "positionSide": "SHORT", "qty": 1.0, "contracts": 1.0, "entry_price": 101.0, "mark_price": 101.10}],
+            "open_orders": aave_sl,
+        }))
+        assert not any("FLAT_TIME_STOP" in a for a in r_rep["actions"]), r_rep["actions"]
+
+        # --- Fix 3: Deterministic Auto-Cancel for Runaway (> 65 bps) & Stale (> 20m) Entry LIMITs ---
+        # Clear positions; test (a) 70 bps runaway BNBUSDT LIMIT, (b) 21m stale LINKUSDT LIMIT,
+        # while preserving reduceOnly SL/TP and foreign XRPUSDT LIMIT!
+        journal.upsert_entry({"plan_id": "p-bnb-lim", "symbol": "BNBUSDT", "status": "PENDING_LIMIT", "order_id": "oid-bnb-run70"}, owner="system")
+        journal.upsert_entry({"plan_id": "p-link-lim", "symbol": "LINKUSDT", "status": "PENDING_LIMIT", "order_id": "oid-link-stale21"}, owner="system")
+        cancelled_limit_calls: list[tuple[str, str]] = []
+        with patch(
+            "quantum_edge_core.execution.position_protection.cancel_vst_order_by_id",
+            side_effect=lambda _c, sym_c, oid_c: cancelled_limit_calls.append((sym_c, str(oid_c))) or {"cancelled": True},
+        ):
+            r_lim = asyncio.run(watcher.check_once({
+                "open_positions": [
+                    {"symbol": "AAVEUSDT", "side": "SHORT", "positionSide": "SHORT", "qty": 1.0, "contracts": 1.0, "entry_price": 101.0, "mark_price": 101.10},
+                ],
+                "open_orders": [
+                    # 1) Owned BNBUSDT entry LIMIT 70 bps runaway (age 2m) -> AUTO_CANCELLED_RUNAWAY_LIMIT
+                    {
+                        "id": "oid-bnb-run70", "clientOrderId": "qe-bnb-1", "symbol": "BNBUSDT",
+                        "type": "LIMIT", "rawType": "LIMIT", "side": "buy", "positionSide": "LONG",
+                        "price": 600.0, "mark_price": 604.25, "reduceOnly": False,
+                        "timestamp": (fake_now["t"] - 120.0) * 1000.0,
+                    },
+                    # 2) Owned LINKUSDT entry LIMIT 21m old (runaway only 10 bps) -> AUTO_CANCELLED_STALE_LIMIT
+                    {
+                        "id": "oid-link-stale21", "clientOrderId": "qe-link-1", "symbol": "LINKUSDT",
+                        "type": "LIMIT", "rawType": "LIMIT", "side": "buy", "positionSide": "LONG",
+                        "price": 15.00, "mark_price": 15.015, "reduceOnly": False,
+                        "timestamp": (fake_now["t"] - 21.0 * 60.0) * 1000.0,
+                    },
+                    # 3) Owned AAVEUSDT reduceOnly STOP_MARKET (25m old) -> MUST NOT be auto-cancelled!
+                    {
+                        "id": "sl-a1", "clientOrderId": "qe-sl-a1", "symbol": "AAVEUSDT",
+                        "type": "STOP_MARKET", "rawType": "STOP_MARKET", "side": "buy", "positionSide": "SHORT",
+                        "stopPrice": 103.0, "reduceOnly": True,
+                        "timestamp": (fake_now["t"] - 25.0 * 60.0) * 1000.0,
+                    },
+                    # 4) External XRPUSDT entry LIMIT (90 bps runaway, 45m old) -> MUST NOT be touched!
+                    {
+                        "id": "oid-xrp-ext", "clientOrderId": "qe-xrp-grid", "symbol": "XRPUSDT",
+                        "type": "LIMIT", "rawType": "LIMIT", "side": "buy", "positionSide": "LONG",
+                        "price": 0.7800, "mark_price": 0.7950, "reduceOnly": False,
+                        "timestamp": (fake_now["t"] - 45.0 * 60.0) * 1000.0,
+                    },
+                ],
+            }))
+
+    assert any(a.startswith("AUTO_CANCELLED_RUNAWAY_LIMIT:BNBUSDT:oid-bnb-run70:") for a in r_lim["actions"]), r_lim["actions"]
+    assert any(a.startswith("AUTO_CANCELLED_STALE_LIMIT:LINKUSDT:oid-link-stale21:21.0m") for a in r_lim["actions"]), r_lim["actions"]
+    assert ("BNBUSDT", "oid-bnb-run70") in cancelled_limit_calls
+    assert ("LINKUSDT", "oid-link-stale21") in cancelled_limit_calls
+    assert all(oid_c not in ("sl-a1", "oid-xrp-ext") for (_s, oid_c) in cancelled_limit_calls)
+    assert "oid-bnb-run70" not in watcher.pending_limit_escalations
+    assert "oid-link-stale21" not in watcher.pending_limit_escalations
+    assert journal.get_entry("p-bnb-lim").status == "CANCELLED"
+    assert journal.get_entry("p-link-lim").status == "CANCELLED"
+
+    # --- Fix 2b: PolicyBridge deterministic resid_alpha_4h leader/laggard guard ---
+    venue = build_venue_profile("BINGX_VST")
+    server = DaemonPolicyBridgeServer(
+        port=0, token_file=tmp_path / "tok2", allowed_symbols=("BNBUSDT", "LINKUSDT", "AAVEUSDT"),
+        bridge=bridge, lock_ledger=lock_ledger, venue_profile=venue, watcher=watcher,
+        mode="external-tui", dry_run=True, allocated_budget_vst=10_000.0,
+    )
+    bundle_ra = types.SimpleNamespace(
+        snapshot_id="snap-ra4h",
+        contexts_by_symbol={
+            "AAVEUSDT": {
+                "market_snapshot": {"last_price": 120.0, "spread_bps": 20.0},
+                "institutional_features": {"resid_alpha_4h_bps": 85.0},
+                "ohlcv_by_tf": _build_synthetic_weekend_and_shelf_bars(120.0),
+            },
+            "LINKUSDT": {
+                "market_snapshot": {"last_price": 15.0, "spread_bps": 20.0},
+                "institutional_features": {"resid_alpha_4h_bps": -45.0},
+                "ohlcv_by_tf": _build_synthetic_weekend_and_shelf_bars(15.0),
+            },
+        },
+        scenarios_by_symbol={},
+        forecasts_by_symbol={},
+        vst_status={"open_positions": [], "open_orders": []},
+    )
+    import time as _t
+    server._bundle = bundle_ra
+    server._snapshot = {"snapshot_id": "snap-ra4h", "policy_seq_by_symbol": {}}
+    server._published_at = _t.monotonic()
+    server._recent_snapshots.append(("snap-ra4h", server._published_at))
+
+    # Shorting relative leader AAVEUSDT (ra4h = +85.0 > +50.0) -> REJECTED with CONTRA_RESID_ALPHA_LEADER_LAGGARD!
+    st_bad, res_bad = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "idempotency_key": "ra-short-leader", "snapshot_id": "snap-ra4h", "symbol": "AAVEUSDT",
+        "payload": {
+            "symbol": "AAVEUSDT", "action": "OPEN_SHORT", "order_type": "LIMIT",
+            "entry_price": 120.0, "sl_price": 122.0, "tp_price": 116.0, "confidence": 0.80,
+            "regime_read": "Fade leader", "primary_edge": "S1_VWAP_PULLBACK", "counter_thesis": "Squeeze",
+        },
+        "rationale": "Short leader test",
+    })
+    assert st_bad == 422 and res_bad["ok"] is False and res_bad["code"] == "CONTRA_RESID_ALPHA_LEADER_LAGGARD", res_bad
+
+    # Shorting relative laggard LINKUSDT (ra4h = -45.0 <= +50.0) -> ACCEPTED!
+    st_good, res_good = server._mutate({
+        "kind": "SUBMIT_TRADE_INTENT", "idempotency_key": "ra-short-laggard", "snapshot_id": "snap-ra4h", "symbol": "LINKUSDT",
+        "payload": {
+            "symbol": "LINKUSDT", "action": "OPEN_SHORT", "order_type": "LIMIT",
+            "entry_price": 15.0, "sl_price": 15.25, "tp_price": 14.50, "confidence": 0.82,
+            "regime_read": "Short laggard", "primary_edge": "S1_VWAP_PULLBACK", "counter_thesis": "Reclaim 15.25",
+        },
+        "rationale": "Short laggard test",
+    })
+    assert st_good == 200 and res_good["ok"] is True, res_good
